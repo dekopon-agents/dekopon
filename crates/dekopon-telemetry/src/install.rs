@@ -241,7 +241,7 @@ impl io::Write for &ConsoleSink {
             ConsoleState::Queued(sender) => {
                 if self
                     .bytes
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
                         bytes
                             .checked_add(line.len())
                             .filter(|total| *total <= ConsoleSink::MAX_BYTES)

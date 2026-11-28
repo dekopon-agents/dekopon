@@ -240,11 +240,11 @@ impl AssetAccess {
         if let Some(fence) = self.fence.as_ref() {
             return fence
                 .next_asset_id
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
                 .expect("conversation asset identifier space exhausted");
         }
         next_one_shot_id
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
             .expect("one-shot asset identifier space exhausted")
     }
 }
