@@ -118,13 +118,25 @@ def release_section(changelog, anchor, name, release_date, entries):
     return prefix + section + changelog[insertion:], section
 
 
+def chart_entries(commit_range, version, chart_version):
+    entries = parse_trailers(git("log", "--format=%B", commit_range, "--", str(CHART.parent)))
+    entries["Changed"].insert(
+        0, f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag.",
+    )
+    return entries
+
+
 def prepare_changelog(version, chart_version, head):
     previous = git(
         "describe", "--first-parent", "--tags", "--abbrev=0",
         "--match", "v[0-9]*.[0-9]*.[0-9]*", "--exclude", "*-*", "--exclude", f"v{version}", head,
     ).strip()
     base = git("rev-parse", f"{previous}^{{commit}}").strip()
-    entries = parse_trailers(git("log", "--format=%B", f"{base}..{head}"))
+    previous_chart = git("show", f"{base}:{CHART}")
+    if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
+        raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
+    commit_range = f"{base}..{head}"
+    entries = parse_trailers(git("log", "--format=%B", commit_range))
     changelog = CHANGELOG.read_text(encoding="utf-8")
     if not any(entries.values()) and f"## [{version}] - " not in changelog:
         raise ValueError(f"no Changelog trailers between {previous} and {head}")
@@ -133,18 +145,14 @@ def prepare_changelog(version, chart_version, head):
     date = datetime.datetime.fromisoformat(tag_date) if tag_date else datetime.datetime.now(datetime.timezone.utc)
     release_date = date.astimezone(datetime.timezone.utc).date().isoformat()
     changelog, expected = release_section(changelog, UNRELEASED, version, release_date, entries)
-    previous_chart = git("show", f"{base}:{CHART}")
-    if not re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
-        changelog, chart_section = release_section(
-            changelog,
-            f"## [{version}]",
-            f"dekopon-chart-{chart_version}",
-            release_date,
-            {"Changed": [
-                f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag."
-            ]},
-        )
-        expected += chart_section
+    changelog, chart_section = release_section(
+        changelog,
+        f"## [{version}]",
+        f"dekopon-chart-{chart_version}",
+        release_date,
+        chart_entries(commit_range, version, chart_version),
+    )
+    expected += chart_section
 
     print(f"Expected changelog for {head} since {previous} ({base})", flush=True)
     print(expected, end="", flush=True)

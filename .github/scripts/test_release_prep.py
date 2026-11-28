@@ -1,6 +1,19 @@
+import tempfile
 import unittest
+from contextlib import chdir
+from pathlib import Path
+from unittest.mock import patch
 
-from release_prep import edit_chart, edit_workspace, parse_trailers, release_section
+from release_prep import (
+    CHART,
+    chart_entries,
+    edit_chart,
+    edit_workspace,
+    git,
+    parse_trailers,
+    prepare_changelog,
+    release_section,
+)
 
 
 class ReleasePrepTests(unittest.TestCase):
@@ -52,6 +65,50 @@ version = "0.100.0"
         expected = 'version: 0.88.0 # Chart\nappVersion: "0.101.0"\nannotations:\n  version: 0.87.0\n'
         self.assertEqual(edit_chart(metadata, "0.101.0", "0.88.0"), expected)
         self.assertEqual(edit_chart(expected, "0.101.0", "0.88.0"), expected)
+
+    def test_chart_notes_include_trailers_from_chart_changes(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            git("init", "--quiet")
+            git("config", "user.name", "Release prep tests")
+            git("config", "user.email", "release-prep@example.invalid")
+            git("config", "core.hooksPath", "/dev/null")
+            git("commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "Cut base")
+            base = git("rev-parse", "HEAD").strip()
+
+            CHART.parent.mkdir(parents=True)
+            CHART.write_text("version: 0.88.0\n", encoding="utf-8")
+            git("add", str(CHART))
+            git("commit", "--quiet", "--no-gpg-sign", "-m", "Change chart",
+                "-m", "Changelog: Changed: Reload chart configuration.")
+            Path("Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            git("add", "Cargo.toml")
+            git("commit", "--quiet", "--no-gpg-sign", "-m", "Change core",
+                "-m", "Changelog: Changed: Keep core processing bounded.")
+
+            entries = chart_entries(f"{base}..HEAD", "0.102.0", "0.89.0")
+
+        self.assertEqual(entries["Changed"], [
+            "Chart 0.89.0 targets core v0.102.0 and renders the `v0.102.0` image tag.",
+            "Reload chart configuration.",
+        ])
+
+    def test_chart_version_must_differ_from_the_previous_release(self):
+        responses = {
+            "describe": "v0.101.0\n",
+            "rev-parse": "previous-sha\n",
+            "show": "version: 0.88.0\n",
+            "log": "Changelog: Changed: Reload chart configuration.\n",
+            "for-each-ref": "2026-11-28T19:26:01Z\n",
+        }
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            chdir(directory),
+            patch("release_prep.git", side_effect=lambda command, *args: responses[command]),
+        ):
+            Path("CHANGELOG.md").write_text("## [Unreleased]\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"chart version 0\.88\.0 matches the chart at v0\.101\.0"):
+                prepare_changelog("0.102.0", "0.88.0", "cut-sha")
 
     def test_existing_release_wording_survives_while_expected_wording_is_reported(self):
         base = "# Changelog\n\n## [Unreleased]\n\n## [0.100.0] - 2026-11-25\n\n- Older.\n"

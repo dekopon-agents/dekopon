@@ -65,12 +65,15 @@ PACKAGE_ROOT_INPUTS = {
 
 RELEASE_METADATA_INPUTS = {
     ".github/release-crates.txt",
+    ".github/scripts/release_prep.py",
+    ".github/scripts/test_release_prep.py",
     ".github/scripts/test_verify_changelog.py",
     ".github/scripts/test_verify_release_metadata.py",
     ".github/scripts/verify-release-metadata.py",
     ".github/scripts/verify_changelog.py",
     "CHANGELOG.md",
     "Cargo.toml",
+    "scripts/release-prep.sh",
 }
 
 CRATE_INPUT = re.compile(
