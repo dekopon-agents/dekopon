@@ -65,3 +65,7 @@ Neither the archives nor the formula include providers; each comes from its own 
 [`SECURITY.md`](SECURITY.md) covers reporting a vulnerability; the [Code of
 Conduct](CODE_OF_CONDUCT.md) applies everywhere. Dekopon is licensed under [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at your option.
+
+## Maintainers
+
+Run [release prep](scripts/release-prep.sh) at the cut commit and follow the [release procedure](docs/development.md#releases).

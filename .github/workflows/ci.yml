@@ -404,6 +404,10 @@ jobs:
         run: python3 .github/scripts/test_classify_ci_changes.py
       - name: Test changelog validation
         run: python3 .github/scripts/test_verify_changelog.py
+      - name: Test release prep
+        run: |
+          python3 -B .github/scripts/test_release_prep.py
+          shellcheck scripts/release-prep.sh
       - name: Test release metadata validation
         run: python3 .github/scripts/test_verify_release_metadata.py
       - name: Test Homebrew formula rendering

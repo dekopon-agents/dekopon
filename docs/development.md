@@ -52,10 +52,13 @@ architectures, as a non-required check.
 Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped commit-message
 line, `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`.
 
-1. A prep pull request moves the workspace version (Cargo regenerates `Cargo.lock`, the optimized
-   lock and the probe locks; rebuild the probes), the chart's `version` and `appVersion`, and writes
-   dated `CHANGELOG.md` sections from `git log <previous-tag>..HEAD --format=%B | grep '^Changelog:
-   '`.
+1. At the cut commit, run [`scripts/release-prep.sh`](../scripts/release-prep.sh) with the core and
+   chart versions. Have the previous release tag, Python 3.11 or later, the pinned toolchain and
+   Wasm tools, and the Cargo dependencies available locally. The prep PR moves the workspace
+   version and exact internal pins, regenerates the stock, optimized and path-dependent probe
+   locks with Cargo, rebuilds the probes, moves the chart versions and writes dated changelog
+   sections from the trailers since the previous tag.
+   Compare the prep PR's changelog with the script output from its cut commit.
 2. After it merges, dispatch **Cut release** with `v<version>` and, if the chart changed,
    `dekopon-chart-<version>`, dry run first. It pushes the tags as the release GitHub App.
 3. `release.yml` publishes the archives, images, tap formula and every crate in
