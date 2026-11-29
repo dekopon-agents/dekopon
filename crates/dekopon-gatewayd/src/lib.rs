@@ -13,6 +13,7 @@ mod asset;
 mod cache_key;
 mod collection;
 mod config;
+mod control;
 mod conversation;
 #[cfg(feature = "fauxlack")]
 pub mod fauxlack;
@@ -26,6 +27,7 @@ mod metering;
 mod probe;
 mod progress;
 mod proxy;
+pub use control::openapi as control_openapi;
 mod pull_request_links;
 mod routes;
 mod session;
@@ -380,6 +382,7 @@ where
     let shutdown_grace = config.shutdown_grace;
     let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
+    let control_listener = config.control_api.clone();
     let runner_threads = runner.shell_threads.clone();
     let gateway = gateway::Gateway::serving(
         runner,
@@ -402,6 +405,12 @@ where
         proxy::listen(resolved, gateway.proxy_router(), &mut owned_tasks)
             .await
             .map_err(GatewaydError::Proxy)?;
+    }
+    if let Some(control) = control_listener {
+        control
+            .listen(generation.clone(), &mut owned_tasks)
+            .await
+            .map_err(GatewaydError::ControlApi)?;
     }
     if let Some((sender, dispatcher)) = engine {
         dispatcher.start(
@@ -1651,6 +1660,8 @@ pub enum GatewaydError {
     Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
+    #[error("could not start the gateway control API")]
+    ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]
     Probe(Box<ProbeProblem>),
     #[error("{}", render_problems(.problems))]

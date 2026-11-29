@@ -47,6 +47,7 @@ use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
     ProviderCapability,
 };
+use dekopon_broker_protocol::gateway_control::{Scope, Signer};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatMemorySurface, ChatScopeClaim, ChatTransportKind,
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
@@ -910,6 +911,7 @@ pub struct SecretMaterial {
     bytes: SecretBytes,
     chatgpt_account: Option<Redacted<String>>,
     jwt: Option<IssuedJwt>,
+    http_assertion: Option<(Arc<Signer>, Arc<str>)>,
 }
 
 #[derive(Clone)]
@@ -926,6 +928,7 @@ impl SecretMaterial {
             bytes: SecretBytes::new(bytes),
             chatgpt_account: None,
             jwt: None,
+            http_assertion: None,
         }
     }
 
@@ -934,11 +937,20 @@ impl SecretMaterial {
         Self {
             bytes: token,
             chatgpt_account: None,
+            http_assertion: None,
             jwt: Some(IssuedJwt {
                 jti,
                 exp,
                 helper_path,
             }),
+        }
+    }
+
+    #[must_use]
+    pub fn http_assertion(signer: Arc<Signer>, operation: Arc<str>) -> Self {
+        Self {
+            http_assertion: Some((signer, operation)),
+            ..Self::new(Vec::new())
         }
     }
 
@@ -3811,6 +3823,8 @@ where
 
     async fn resolve_credential(
         &self,
+        context: &AuthenticatedContext,
+        invocation: &InvocationId,
         capability: &CapabilityId,
         proposal: Option<&SecretUseProposal>,
         grant: Option<&SecretUseGrant>,
@@ -3823,7 +3837,35 @@ where
             bytes,
             chatgpt_account,
             jwt,
+            http_assertion,
         } = self.secrets.resolver.resolve(proposal.secret()).await?;
+        if let Some((signer, operation)) = http_assertion {
+            let chat = context.chat_scope().ok_or(CredentialFailure::Binding)?;
+            if chat.transport.as_str() == CONSOLE_SMOKE_TRANSPORT {
+                return Err(CredentialFailure::Binding);
+            }
+            let Actor::Agent { agent } = context.actor() else {
+                return Err(CredentialFailure::Binding);
+            };
+            let scope = Scope {
+                principal: context.principal().clone(),
+                subject: context
+                    .attested_subject()
+                    .ok_or(CredentialFailure::Binding)?
+                    .clone(),
+                agent: agent.clone(),
+                transport: chat.transport.clone(),
+                conversation: chat.conversation.clone(),
+                invocation: invocation.clone(),
+            };
+            let audience = signer.audience().to_owned();
+            let issue = Arc::new(move |now, deadline| {
+                signer.sign(&operation, scope.clone(), now, deadline).ok()
+            });
+            return Ok(Some(BoundCredential::attested_bearer(
+                grant, audience, issue,
+            )?));
+        }
         let credential = match proposal.sink() {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,
             SecretSinkKind::HttpBasic => BoundCredential::secret_basic(bytes, grant)?,
@@ -4301,6 +4343,8 @@ where
 
         let credential = match self
             .resolve_credential(
+                context,
+                &invocation_id,
                 &capability,
                 authorized.proposal().secret_use.as_ref(),
                 authorized.constraints().secret_use.as_ref(),

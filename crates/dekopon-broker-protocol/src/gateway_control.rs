@@ -1,0 +1,232 @@
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dekopon_core::{AgentId, InvocationId, PrincipalId, Redacted, Subject, TransportId};
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::Conversation;
+
+pub const INSPECT_PATH: &str = "/v1/agent";
+pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
+
+const PROTECTED_HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6ImRla29wb24tY29udHJvbCtqd3QifQ";
+const ASSERTION_MAX_BYTES: usize = 4096;
+
+pub const INSPECT_OPERATION: &str = "agent.inspect";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub principal: PrincipalId,
+    pub subject: Subject,
+    pub agent: AgentId,
+    pub transport: TransportId,
+    pub conversation: Conversation,
+    pub invocation: InvocationId,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assertion {
+    iss: String,
+    aud: String,
+    iat: u64,
+    exp: u64,
+    operation: String,
+    scope: Scope,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentInspection {
+    #[schemars(with = "String")]
+    pub agent: AgentId,
+    pub configured_model: String,
+    pub max_steps: u32,
+    pub max_capability_calls: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum AssertionError {
+    #[error("invalid gateway control signing key")]
+    Key,
+    #[error("invalid gateway control assertion")]
+    Invalid,
+    #[error("gateway control assertion expired or outside its lifetime")]
+    Lifetime,
+    #[error("gateway control assertion is outside its accepted scope")]
+    Scope,
+}
+
+pub struct Signer {
+    key: Ed25519KeyPair,
+    issuer: String,
+    audience: String,
+}
+
+impl Signer {
+    pub fn from_pkcs8(
+        key: &[u8],
+        issuer: String,
+        audience: String,
+    ) -> Result<Self, AssertionError> {
+        // OpenSSL emits PKCS#8 v1 without a public key. ring verifies consistency whenever one is present.
+        let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(key)
+            .map_err(|_rejected| AssertionError::Key)?;
+        Ok(Self {
+            key,
+            issuer,
+            audience,
+        })
+    }
+
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    pub fn sign(
+        &self,
+        operation: &str,
+        scope: Scope,
+        now: u64,
+        request_deadline: u64,
+    ) -> Result<Redacted<String>, AssertionError> {
+        let expires = request_deadline.min(now.saturating_add(ASSERTION_LIFETIME_SECONDS));
+        if expires <= now {
+            return Err(AssertionError::Lifetime);
+        }
+        let claims = Assertion {
+            iss: self.issuer.clone(),
+            aud: self.audience.clone(),
+            iat: now,
+            exp: expires,
+            operation: operation.to_owned(),
+            scope,
+        };
+        let encoded = serde_json::to_vec(&claims).map_err(|_error| AssertionError::Invalid)?;
+        let mut message = format!("{PROTECTED_HEADER}.{}", URL_SAFE_NO_PAD.encode(encoded));
+        let signature = self.key.sign(message.as_bytes());
+        message.push('.');
+        URL_SAFE_NO_PAD.encode_string(signature.as_ref(), &mut message);
+        if message.len() > ASSERTION_MAX_BYTES {
+            return Err(AssertionError::Invalid);
+        }
+        Ok(Redacted::new(message))
+    }
+}
+
+pub struct Verifier {
+    issuer: String,
+    audience: String,
+    key: UnparsedPublicKey<[u8; 32]>,
+}
+
+impl Verifier {
+    #[must_use]
+    pub fn new(issuer: String, audience: String, public_key: [u8; 32]) -> Self {
+        Self {
+            issuer,
+            audience,
+            key: UnparsedPublicKey::new(&ED25519, public_key),
+        }
+    }
+
+    pub fn verify(&self, token: &str, operation: &str, now: u64) -> Result<Scope, AssertionError> {
+        if token.len() > ASSERTION_MAX_BYTES {
+            return Err(AssertionError::Invalid);
+        }
+        let (signed, signature) = token.rsplit_once('.').ok_or(AssertionError::Invalid)?;
+        let body = signed
+            .strip_prefix(PROTECTED_HEADER)
+            .and_then(|remaining| remaining.strip_prefix('.'))
+            .ok_or(AssertionError::Invalid)?;
+        let signature = URL_SAFE_NO_PAD
+            .decode(signature)
+            .map_err(|_error| AssertionError::Invalid)?;
+        self.key
+            .verify(signed.as_bytes(), &signature)
+            .map_err(|_error| AssertionError::Invalid)?;
+        let body = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|_error| AssertionError::Invalid)?;
+        let assertion: Assertion =
+            serde_json::from_slice(&body).map_err(|_error| AssertionError::Invalid)?;
+        if assertion.iss != self.issuer
+            || assertion.aud != self.audience
+            || assertion.operation != operation
+        {
+            return Err(AssertionError::Scope);
+        }
+        if assertion.iat > now
+            || assertion.exp <= now
+            || assertion.exp > assertion.iat.saturating_add(ASSERTION_LIFETIME_SECONDS)
+        {
+            return Err(AssertionError::Lifetime);
+        }
+        Ok(assertion.scope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ring::{rand::SystemRandom, signature::KeyPair as _};
+
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            principal: "alice".parse().unwrap(),
+            subject: "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
+            agent: "reviewer".parse().unwrap(),
+            transport: "slack".parse().unwrap(),
+            conversation: Conversation {
+                kind: crate::ConversationKind::DirectMessage,
+                container: Some("t0123abc".to_owned()),
+                id: "d123".to_owned(),
+                thread: None,
+            },
+            invocation: "inspect-test".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_assertion_binds_the_service_scope_and_expires_at_the_request_deadline() {
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let issuer = "https://broker.example";
+        let audience = "https://gateway.example";
+        let signer =
+            Signer::from_pkcs8(key.as_ref(), issuer.to_owned(), audience.to_owned()).unwrap();
+        let public = signer.key.public_key().as_ref().try_into().unwrap();
+        let expected_scope = scope();
+        let verifier = Verifier::new(issuer.to_owned(), audience.to_owned(), public);
+        let assertion = signer
+            .sign(INSPECT_OPERATION, expected_scope.clone(), 100, 110)
+            .unwrap();
+        assert_eq!(
+            verifier.verify(assertion.expose(), INSPECT_OPERATION, 109),
+            Ok(expected_scope)
+        );
+        assert_eq!(
+            verifier.verify(assertion.expose(), INSPECT_OPERATION, 110),
+            Err(AssertionError::Lifetime)
+        );
+        assert_eq!(
+            Verifier::new(
+                issuer.to_owned(),
+                "https://other.example".to_owned(),
+                public
+            )
+            .verify(assertion.expose(), INSPECT_OPERATION, 109),
+            Err(AssertionError::Scope)
+        );
+        assert_eq!(
+            Verifier::new(issuer.to_owned(), audience.to_owned(), [0; 32]).verify(
+                assertion.expose(),
+                INSPECT_OPERATION,
+                109
+            ),
+            Err(AssertionError::Invalid)
+        );
+    }
+}

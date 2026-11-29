@@ -152,6 +152,7 @@ jobs:
             case "$provider" in
               clock-probe) expected+=$'\ndekopon:clock/wall@1.1.0\ndekopon:clock/monotonic@1.1.0\ndekopon:random/source@0.1.0' ;;
               clock-raw-probe) expected+=$'\ndekopon:clock/wall@1.1.0' ;;
+              gateway-control) expected+=$'\ndekopon:http/client@1.1.0\ndekopon:settings/config@0.1.0' ;;
               http-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0\ndekopon:http/signed-download@0.1.0' ;;
               http-raw-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0' ;;
               storage-probe) expected+=$'\ndekopon:storage/durable-files@0.1.1' ;;

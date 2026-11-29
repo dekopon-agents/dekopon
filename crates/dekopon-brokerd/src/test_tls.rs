@@ -65,6 +65,19 @@ pub(crate) struct TokenApi {
 
 impl TokenApi {
     pub(crate) fn serving(tls: &TestTls, responses: Vec<Vec<u8>>) -> Self {
+        Self::serving_with(
+            tls,
+            responses
+                .into_iter()
+                .map(|response| move || response)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn serving_with(
+        tls: &TestTls,
+        responses: Vec<impl FnOnce() -> Vec<u8> + Send + 'static>,
+    ) -> Self {
         let config = Arc::clone(&tls.config);
         let listener = TcpListener::bind("127.0.0.1:0").expect("API listener");
         let endpoint = format!("https://{}", listener.local_addr().expect("address"));
@@ -98,7 +111,7 @@ impl TokenApi {
                     }
                 }
                 sender.send(request).expect("record request");
-                stream.write_all(&response).expect("API response");
+                stream.write_all(&response()).expect("API response");
                 stream.flush().expect("flush response");
             }
         });

@@ -23,6 +23,7 @@ pub use dekopon_core::ProviderFailureDetail;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
+pub mod gateway_control;
 mod grant;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
