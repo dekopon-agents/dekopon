@@ -2,6 +2,8 @@ mod convert;
 mod lock;
 mod record;
 mod schema;
+mod settings;
+pub(crate) use settings::SettingsWriteError;
 
 use std::{
     collections::BTreeMap,

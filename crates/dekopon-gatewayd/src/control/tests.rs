@@ -30,12 +30,12 @@ use serde_json::json;
 
 use super::*;
 
-const ISSUER: &str = "https://broker.example";
+pub(super) const ISSUER: &str = "https://broker.example";
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 const CAPABILITY: &str = "gateway-control.agent.inspect";
 const SECRET: &str = "drn:secret:control/assertion";
 
-async fn routes() -> CurrentGeneration {
+pub(super) async fn routes() -> CurrentGeneration {
     let directory = crate::tests::temporary();
     let mut document = crate::tests::document(directory.path());
     let mut model = document["models"][0].clone();
@@ -62,12 +62,13 @@ async fn routes() -> CurrentGeneration {
     )
 }
 
-fn scope(agent: &str, conversation: &str) -> Scope {
+pub(super) fn scope(agent: &str, conversation: &str) -> Scope {
     Scope {
         principal: "alice".parse().unwrap(),
         subject: SUBJECT.parse().unwrap(),
         agent: agent.parse().unwrap(),
         transport: "dev".parse().unwrap(),
+        transport_kind: Some(ChatTransportKind::Local),
         conversation: Conversation {
             kind: ConversationKind::DirectMessage,
             container: None,
@@ -114,6 +115,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
     let router = router(
         routes().await,
         Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        None,
     );
     for (agent, conversation, model) in [
         ("reviewer", "first", "local-qwen"),
@@ -536,6 +538,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
     let app = router(
         routes().await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+        None,
     )
     .layer(axum::middleware::from_fn(
         move |req: Request<Body>, next: axum::middleware::Next| {

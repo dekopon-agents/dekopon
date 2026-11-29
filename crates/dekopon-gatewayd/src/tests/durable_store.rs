@@ -459,6 +459,36 @@ fn later_step(to: u32, sql: &'static str) -> MigrationStep {
 }
 
 #[test]
+fn upgrading_a_v1_store_for_settings_preserves_pending_wakes_and_jobs() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let deadline_ms = crate::store::millis(now) + 60_000;
+    {
+        let prior = acquire_with(&settings(&path), &LegacyInputs::default(), &STEPS[..1]).unwrap();
+        assert_eq!(prior.report.schema, SchemaVersion::new(1));
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "pending", now);
+        prior
+            .store
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 1, deadline_ms)),
+            )])
+            .unwrap();
+    }
+    let upgraded = acquire(&path);
+    assert_eq!(
+        upgraded.report.migration.unwrap().from,
+        SchemaVersion::new(1)
+    );
+    let recovered = upgraded.store.restore(now).unwrap();
+    assert_eq!(recovered.wakes.len(), 1);
+    assert_eq!(recovered.interrupted_jobs.len(), 1);
+    assert_eq!(recovered.interrupted_jobs[0].1.deadline_ms, deadline_ms);
+}
+
+#[test]
 fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
@@ -468,16 +498,23 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
         let (store, _replay) = restored(&acquired, now);
         once(&store, anchor(), "before", now);
     }
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE conversations (key TEXT);"),
-    ];
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE conversations (key TEXT);",
+    ));
     let result = acquire_with(&settings(&path), &LegacyInputs::default(), &steps);
     let Err(StoreError::MigrationFailed { from, backup, .. }) = result else {
         panic!("the migration must fail");
     };
     assert_eq!(from, SchemaVersion::CURRENT);
-    assert_eq!(backup, directory.path().join("state.sqlite.schema-1.bak"));
+    assert_eq!(
+        backup,
+        directory.path().join(format!(
+            "state.sqlite.schema-{}.bak",
+            SchemaVersion::CURRENT
+        ))
+    );
     fs::rename(&backup, &path).unwrap();
     let acquired = acquire(&path);
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
@@ -493,7 +530,9 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
         DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
         Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(7) && known == SchemaVersion::CURRENT
     ));
-    raw(&path).pragma_update(None, "user_version", 1).unwrap();
+    raw(&path)
+        .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
+        .unwrap();
     let connection = raw(&path);
     for key in ["dev:[\"first\"]", "dev:[\"second\"]"] {
         connection
@@ -518,11 +557,13 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    let second = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-    ];
-    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &second).unwrap();
+    let mut steps = STEPS.to_vec();
+    let first = SchemaVersion::CURRENT.number();
+    steps.push(later_step(
+        first + 1,
+        "CREATE TABLE second (id INTEGER) STRICT;",
+    ));
+    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
     assert_eq!(
         migrated
             .report
@@ -532,13 +573,12 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         Some(SchemaVersion::CURRENT)
     );
     drop(migrated);
-    let third = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-        later_step(3, "CREATE TABLE third (id INTEGER) STRICT;"),
-    ];
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &third).unwrap());
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &third).unwrap());
+    steps.push(later_step(
+        first + 2,
+        "CREATE TABLE third (id INTEGER) STRICT;",
+    ));
+    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
+    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
     let mut backups: Vec<String> = fs::read_dir(directory.path())
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -547,7 +587,10 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
     backups.sort();
     assert_eq!(
         backups,
-        ["state.sqlite.schema-1.bak", "state.sqlite.schema-2.bak"]
+        [
+            format!("state.sqlite.schema-{first}.bak"),
+            format!("state.sqlite.schema-{}.bak", first + 1),
+        ]
     );
 }
 
@@ -562,12 +605,14 @@ fn every_record_is_migrated_forward_at_boot() {
         once(&store, anchor_in("d0123abc"), "first", now);
         once(&store, anchor_in("d0456def"), "second", now);
     }
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "ALTER TABLE conversations ADD COLUMN note TEXT;"),
-    ];
+    let mut steps = STEPS.to_vec();
+    let next = SchemaVersion::CURRENT.number() + 1;
+    steps.push(later_step(
+        next,
+        "ALTER TABLE conversations ADD COLUMN note TEXT;",
+    ));
     let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
-    assert_eq!(acquired.report.schema, SchemaVersion::new(2));
+    assert_eq!(acquired.report.schema, SchemaVersion::new(next));
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 2);
 }
 
@@ -1079,10 +1124,11 @@ fn first_served_is_recorded_once_after_a_migration() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-    ];
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE second (id INTEGER) STRICT;",
+    ));
     let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
     let first = SystemTime::now();
     acquired.store.first_served(first).unwrap();

@@ -10,6 +10,7 @@
 )]
 pub mod asset;
 pub mod github;
+pub mod strict_json;
 
 #[cfg(feature = "native")]
 pub mod base64;

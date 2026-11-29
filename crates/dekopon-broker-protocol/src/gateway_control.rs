@@ -4,9 +4,13 @@ use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::Conversation;
+use crate::{ChatTransportKind, Conversation};
 
 pub const INSPECT_PATH: &str = "/v1/agent";
+pub const SETTINGS_PATH: &str = "/v1/settings";
+pub const SETTINGS_READ_OPERATION: &str = "settings.read";
+pub const SETTINGS_PATCH_OPERATION: &str = "settings.patch";
+pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
 
 const PROTECTED_HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6ImRla29wb24tY29udHJvbCtqd3QifQ";
@@ -21,6 +25,8 @@ pub struct Scope {
     pub subject: Subject,
     pub agent: AgentId,
     pub transport: TransportId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_kind: Option<ChatTransportKind>,
     pub conversation: Conversation,
     pub invocation: InvocationId,
 }
@@ -34,6 +40,8 @@ struct Assertion {
     exp: u64,
     operation: String,
     scope: Scope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -92,6 +100,17 @@ impl Signer {
         now: u64,
         request_deadline: u64,
     ) -> Result<Redacted<String>, AssertionError> {
+        self.sign_http(operation, scope, now, request_deadline, None)
+    }
+
+    pub fn sign_http(
+        &self,
+        operation: &str,
+        scope: Scope,
+        now: u64,
+        request_deadline: u64,
+        body_sha256: Option<[u8; 32]>,
+    ) -> Result<Redacted<String>, AssertionError> {
         let expires = request_deadline.min(now.saturating_add(ASSERTION_LIFETIME_SECONDS));
         if expires <= now {
             return Err(AssertionError::Lifetime);
@@ -103,6 +122,7 @@ impl Signer {
             exp: expires,
             operation: operation.to_owned(),
             scope,
+            body_sha256,
         };
         let encoded = serde_json::to_vec(&claims).map_err(|_error| AssertionError::Invalid)?;
         let mut message = format!("{PROTECTED_HEADER}.{}", URL_SAFE_NO_PAD.encode(encoded));
@@ -114,6 +134,18 @@ impl Signer {
         }
         Ok(Redacted::new(message))
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum RequestBody {
+    Empty,
+    Sha256,
+}
+
+pub struct VerifiedAssertion {
+    pub scope: Scope,
+    pub body_sha256: Option<[u8; 32]>,
+    pub expires_at: u64,
 }
 
 pub struct Verifier {
@@ -133,6 +165,17 @@ impl Verifier {
     }
 
     pub fn verify(&self, token: &str, operation: &str, now: u64) -> Result<Scope, AssertionError> {
+        self.verify_http(token, operation, now, RequestBody::Empty)
+            .map(|assertion| assertion.scope)
+    }
+
+    pub fn verify_http(
+        &self,
+        token: &str,
+        operation: &str,
+        now: u64,
+        request_body: RequestBody,
+    ) -> Result<VerifiedAssertion, AssertionError> {
         if token.len() > ASSERTION_MAX_BYTES {
             return Err(AssertionError::Invalid);
         }
@@ -155,6 +198,7 @@ impl Verifier {
         if assertion.iss != self.issuer
             || assertion.aud != self.audience
             || assertion.operation != operation
+            || assertion.body_sha256.is_some() != matches!(request_body, RequestBody::Sha256)
         {
             return Err(AssertionError::Scope);
         }
@@ -164,7 +208,11 @@ impl Verifier {
         {
             return Err(AssertionError::Lifetime);
         }
-        Ok(assertion.scope)
+        Ok(VerifiedAssertion {
+            scope: assertion.scope,
+            body_sha256: assertion.body_sha256,
+            expires_at: assertion.exp,
+        })
     }
 }
 
@@ -180,6 +228,7 @@ mod tests {
             subject: "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
             agent: "reviewer".parse().unwrap(),
             transport: "slack".parse().unwrap(),
+            transport_kind: Some(ChatTransportKind::Slack),
             conversation: Conversation {
                 kind: crate::ConversationKind::DirectMessage,
                 container: Some("t0123abc".to_owned()),

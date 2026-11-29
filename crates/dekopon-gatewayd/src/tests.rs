@@ -10881,6 +10881,112 @@ async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_an
     assert!(body.get("thread_ts").is_none(), "{body}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset() {
+    let directory = temporary();
+    let store = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let answer = "Here is the answer.";
+    for (patch, shows_progress) in [
+        (json!({"set": {"progressDetail": "off"}}), false),
+        (json!({"reset": ["progressDetail"]}), true),
+    ] {
+        let patch = serde_json::from_value(patch).unwrap();
+        store.patch_settings(&owner, &agent, patch).unwrap();
+
+        let socket = spawn_socket_mock(vec![events_envelope(
+            "envelope-1",
+            direct_message("u9xyz", "1700000000.000001", "handle this"),
+        )]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig {
+                mode: Some(LivenessMode::Native),
+                ..LivenessConfig::default()
+            },
+        );
+        transport.connect().await.unwrap();
+        let message = next_message(&mut transport).await;
+        let driver = transport.driver();
+        let broker_directory = temporary();
+        let (broker, _observed) =
+            stub_broker(broker_directory.path(), principal_listings(&["alice"])).await;
+        let model = BlockedModel::new(answer);
+        let mut runner = Arc::into_inner(runner_with(
+            broker,
+            Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
+            4,
+        ))
+        .expect("one fixture runner owner");
+        runner.durable = Some(Arc::clone(&store));
+        let mut route = route(model_config());
+        let liveness = ResolvedLiveness {
+            settings: LivenessSettings {
+                stream: false,
+                ..route.indicators[&ConversationKind::DirectMessage].settings
+            },
+            keep_alive: KeepAlive {
+                at: vec![Duration::from_millis(10)],
+                every: Duration::from_secs(60),
+                max: 1,
+            },
+            ..ResolvedLiveness::default()
+        };
+        route
+            .indicators
+            .insert(ConversationKind::DirectMessage, Arc::new(liveness));
+        let session = tokio::spawn(run_session(Arc::new(runner), route, message, driver));
+        model.wait_until_entered().await;
+
+        if shows_progress {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while http
+                    .calls()
+                    .iter()
+                    .all(|(path, _)| path != "/api/chat.postMessage")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("authored progress reaches Slack");
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                http.calls()
+                    .iter()
+                    .all(|(path, _)| path != "/api/chat.postMessage")
+            );
+        }
+
+        model.release();
+        session.await.unwrap();
+        let posts = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .collect::<Vec<_>>();
+        if shows_progress {
+            assert!(posts.iter().any(|body| body["text"] != answer));
+        } else {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["text"], answer);
+        }
+    }
+}
+
 fn spawn_mute_socket_mock() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("socket mock binds");
     let address = listener.local_addr().expect("socket mock address");
