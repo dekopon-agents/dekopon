@@ -375,6 +375,8 @@ pub struct GatewaydConfig {
     pub metering: Option<crate::metering::MeteringConfig>,
     #[serde(default)]
     pub proxy: Option<crate::proxy::ProxyConfig>,
+    #[serde(default)]
+    pub control_api: Option<crate::control::ControlConfig>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub probe: ProbeConfig,
 }
@@ -1233,6 +1235,7 @@ pub struct ResolvedConfig {
     pub telemetry: Option<ResolvedTelemetry>,
     pub metering: crate::metering::ResolvedMetering,
     pub proxy: Option<crate::proxy::ResolvedProxy>,
+    pub control_api: Option<crate::control::ResolvedControl>,
     pub probe: ProbeConfig,
 }
 
@@ -1647,6 +1650,7 @@ impl GatewaySources {
             ("telemetry", "telemetry"),
             ("metering", "metering"),
             ("proxy", "proxy"),
+            ("controlApi", "controlApi"),
             ("probe", "probe"),
             ("apiVersion", "apiVersion"),
         ];
@@ -1689,7 +1693,8 @@ impl GatewaySources {
                         changes.swap.push("indicators");
                     }
                 }
-                "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy" => {
+                "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
+                | "controlApi" => {
                     changes.restart_required.push(category);
                 }
                 "apiVersion" => return Err(ConfigError::UnclassifiedSource),
@@ -2543,6 +2548,17 @@ fn resolve_with_service(
         &mut proxy_problems,
     );
     problems.extend(proxy_problems.into_iter().map(ConfigProblem::Proxy));
+    let control_api = match config
+        .control_api
+        .map(|config| config.resolve(resolve_path))
+        .transpose()
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            problems.push(ConfigProblem::ControlApi(error));
+            None
+        }
+    };
     if let Some(crate::metering::RestoreConfig::Openobserve { auth_env, .. }) = &metering.restore {
         check_env_name(auth_env, &mut problems);
     }
@@ -3054,6 +3070,7 @@ fn resolve_with_service(
                 telemetry,
                 metering,
                 proxy,
+                control_api,
                 probe: config.probe,
             })
         }
@@ -3489,6 +3506,8 @@ pub enum ConfigProblem {
     Metering(crate::metering::MeteringProblem),
     #[error(transparent)]
     Proxy(crate::proxy::ProxyProblem),
+    #[error(transparent)]
+    ControlApi(#[from] crate::control::ConfigError),
     #[error("model {name:?} requires a nonempty model identifier")]
     EmptyModelId { name: String },
     #[error("model {name:?}: {problem}")]

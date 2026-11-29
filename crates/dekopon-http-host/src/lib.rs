@@ -26,7 +26,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -437,12 +437,22 @@ pub enum ConfigurationError {
 #[derive(Clone)]
 pub struct BoundCredential {
     header_value: Redacted<String>,
+    assertion: Option<HttpAssertion>,
     companion_header: Option<(HeaderName, Redacted<String>)>,
     destinations: Vec<String>,
     secret_binding: Option<SecretBindingIdentity>,
     vm_exec_stdin: Option<VmExecStdin>,
     egress_push: Option<EgressPushHeaders>,
     echo_values: Vec<SecretBytes>,
+}
+
+pub type AssertionIssuer = Arc<dyn Fn(u64, u64) -> Option<Redacted<String>> + Send + Sync>;
+
+#[derive(Clone)]
+struct HttpAssertion {
+    audience: String,
+    path: String,
+    issue: AssertionIssuer,
 }
 
 #[derive(Clone)]
@@ -515,6 +525,7 @@ impl BoundCredential {
         let header_value = Redacted::new(format!("{scheme} {}", secret.expose()));
         Ok(Self {
             header_value,
+            assertion: None,
             companion_header: None,
             destinations,
             secret_binding: None,
@@ -522,6 +533,76 @@ impl BoundCredential {
             egress_push: None,
             echo_values: vec![echo_value],
         })
+    }
+
+    pub fn attested_bearer(
+        grant: &SecretUseGrant,
+        audience: String,
+        issue: AssertionIssuer,
+    ) -> Result<Self, ConfigurationError> {
+        let [dekopon_capability::HttpPathRule::Exact { path }] = grant.allowed_paths.as_slice()
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact path",
+            });
+        };
+        if grant.sink != SecretSinkKind::HttpBearer
+            || grant.max_injections != 1
+            || grant.allowed_methods.as_slice() != ["GET"]
+            || grant.allow_query
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one bound GET without a query",
+            });
+        }
+        Ok(Self {
+            header_value: Redacted::new(String::new()),
+            assertion: Some(HttpAssertion {
+                audience,
+                path: path.clone(),
+                issue,
+            }),
+            companion_header: None,
+            destinations: grant.allowed_hosts.clone(),
+            secret_binding: Some(SecretBindingIdentity {
+                grant: grant.clone(),
+            }),
+            vm_exec_stdin: None,
+            egress_push: None,
+            echo_values: Vec::new(),
+        })
+    }
+
+    fn authorize_assertion(
+        &mut self,
+        request: &PreparedRequest,
+        streamed: bool,
+        remaining: Duration,
+    ) -> Result<(), HttpError> {
+        let Some(assertion) = &self.assertion else {
+            return Ok(());
+        };
+        if request.method != Method::GET
+            || request.url.origin().ascii_serialization() != assertion.audience
+            || request.url.path() != assertion.path
+            || request.url.query().is_some()
+            || streamed
+            || !request.body.is_empty()
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside the assertion scope",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
+        let token = (assertion.issue)(now.as_secs(), now.saturating_add(remaining).as_secs())
+            .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
+        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
+        self.echo_values
+            .push(SecretBytes::new(token.into_inner().into_bytes()));
+        Ok(())
     }
 
     pub fn with_chatgpt_account(mut self, account_id: &str) -> Result<Self, ConfigurationError> {
@@ -602,6 +683,7 @@ impl BoundCredential {
         let rendered = format!("{scheme} {token}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             vm_exec_stdin: None,
@@ -647,6 +729,7 @@ impl BoundCredential {
         let rendered = format!("Basic {encoded}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             vm_exec_stdin: None,
@@ -1256,6 +1339,14 @@ impl BufferedHttpClient {
             .and_then(|credential| credential.vm_exec_stdin.as_mut())
         {
             stdin.authorize(&mut prepared, streamed.is_some(), grant.max_request_bytes)?;
+        }
+
+        if let Some(credential) = self.credential.as_mut() {
+            credential.authorize_assertion(
+                &prepared,
+                streamed.is_some(),
+                self.deadline.saturating_duration_since(Instant::now()),
+            )?;
         }
 
         let credential_header = self.credential.as_ref().map(|credential| {

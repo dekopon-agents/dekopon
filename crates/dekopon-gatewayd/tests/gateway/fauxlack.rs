@@ -439,6 +439,7 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::CacheKeySecret(_)
             | dekopon_gatewayd::GatewaydError::Store(_)
             | dekopon_gatewayd::GatewaydError::Proxy(_)
+            | dekopon_gatewayd::GatewaydError::ControlApi(_)
             | dekopon_gatewayd::GatewaydError::ReloadTask(_)
             | dekopon_gatewayd::GatewaydError::Probe(_) => Vec::new(),
         })
