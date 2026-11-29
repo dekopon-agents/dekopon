@@ -77,6 +77,7 @@ use crate::{
 };
 
 mod participants;
+pub(crate) mod thread_assets;
 
 pub(crate) const DEFAULT_STRANGER_REPLY: &str =
     "I only answer people my operator has let in. You're not on the list, so I'll pass.";
@@ -3113,7 +3114,8 @@ async fn session_turn(
             None
         },
     )
-    .with_subscriptions(subscriptions);
+    .with_subscriptions(subscriptions)
+    .with_thread_assets(thread_assets::ThreadAssets::new(message, driver, &assets));
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();
