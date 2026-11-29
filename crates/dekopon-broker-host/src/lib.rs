@@ -41,6 +41,7 @@ use wasmtime::{Engine, Store};
 pub mod asset;
 mod clock;
 mod cwasm;
+mod heic;
 pub mod host;
 mod http;
 mod memory;
@@ -1203,6 +1204,16 @@ impl BrokerWasmProvider {
             .into());
         }
 
+        let conversion = (capability.as_str() == "heic.convert"
+            && self.manifest.id.as_str() == "heic")
+            .then(|| {
+                heic::Conversion::for_invocation(&self.artifact_sha256, input, constraints, &assets)
+            })
+            .flatten();
+        let reused = conversion
+            .as_ref()
+            .and_then(heic::Conversion::reuse_receipt);
+
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
         if let Some(pin) = test_imports.and_then(|imports| imports.loopback_https_pin.as_ref()) {
@@ -1285,6 +1296,7 @@ impl BrokerWasmProvider {
                 &mut store,
                 capability,
                 &input_json,
+                reused.as_deref(),
                 constraints,
                 operation_timeout,
                 cancel,
@@ -1304,6 +1316,9 @@ impl BrokerWasmProvider {
             executed = Err(BrokerHostError::AssetOverBudget);
         }
         record_stream_trace(&store.data().stdio);
+        if conversion.is_some() {
+            tracing::Span::current().record("asset.reused", reused.is_some());
+        }
         let stderr = store.data_mut().stdio.take_stderr();
         executed = match executed {
             Ok(0) => Ok(0),
@@ -1335,14 +1350,23 @@ impl BrokerWasmProvider {
         let storage = data.storage.take_evidence();
         let http_calls = data.http.into_evidence();
         match executed {
-            Ok(_) => Ok(BrokerInvocationOutput {
-                provider: self.manifest.id.clone(),
-                capability: capability.clone(),
-                stderr,
-                assets: data.assets.finish(),
-                http_calls,
-                storage,
-            }),
+            Ok(_) => {
+                let mut assets = data.assets.finish();
+                if let Some(conversion) = conversion
+                    && reused.is_none()
+                    && let Some(stdout) = data.stdio.stdout_trace.complete()
+                {
+                    conversion.mark_output(&mut assets, stdout);
+                }
+                Ok(BrokerInvocationOutput {
+                    provider: self.manifest.id.clone(),
+                    capability: capability.clone(),
+                    stderr,
+                    assets,
+                    http_calls,
+                    storage,
+                })
+            }
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
                 http_calls,
@@ -1360,12 +1384,21 @@ impl BrokerWasmProvider {
         store: &mut Store<StoreState>,
         capability: &CapabilityId,
         input_json: &str,
+        reused: Option<&str>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
+            if let Some(receipt) = reused {
+                let stdio = &mut store.data_mut().stdio;
+                if stdio.write_stdout(receipt.as_bytes()).await.is_err() {
+                    stdio.append_stderr("output-closed: stdout's reader has gone\n");
+                    return Ok(Err(1));
+                }
+                return Ok(Ok(()));
+            }
             let bindings = self
                 .pre
                 .instantiate_async(&mut *store)
@@ -2106,6 +2139,7 @@ impl BrokerProviderRegistry {
             instantiations = tracing::field::Empty,
             fuel.limit = tracing::field::Empty,
             fuel.consumed = tracing::field::Empty,
+            asset.reused = tracing::field::Empty,
         );
         let input = dekopon_core::bounded_display(&proposal.input);
         span.record("input", tracing::field::display(input.text()));

@@ -1200,6 +1200,35 @@ pub struct AssetRow {
     pub bytes: Option<u64>,
     pub origin: String,
     pub sent: bool,
+    // Some (including an empty list) opts this asset in to derivation receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heic_conversions: Option<Vec<RetainedHeic>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HeicFormat {
+    Auto,
+    Png,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HeicDerivation {
+    pub source: u64,
+    pub format: HeicFormat,
+    pub artifact_sha256: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RetainedHeic {
+    pub derivation: HeicDerivation,
+    pub id: u64,
+    pub content_type: String,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1217,6 +1246,8 @@ pub struct NewAsset {
     pub encoding: AssetEncoding,
     pub bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heic_derivation: Option<HeicDerivation>,
 }
 
 #[cfg(unix)]

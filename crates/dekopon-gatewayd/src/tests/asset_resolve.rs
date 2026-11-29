@@ -109,6 +109,7 @@ fn received(bytes: &[u8], encoding: AssetEncoding) -> (OwnedFd, NewAsset) {
             encoding,
             bytes: bytes.len() as u64,
             sha256: "0".repeat(64),
+            heic_derivation: None,
         },
     )
 }

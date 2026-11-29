@@ -762,13 +762,17 @@ impl BrokerLeg {
 
     async fn prepare_run_assets(
         &self,
-        argv: &[dekopon_shell::Arg],
+        call: &dekopon_shell::RunCall,
         sends_remaining: u8,
     ) -> Result<attachment::PreparedRun, ChatAssetRefusal> {
         match &self.asset_inputs {
-            Some(inputs) => inputs.prepare_run(argv, sends_remaining).await,
+            Some(inputs) => {
+                inputs
+                    .prepare_run_with_heic(&call.argv, sends_remaining, call.word == "heic")
+                    .await
+            }
             None => {
-                let (argv, ids) = attachment::run_arguments(argv)?;
+                let (argv, ids) = attachment::run_arguments(&call.argv)?;
                 if !ids.is_empty() {
                     return Err(ChatAssetRefusal::UnknownAsset);
                 }
@@ -779,6 +783,7 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
+                    heic_guard: None,
                 })
             }
         }
@@ -809,7 +814,7 @@ impl BrokerLeg {
                 () = cancel.cancelled() => None,
                 () = tokio::time::sleep(tree.remaining()) => None,
                 result = async {
-                    let prepared = self.prepare_run_assets(&call.argv, remaining).await?;
+                    let prepared = self.prepare_run_assets(&call, remaining).await?;
                     let output = streams.stdout.try_clone().map_err(|error| {
                         ChatAssetRefusal::Storage(dekopon_model::asset::BlobError::from(error))
                     })?;
@@ -822,6 +827,7 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
+                heic_guard: _heic_guard,
             },
             output,
         ) = match prepared {
@@ -3043,6 +3049,7 @@ mod tests {
                         encoding: AssetEncoding::Identity,
                         bytes: 15,
                         sha256: "0".repeat(64),
+                        heic_derivation: None,
                     }],
                     vec![],
                     vec![],

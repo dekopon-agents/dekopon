@@ -39,6 +39,10 @@ impl StreamTrace {
             .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
     }
 
+    pub(crate) fn complete(&self) -> Option<&[u8]> {
+        (self.bytes == self.prefix.len() as u64).then_some(self.prefix.as_slice())
+    }
+
     pub(crate) fn prefix(&self) -> String {
         let mut text = String::from_utf8_lossy(&self.prefix).into_owned();
         if text.len() > TRACE_PREFIX_BYTES {
@@ -122,6 +126,21 @@ impl StdioState {
         }
         self.stderr.push_str(STDERR_TRUNCATION_MARKER);
         self.stderr_truncated = true;
+    }
+
+    pub(crate) async fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), wit::WriteError> {
+        let Some(stream) = self.stdout.as_mut() else {
+            return Err(wit::WriteError::Closed);
+        };
+        let parked = self.clock.park();
+        let written = stream.write_all(bytes).await;
+        drop(parked);
+        if written.is_err() {
+            self.stdout = None;
+            return Err(wit::WriteError::Closed);
+        }
+        self.stdout_trace.record(bytes);
+        Ok(())
     }
 
     pub(crate) fn mint(&mut self) -> wasmtime::Result<()> {
@@ -274,21 +293,6 @@ impl StoreState {
             }
         }
     }
-
-    async fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), wit::WriteError> {
-        let Some(stream) = self.stdio.stdout.as_mut() else {
-            return Err(wit::WriteError::Closed);
-        };
-        let parked = self.stdio.clock.park();
-        let written = stream.write_all(bytes).await;
-        drop(parked);
-        if written.is_err() {
-            self.stdio.stdout = None;
-            return Err(wit::WriteError::Closed);
-        }
-        self.stdio.stdout_trace.record(bytes);
-        Ok(())
-    }
 }
 
 impl wit::HostReader for StoreState {
@@ -322,7 +326,7 @@ impl wit::HostWriter for StoreState {
         bytes: Vec<u8>,
     ) -> wasmtime::Result<Result<(), wit::WriteError>> {
         self.table.get(&resource)?;
-        Ok(self.write_stdout(&bytes).await)
+        Ok(self.stdio.write_stdout(&bytes).await)
     }
 
     async fn drop(&mut self, resource: Resource<WriterResource>) -> wasmtime::Result<()> {
