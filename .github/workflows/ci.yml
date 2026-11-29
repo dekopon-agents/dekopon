@@ -229,7 +229,6 @@ jobs:
       - name: Compile, inventory and package workspace tests
         id: plan
         env:
-          DEKOPON_TEST_BROKERD: ${{ github.workspace }}/target/debug/dekopon-brokerd
           DEKOPON_TEST_PROBE_WASM: ${{ github.workspace }}/examples/providers/cli-probe-provider.wasm
           DEKOPON_TEST_ASSET_WASM: ${{ github.workspace }}/examples/providers/http-probe-provider.wasm
         run: |

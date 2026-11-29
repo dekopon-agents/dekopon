@@ -300,8 +300,8 @@ mod tests {
 
     fn broker_fixture() -> Option<BrokerFixture> {
         use std::os::unix::fs::PermissionsExt as _;
-        let broker = std::env::var_os("DEKOPON_TEST_BROKERD")?;
         let wasm = std::env::var_os("DEKOPON_TEST_PROBE_WASM")?;
+        let broker = dekopon_test_support::brokerd_path();
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let component = dir.path().join("probe.wasm");
@@ -339,7 +339,7 @@ mod tests {
     #[tokio::test]
     async fn deadline_frames_unknown_outcome_and_refuses_next_input() {
         let Some(fixture) = broker_fixture() else {
-            eprintln!("broker fixture env absent; deadline integration skipped");
+            eprintln!("probe component fixture env absent; deadline integration skipped");
             return;
         };
         let socket = fixture.dir.path().join("broker.sock");
@@ -416,7 +416,7 @@ mod tests {
         const CHILD: &str = "DEKOPON_STRUCTURED_TIMEOUT_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let Some(fixture) = broker_fixture() else {
-                panic!("broker fixture required for child");
+                panic!("probe component fixture required for child");
             };
             let socket = fixture.dir.path().join("broker.sock");
             let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
@@ -467,10 +467,8 @@ mod tests {
             .unwrap();
             return;
         }
-        if std::env::var_os("DEKOPON_TEST_BROKERD").is_none()
-            || std::env::var_os("DEKOPON_TEST_PROBE_WASM").is_none()
-        {
-            eprintln!("broker fixture env absent; subprocess deadline witness skipped");
+        if std::env::var_os("DEKOPON_TEST_PROBE_WASM").is_none() {
+            eprintln!("probe component fixture env absent; subprocess deadline witness skipped");
             return;
         }
         let output = Command::new(std::env::current_exe().unwrap())
