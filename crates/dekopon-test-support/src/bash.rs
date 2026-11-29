@@ -2,7 +2,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::Read as _,
+    io::{self, Read as _},
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     process::Command,
@@ -15,11 +15,16 @@ const SOURCE_SHA256: &str = "370704c9c859f4060b7df19055e43bb9b5fa09d887699cf6ba8
 
 #[must_use]
 pub fn bash_52() -> &'static Path {
-    static BASH: OnceLock<PathBuf> = OnceLock::new();
+    static BASH: OnceLock<io::Result<PathBuf>> = OnceLock::new();
     BASH.get_or_init(|| select_bash(Command::new("bash"), build_bash))
+        .as_deref()
+        .unwrap_or_else(|error| panic!("Bash 5.2 fixture: {error}"))
 }
 
-fn select_bash(mut bash: Command, build: impl FnOnce() -> PathBuf) -> PathBuf {
+fn select_bash(
+    mut bash: Command,
+    build: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     let probe = bash
         .args([
             "--noprofile",
@@ -33,27 +38,34 @@ fn select_bash(mut bash: Command, build: impl FnOnce() -> PathBuf) -> PathBuf {
         && output.status.success()
         && let Some(path) = output.stdout.strip_prefix(b"5.2\0")
     {
-        return Path::new(OsStr::from_bytes(path))
-            .canonicalize()
-            .expect("resolve the Bash 5.2 executable on PATH");
+        return fixture_io(
+            "resolve the Bash 5.2 executable on PATH",
+            Path::new(OsStr::from_bytes(path)).canonicalize(),
+        );
     }
     build()
 }
 
-fn build_bash() -> PathBuf {
+fn build_bash() -> io::Result<PathBuf> {
     let fixture = super::workspace_root()
         .join("target/test-fixtures")
         .join(RELEASE);
-    fs::create_dir_all(&fixture).expect("create the Bash 5.2 fixture directory");
-    let lock = File::create(fixture.join("build.lock")).expect("open the Bash 5.2 build lock");
-    lock.lock()
-        .expect("lock the Bash 5.2 fixture across test processes");
+    fixture_io("create the fixture directory", fs::create_dir_all(&fixture))?;
+    let lock = fixture_io(
+        "open the build lock",
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(fixture.join("build.lock")),
+    )?;
+    fixture_io("lock the fixture across test processes", lock.lock())?;
     let binary = fixture.join("bash");
     if binary.is_file() {
-        return binary;
+        return Ok(binary);
     }
 
-    let staging = tempfile::tempdir_in(&fixture).expect("stage the Bash 5.2 build");
+    let staging = fixture_io("stage the build", tempfile::tempdir_in(&fixture))?;
     let archive = staging.path().join("source.tar.xz");
     run(
         Command::new("curl")
@@ -71,65 +83,79 @@ fn build_bash() -> PathBuf {
             .arg(&archive)
             .arg(SOURCE_URL),
         "download the pinned source with curl",
-    );
-    let actual = source_sha256(&archive);
-    assert_eq!(
-        actual, SOURCE_SHA256,
-        "Bash 5.2 source SHA-256 mismatch for {SOURCE_URL}"
-    );
+    )?;
+    let actual = fixture_io(
+        "read the source for SHA-256 verification",
+        source_sha256(&archive),
+    )?;
+    if actual != SOURCE_SHA256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "source SHA-256 mismatch for {SOURCE_URL}: expected {SOURCE_SHA256}, got {actual}"
+            ),
+        ));
+    }
     run(
         Command::new("tar")
             .arg("-xf")
             .arg(&archive)
             .current_dir(staging.path()),
         "extract the verified source with tar",
-    );
+    )?;
     let source = staging.path().join(RELEASE);
+    // The oracle is noninteractive, so it can omit Readline and its termcap dependency.
     run(
         Command::new("./configure")
-            .arg("--without-bash-malloc")
+            .args(["--without-bash-malloc", "--disable-readline"])
             .current_dir(&source),
         "configure the source with a working C toolchain",
-    );
+    )?;
     run(
         Command::new("make")
             .args(["-j4", "bash"])
             .current_dir(&source),
         "compile the source with make",
-    );
-    fs::rename(source.join("bash"), &binary).expect("publish the completed Bash 5.2 fixture");
-    binary
+    )?;
+    fixture_io(
+        "publish the completed fixture",
+        fs::rename(source.join("bash"), &binary),
+    )?;
+    Ok(binary)
 }
 
-fn source_sha256(path: &Path) -> String {
-    let mut archive = File::open(path).expect("open the Bash 5.2 source for SHA-256 verification");
+fn source_sha256(path: &Path) -> io::Result<String> {
+    let mut archive = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 8192];
     loop {
-        let count = archive
-            .read(&mut buffer)
-            .expect("read the Bash 5.2 source for SHA-256 verification");
+        let count = archive.read(&mut buffer)?;
         if count == 0 {
-            return hash
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            break;
         }
         hash.update(&buffer[..count]);
     }
+    Ok(hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
-fn run(command: &mut Command, step: &str) {
-    let output = command
-        .output()
-        .unwrap_or_else(|error| panic!("Bash 5.2 fixture could not {step}: {error}"));
-    assert!(
-        output.status.success(),
-        "Bash 5.2 fixture could not {step} ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn fixture_io<T>(step: &str, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|error| io::Error::new(error.kind(), format!("could not {step}: {error}")))
+}
+
+fn run(command: &mut Command, step: &str) -> io::Result<()> {
+    let output = fixture_io(step, command.output())?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not {step} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -152,7 +178,10 @@ mod tests {
                 .expect("make the incompatible probe executable");
             let mut probe = Command::new("bash");
             probe.env("PATH", directory.path());
-            assert_eq!(select_bash(probe, || built.clone()), built);
+            assert_eq!(
+                select_bash(probe, || Ok(built.clone())).expect("source build result"),
+                built
+            );
         }
     }
 }
