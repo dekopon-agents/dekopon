@@ -13,6 +13,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::Read as _,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -149,6 +150,7 @@ pub struct BrokerHostLimits {
     pub max_http_headers: usize,
     pub max_http_header_bytes: usize,
     pub fuel: u64,
+    pub fuel_by_capability: BTreeMap<CapabilityId, NonZeroU64>,
     pub max_timeout: Duration,
 }
 
@@ -168,6 +170,7 @@ impl Default for BrokerHostLimits {
             max_http_headers: DEFAULT_MAX_HTTP_HEADERS,
             max_http_header_bytes: DEFAULT_MAX_HTTP_HEADER_BYTES,
             fuel: DEFAULT_FUEL,
+            fuel_by_capability: BTreeMap::new(),
             max_timeout: DEFAULT_MAX_TIMEOUT,
         }
     }
@@ -316,6 +319,14 @@ impl From<LockedProviderSource> for ProviderSource {
 
 const MAX_FUEL_YIELD_INTERVAL: u64 = 10_000;
 
+const fn fuel_yield_interval(fuel: u64) -> u64 {
+    if fuel < MAX_FUEL_YIELD_INTERVAL {
+        fuel
+    } else {
+        MAX_FUEL_YIELD_INTERVAL
+    }
+}
+
 // Bounds one word's cached `--help` page: enough for a top-level usage/subcommand listing, not
 // enough for a runaway component to bloat every session's baked-in prompt prefix.
 const MAX_COMMAND_WORD_HELP_BYTES: usize = 2048;
@@ -323,11 +334,14 @@ const MAX_COMMAND_WORD_HELP_BYTES: usize = 2048;
 impl BrokerHostLimits {
     #[must_use]
     pub const fn fuel_yield_interval(&self) -> u64 {
-        if self.fuel < MAX_FUEL_YIELD_INTERVAL {
-            self.fuel
-        } else {
-            MAX_FUEL_YIELD_INTERVAL
-        }
+        fuel_yield_interval(self.fuel)
+    }
+
+    #[must_use]
+    pub fn fuel_for_capability(&self, capability: &CapabilityId) -> u64 {
+        self.fuel_by_capability
+            .get(capability)
+            .map_or(self.fuel, |fuel| fuel.get())
     }
 
     fn store_bounds(&self) -> StoreLimits {
@@ -381,6 +395,11 @@ pub struct BrokerInvocationOutput {
     pub http_calls: Vec<HttpCallEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageEvidence>,
+}
+
+struct StoreProfile<'a> {
+    provider: &'a str,
+    fuel: u64,
 }
 
 struct Runtime {
@@ -455,6 +474,26 @@ impl Runtime {
         clock: ClockState,
         settings: SettingsState,
     ) -> Result<Store<StoreState>, BrokerHostError> {
+        self.store_with_fuel(
+            StoreProfile {
+                provider,
+                fuel: self.limits.fuel,
+            },
+            http,
+            storage,
+            clock,
+            settings,
+        )
+    }
+
+    fn store_with_fuel(
+        &self,
+        StoreProfile { provider, fuel }: StoreProfile<'_>,
+        http: HttpState,
+        storage: storage::StorageState,
+        clock: ClockState,
+        settings: SettingsState,
+    ) -> Result<Store<StoreState>, BrokerHostError> {
         let mut store = Store::new(
             &self.engine,
             StoreState {
@@ -476,10 +515,10 @@ impl Runtime {
         );
         store.limiter(|state| &mut state.limits);
         store
-            .set_fuel(self.limits.fuel)
+            .set_fuel(fuel)
             .map_err(|source| BrokerHostError::Store { source })?;
         store
-            .fuel_async_yield_interval(Some(self.limits.fuel_yield_interval()))
+            .fuel_async_yield_interval(Some(fuel_yield_interval(fuel)))
             .map_err(|source| BrokerHostError::Store { source })?;
         tracing::Span::current().record("stores", 1_u64);
         Ok(store)
@@ -1032,7 +1071,7 @@ impl BrokerWasmProvider {
                     operation: format!("{RUN_COMMAND_EXPORT} {}", self.manifest.id),
                     timeout_ms: operation_timeout.as_millis() as u64,
                 });
-        record_store_outcome(&mut store, self.runtime.limits.fuel);
+        record_store_outcome(&mut store, Some(self.runtime.limits.fuel));
         // Check refused host reads before the trap surfaces or their cause is lost.
         if store.data().clock.attempted() || store.data().settings.attempted() {
             return Err(BrokerHostError::RunCommandUsedHostImport {
@@ -1194,8 +1233,13 @@ impl BrokerWasmProvider {
             storage::StorageState::disabled,
             storage::StorageState::active,
         );
-        let mut store = self.runtime.store_for_provider(
-            self.manifest.id.as_str(),
+        let fuel = self.runtime.limits.fuel_for_capability(capability);
+        tracing::Span::current().record("fuel.limit", fuel);
+        let mut store = self.runtime.store_with_fuel(
+            StoreProfile {
+                provider: self.manifest.id.as_str(),
+                fuel,
+            },
             http,
             storage_state,
             ClockState::invoke(
@@ -1275,18 +1319,14 @@ impl BrokerWasmProvider {
         if let Err(source) = store.data_mut().storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
-        record_store_outcome(&mut store, self.runtime.limits.fuel);
+        record_store_outcome(&mut store, initial_fuel);
         store.data_mut().limits.finish(match &executed {
             Ok(_) => "succeeded",
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
             Err(BrokerHostError::PeerDisconnected) => "peer-disconnected",
             Err(BrokerHostError::MemoryBudgetExhausted { .. }) => "host-memory-budget",
-            Err(BrokerHostError::Invoke { source, .. })
-                if source.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) =>
-            {
-                "fuel-exhausted"
-            }
+            Err(error) if error.is_fuel_exhausted() => "fuel-exhausted",
             Err(BrokerHostError::Invoke { .. }) => "trap",
             Err(BrokerHostError::Instantiate { .. }) => "instantiation-error",
             Err(_) => "host-error",
@@ -2064,6 +2104,7 @@ impl BrokerProviderRegistry {
             storage = tracing::field::Empty,
             stores = tracing::field::Empty,
             instantiations = tracing::field::Empty,
+            fuel.limit = tracing::field::Empty,
             fuel.consumed = tracing::field::Empty,
         );
         let input = dekopon_core::bounded_display(&proposal.input);
@@ -2105,11 +2146,11 @@ fn record_stream_trace(stream: &stdio::StdioState) {
     }
 }
 
-fn record_store_outcome(store: &mut Store<StoreState>, supplied: u64) {
+fn record_store_outcome(store: &mut Store<StoreState>, supplied: Option<u64>) {
     let span = tracing::Span::current();
     span.record("instantiations", store.data().instantiations);
     let remaining = store.get_fuel().ok();
-    if let Some(remaining) = remaining {
+    if let Some((supplied, remaining)) = supplied.zip(remaining) {
         span.record("fuel.consumed", supplied.saturating_sub(remaining));
     }
     store.data_mut().limits.record_remaining_fuel(remaining);
@@ -2181,7 +2222,7 @@ async fn describe_component(
                 operation: format!("describe {}", source.display()),
                 timeout_ms: operation_timeout.as_millis() as u64,
             });
-    record_store_outcome(&mut store, runtime.limits.fuel);
+    record_store_outcome(&mut store, Some(runtime.limits.fuel));
     // Check refused host reads before the trap surfaces or their cause is lost.
     if store.data().clock.attempted() || store.data().settings.attempted() {
         return Err(BrokerHostError::DescribeUsedHostImport {
@@ -2579,6 +2620,17 @@ pub enum BrokerHostError {
         #[source]
         source: stdio::StdioAdmissionError,
     },
+}
+
+impl BrokerHostError {
+    #[must_use]
+    pub fn is_fuel_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Invoke { source, .. } | Self::Instantiate { source, .. }
+                if source.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel)
+        )
+    }
 }
 
 #[cfg(test)]

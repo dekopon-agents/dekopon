@@ -1,8 +1,13 @@
-use std::{collections::BTreeSet, fmt, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    num::NonZeroU64,
+    time::Duration,
+};
 
 use dekopon_broker_host::BrokerHostLimits;
 use dekopon_capability::{ExecutionConstraints, SignedDownload};
-use dekopon_core::SubjectKind;
+use dekopon_core::{CapabilityId, SubjectKind};
 use dekopon_policy::{PolicyRequest, PolicyTarget, RequestOutcome};
 use dekopon_storage_host::{ContinuityCheck, LegacyContinuity, StorageLimits, UnprovenDisposition};
 use serde::{Deserialize, Serialize};
@@ -171,6 +176,8 @@ pub struct HostLimitOverrides {
     pub fields: HostLimitFields,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel_by_capability: Option<BTreeMap<CapabilityId, NonZeroU64>>,
 }
 
 overrides!(MemoryOverrides for ChatMemoryConfig {
@@ -196,6 +203,9 @@ impl OperationalSnapshot {
         let mut snapshot = self.clone();
         overrides.storage.apply(&mut snapshot.storage);
         overrides.host_limits.fields.apply(&mut snapshot.host);
+        if let Some(fuel) = &overrides.host_limits.fuel_by_capability {
+            snapshot.host.fuel_by_capability.clone_from(fuel);
+        }
         if let Some(milliseconds) = overrides.host_limits.max_timeout_ms {
             snapshot.host.max_timeout = Duration::from_millis(milliseconds);
         }
@@ -208,6 +218,12 @@ impl OperationalSnapshot {
     fn resolved_digest(&self) -> ContinuityDigest {
         let mut encoded = AuthorityEncoder::new();
         encode_host_limits(&mut encoded, &self.host);
+        for (capability, fuel) in &self.host.fuel_by_capability {
+            if fuel.get() != self.host.fuel {
+                encoded.text("host.fuelCapability", capability.as_str());
+                encoded.number("host.capabilityFuel", u128::from(fuel.get()));
+            }
+        }
         encode_storage_limits(&mut encoded, &self.storage);
         if let Some(memory) = &self.memory {
             encode_memory_config(&mut encoded, memory);
@@ -649,4 +665,37 @@ fn encode_authority_constraints(
     }
     encode_storage_constraints(encoded, constraints.storage.as_ref());
     encode_asset_constraints(encoded, constraints.asset.as_ref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_continuity_candidate_can_restore_the_previous_capability_fuel_limits() {
+        let prior = OperationalSnapshot {
+            host: BrokerHostLimits::default(),
+            storage: StorageLimits::default(),
+            memory: None,
+        };
+        let capability: CapabilityId = "picture.convert".parse().unwrap();
+        let mut current = prior.clone();
+        current.host.fuel_by_capability.insert(
+            capability.clone(),
+            NonZeroU64::new(prior.host.fuel).unwrap(),
+        );
+        assert_eq!(prior.resolved_digest(), current.resolved_digest());
+
+        current
+            .host
+            .fuel_by_capability
+            .insert(capability, NonZeroU64::new(100_000_000_000).unwrap());
+        assert_ne!(prior.resolved_digest(), current.resolved_digest());
+        let overrides: OperationalOverrides =
+            serde_json::from_str(r#"{"hostLimits":{"fuelByCapability":{}}}"#).unwrap();
+        assert_eq!(
+            prior.resolved_digest(),
+            current.with_overrides(&overrides).resolved_digest()
+        );
+    }
 }

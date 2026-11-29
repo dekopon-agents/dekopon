@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -17,8 +18,8 @@ use dekopon_broker_protocol::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError,
 };
 use dekopon_core::{
-    Actor, AgentId, FileHygieneError, FileTier, GroupId, PROVIDER_COMPONENT_EXTENSION, PrincipalId,
-    ProviderId, SecretDrn, Subject,
+    Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
+    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, SecretDrn, Subject,
     fragments::{self, FragmentError, MergeRules},
     offload,
     projection::{Projection, ProjectionError},
@@ -205,6 +206,7 @@ pub struct HostLimitsConfig {
     pub max_http_headers: usize,
     pub max_http_header_bytes: usize,
     pub fuel: u64,
+    pub fuel_by_capability: BTreeMap<CapabilityId, NonZeroU64>,
     pub max_timeout_ms: u64,
     pub max_total_memory_bytes: Option<usize>,
 }
@@ -226,6 +228,7 @@ impl Default for HostLimitsConfig {
             max_http_headers: defaults.max_http_headers,
             max_http_header_bytes: defaults.max_http_header_bytes,
             fuel: defaults.fuel,
+            fuel_by_capability: defaults.fuel_by_capability,
             max_timeout_ms: u64::try_from(defaults.max_timeout.as_millis()).unwrap_or(u64::MAX),
             max_total_memory_bytes: Some(DEFAULT_MAX_TOTAL_MEMORY_BYTES),
         }
@@ -248,6 +251,7 @@ impl HostLimitsConfig {
             max_http_headers: self.max_http_headers,
             max_http_header_bytes: self.max_http_header_bytes,
             fuel: self.fuel,
+            fuel_by_capability: self.fuel_by_capability.clone(),
             max_timeout: Duration::from_millis(self.max_timeout_ms),
         }
     }
