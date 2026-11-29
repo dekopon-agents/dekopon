@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     future::pending,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
 use async_trait::async_trait;
@@ -21,6 +21,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
+    InvocationResult,
 };
 use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
 use dekopon_http_host::LoopbackHttpsPin;
@@ -110,6 +111,8 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let signer = Signer::from_pkcs8(private.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
+    let last_status = Arc::new(AtomicU16::new(0));
+    let seen_status = Arc::clone(&last_status);
     let app = router(
         routes().await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
@@ -117,40 +120,61 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     )
     .layer(axum::middleware::from_fn(
         move |request, next: axum::middleware::Next| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            next.run(request)
+            let calls = Arc::clone(&calls);
+            let seen_status = Arc::clone(&seen_status);
+            async move {
+                let response = next.run(request).await;
+                seen_status.store(response.status().as_u16(), Ordering::Relaxed);
+                calls.fetch_add(1, Ordering::Relaxed);
+                response
+            }
         },
     ));
     let server = tokio::spawn(listener.serve(app, 1, pending()));
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = broker(authority, origin, pin, signer).await;
-    for (ordinal, (patch, expected)) in [
-        (None, Some("plain")),
+    for (ordinal, (patch, expected, reaches_gateway)) in [
+        (None, Some("plain"), true),
         (
             Some(r#"{"set":{"progressDetail":"detailed"}}"#),
             Some("detailed"),
+            true,
         ),
-        (None, Some("detailed")),
-        (Some(r#"{"set":{"progressDetail":"off"}}"#), None),
-        (Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#), None),
-        (Some(r#"{"reset":["progressDetail"]}"#), Some("plain")),
+        (None, Some("detailed"), true),
+        (Some(r#"{"set":{"progressDetail":"off"}}"#), None, false),
+        (
+            Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#),
+            None,
+            false,
+        ),
+        (Some(r#"{"set":["off"]}"#), None, true),
+        (None, Some("detailed"), true),
+        (Some(r#"{"reset":["progressDetail"]}"#), Some("plain"), true),
     ]
     .into_iter()
     .enumerate()
     {
         let before = count.load(Ordering::Relaxed);
-        let (outcome, bytes) = invoke(&broker, patch, ordinal).await;
+        let (result, bytes) = invoke(&broker, patch, ordinal).await;
         if let Some(expected) = expected {
-            assert_eq!(outcome, InvocationOutcome::Succeeded);
+            assert_eq!(result.outcome, InvocationOutcome::Succeeded);
             let view: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(view["effective"]["progressDetail"], expected);
             assert!(view["schema"]["description"].is_string());
-            assert_eq!(count.load(Ordering::Relaxed), before + 1);
         } else {
-            assert_eq!(outcome, InvocationOutcome::Failed);
+            assert_eq!(result.outcome, InvocationOutcome::Failed);
+            if reaches_gateway {
+                assert_eq!(result.error.as_deref(), Some("provider-failure"));
+                assert_eq!(last_status.load(Ordering::Relaxed), 400);
+            } else {
+                assert_eq!(result.error.as_deref(), Some("denied"));
+            }
             assert!(bytes.is_empty());
-            assert_eq!(count.load(Ordering::Relaxed), before);
         }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            before + usize::from(reaches_gateway)
+        );
     }
     server.abort();
     let _stopped = server.await;
@@ -160,7 +184,7 @@ async fn invoke(
     broker: &Broker,
     patch: Option<&str>,
     ordinal: usize,
-) -> (InvocationOutcome, Vec<u8>) {
+) -> (InvocationResult, Vec<u8>) {
     let mut scope = scope("reviewer", "first");
     scope.conversation.container = Some("t0123abc".to_owned());
     let principal: PrincipalId = "gateway".parse().unwrap();
@@ -242,10 +266,7 @@ async fn invoke(
         .await
         .unwrap()
         .result;
-    if result.outcome != InvocationOutcome::Succeeded {
-        assert_eq!(result.error.as_deref(), Some("denied"), "{result:?}");
-    }
-    (result.outcome, stdout.join().unwrap())
+    (result, stdout.join().unwrap())
 }
 
 async fn broker(
@@ -353,9 +374,7 @@ async fn broker(
         forbid(principal, action == Dekopon::Action::"{PATCH}", resource)
           when {{ context has request }}
           when {{ context.request has body
-            && context.request.body has set
-            && context.request.body.set has progressDetail
-            && context.request.body.set.progressDetail == "off" }};
+            && context.request.body == {{ set: {{ progressDetail: "off" }} }} }};
     "#
     );
     Broker::new(

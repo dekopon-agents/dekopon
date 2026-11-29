@@ -1,5 +1,8 @@
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, IntoDeserializer as _},
+};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
@@ -18,7 +21,7 @@ pub(crate) struct Table {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Patch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_values")]
     set: Values,
     #[serde(default)]
     reset: Vec<Property>,
@@ -27,23 +30,50 @@ pub(crate) struct Patch {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Values {
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_string_enum")]
     #[schemars(with = "ProgressDetail", skip_serializing_if = "Option::is_none")]
     progress_detail: Option<ProgressDetail>,
 }
 
-fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+fn deserialize_values<'de, D>(deserializer: D) -> Result<Values, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let fields = Map::<String, Value>::deserialize(deserializer)?;
+    serde_json::from_value(Value::Object(fields)).map_err(D::Error::custom)
+}
+
+fn present_string_enum<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    T::deserialize(deserializer).map(Some)
+    deserialize_string_enum(deserializer).map(Some)
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
-#[serde(rename_all = "camelCase")]
+fn deserialize_string_enum<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    T::deserialize(value.into_deserializer())
+}
+
+#[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq)]
+#[schemars(rename_all = "camelCase")]
 enum Property {
     ProgressDetail,
+}
+
+impl<'de> Deserialize<'de> for Property {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            PROGRESS_DETAIL => Ok(Self::ProgressDetail),
+            _ => Err(D::Error::unknown_variant(&value, &[PROGRESS_DETAIL])),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -115,7 +145,7 @@ impl Overrides {
     }
 
     pub(crate) fn progress_detail(&self) -> Option<ProgressDetail> {
-        serde_json::from_value(self.0.get(PROGRESS_DETAIL)?.clone()).ok()
+        deserialize_string_enum(self.0.get(PROGRESS_DETAIL)?).ok()
     }
 
     pub(crate) fn view(self, defaults: Table) -> View {
@@ -181,13 +211,20 @@ mod tests {
     #[test]
     fn typed_patch_refuses_bad_inputs_and_reset_inherits_the_authored_default() {
         for bad in [
+            json!({"set": ["off"]}),
+            json!({"set": {"progressDetail": {"off": null}}}),
+            json!({"set": [{"detailed": null}]}),
+            json!({"reset": [{"progressDetail": null}]}),
             json!({"set": {"progressDetail": null}}),
             json!({"set": {"progressDetail": 1}}),
             json!({"set": {"progressDetail": "unsupported"}}),
             json!({"set": {"unregistered": true}}),
             json!({"reset": ["unregistered"]}),
         ] {
-            assert!(serde_json::from_value::<Patch>(bad).is_err());
+            assert!(
+                serde_json::from_value::<Patch>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
 
         let defaults = Table {
@@ -217,14 +254,17 @@ mod tests {
 
     #[test]
     fn a_stored_value_outside_the_current_schema_remains_visible_and_inactive() {
-        let stored = json!({"progressDetail": "retired", "other": true});
+        let stored = json!({"progressDetail": {"detailed": null}, "other": true});
         let overrides = Overrides::from_value(stored.as_object().unwrap().clone());
         let defaults = Table {
             progress_detail: ProgressDetail::Off,
         };
         let view = serde_json::to_value(overrides.view(defaults)).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");
-        assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");
+        assert_eq!(
+            view["overrides"]["progressDetail"]["value"],
+            json!({"detailed": null})
+        );
         assert_eq!(
             view["overrides"]["progressDetail"]["status"],
             "invalidValue"
