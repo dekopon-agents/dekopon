@@ -16875,12 +16875,18 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
 #[tokio::test(flavor = "multi_thread")]
 async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
     use crate::transport::whatsapp::tests_media::{MediaPeer, admitted_photo};
-    for routed in [true, false] {
+    for (routed, mime) in [
+        (true, "image/png"),
+        (false, "image/png"),
+        (true, "image/heic"),
+        (false, "image/heic"),
+    ] {
         let peer = MediaPeer::new(|_, _| {
             panic!("denied or unrouted photo must fetch no metadata or bytes")
         })
         .await;
-        let (transport, inbound) = admitted_photo(&peer.origin, "image/png", None).await;
+        let (transport, inbound) = admitted_photo(&peer.origin, mime, None).await;
+        assert_eq!(inbound.assets.len(), 1);
         let directory = temporary();
         let (broker, mut observed) = stub_broker(
             directory.path(),
@@ -16919,6 +16925,74 @@ async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
         assert_eq!(models.requests(), 0);
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
+    use crate::transport::whatsapp::tests_media::{
+        HEIC, MediaPeer, admitted, bytes_reply, document_webhook, metadata, photo_webhook,
+    };
+    use dekopon_agent::attachment::ChatAssetSource as _;
+
+    for (mime, file) in [("image/heic", "photo.heic"), ("image/heif", "photo.heif")] {
+        for webhook in [
+            photo_webhook(mime, Some("Convert this")),
+            document_webhook(
+                json!({"id":"789", "mime_type":mime, "caption":"Convert this",
+                "filename":format!("../../{file}")}),
+            ),
+        ] {
+            let peer = MediaPeer::new(move |origin, index| match index {
+                0 => metadata(origin, mime, HEIC),
+                1 => bytes_reply(HEIC),
+                _ => panic!("one metadata and one download request"),
+            })
+            .await;
+            let (transport, inbound) = admitted(&peer.origin, &webhook).await;
+            assert_eq!(inbound.input_refusal, None);
+            assert_eq!(inbound.text, "Convert this");
+            assert_eq!(inbound.assets.len(), 1);
+            assert_eq!(inbound.assets[0].name, file);
+            assert!(peer.requests.lock().is_empty(), "admission must be lazy");
+
+            let store = Arc::new(asset_store());
+            let key = private_conversation_key("wa", "one", "drn:whatsapp:number::15550000001");
+            let access = AssetAccess::one_shot(key);
+            let registered = store.assets_for_access(&access, inbound.assets, Instant::now());
+            let [id] = registered.arrived[..] else {
+                panic!("one registered asset");
+            };
+            let assets = SessionAssets::new(
+                store,
+                access,
+                transport.asset_fetcher(),
+                tokio::runtime::Handle::current(),
+                false,
+            );
+            let input = assets
+                .resolve_input(id)
+                .await
+                .expect("provider reads original");
+            assert_eq!(input.row.id, id);
+            assert_eq!(input.row.origin, "chat");
+            assert_eq!(input.row.content_type, mime);
+            assert_eq!(input.row.bytes, Some(HEIC.len() as u64));
+            assert_eq!(input.blob.read().unwrap(), HEIC);
+            {
+                let requests = peer.requests.lock();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].path, "/v25.0/789?phone_number_id=456");
+                assert_eq!(
+                    requests[1].path,
+                    "/whatsapp_business/attachments/?mid=789&signed=URL_SENTINEL"
+                );
+                for request in requests.iter() {
+                    assert_eq!(request.headers["authorization"], "Bearer TOKEN_SENTINEL");
+                }
+            }
+            peer.finish().await;
+        }
     }
 }
 
@@ -17164,7 +17238,7 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
                 driver.replies(),
                 if routed {
                     vec![
-                        "I read text, PDFs, and PNG or JPEG images. That wasn't one of them, so please resend it in one of those."
+                        "I can accept text, PDFs, and PNG, JPEG, HEIC, or HEIF images. Please resend in one of those formats."
                             .to_owned(),
                     ]
                 } else {

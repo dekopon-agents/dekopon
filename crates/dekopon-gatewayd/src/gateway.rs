@@ -935,7 +935,7 @@ impl Gateway {
                         "collection-full" => "Still sorting through other messages. Try again in a moment.",
                         "incompatible-group" => "I'm still collecting another batch of files. Send this batch again on its own.",
                         "deadline-overflow" => "I can't take that right now: a setting on my side is broken. Not your fault.",
-                        "unsupported-message" => "I read text, PDFs, and PNG or JPEG images. That wasn't one of them, so please resend it in one of those.",
+                        "unsupported-message" => "I can accept text, PDFs, and PNG, JPEG, HEIC, or HEIF images. Please resend in one of those formats.",
                         _ => "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece.",
                     };
                     session::answer(&driver, &message, reply).await;
