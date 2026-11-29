@@ -8,7 +8,11 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
 
 pub use dekopon_core::AgentStatus;
 use serde::{Deserialize, Serialize};
@@ -71,6 +75,26 @@ pub struct AgentSpec {
     pub instructions_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_switching: Option<ModelSwitching>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ModelSwitching {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ModelAccess>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ModelAccess {
+    AllRegistered,
+    Subset { aliases: BTreeSet<String> },
 }
 
 const fn default_enabled() -> bool {
@@ -111,6 +135,8 @@ mod tests {
                 skills: vec!["skills/pull-request-review".into()],
                 instructions_file: None,
                 model_class: Some("reasoning".to_owned()),
+                default_model: None,
+                model_switching: None,
             },
             status: Some(AgentStatus::Ready),
         }

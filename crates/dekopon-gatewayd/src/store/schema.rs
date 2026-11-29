@@ -51,10 +51,20 @@ pub(crate) const STEPS: &[Step] = &[
         PRIMARY KEY (principal, agent)
     ) STRICT;",
     },
+    Step {
+        to: SchemaVersion(3),
+        sql: "CREATE TABLE private_thread_models (
+        principal TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        conversation TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        PRIMARY KEY (principal, agent, conversation)
+    ) STRICT;",
+    },
 ];
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(2);
+    pub(crate) const CURRENT: Self = Self(3);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

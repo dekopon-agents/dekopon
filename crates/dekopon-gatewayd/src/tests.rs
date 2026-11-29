@@ -3526,6 +3526,62 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
+async fn model_switching_binds_only_registered_aliases_and_keeps_authored_precedence() {
+    let directory = temporary();
+    let mut document = document(directory.path());
+    let mut model = document["models"][0].clone();
+    model["name"] = json!("registered-alt");
+    document["models"].as_array_mut().unwrap().push(model);
+    let config = resolved(directory.path(), &document).await;
+    let loaded = |settings: &str| {
+        let source = format!("{}{settings}", catalog_text(true, Some("reasoning")));
+        LocalCatalog::from_str(Path::new("dekopon.yaml"), &source).unwrap()
+    };
+    let bind = |settings| RoutingTable::bind(&config, &loaded(settings));
+    let default = "  defaultModel: registered-alt\n";
+
+    let disabled = bind(default).unwrap();
+    let route = &disabled.routes()[0];
+    assert_eq!(route.model.name(), "registered-alt");
+    assert!(route.selectable_models.is_empty());
+    assert_eq!(disabled.bound_models().len(), 1);
+
+    let subset =
+        "  modelSwitching: {enabled: true, access: {mode: subset, aliases: [registered-alt]}}\n";
+    let restricted = bind(subset).unwrap();
+    let route = &restricted.routes()[0];
+    assert_eq!(route.model.name(), "local-qwen");
+    assert_eq!(
+        route
+            .selectable_models
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["registered-alt"]
+    );
+    assert_eq!(restricted.bound_models().len(), 2);
+    assert!(restricted.new_binding("local-qwen", &disabled));
+
+    let all = "  modelSwitching: {enabled: true, access: {mode: allRegistered}}\n";
+    let unrestricted = bind(all).unwrap();
+    assert_eq!(unrestricted.routes()[0].selectable_models.len(), 2);
+
+    document["routes"][0]["model"] = json!("local-qwen");
+    let explicit_route = resolved(directory.path(), &document).await;
+    let table = RoutingTable::bind(&explicit_route, &loaded(default)).unwrap();
+    assert_eq!(table.routes()[0].model.name(), "local-qwen");
+
+    for bad in [
+        "  defaultModel: unregistered\n",
+        "  modelSwitching: {enabled: true}\n",
+        "  modelSwitching: {enabled: true, access: {mode: subset, aliases: []}}\n",
+        "  modelSwitching: {enabled: true, access: {mode: subset, aliases: [unregistered]}}\n",
+    ] {
+        assert!(bind(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn every_bound_route_gets_its_own_prompt_cache_lane() {
     let directory = temporary();
     let mut document = document(directory.path());
@@ -4685,6 +4741,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         instructions: Some("Answer briefly.".to_owned()),
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
+        selectable_models: Arc::default(),
         inspect_agent_config: true,
         limits: PromptLimits {
             max_steps: 4,

@@ -18,6 +18,8 @@ fn agent(name: &str) -> Agent {
             instructions: None,
             skills: Vec::new(),
             model_class: None,
+            default_model: None,
+            model_switching: None,
             instructions_file: None,
         },
         status: Default::default(),

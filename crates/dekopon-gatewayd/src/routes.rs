@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_agent::prompt::PromptLimits;
 use dekopon_broker_protocol::{Conversation, ConversationKind, ConversationMatch};
-use dekopon_config::{LocalCatalog, Skill};
+use dekopon_config::{LocalCatalog, ModelAccess, ModelSwitching, Skill};
 use dekopon_core::{AgentId, Subject};
 use thiserror::Error;
 
@@ -37,6 +37,7 @@ pub(crate) struct BoundRoute {
     pub instructions: Option<String>,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
+    pub selectable_models: Arc<BTreeMap<String, Arc<ModelConfig>>>,
     pub inspect_agent_config: bool,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
@@ -110,7 +111,27 @@ impl RoutingTable {
                 });
                 continue;
             }
-            let selected = match &route.model {
+            if let Some(name) = &agent.spec.default_model
+                && !models.iter().any(|model| model.name() == name)
+            {
+                problems.push(RouteProblem::UnknownAgentDefault {
+                    route: route_index,
+                    model: name.clone(),
+                });
+                continue;
+            }
+            let selectable_models = match selectable_models(
+                agent.spec.model_switching.as_ref(),
+                &models,
+                route_index,
+            ) {
+                Ok(aliases) => aliases,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            };
+            let selected = match route.model.as_ref().or(agent.spec.default_model.as_ref()) {
                 Some(name) => models
                     .iter()
                     .find(|model| model.name() == name)
@@ -169,6 +190,7 @@ impl RoutingTable {
                 instructions: agent.spec.instructions.clone(),
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
+                selectable_models: Arc::new(selectable_models),
                 inspect_agent_config: route.inspect_agent_config,
                 limits: PromptLimits {
                     max_steps: route.limits.max_steps,
@@ -211,22 +233,25 @@ impl RoutingTable {
         let mut seen = BTreeSet::new();
         self.routes
             .iter()
-            .filter(|route| seen.insert(route.model.name().to_owned()))
-            .map(|route| route.model.as_ref())
+            .flat_map(|route| {
+                std::iter::once(route.model.as_ref())
+                    .chain(route.selectable_models.values().map(Arc::as_ref))
+            })
+            .filter(|model| seen.insert(model.name().to_owned()))
             .collect()
     }
 
     pub(crate) fn new_binding(&self, model: &str, baseline: &Self) -> bool {
         self.routes
             .iter()
-            .filter(|route| route.model.name() == model)
+            .filter(|route| route.uses_model(model))
             .any(|route| {
                 !baseline.routes.iter().any(|old| {
                     old.transport == route.transport
                         && old.conversation == route.conversation
                         && old.subjects == route.subjects
                         && old.agent == route.agent
-                        && old.model.name() == model
+                        && old.uses_model(model)
                 })
             })
     }
@@ -234,7 +259,7 @@ impl RoutingTable {
     pub(crate) fn serving(&self, model: &str) -> Vec<String> {
         self.routes
             .iter()
-            .filter(|route| route.model.name() == model)
+            .filter(|route| route.uses_model(model))
             .map(|route| format!("{}:{}", route.transport, route.agent))
             .collect()
     }
@@ -299,6 +324,53 @@ impl RoutingTable {
     }
 }
 
+impl BoundRoute {
+    fn uses_model(&self, alias: &str) -> bool {
+        self.model.name() == alias || self.selectable_models.contains_key(alias)
+    }
+}
+
+fn selectable_models(
+    switching: Option<&ModelSwitching>,
+    models: &[Arc<ModelConfig>],
+    route: usize,
+) -> Result<BTreeMap<String, Arc<ModelConfig>>, RouteProblem> {
+    let Some(switching) = switching else {
+        return Ok(BTreeMap::new());
+    };
+    let available = match &switching.access {
+        None if switching.enabled => return Err(RouteProblem::MissingModelAccess { route }),
+        None => BTreeMap::new(),
+        Some(ModelAccess::AllRegistered) => models
+            .iter()
+            .map(|model| (model.name().to_owned(), Arc::clone(model)))
+            .collect(),
+        Some(ModelAccess::Subset { aliases }) => {
+            if aliases.is_empty() {
+                return Err(RouteProblem::EmptyModelSubset { route });
+            }
+            aliases
+                .iter()
+                .map(|alias| {
+                    models
+                        .iter()
+                        .find(|configured| configured.name() == alias)
+                        .map(|model| (alias.clone(), Arc::clone(model)))
+                        .ok_or_else(|| RouteProblem::UnknownSelectableModel {
+                            route,
+                            model: alias.clone(),
+                        })
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    Ok(if switching.enabled {
+        available
+    } else {
+        BTreeMap::new()
+    })
+}
+
 #[derive(Debug, Error)]
 #[error("{}", render_problems(.problems))]
 pub struct RouteError {
@@ -320,6 +392,14 @@ pub enum RouteProblem {
     DisabledAgent { route: usize, agent: String },
     #[error("routes[{route}] names a model which is not configured")]
     UnknownModel { route: usize },
+    #[error("routes[{route}]: agent defaultModel {model:?} is not registered")]
+    UnknownAgentDefault { route: usize, model: String },
+    #[error("routes[{route}]: enabled modelSwitching requires an access mode")]
+    MissingModelAccess { route: usize },
+    #[error("routes[{route}]: modelSwitching subset must contain at least one registered alias")]
+    EmptyModelSubset { route: usize },
+    #[error("routes[{route}]: modelSwitching alias {model:?} is not registered")]
+    UnknownSelectableModel { route: usize, model: String },
     #[error(
         "routes[{route}]: agent {agent:?} declares no modelClass and its route names no model, so no model can serve it"
     )]

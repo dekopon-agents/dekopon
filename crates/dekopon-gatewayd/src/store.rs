@@ -3,6 +3,7 @@ mod lock;
 mod record;
 mod schema;
 mod settings;
+mod thread_models;
 pub(crate) use settings::SettingsWriteError;
 
 use std::{

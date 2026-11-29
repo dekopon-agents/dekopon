@@ -24,6 +24,7 @@ use thiserror::Error;
 pub mod skill;
 
 pub use dekopon_core::projection::{Projection, ProjectionError};
+pub use dekopon_protocol::{ModelAccess, ModelSwitching};
 pub use skill::{Skill, SkillError, SkillResource, load_skill};
 
 pub const CONFIG_ENV: &str = "DEKOPON_CONFIG";
