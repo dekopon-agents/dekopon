@@ -263,14 +263,14 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
     let MountedInspection {
         broker,
         count,
         observed,
         server,
-    } = mounted_inspection(artifact).await;
-    let capture = dekopon_test_support::CaptureLayer::workspace();
-    let subscriber = tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+    } = mounted_inspection(artifact, subscriber.clone()).await;
     let capability: CapabilityId = CAPABILITY.parse().unwrap();
     let gateway_principal: PrincipalId = "gateway".parse().unwrap();
     let peer = AuthenticatedContext::new(
@@ -281,64 +281,58 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
     )
     .unwrap();
     let grant = AttestorGrant { namespaces: None };
-    for (agent, conversation, model, expected_calls) in [
-        ("reviewer", "first", Some("local-qwen"), 1),
-        ("writer", "second", Some("second-model"), 1),
-        ("reviewer", "denied", None, 0),
-        ("reviewer", "request-denied", None, 0),
-        ("reviewer", "subject-only", None, 0),
-        ("reviewer", "console-smoke", None, 0),
-        ("reviewer", "first", None, 1),
-        ("reviewer", "first", None, 1),
-    ] {
-        let scope = scope(agent, conversation);
-        let subjects = AttestedSubject::one(scope.subject).unwrap();
-        let attested = if conversation == "subject-only" {
-            Attestation::for_subject(subjects, scope.agent)
-        } else {
-            Attestation::for_chat(
-                subjects,
-                scope.agent,
-                ChatScopeClaim {
-                    transport: if conversation == "console-smoke" {
-                        "console-smoke".parse().unwrap()
-                    } else {
-                        scope.transport
-                    },
-                    kind: ChatTransportKind::Local,
-                    conversation: scope.conversation,
-                    trigger: Trigger::Message,
-                    delivery: None,
-                    participant: None,
-                    github: None,
-                },
+    let cases = [
+        ("reviewer", "first", Expected::View("local-qwen")),
+        ("writer", "second", Expected::View("second-model")),
+        ("reviewer", "denied", Expected::CapabilityDenied),
+        ("reviewer", "request-denied", Expected::RequestDenied),
+        ("reviewer", "subject-only", Expected::BindingDenied),
+        ("reviewer", "console-smoke", Expected::BindingDenied),
+        ("reviewer", "first", Expected::Redirect),
+        ("reviewer", "first", Expected::Echo),
+    ];
+    for (ordinal, (agent, conversation, expected)) in cases.into_iter().enumerate() {
+        let mut scope = scope(agent, conversation);
+        scope.invocation = format!("inspect-{ordinal}").parse().unwrap();
+        let invocation = scope.invocation.clone();
+        let attested = inspect_attestation(scope, conversation);
+        let outcome = broker
+            .run_command(
+                &peer,
+                Some(&grant),
+                Some(&attested),
+                "dekopon",
+                &["agent".to_owned(), "inspect".to_owned()],
+                false,
             )
-        }
-        .bound_to(scope.invocation.clone());
-        let (input, secret_use) = if expected_calls == 1 || conversation == "request-denied" {
-            let outcome = broker
-                .run_command(
-                    &peer,
-                    Some(&grant),
-                    Some(&attested),
-                    "dekopon",
-                    &["agent".to_owned(), "inspect".to_owned()],
-                    false,
-                )
-                .await
-                .unwrap();
-            let CommandRunOutcome::Proposed {
+            .await
+            .unwrap();
+        let (input, secret_use) = match outcome {
+            CommandRunOutcome::Proposed {
                 capability: proposed,
                 input,
                 secret_use,
-            } = outcome
-            else {
-                panic!("inspect did not propose: {outcome:?}")
-            };
-            assert_eq!(proposed, capability);
-            (input, secret_use)
-        } else {
-            (json!({}), None)
+            } => {
+                assert!(!matches!(expected, Expected::CapabilityDenied));
+                assert_eq!(proposed, capability);
+                (input, secret_use)
+            }
+            CommandRunOutcome::Rendered {
+                stdout,
+                stderr,
+                status,
+            } if matches!(expected, Expected::CapabilityDenied) => {
+                assert!(stdout.is_empty());
+                assert_eq!(status, 127);
+                assert!(
+                    stderr.contains("not granted in this conversation"),
+                    "{stderr}"
+                );
+                (json!({}), None)
+            }
+            other @ (CommandRunOutcome::Rendered { .. } | CommandRunOutcome::Failed { .. }) => {
+                panic!("{conversation}: inspect did not propose: {other:?}")
+            }
         };
         let (host, mut output) = std::os::unix::net::UnixStream::pair().unwrap();
         let stdout = std::thread::spawn(move || {
@@ -354,7 +348,7 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
                 Some(&grant),
                 Some(&attested),
                 InvocationRequest {
-                    id: scope.invocation,
+                    id: invocation,
                     trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
                         .parse()
                         .unwrap(),
@@ -375,33 +369,111 @@ async fn the_mounted_inspect_command_uses_broker_authorization_and_the_attested_
             .unwrap()
             .result;
         let bytes = stdout.join().unwrap();
+        let sent_http = matches!(
+            expected,
+            Expected::View(_) | Expected::Redirect | Expected::Echo
+        );
         assert_eq!(
             count.load(Ordering::Relaxed),
-            before + expected_calls,
+            before + usize::from(sent_http),
             "{conversation}"
         );
-        if let Some(model) = model {
-            assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
-            assert_eq!(result.exit_status, None, "{result:?}");
-            let view: AgentInspection = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(view.agent.as_str(), agent);
-            assert_eq!(view.configured_model, model);
-        } else {
-            assert_ne!(
-                result.outcome,
-                InvocationOutcome::Succeeded,
-                "{conversation}: {result:?}"
-            );
-            if expected_calls == 1 {
-                let observed = observed.lock();
-                let bearer = observed[before].strip_prefix("Bearer ").unwrap();
-                assert_assertion_is_hidden(&capture, &result, bearer);
-            }
-            assert!(bytes.is_empty());
+        assert_inspect_outcome(agent, expected, &result, &bytes, &capture);
+        if matches!(expected, Expected::Redirect | Expected::Echo) {
+            let observed = observed.lock();
+            let bearer = observed[before].strip_prefix("Bearer ").unwrap();
+            assert_assertion_is_hidden(&capture, &result, bearer);
         }
     }
     server.abort();
     let _stopped = server.await;
+}
+
+fn inspect_attestation(scope: Scope, conversation: &str) -> Attestation {
+    let subjects = AttestedSubject::one(scope.subject).unwrap();
+    let attestation = if conversation == "subject-only" {
+        Attestation::for_subject(subjects, scope.agent)
+    } else {
+        Attestation::for_chat(
+            subjects,
+            scope.agent,
+            ChatScopeClaim {
+                transport: if conversation == "console-smoke" {
+                    "console-smoke".parse().unwrap()
+                } else {
+                    scope.transport
+                },
+                kind: ChatTransportKind::Local,
+                conversation: scope.conversation,
+                trigger: Trigger::Message,
+                delivery: None,
+                participant: None,
+                github: None,
+            },
+        )
+    };
+    attestation.bound_to(scope.invocation)
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    View(&'static str),
+    CapabilityDenied,
+    RequestDenied,
+    BindingDenied,
+    Redirect,
+    Echo,
+}
+
+fn assert_inspect_outcome(
+    agent: &str,
+    expected: Expected,
+    result: &dekopon_capability::InvocationResult,
+    bytes: &[u8],
+    capture: &dekopon_test_support::CaptureLayer,
+) {
+    let (outcome, error) = match expected {
+        Expected::View(model) => {
+            let view: AgentInspection = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(view.agent.as_str(), agent);
+            assert_eq!(view.configured_model, model);
+            assert_eq!(result.exit_status, None, "{result:?}");
+            (InvocationOutcome::Succeeded, None)
+        }
+        Expected::CapabilityDenied => (InvocationOutcome::Denied, Some("policy-denied")),
+        Expected::RequestDenied => {
+            let records = capture.events_where(
+                "dekopon_broker::audit",
+                &[
+                    ("invocation.id", result.invocation.as_str()),
+                    ("decision.point", "http.request"),
+                    ("decision.allowed", "false"),
+                ],
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].field("policy.ids"), Some("inspect-request"));
+            (InvocationOutcome::Failed, Some("denied"))
+        }
+        Expected::BindingDenied => (InvocationOutcome::Failed, Some("secret-authorization")),
+        Expected::Redirect => {
+            assert!(
+                result.detail.as_ref().is_some_and(|detail| {
+                    detail.code == "provider-exit" && detail.message.contains("HTTP status 307")
+                }),
+                "{result:?}"
+            );
+            (InvocationOutcome::Failed, Some("provider-failure"))
+        }
+        Expected::Echo => {
+            assert!(result.evidence.iter().any(|item| item.kind == "http-calls"));
+            (InvocationOutcome::Failed, Some("denied"))
+        }
+    };
+    assert_eq!(result.outcome, outcome, "{result:?}");
+    assert_eq!(result.error.as_deref(), error, "{result:?}");
+    if error.is_some() {
+        assert!(bytes.is_empty());
+    }
 }
 
 fn assert_assertion_is_hidden(
@@ -429,7 +501,9 @@ struct MountedInspection {
     server: tokio::task::JoinHandle<()>,
 }
 
-async fn mounted_inspection(artifact: PathBuf) -> MountedInspection {
+async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) -> MountedInspection {
+    use tracing::instrument::WithSubscriber as _;
+
     let directory = crate::tests::temporary();
     let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
     let certificate = tls.cert.pem();
@@ -475,16 +549,26 @@ async fn mounted_inspection(artifact: PathBuf) -> MountedInspection {
                 match ordinal {
                     2 => (
                         StatusCode::TEMPORARY_REDIRECT,
-                        [(axum::http::header::LOCATION, "/v1/agent?redirect-target=1")],
+                        [(axum::http::header::LOCATION, INSPECT_PATH)],
                     )
                         .into_response(),
-                    3 => (StatusCode::BAD_GATEWAY, assertion).into_response(),
+                    3 => axum::Json(AgentInspection {
+                        agent: "reviewer".parse().unwrap(),
+                        configured_model: assertion,
+                        max_steps: 1,
+                        max_capability_calls: 1,
+                    })
+                    .into_response(),
                     _ => next.run(req).await,
                 }
             }
         },
     ));
-    let server = tokio::spawn(listener.serve(app, 1, pending()));
+    let server = tokio::spawn(
+        listener
+            .serve(app, 1, pending())
+            .with_subscriber(subscriber),
+    );
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = mounted_broker(artifact, authority, origin, pin, signer).await;
     MountedInspection {
@@ -559,7 +643,7 @@ async fn mounted_broker(
                 http: Some(HttpConstraints {
                     allowed_hosts: vec![authority.clone()],
                     allowed_methods: vec!["GET".to_owned()],
-                    max_requests: 1,
+                    max_requests: 2,
                     max_request_bytes: 4096,
                     max_response_bytes: 4096,
                     allow_plaintext_loopback: false,

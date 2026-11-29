@@ -120,7 +120,7 @@ pub fn openapi() -> serde_json::Value {
                     "security": [{"brokerAssertion": []}],
                     "responses": {
                         "200": {
-                            "description": "Effective route view",
+                            "description": "Currently configured route",
                             "content": {"application/json": {"schema": schemars::schema_for!(AgentInspection)}}
                         },
                         "400": {"description": "Unexpected request input"},
