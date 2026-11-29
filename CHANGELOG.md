@@ -7,6 +7,20 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.104.0] - 2026-11-29
+
+### Added
+
+- Allow operator-configured Wasm fuel budgets for individual broker capabilities.
+- Import Slack attachments from an earlier message in the current thread.
+- Accept HEIC and HEIF image and document attachments from WhatsApp for use as chat assets.
+
+## [dekopon-chart-0.91.0] - 2026-11-29
+
+### Changed
+
+- Chart 0.91.0 targets core v0.104.0 and renders the `v0.104.0` image tag.
+
 ## [0.103.0] - 2026-11-29
 
 ### Changed
