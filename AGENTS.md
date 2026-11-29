@@ -16,9 +16,11 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation and review conventions.
 - Write documentation only under the [Documentation](#documentation) rules, then make what survives
   clear with the [`succinct-docs` skill](.claude/skills/succinct-docs/SKILL.md).
-- This file and the documents it links are the whole contract. A cloud agent in a bare checkout has
-  no owner memories, machine instructions or sibling repositories, and needs none: fetch what a
-  gate needs (`ci/fetch-external-provider-components.sh`), and name every gate you could not run.
+- This file and its linked documents govern code changes. For Dekopon campaign work, the
+  governing intake rule is Campaign Trail’s `AGENTS.md` under “Dekopon implementation goes
+  through the queue.” A queued brief carries the card and authority into a bare checkout. If
+  intake authority is missing, return to the nursery. Use the brief and this file to fetch gate
+  inputs (`ci/fetch-external-provider-components.sh`) and report any gate you could not run.
 
 ## Where things are
 
