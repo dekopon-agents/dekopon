@@ -14,6 +14,7 @@ use std::{
 };
 
 mod broker;
+mod brokerd;
 mod capture;
 mod driver;
 mod model;
@@ -22,6 +23,7 @@ mod runtime;
 mod transcripts;
 
 pub use broker::{BrokerFixture, Reply, next_broker_reply};
+pub use brokerd::brokerd_path;
 pub use capture::{CaptureLayer, Fields, Record};
 pub use driver::{
     DriverCall, FailureKind, ProgressCall, RecordingCancelButton, RecordingDriver,

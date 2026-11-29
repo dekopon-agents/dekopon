@@ -77,7 +77,6 @@ async fn broker_with_telemetry(
     spawn: bool,
     endpoint: Option<&str>,
 ) -> Option<BrokerFixture> {
-    let binary = std::env::var_os("DEKOPON_TEST_BROKERD")?;
     let wasm = if spawn {
         None
     } else {
@@ -193,7 +192,7 @@ capabilities:
         writeln!(config, "telemetry:\n  endpoint: {endpoint}\n  transport: http\n  serviceName: console-broker-fixture\n  exportTimeoutMs: 5000").unwrap();
     }
     let log = fs::File::create(dir.path().join("broker.log")).expect("log file");
-    let mut child = Command::new(binary)
+    let mut child = Command::new(dekopon_test_support::brokerd_path())
         .arg("--config")
         .arg(config)
         .stdout(Stdio::from(log.try_clone().expect("clone log")))
@@ -224,17 +223,9 @@ capabilities:
 
 #[tokio::test]
 async fn console_shell_runs_provider_child_through_real_broker() {
-    let Some(binary) = std::env::var_os("DEKOPON_TEST_BROKERD") else {
-        eprintln!("broker fixture env absent; nested integration not exercised");
-        return;
-    };
-    assert!(
-        Path::new(&binary).is_file(),
-        "broker fixture executable missing"
-    );
     let fixture = broker_with_telemetry(true, false, true, None)
         .await
-        .expect("broker executable supplied");
+        .expect("inline spawn component needs no Wasm fixture environment");
     let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
     let mut options = ConsoleOptions::new(
         subject,
@@ -278,7 +269,7 @@ async fn console_shell_runs_provider_child_through_real_broker() {
 )]
 async fn published_client_against_real_broker_allows_only_attested_agent_surface() {
     let Some(fixture) = broker(true).await else {
-        eprintln!("broker fixture env absent; integration not exercised");
+        eprintln!("probe component fixture env absent; integration not exercised");
         return;
     };
     let uid = rustix::process::geteuid().as_raw();
@@ -713,7 +704,7 @@ async fn console_shell_and_model_script_register_real_broker_asset_with_zero_exi
 #[tokio::test]
 async fn real_broker_rejects_unmapped_peer_uid() {
     let Some(fixture) = broker(false).await else {
-        eprintln!("broker fixture env absent; integration not exercised");
+        eprintln!("probe component fixture env absent; integration not exercised");
         return;
     };
     let mut options = ConsoleOptions::new(

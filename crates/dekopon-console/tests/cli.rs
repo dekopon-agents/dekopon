@@ -496,8 +496,8 @@ impl Drop for PtyBroker {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pty_broker_fixture() -> Option<PtyBroker> {
     use std::os::unix::fs::PermissionsExt as _;
-    let broker = std::env::var_os("DEKOPON_TEST_BROKERD")?;
     let wasm = std::env::var_os("DEKOPON_TEST_PROBE_WASM")?;
+    let broker = dekopon_test_support::brokerd_path();
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let component = dir.path().join("probe.wasm");
@@ -645,7 +645,7 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
 #[test]
 fn exact_agent_enters_real_broker_session_while_omitted_agent_stays_in_picker() {
     let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("broker fixture env absent; PTY integration not exercised");
+        eprintln!("probe component fixture env absent; PTY integration not exercised");
         return;
     };
     let (_dir, catalog) = catalog();
@@ -700,7 +700,7 @@ fn structured_refuses_implicit_default_profile_before_broker_connection() {
 fn structured_fixture_accepts_exactly_64_completed_commands() {
     use std::{io::Write as _, process::Stdio};
     let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("broker fixture env absent; structured boundary not exercised");
+        eprintln!("probe component fixture env absent; structured boundary not exercised");
         return;
     };
     let (_dir, config) = catalog();
@@ -754,7 +754,7 @@ fn structured_fixture_accepts_exactly_64_completed_commands() {
 fn structured_fixture_refuses_65th_command_with_a_frame() {
     use std::{io::Write as _, process::Stdio};
     let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("broker fixture env absent; 65-command boundary not exercised");
+        eprintln!("probe component fixture env absent; 65-command boundary not exercised");
         return;
     };
     let (_dir, config) = catalog();
@@ -808,7 +808,7 @@ fn structured_fixture_refuses_65th_command_with_a_frame() {
 fn structured_fixture_orders_local_commands_and_ends_at_eof() {
     use std::{io::Write as _, process::Stdio};
     let Some(fixture) = pty_broker_fixture() else {
-        eprintln!("broker fixture env absent; structured integration not exercised");
+        eprintln!("probe component fixture env absent; structured integration not exercised");
         return;
     };
     let (_dir, config) = catalog();

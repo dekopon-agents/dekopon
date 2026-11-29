@@ -1102,6 +1102,7 @@ dependencies = [
  "dekopon-core",
  "dekopon-process",
  "dekopon-telemetry",
+ "dekopon-test-support",
  "dekopon-tui",
  "humantime",
  "opentelemetry_sdk",
