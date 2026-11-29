@@ -25,7 +25,15 @@ fn build() -> Result<PathBuf, String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
 
     // Cargo releases the build lock before running test executables.
-    let output = Command::new(&cargo)
+    let mut command = Command::new(&cargo);
+    // Per-test package metadata would make build scripts invalidate fingerprints across test binaries.
+    for (key, _) in env::vars_os() {
+        let name = key.as_encoded_bytes();
+        if name.starts_with(b"CARGO_MANIFEST_") || name.starts_with(b"CARGO_PKG_") {
+            command.env_remove(key);
+        }
+    }
+    let output = command
         .current_dir(super::workspace_root())
         .args(["build", "-p", "dekopon-brokerd", "--locked", "--target-dir"])
         .arg(target_dir)
