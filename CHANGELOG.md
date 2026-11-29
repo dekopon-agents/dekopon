@@ -7,6 +7,19 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.103.0] - 2026-11-29
+
+### Changed
+
+- `signedJwt` secrets derive `kid` from the private key (remove the `kid` field), require `jwksUri` and a `helper` pin, and refuse to sign until the published JWKS serves the key.
+- `signedJwt` refuses issuance until the runner attests the helper digest.
+
+## [dekopon-chart-0.90.0] - 2026-11-29
+
+### Changed
+
+- Chart 0.90.0 targets core v0.103.0 and renders the `v0.103.0` image tag.
+
 ## [0.102.0] - 2026-11-28
 
 ### Changed
