@@ -75,6 +75,23 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_docs",
         )
 
+    def test_release_prep_inputs_run_package_crates(self) -> None:
+        package_lanes = ("run_rust", "run_package", "run_release_metadata")
+        for path, expected_jobs in (
+            (".github/workflows/ci.yml", {"package crates"}),
+            (".github/scripts/release_prep.py", {"package crates"}),
+            (".github/scripts/test_release_prep.py", {"package crates"}),
+            (".github/scripts/verify_changelog.py", {"package crates"}),
+            ("scripts/release-prep.sh", {"package crates"}),
+            ("LICENSE-MIT", set()),
+        ):
+            with self.subTest(path=path):
+                flags = classify([path])
+                jobs = {"package crates"} if any(flags[lane] for lane in package_lanes) else set()
+                self.assertEqual(jobs, expected_jobs)
+                if not expected_jobs:
+                    self.assertFalse(any(flags.values()))
+
     def test_chart_only_change_does_not_compile_rust(self) -> None:
         self.assert_selected(["charts/dekopon/templates/configmap.yaml"], "run_chart")
 

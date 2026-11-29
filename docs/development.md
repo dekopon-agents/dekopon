@@ -52,10 +52,16 @@ architectures, as a non-required check.
 Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped commit-message
 line, `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`.
 
-1. A prep pull request moves the workspace version (Cargo regenerates `Cargo.lock`, the optimized
-   lock and the probe locks; rebuild the probes), the chart's `version` and `appVersion`, and writes
-   dated `CHANGELOG.md` sections from `git log <previous-tag>..HEAD --format=%B | grep '^Changelog:
-   '`.
+1. At the cut, run [release prep](../scripts/release-prep.sh) with core and chart versions.
+   Have the previous tag and pinned tools. Offline prep needs a warm `CARGO_HOME` for stock,
+   optimized and probe locks. Prep bumps workspace version, exact pins and chart `version` and
+   `appVersion`, regenerates locks with Cargo and rebuilds probes. Compare the printed changelog
+   with the prep PR.
+
+   - Within each category, trailers follow Git's newest-first order.
+   - Chart sections copy all trailers from commits touching `charts/dekopon/`.
+   - Existing edits to release files can pass the path check.
+
 2. After it merges, dispatch **Cut release** with `v<version>` and, if the chart changed,
    `dekopon-chart-<version>`, dry run first. It pushes the tags as the release GitHub App.
 3. `release.yml` publishes the archives, images, tap formula and every crate in
