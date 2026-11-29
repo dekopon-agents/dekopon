@@ -2112,6 +2112,7 @@ where
         if !unrouted.is_empty() {
             return Err(BrokerBuildError::UnroutedChatMemory { roles: unrouted });
         }
+        let minimum_fuel = config.minimum_provider_fuel()?;
         let mut routed = BTreeSet::new();
         for (route, effect, risk) in expected {
             let (capability, set) = self
@@ -2123,6 +2124,7 @@ where
                 || set.risk != risk
                 || set.default_secret_use.is_some()
                 || set.constraints.http.is_some()
+                || self.registry.host_limits().fuel_for_capability(capability) < minimum_fuel
             {
                 return Err(BrokerBuildError::InvalidChatMemory);
             }
@@ -3339,6 +3341,10 @@ where
                     .as_ref(),
                 digest,
             );
+            let fuel = operational.host.fuel_for_capability(capability);
+            if fuel != operational.host.fuel {
+                encoded.number("capability.fuel", u128::from(fuel));
+            }
         }
 
         let secret_bindings = self.authorized_bindings(context, &effective_capabilities);
@@ -5735,6 +5741,7 @@ fn duration_millis(duration: std::time::Duration) -> u64 {
 )]
 fn public_host_error(error: &BrokerHostError) -> &'static str {
     match error {
+        error if error.is_fuel_exhausted() => "provider-fuel-exhausted",
         BrokerHostError::AuthorizationExceedsHostLimit { .. }
         | BrokerHostError::InvalidHttpAuthorization
         | BrokerHostError::MixedHostAuthorization

@@ -1375,6 +1375,35 @@ async fn refused_storage_and_frame_bounds_keep_the_field_that_refused_them() {
     );
 }
 
+#[test]
+fn host_limits_deserialize_positive_exact_capability_fuel_overrides() {
+    let default = config::HostLimitsConfig::default().runtime();
+    assert!(default.fuel_by_capability.is_empty());
+    let limits: config::HostLimitsConfig = serde_yaml::from_str(
+        "fuel: 24000000000\nfuelByCapability:\n  picture.convert: 100000000000\n",
+    )
+    .expect("an exact capability may have a separate fuel budget");
+    let limits = limits.runtime();
+    assert_eq!(limits.fuel, 24_000_000_000);
+    assert_eq!(
+        limits.fuel_for_capability(&"picture.convert".parse().unwrap()),
+        100_000_000_000,
+    );
+    assert_eq!(
+        limits.fuel_for_capability(&"picture.inspect".parse().unwrap()),
+        limits.fuel,
+    );
+    for invalid in [
+        "fuelByCapability: { picture.convert: 0 }",
+        "fuelByCapability: { 'picture.*': 50000 }",
+    ] {
+        assert!(
+            serde_yaml::from_str::<config::HostLimitsConfig>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_memory_rejects_a_host_fuel_ceiling_that_cannot_reach_compaction() {
     let uid = current_uid();
