@@ -2916,8 +2916,10 @@ async fn session_turn(
         )
         .with_preflight(driver.attachment_preflight()),
     );
+    let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
     let leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
+        .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
@@ -2986,6 +2988,7 @@ async fn session_turn(
                     ..ShellLimits::default()
                 },
             )
+            .with_thread_asset_import(thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str)),
         ));
     }
@@ -3096,6 +3099,7 @@ async fn session_turn(
             identifiers: identifiers.clone(),
             table: participant_table.clone(),
             assets: Arc::clone(&assets),
+            thread_asset_import,
             attachments: Arc::clone(&attachments),
             jobs: Arc::clone(&runner.jobs),
             shell,
@@ -3114,8 +3118,7 @@ async fn session_turn(
             None
         },
     )
-    .with_subscriptions(subscriptions)
-    .with_thread_assets(thread_assets::ThreadAssets::new(message, driver, &assets));
+    .with_subscriptions(subscriptions);
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
     let knobs = route.memory_knobs.clone();

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dekopon_agent::attachment::ThreadAssetImport;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation};
-use dekopon_process::TreeContext;
-use dekopon_shell::{Arg, CapabilityCallResult, RunCall, Streams};
+use dekopon_process::{CancelSignal, TreeContext};
+use dekopon_shell::{CapabilityCallResult, Streams};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -11,9 +12,7 @@ use tokio::runtime::Handle;
 use crate::asset::SessionAssets;
 use crate::transport::{ChatDriver, InboundMessage};
 
-pub(crate) const CAPABILITY: &str = "chat.slack.asset.import";
-
-pub(crate) struct ThreadAssets {
+pub(super) struct ThreadAssets {
     driver: Arc<dyn ChatDriver>,
     conversation: Conversation,
     assets: Arc<SessionAssets>,
@@ -28,26 +27,31 @@ struct Import {
 }
 
 impl ThreadAssets {
-    pub(crate) fn new(
+    pub(super) fn for_turn(
         message: &InboundMessage,
         driver: &Arc<dyn ChatDriver>,
         assets: &Arc<SessionAssets>,
-    ) -> Option<Self> {
+    ) -> Option<Arc<dyn ThreadAssetImport>> {
         (message.transport_kind == ChatTransportKind::Slack
             && message.conversation.thread.is_some())
-        .then(|| Self {
-            driver: Arc::clone(driver),
-            conversation: message.conversation.clone(),
-            assets: Arc::clone(assets),
-            runtime: Handle::current(),
+        .then(|| {
+            Arc::new(Self {
+                driver: Arc::clone(driver),
+                conversation: message.conversation.clone(),
+                assets: Arc::clone(assets),
+                runtime: Handle::current(),
+            }) as Arc<dyn ThreadAssetImport>
         })
     }
+}
 
-    pub(crate) fn import(
+impl ThreadAssetImport for ThreadAssets {
+    fn import(
         &self,
         input: &Value,
         stdout: Streams,
         tree: &TreeContext,
+        cancel: &CancelSignal,
     ) -> CapabilityCallResult {
         let Ok(Import {
             message_ts,
@@ -65,27 +69,38 @@ impl ThreadAssets {
         {
             return failure("invalid Slack attachment coordinates");
         }
-        if tree.is_cancelled() {
+        if cancel.is_cancelled() || tree.is_cancelled() || tree.remaining().is_zero() {
             return failure("Slack attachment import was cancelled");
         }
         let Some(history) = self.driver.history() else {
             return failure("Slack thread history is unavailable");
         };
         let asset = self.runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                history.attachment(&self.conversation, &message_ts, &file_id),
-            )
-            .await
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                asset = tokio::time::timeout(
+                    tree.remaining().min(Duration::from_secs(5)),
+                    history.attachment(&self.conversation, &message_ts, &file_id),
+                ) => Some(asset),
+            }
         });
-        if tree.is_cancelled() {
+        if cancel.is_cancelled() || tree.is_cancelled() || tree.remaining().is_zero() {
             return failure("Slack attachment import was cancelled");
         }
         let asset = match asset {
-            Ok(Ok(Some(asset))) => asset,
-            Ok(Ok(None)) => return failure("the file is unavailable in this Slack thread"),
-            Ok(Err(_)) => return failure("Slack attachment lookup failed"),
-            Err(_) => return failure("Slack attachment lookup timed out"),
+            Some(Ok(Ok(Some(asset)))) => asset,
+            Some(Ok(Ok(None))) => return failure("the image is unavailable in this Slack thread"),
+            Some(Ok(Err(error))) => {
+                tracing::warn!(
+                    event = "gateway_slack_attachment_lookup_failed",
+                    cause = error.category(),
+                    "gateway.slack.attachment.lookup.failed"
+                );
+                return failure("Slack attachment lookup failed");
+            }
+            Some(Err(_)) => return failure("Slack attachment lookup timed out"),
+            None => return failure("Slack attachment import was cancelled"),
         };
         if asset
             .size
@@ -100,13 +115,7 @@ impl ThreadAssets {
     }
 }
 
-pub(crate) fn is_import(call: &RunCall) -> bool {
-    call.word == "chat"
-        && matches!(call.argv.as_slice(), [Arg::Text(platform), Arg::Text(action), ..]
-            if platform == "slack" && action == "import")
-}
-
-pub(crate) fn failure(message: &str) -> CapabilityCallResult {
+fn failure(message: &str) -> CapabilityCallResult {
     CapabilityCallResult::Failed {
         error: message.to_owned(),
         detail: None,

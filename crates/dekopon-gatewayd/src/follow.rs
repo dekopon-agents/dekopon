@@ -18,7 +18,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     journal::FollowMarker,
-    session::thread_assets,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId},
 };
@@ -546,7 +545,6 @@ pub(crate) struct FollowInvoker<I> {
     leave: Arc<AtomicBool>,
     pending: PendingFollows,
     subscriptions: Option<crate::wake::ReviewSubscriptions>,
-    thread_assets: Option<thread_assets::ThreadAssets>,
 }
 
 impl<I> FollowInvoker<I> {
@@ -560,7 +558,6 @@ impl<I> FollowInvoker<I> {
             leave: Arc::new(AtomicBool::new(false)),
             pending: PendingFollows::default(),
             subscriptions: None,
-            thread_assets: None,
         }
     }
 
@@ -569,14 +566,6 @@ impl<I> FollowInvoker<I> {
         subscriptions: Option<crate::wake::ReviewSubscriptions>,
     ) -> Self {
         self.subscriptions = subscriptions;
-        self
-    }
-
-    pub(crate) fn with_thread_assets(
-        mut self,
-        assets: Option<thread_assets::ThreadAssets>,
-    ) -> Self {
-        self.thread_assets = assets;
         self
     }
 
@@ -626,15 +615,6 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 detail: None,
             });
         }
-        let output = thread_assets::is_import(&call).then(|| {
-            streams.stdout.try_clone().map(|stdout| Streams {
-                stdin: None,
-                stdout,
-            })
-        });
-        if output.as_ref().is_some_and(Result::is_err) {
-            return RunResult::Returned(thread_assets::failure("could not open import output"));
-        }
         match self.inner.run(call, streams, tree) {
             RunResult::Invoked {
                 capability,
@@ -643,13 +623,6 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 result,
             } => {
                 let result = self.mark(&capability, &input, secret_use.as_ref(), result);
-                let result = self.import(
-                    &capability,
-                    &input,
-                    output.and_then(Result::ok),
-                    tree,
-                    result,
-                );
                 RunResult::Invoked {
                     capability,
                     input,
@@ -693,41 +666,12 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         let capability = proposal.capability.clone();
         let input = proposal.input.clone();
         let secret_use = proposal.secret_use.clone();
-        let output = if capability == thread_assets::CAPABILITY {
-            match streams.stdout.try_clone() {
-                Ok(stdout) => Some(Streams {
-                    stdin: None,
-                    stdout,
-                }),
-                Err(_) => return thread_assets::failure("could not open import output"),
-            }
-        } else {
-            None
-        };
         let result = self.inner.invoke(proposal, streams, tree);
-        let result = self.mark(&capability, &input, secret_use.as_ref(), result);
-        self.import(&capability, &input, output, tree, result)
+        self.mark(&capability, &input, secret_use.as_ref(), result)
     }
 }
 
 impl<I: CapabilityInvoker> FollowInvoker<I> {
-    fn import(
-        &self,
-        capability: &str,
-        input: &serde_json::Value,
-        output: Option<Streams>,
-        tree: &TreeContext,
-        result: CapabilityCallResult,
-    ) -> CapabilityCallResult {
-        if capability != thread_assets::CAPABILITY || result != CapabilityCallResult::Succeeded {
-            return result;
-        }
-        match (&self.thread_assets, output) {
-            (Some(assets), Some(output)) => assets.import(input, output, tree),
-            _ => thread_assets::failure("attachment import requires the current Slack thread"),
-        }
-    }
-
     fn mark(
         &self,
         capability: &str,

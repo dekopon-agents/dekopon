@@ -310,6 +310,7 @@ pub(super) struct Inputs {
     pub table: Option<Arc<Mutex<Table>>>,
     pub identifiers: IdSequence,
     pub assets: Arc<SessionAssets>,
+    pub thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     pub attachments: Arc<ReplyAttachments>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub shell: ShellLimits,
@@ -528,6 +529,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         .with_identifiers(inputs.identifiers.clone())
         .with_cancel_signal(inputs.cancellation.signal())
         .with_provider_attachments(Arc::clone(&inputs.attachments))
+        .with_thread_asset_import(inputs.thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
@@ -562,6 +564,7 @@ fn with_jobs(
                     ..ShellLimits::default()
                 },
             )
+            .with_thread_asset_import(inputs.thread_asset_import.clone())
             .with_participant(Some(handle.0)),
         ));
     }
