@@ -1062,6 +1062,14 @@ impl SessionAssets {
             images_supported: self.images_supported,
         }
     }
+
+    pub(crate) fn register_thread_attachment(&self, asset: PendingAsset) -> Option<u64> {
+        self.store
+            .assets_for_access(&self.access, vec![asset], Instant::now())
+            .arrived
+            .into_iter()
+            .next()
+    }
 }
 
 impl AssetSource for SessionAssets {

@@ -711,6 +711,15 @@ pub(crate) trait ChatHistory: Send + Sync {
         before: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PastMessage>, TransportError>;
+
+    async fn attachment(
+        &self,
+        _conversation: &Conversation,
+        _message_ts: &str,
+        _file_id: &str,
+    ) -> Result<Option<PendingAsset>, TransportError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]

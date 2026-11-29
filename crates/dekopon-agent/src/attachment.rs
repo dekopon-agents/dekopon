@@ -493,6 +493,17 @@ pub type ResolveFuture<'a> =
 pub trait ChatAssetSource: Send + Sync {
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
 }
+
+pub trait ThreadAssetImport: Send + Sync {
+    fn import(
+        &self,
+        input: &serde_json::Value,
+        streams: dekopon_shell::Streams,
+        tree: &dekopon_process::TreeContext,
+        cancel: &dekopon_process::CancelSignal,
+    ) -> dekopon_shell::CapabilityCallResult;
+}
+
 pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,

@@ -46,7 +46,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 #[cfg(unix)]
-use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments};
+use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod attachment;
@@ -325,6 +325,7 @@ pub struct BrokerLeg {
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
+    thread_asset_import: Option<Arc<dyn ThreadAssetImport>>,
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
     notes: AtomicU32,
@@ -373,6 +374,7 @@ impl BrokerLeg {
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
+            thread_asset_import: None,
             progress: None,
             notes_enabled: false,
             notes: AtomicU32::new(0),
@@ -420,6 +422,12 @@ impl BrokerLeg {
     #[must_use]
     pub fn with_chat_asset_inputs(mut self, inputs: ChatAssetInputs) -> Self {
         self.asset_inputs = Some(inputs);
+        self
+    }
+
+    #[must_use]
+    pub fn with_thread_asset_import(mut self, import: Option<Arc<dyn ThreadAssetImport>>) -> Self {
+        self.thread_asset_import = import;
         self
     }
 
@@ -731,6 +739,27 @@ impl CapabilityInvoker for BrokerLeg {
 
 #[cfg(unix)]
 impl BrokerLeg {
+    const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
+
+    fn import_thread_asset(
+        &self,
+        input: &Value,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+        result: CapabilityCallResult,
+    ) -> CapabilityCallResult {
+        if result != CapabilityCallResult::Succeeded {
+            return result;
+        }
+        self.thread_asset_import.as_ref().map_or_else(
+            || CapabilityCallResult::Failed {
+                error: "attachment import requires the current Slack thread".to_owned(),
+                detail: None,
+            },
+            |import| import.import(input, streams, tree, &self.cancel),
+        )
+    }
+
     async fn prepare_run_assets(
         &self,
         argv: &[dekopon_shell::Arg],
@@ -898,6 +927,7 @@ impl BrokerLeg {
                             },
                             capability.as_str(),
                             &invocation_text,
+                            Some((&input, streams, tree)),
                         );
                         RunResult::Invoked {
                             capability: capability.to_string(),
@@ -916,9 +946,10 @@ impl BrokerLeg {
         outcome: dekopon_broker_protocol::AssetInvocationOutcome,
         capability: &str,
         invocation: &str,
+        receipt: Option<(&Value, dekopon_shell::Streams, &TreeContext)>,
     ) -> CapabilityCallResult {
         let result = outcome.result;
-        match result.outcome {
+        let result = match result.outcome {
             InvocationOutcome::Succeeded => {
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
@@ -974,6 +1005,12 @@ impl BrokerLeg {
                     detail: result.detail,
                 },
             },
+        };
+        match receipt {
+            Some((input, streams, tree)) if capability == Self::THREAD_ASSET_IMPORT => {
+                self.import_thread_asset(input, streams, tree, result)
+            }
+            _ => result,
         }
     }
 
@@ -994,6 +1031,25 @@ impl BrokerLeg {
         if !self.capabilities.contains_key(capability) {
             return CapabilityCallResult::NotFound;
         }
+        let import = if capability == Self::THREAD_ASSET_IMPORT {
+            match streams.stdout.try_clone() {
+                Ok(stdout) => Some((
+                    input.clone(),
+                    dekopon_shell::Streams {
+                        stdin: None,
+                        stdout,
+                    },
+                )),
+                Err(_) => {
+                    return CapabilityCallResult::Failed {
+                        error: "could not open import output".to_owned(),
+                        detail: None,
+                    };
+                }
+            }
+        } else {
+            None
+        };
         // Safe only because this runs on a blocking thread; calling block_on here from an
         // ordinary runtime worker would deadlock the executor.
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -1048,7 +1104,11 @@ impl BrokerLeg {
                 ),
             },
             Some(Ok((Ok(outcome), invocation))) => {
-                self.receive_outcome(outcome, capability, &invocation)
+                let receipt = match import {
+                    Some((ref input, output)) => Some((input, output, tree)),
+                    None => None,
+                };
+                self.receive_outcome(outcome, capability, &invocation, receipt)
             }
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
@@ -2137,6 +2197,7 @@ mod tests {
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,
+                thread_asset_import: None,
                 progress: None,
                 notes_enabled: false,
                 notes: AtomicU32::new(0),
@@ -2299,7 +2360,19 @@ mod tests {
                     (text, status)
                 }
 
-                async fn answer(mut self, outcome: InvocationOutcome, stdout: &str) {
+                async fn answer(self, outcome: InvocationOutcome, stdout: &str) {
+                    let input = json!({"uri": self.uri});
+                    self.answer_capability(CAPABILITY, input, outcome, stdout)
+                        .await;
+                }
+
+                async fn answer_capability(
+                    mut self,
+                    capability: &str,
+                    input: serde_json::Value,
+                    outcome: InvocationOutcome,
+                    stdout: &str,
+                ) {
                     let mut out = std::os::unix::net::UnixStream::from(
                         self.descriptors
                             .pop()
@@ -2314,8 +2387,8 @@ mod tests {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::Ran {
                                         outcome: dekopon_broker_protocol::RunOutcome::Invoked {
-                                            capability: CAPABILITY.parse().unwrap(),
-                                            input: json!({"uri":self.uri}),
+                                            capability: capability.parse().unwrap(),
+                                            input,
                                             secret_use: None,
                                             result: result(outcome, None),
                                             attached: Vec::new(),
@@ -2444,6 +2517,66 @@ mod tests {
                 tokio::task::spawn_blocking(move || call(&leg, &tree(&CallBudget::new(64))))
                     .await
                     .expect("blocking dispatch completes")
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn nested_thread_asset_import_writes_a_handle_only_after_broker_success() {
+                use crate::attachment::ThreadAssetImport;
+                use std::sync::{
+                    Arc,
+                    atomic::{AtomicUsize, Ordering},
+                };
+
+                struct Import(AtomicUsize);
+                impl ThreadAssetImport for Import {
+                    fn import(
+                        &self,
+                        input: &serde_json::Value,
+                        streams: dekopon_shell::Streams,
+                        _: &TreeContext,
+                        _: &CancelSignal,
+                    ) -> CapabilityCallResult {
+                        assert_eq!(input["file_id"], "F0199");
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                        streams.reply(&json!({"asset":"chat-asset:1"}))
+                    }
+                }
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let import = Arc::new(Import(AtomicUsize::new(0)));
+                let import_for_leg: Arc<dyn ThreadAssetImport> = Arc::<Import>::clone(&import);
+                let mut leg =
+                    probe_leg(&socket, None).with_thread_asset_import(Some(import_for_leg));
+                leg.command_words.insert("chat".to_owned());
+                let broker = tokio::spawn(async move {
+                    let mut parent = accept(&listener).await;
+                    for outcome in [InvocationOutcome::Denied, InvocationOutcome::Succeeded] {
+                        let stdout = parent
+                            .upcall("chat slack import 1800000000.000001 F0199", None)
+                            .await;
+                        accept(&listener)
+                            .await
+                            .answer_capability(
+                                BrokerLeg::THREAD_ASSET_IMPORT,
+                                json!({"message_ts":"1800000000.000001","file_id":"F0199"}),
+                                outcome,
+                                "",
+                            )
+                            .await;
+                        let (output, status) = parent.child_exit(stdout).await;
+                        if outcome == InvocationOutcome::Succeeded {
+                            assert_eq!(status, 0);
+                            assert_eq!(output, "{\"asset\":\"chat-asset:1\"}\n");
+                        } else {
+                            assert_ne!(status, 0);
+                            assert!(!output.contains("chat-asset:"), "{output}");
+                        }
+                    }
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                });
+                assert_eq!(invoke_in(leg).await, CapabilityCallResult::Succeeded);
+                broker.await.unwrap();
+                assert_eq!(import.0.load(Ordering::Relaxed), 1);
             }
 
             #[tokio::test(flavor = "multi_thread")]

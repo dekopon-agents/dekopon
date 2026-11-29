@@ -1112,6 +1112,54 @@ impl ChatDriver for SlackReplier {
 
 #[async_trait]
 impl ChatHistory for SlackReplier {
+    async fn attachment(
+        &self,
+        conversation: &Conversation,
+        message_ts: &str,
+        file_id: &str,
+    ) -> Result<Option<PendingAsset>, TransportError> {
+        let Some(root) = conversation.thread.as_deref() else {
+            return Ok(None);
+        };
+        let channel = conversation.id.to_ascii_uppercase();
+        if !canonical_timestamp(root)
+            || !canonical_timestamp(message_ts)
+            || channel.is_empty()
+            || !channel.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Ok(None);
+        }
+        let mut response = self
+            .history_response(
+                "conversations.replies",
+                &[
+                    ("channel", &channel),
+                    ("ts", root),
+                    ("oldest", message_ts),
+                    ("inclusive", "true"),
+                    ("limit", "10"),
+                ],
+            )
+            .await?;
+        const MAX_METADATA_BYTES: usize = 512 * 1024;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|source| TransportError::Request(Box::new(source)))?
+        {
+            if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+                return Err(TransportError::AssetTooLarge {
+                    size: bytes.len().saturating_add(chunk.len()) as u64,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let page = parse_ok(status, &bytes)?;
+        Ok(thread_attachment(&page, root, message_ts, file_id))
+    }
+
     async fn recent(
         &self,
         conversation: &Conversation,
@@ -1196,6 +1244,25 @@ impl ChatHistory for SlackReplier {
             }
         }
     }
+}
+
+fn thread_attachment(
+    page: &Value,
+    root: &str,
+    message_ts: &str,
+    file_id: &str,
+) -> Option<PendingAsset> {
+    let messages = page["messages"].as_array()?;
+    let message = messages.iter().find(|entry| {
+        entry["ts"].as_str() == Some(message_ts)
+            && (message_ts == root || entry["thread_ts"].as_str() == Some(root))
+    })?;
+    let file = message["files"]
+        .as_array()?
+        .iter()
+        .find(|file| file["id"].as_str() == Some(file_id))?;
+    let asset = pending_assets(&Value::Array(vec![file.clone()])).pop()?;
+    (asset.source.is_some() && asset.mime.starts_with("image/")).then_some(asset)
 }
 
 #[async_trait]
@@ -1847,6 +1914,14 @@ impl SlackReplier {
         method: &str,
         query: &[(&str, &str)],
     ) -> Result<Value, TransportError> {
+        check_ok(self.history_response(method, query).await?).await
+    }
+
+    async fn history_response(
+        &self,
+        method: &str,
+        query: &[(&str, &str)],
+    ) -> Result<reqwest::Response, TransportError> {
         if self.progress_cooldown().is_some() {
             return Err(TransportError::Service {
                 code: "ratelimited".to_owned(),
@@ -1869,7 +1944,7 @@ impl SlackReplier {
                 code: "ratelimited".to_owned(),
             });
         }
-        check_ok(response).await
+        Ok(response)
     }
 
     fn progress_cooldown(&self) -> Option<Duration> {
@@ -2537,9 +2612,18 @@ fn pending_assets(files: &Value) -> Vec<PendingAsset> {
             );
             let name = file["name"].as_str().unwrap_or("attachment");
             let name = name[..floor_boundary(name, MAX_ATTACHMENT_NAME_BYTES)].to_owned();
+            let mime = file["mimetype"].as_str().unwrap_or_default();
+            let mime = if matches!(mime, "" | "application/octet-stream")
+                && name.rsplit_once('.').is_some_and(|(_, ext)| {
+                    ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif")
+                }) {
+                "image/heic"
+            } else {
+                mime
+            };
             PendingAsset {
                 name,
-                mime: file["mimetype"].as_str().unwrap_or_default().to_owned(),
+                mime: mime.to_owned(),
                 size: file["size"].as_u64(),
                 source: source.map(|(file_id, url)| AssetSourceRef::Slack {
                     file_id: file_id.to_owned(),
@@ -2752,8 +2836,11 @@ async fn check_ok(response: reqwest::Response) -> Result<Value, TransportError> 
         .bytes()
         .await
         .map_err(|source| TransportError::Request(Box::new(source)))?;
-    let body =
-        serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
+    parse_ok(status, &bytes)
+}
+
+fn parse_ok(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, TransportError> {
+    let body = serde_json::from_slice::<Value>(bytes).map_err(TransportError::MalformedResponse)?;
     if status.is_success() && body["ok"] == Value::Bool(true) {
         return Ok(body);
     }
@@ -5190,6 +5277,77 @@ mod driver_tests {
             ]
         );
         assert!(recalled.windows(2).all(|pair| pair[0].at < pair[1].at));
+    }
+
+    #[tokio::test]
+    async fn imports_only_a_file_attached_to_the_exact_message_in_the_thread() {
+        const FILE: &str = "F0199";
+        let mock = spawn_slack_mock(|_, _| {
+            (
+                200,
+                json!({"ok":true,"messages":[{
+                    "ts": POSTED_TS,
+                    "thread_ts": INBOUND_TS,
+                    "files":[{
+                        "id": FILE,
+                        "name": "photo.HEIC",
+                        "mimetype": "application/octet-stream",
+                        "url_private_download": "https://files.slack.com/files-pri/team-file/photo.HEIC"
+                    }]
+                }]}),
+            )
+        });
+        let driver = replier(&mock.base, SlackExperience::Agent);
+        let mut conversation = direct_conversation();
+        conversation.thread = Some(INBOUND_TS.to_owned());
+        let asset = driver
+            .attachment(&conversation, POSTED_TS, FILE)
+            .await
+            .unwrap()
+            .expect("the requested file belongs to that message");
+        assert_eq!(asset.mime, "image/heic");
+        assert_eq!(
+            mock.calls()[0].0,
+            format!(
+                "/api/conversations.replies?channel={DIRECT_CHANNEL}&ts={INBOUND_TS}&oldest={POSTED_TS}&inclusive=true&limit=10"
+            )
+        );
+        assert!(
+            driver
+                .attachment(&conversation, INBOUND_TS, FILE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            driver
+                .attachment(&conversation, POSTED_TS, "F0999")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        conversation.thread = Some("1800000000.000001".to_owned());
+        assert!(
+            driver
+                .attachment(&conversation, POSTED_TS, FILE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn thread_attachment_lookup_caps_the_metadata_response() {
+        let mock =
+            spawn_slack_mock(|_, _| (200, json!({"ok": true, "padding": "x".repeat(512 * 1024)})));
+        let driver = replier(&mock.base, SlackExperience::Agent);
+        let mut conversation = direct_conversation();
+        conversation.thread = Some(INBOUND_TS.to_owned());
+        assert!(matches!(
+            driver.attachment(&conversation, POSTED_TS, "F0199").await,
+            Err(TransportError::AssetTooLarge { .. })
+        ));
+        assert_eq!(mock.calls().len(), 1);
     }
 
     #[tokio::test]

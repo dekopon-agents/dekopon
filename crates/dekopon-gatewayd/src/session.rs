@@ -77,6 +77,7 @@ use crate::{
 };
 
 mod participants;
+pub(crate) mod thread_assets;
 
 pub(crate) const DEFAULT_STRANGER_REPLY: &str =
     "I only answer people my operator has let in. You're not on the list, so I'll pass.";
@@ -2915,8 +2916,10 @@ async fn session_turn(
         )
         .with_preflight(driver.attachment_preflight()),
     );
+    let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
     let leg = leg
         .with_provider_attachments(Arc::clone(&attachments))
+        .with_thread_asset_import(thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
@@ -2985,6 +2988,7 @@ async fn session_turn(
                     ..ShellLimits::default()
                 },
             )
+            .with_thread_asset_import(thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str)),
         ));
     }
@@ -3095,6 +3099,7 @@ async fn session_turn(
             identifiers: identifiers.clone(),
             table: participant_table.clone(),
             assets: Arc::clone(&assets),
+            thread_asset_import,
             attachments: Arc::clone(&attachments),
             jobs: Arc::clone(&runner.jobs),
             shell,

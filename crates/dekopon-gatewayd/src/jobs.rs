@@ -584,6 +584,7 @@ pub(crate) struct JobContext {
     origin: Origin,
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
+    thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
 }
 
 impl JobContext {
@@ -610,7 +611,16 @@ impl JobContext {
             origin: Origin::Turn,
             participant: None,
             participant_delivery,
+            thread_asset_import: None,
         }
+    }
+
+    pub(crate) fn with_thread_asset_import(
+        mut self,
+        import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
+    ) -> Self {
+        self.thread_asset_import = import;
+        self
     }
 
     pub(crate) fn with_participant(mut self, handle: Option<&str>) -> Self {
@@ -648,6 +658,7 @@ impl JobContext {
             origin: Origin::Tree(Trigger::Probe),
             participant: None,
             participant_delivery: None,
+            thread_asset_import: None,
         }
     }
 
@@ -694,6 +705,7 @@ impl JobContext {
         };
         Some(
             leg.with_cancel_signal(signal)
+                .with_thread_asset_import(self.thread_asset_import.clone())
                 .with_job_control(Arc::new(nested)),
         )
     }
