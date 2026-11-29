@@ -1319,6 +1319,7 @@ async fn reload_runtime(
 tokio::task_local! {
     pub(crate) static AFTER_PRIVATE_READ: std::sync::Arc<dyn Fn() + Send + Sync>;
     pub(crate) static BEFORE_BROKER_PREPARE: std::sync::Arc<dyn Fn() + Send + Sync>;
+    pub(crate) static CONTROL_RELOAD_HTTPS_PIN: dekopon_http_host::LoopbackHttpsPin;
 }
 
 async fn private_inputs(
@@ -1626,6 +1627,14 @@ async fn prepare(
 ) -> Result<Ready, Vec<BrokerdError>> {
     #[cfg(test)]
     let _hook_ran = BEFORE_BROKER_PREPARE.try_with(|hook| hook()).is_ok();
+    #[cfg(test)]
+    let config = {
+        let mut config = config;
+        if let Ok(pin) = CONTROL_RELOAD_HTTPS_PIN.try_with(Clone::clone) {
+            config.host_options.loopback_https_pin = Some(pin);
+        }
+        config
+    };
     let started = Instant::now();
     let provider_count = config.providers.len();
     validate_unmanaged_providers(&config, resident_registry.as_ref(), current_uid())
@@ -2235,6 +2244,8 @@ fn render_errors(problems: &[BrokerdError]) -> String {
         .join("; ")
 }
 
+#[cfg(test)]
+mod control_reload_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
