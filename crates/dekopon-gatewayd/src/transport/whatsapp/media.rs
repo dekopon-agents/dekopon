@@ -19,6 +19,7 @@ const PNG: &str = "image/png";
 const JPEG: &str = "image/jpeg";
 const PDF: &str = "application/pdf";
 const HEIC: &str = "image/heic";
+const HEIF: &str = "image/heif";
 const DOWNLOAD_HOST: &str = "lookaside.fbsbx.com";
 const DOWNLOAD_PATH: &str = "/whatsapp_business/attachments/";
 
@@ -47,6 +48,7 @@ pub(super) fn declared_mime(media: &Value) -> &'static str {
         Some(JPEG) => JPEG,
         Some(PDF) => PDF,
         Some(HEIC) => HEIC,
+        Some(HEIF) => HEIF,
         Some("audio/ogg") => "audio/ogg",
         Some("audio/mpeg") => "audio/mpeg",
         Some("audio/mp4") => "audio/mp4",
@@ -64,6 +66,8 @@ fn photo(image: &Value) -> Result<PendingAsset, ReceiveRefusal> {
     let extension = match mime.as_str() {
         PNG => "png",
         JPEG => "jpg",
+        HEIC => "heic",
+        HEIF => "heif",
         _ => return Err(ReceiveRefusal::UnsupportedMime),
     };
     Ok(PendingAsset {
@@ -82,7 +86,7 @@ pub(super) fn inbound_image(image: &Value) -> Admission<'_> {
 }
 
 pub(super) fn inbound_document(document: &Value) -> Admission<'_> {
-    captioned(document, pdf(document))
+    captioned(document, document_asset(document))
 }
 
 pub(super) fn inbound_audio(audio: &Value) -> Admission<'_> {
@@ -131,23 +135,27 @@ fn captioned(media: &Value, asset: Result<PendingAsset, ReceiveRefusal>) -> Admi
     }
 }
 
-fn pdf(document: &Value) -> Result<PendingAsset, ReceiveRefusal> {
+fn document_asset(document: &Value) -> Result<PendingAsset, ReceiveRefusal> {
     let id = declared_media_id(document)?;
-    if mime_type(document).as_deref() != Some(PDF) {
-        return Err(ReceiveRefusal::UnsupportedMime);
-    }
+    let mime = mime_type(document).ok_or(ReceiveRefusal::UnsupportedMime)?;
+    let fallback = match mime.as_str() {
+        PDF => "document.pdf",
+        HEIC => "photo.heic",
+        HEIF => "photo.heif",
+        _ => return Err(ReceiveRefusal::UnsupportedMime),
+    };
     Ok(PendingAsset {
-        name: document_name(document.get("filename").and_then(Value::as_str)),
-        mime: PDF.to_owned(),
+        name: document_name(document.get("filename").and_then(Value::as_str), fallback),
+        mime: mime.clone(),
         size: None,
         source: Some(AssetSourceRef::WhatsApp {
             media_id: id.to_owned(),
-            mime: PDF.to_owned(),
+            mime,
         }),
     })
 }
 
-fn document_name(filename: Option<&str>) -> String {
+fn document_name(filename: Option<&str>, fallback: &str) -> String {
     let base = filename
         .unwrap_or_default()
         .rsplit(['/', '\\'])
@@ -160,7 +168,7 @@ fn document_name(filename: Option<&str>) -> String {
     let name = name.trim();
     let name = &name[..floor_boundary(name, MAX_DOCUMENT_NAME_BYTES)];
     if name.is_empty() || name.chars().all(|character| character == '.') {
-        "document.pdf".to_owned()
+        fallback.to_owned()
     } else {
         name.to_owned()
     }
@@ -170,6 +178,7 @@ fn document_name(filename: Option<&str>) -> String {
 enum Media {
     Png,
     Jpeg,
+    Heic,
     Pdf,
     Audio,
     Video,
@@ -180,6 +189,7 @@ impl Media {
         match mime {
             PNG => Some(Self::Png),
             JPEG => Some(Self::Jpeg),
+            HEIC | HEIF => Some(Self::Heic),
             PDF => Some(Self::Pdf),
             other => {
                 let parsed = other.parse::<mime::Mime>().ok()?;
@@ -197,7 +207,7 @@ impl Media {
 
     fn limit(self, max_bytes: u64) -> u64 {
         match self {
-            Self::Png | Self::Jpeg => max_bytes.min(MAX_IMAGE_BYTES as u64),
+            Self::Png | Self::Jpeg | Self::Heic => max_bytes.min(MAX_IMAGE_BYTES as u64),
             Self::Pdf => max_bytes,
             Self::Audio | Self::Video => {
                 max_bytes.min(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
@@ -207,7 +217,7 @@ impl Media {
 
     fn oversized(self, size: u64) -> TransportError {
         match self {
-            Self::Png | Self::Jpeg => failure("image-too-large"),
+            Self::Png | Self::Jpeg | Self::Heic => failure("image-too-large"),
             Self::Pdf | Self::Audio | Self::Video if size == 0 => failure("media-size"),
             Self::Pdf | Self::Audio | Self::Video => {
                 refused(if self == Self::Pdf {
@@ -234,9 +244,10 @@ impl Media {
                     },
                 }
             }
-            (Self::Png | Self::Jpeg | Self::Pdf | Self::Audio | Self::Video, failure) => {
-                failure.into_service()
-            }
+            (
+                Self::Png | Self::Jpeg | Self::Heic | Self::Pdf | Self::Audio | Self::Video,
+                failure,
+            ) => failure.into_service(),
         }
     }
 
@@ -248,7 +259,8 @@ impl Media {
             {
                 Ok(())
             }
-            Self::Png | Self::Jpeg => Err(failure("image-signature")),
+            Self::Heic if has_heic_brand(bytes) => Ok(()),
+            Self::Png | Self::Jpeg | Self::Heic => Err(failure("image-signature")),
             Self::Pdf => {
                 refused("document-signature");
                 Err(TransportError::AssetRefused {
@@ -257,6 +269,22 @@ impl Media {
             }
         }
     }
+}
+
+fn has_heic_brand(bytes: &[u8]) -> bool {
+    let Some((size, header)) = bytes.split_first_chunk::<4>() else {
+        return false;
+    };
+    let size = u32::from_be_bytes(*size) as usize;
+    if !header.starts_with(b"ftyp") || size < 16 || size > bytes.len() || !size.is_multiple_of(4) {
+        return false;
+    }
+    let (major, _) = bytes[8..12].as_chunks::<4>();
+    let (compatible, _) = bytes[16..size].as_chunks::<4>();
+    major
+        .iter()
+        .chain(compatible)
+        .any(|brand| matches!(brand, b"heic" | b"heix" | b"heim" | b"heis"))
 }
 
 fn refused(reason: &str) {
@@ -725,6 +753,19 @@ fn public_address(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heic_brand_must_fit_inside_the_file_type_box() {
+        assert!(has_heic_brand(b"\0\0\0\x14ftypmif1\0\0\0\0heix"));
+        for bytes in [
+            b"\0\0\0\x10ftypmif1\0\0\0\0heix".as_slice(),
+            b"\0\0\0\x14ftypheic\0\0\0\0",
+            b"\0\0\0\x14ftypmif1heicmif1",
+        ] {
+            assert!(!has_heic_brand(bytes));
+        }
+    }
+
     #[test]
     fn dns_addresses_refuse_private_transition_and_documentation_ranges() {
         for value in [

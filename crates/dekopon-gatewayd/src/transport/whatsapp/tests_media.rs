@@ -6,6 +6,7 @@ use tokio::sync::oneshot;
 
 pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-pixels";
 pub(crate) const JPEG: &[u8] = b"\xff\xd8\xfffake-jpeg-pixels";
+pub(crate) const HEIC: &[u8] = include_bytes!("../../../tests/fixtures/media/solid-color.heic");
 pub(crate) const PDF: &[u8] = b"%PDF-1.7\n1 0 obj << /Total (4,217.50) >> endobj\n%%EOF\n";
 
 pub(crate) struct MediaRequest {
@@ -174,7 +175,11 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
             photo_webhook("image/jpeg", Some(CAPTION)),
             ["image", "image/jpeg", "admitted"],
         ),
-        (heic, ["document", "image/heic", "unsupported-mime"]),
+        (heic, ["document", "image/heic", "admitted"]),
+        (
+            photo_webhook("image/heif", Some(CAPTION)),
+            ["image", "image/heif", "admitted"],
+        ),
         (
             message_webhook("future-type", document),
             ["unknown", "unknown", "unsupported-message"],
@@ -438,6 +443,31 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
 }
 
 #[tokio::test]
+async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
+    const AVIF: &[u8] = b"\0\0\0\x14ftypavif\0\0\0\0mif1";
+    let oversized = vec![0; media::MAX_IMAGE_BYTES + 1];
+    for (advertised, body, reason, requests) in [
+        (AVIF, AVIF, "image-signature", 2),
+        (oversized.as_slice(), HEIC, "image-too-large", 1),
+        (HEIC, oversized.as_slice(), "response-too-large", 2),
+    ] {
+        let (advertised, body) = (advertised.to_vec(), body.to_vec());
+        let peer = MediaPeer::new(move |origin, index| match index {
+            0 => metadata(origin, "image/heif", &advertised),
+            1 => bytes_reply(&body),
+            _ => panic!("no request after a refusal"),
+        })
+        .await;
+        let result = driver(&peer.origin)
+            .fetch(&source("image/heif"), 8_000_000)
+            .await;
+        assert!(matches!(result, Err(TransportError::Service { code }) if code == reason));
+        assert_eq!(peer.requests.lock().len(), requests);
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn image_upload_is_multipart_and_only_message_acceptance_is_delivery() {
     let png = &include_bytes!("../../../tests/fixtures/media/cat-two-kittens-1914.png")[..];
     let jpeg = &include_bytes!("../../../tests/fixtures/media/cat-black-kitten-nala.jpg")[..];
@@ -694,6 +724,29 @@ async fn whatsapp_gif_and_either_webp_shape_refuse_before_any_requests() {
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
     }
+}
+
+#[tokio::test]
+async fn whatsapp_heic_and_heif_replies_are_refused_before_any_requests() {
+    use dekopon_agent::attachment::MediaSendRefusal;
+
+    let peer = MediaPeer::new(|_, _| panic!("preflight sends nothing")).await;
+    for mime in ["image/heic", "image/heif"] {
+        let result = driver(&peer.origin)
+            .reply(
+                &target(),
+                OutboundReply::with_images("Media", vec![attachment(mime, HEIC)]),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(TransportError::MediaSend(
+                MediaSendRefusal::UnsupportedType { .. }
+            ))
+        ));
+    }
+    assert!(peer.requests.lock().is_empty());
+    peer.finish().await;
 }
 
 #[tokio::test]
@@ -1047,7 +1100,7 @@ async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched()
 async fn an_unsigned_or_group_document_enqueues_nothing() {
     for case in ["unsigned", "group"] {
         let (state, mut receiver) = super::tests::state_and_receiver();
-        let mut body = document_webhook(json!({"id":"789", "mime_type":"application/msword"}));
+        let mut body = document_webhook(json!({"id":"789", "mime_type":"image/heif"}));
         if case == "group" {
             body["entry"][0]["changes"][0]["value"]["messages"][0]["group_id"] = json!("group");
         }
