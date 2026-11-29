@@ -40,6 +40,7 @@ use reqwest::{
     redirect,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::time::{Instant, timeout};
 use tracing::Instrument as _;
@@ -446,10 +447,12 @@ pub struct BoundCredential {
     echo_values: Vec<SecretBytes>,
 }
 
-pub type AssertionIssuer = Arc<dyn Fn(u64, u64) -> Option<Redacted<String>> + Send + Sync>;
+pub type AssertionIssuer =
+    Arc<dyn Fn(u64, u64, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync>;
 
 #[derive(Clone)]
 struct HttpAssertion {
+    method: Method,
     audience: String,
     path: String,
     issue: AssertionIssuer,
@@ -546,18 +549,27 @@ impl BoundCredential {
                 reason: "an attested bearer requires one exact path",
             });
         };
+        let method = match grant.allowed_methods.as_slice() {
+            [method] if method == "GET" => Method::GET,
+            [method] if method == "PATCH" => Method::PATCH,
+            _ => {
+                return Err(ConfigurationError::InvalidCredential {
+                    reason: "an attested bearer requires one GET or PATCH method",
+                });
+            }
+        };
         if grant.sink != SecretSinkKind::HttpBearer
             || grant.max_injections != 1
-            || grant.allowed_methods.as_slice() != ["GET"]
             || grant.allow_query
         {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one bound GET without a query",
+                reason: "an attested bearer requires one injection without a query",
             });
         }
         Ok(Self {
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
+                method,
                 audience,
                 path: path.clone(),
                 issue,
@@ -582,12 +594,12 @@ impl BoundCredential {
         let Some(assertion) = &self.assertion else {
             return Ok(());
         };
-        if request.method != Method::GET
+        if request.method != assertion.method
             || request.url.origin().ascii_serialization() != assertion.audience
             || request.url.path() != assertion.path
             || request.url.query().is_some()
             || streamed
-            || !request.body.is_empty()
+            || (assertion.method == Method::GET && !request.body.is_empty())
         {
             return Err(http_error(
                 ErrorCode::Denied,
@@ -597,8 +609,14 @@ impl BoundCredential {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let token = (assertion.issue)(now.as_secs(), now.saturating_add(remaining).as_secs())
-            .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
+        let body_sha256 =
+            (assertion.method == Method::PATCH).then(|| Sha256::digest(&request.body).into());
+        let token = (assertion.issue)(
+            now.as_secs(),
+            now.saturating_add(remaining).as_secs(),
+            body_sha256,
+        )
+        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
         self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
         self.echo_values
             .push(SecretBytes::new(token.into_inner().into_bytes()));
@@ -1634,16 +1652,26 @@ impl BufferedHttpClient {
             ));
         }
 
+        let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+        let content_type = types.next().and_then(|value| {
+            types
+                .next()
+                .is_none()
+                .then(|| value.to_str().ok())
+                .flatten()
+        });
+        if self.attested_patch()
+            && (streamed.is_some()
+                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
+                || dekopon_core::strict_json::object(&request.body).is_err())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "an attested PATCH requires a strict JSON object",
+            ));
+        }
+
         if let Some(authorize) = &self.request_authorizer {
-            let content_types = headers.get_all(reqwest::header::CONTENT_TYPE);
-            let mut types = content_types.iter();
-            let content_type = types.next().and_then(|value| {
-                types
-                    .next()
-                    .is_none()
-                    .then(|| value.to_str().ok())
-                    .flatten()
-            });
             let facts = HttpRequestFacts {
                 method: method.as_str().to_owned(),
                 host: host.clone(),
@@ -1868,6 +1896,13 @@ impl BufferedHttpClient {
         })
     }
 
+    fn attested_patch(&self) -> bool {
+        self.credential
+            .as_ref()
+            .and_then(|credential| credential.assertion.as_ref())
+            .is_some_and(|assertion| assertion.method == Method::PATCH)
+    }
+
     fn pinned_client(
         &mut self,
         host: &str,
@@ -1889,6 +1924,9 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(host, addresses);
+        if self.attested_patch() {
+            builder = builder.retry(reqwest::retry::never());
+        }
         let pinned_ca = self
             .ceilings
             .loopback_https_pin
@@ -3993,6 +4031,66 @@ mod tests {
         assert!(!error.to_string().contains('x'), "{error}");
         BoundCredential::secret_basic(SecretBytes::new(vec![b'x'; MIN_CREDENTIAL_BYTES]), &grant)
             .expect("a minimum-length resolved password is a valid credential");
+    }
+
+    #[tokio::test]
+    async fn an_attested_patch_rejects_bad_json_before_request_authorization() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let authority = "settings.example.test";
+        let evaluated = Arc::new(AtomicUsize::new(0));
+        let signed = Arc::new(AtomicUsize::new(0));
+        let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/v1/settings");
+        secret.allowed_methods = vec!["PATCH".to_owned()];
+        let minted = Arc::clone(&signed);
+        let credential = BoundCredential::attested_bearer(
+            &secret,
+            format!("https://{authority}"),
+            Arc::new(move |_, _, _| {
+                minted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        )
+        .unwrap();
+        let bodies = [
+            br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
+            br#"{"set":{"progressDetail":"off"}}"#,
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let evaluated_by_policy = Arc::clone(&evaluated);
+            let mut client = BufferedHttpClient::authorized_with_secret_credential(
+                grant(authority.to_owned(), "PATCH"),
+                secret.clone(),
+                credential.clone(),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_request_authorizer(Arc::new(move |facts| {
+                assert_eq!(facts.body.as_deref(), Some(body));
+                assert_eq!(facts.content_type.as_deref(), Some("application/json"));
+                evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { false })
+            }));
+            let error = client
+                .send(Request {
+                    method: "PATCH".to_owned(),
+                    uri: format!("https://{authority}/v1/settings"),
+                    headers: vec![Header {
+                        name: "content-type".to_owned(),
+                        value: b"application/json".to_vec(),
+                    }],
+                    body: body.to_vec(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert_eq!(evaluated.load(Ordering::Relaxed), index);
+            assert_eq!(signed.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

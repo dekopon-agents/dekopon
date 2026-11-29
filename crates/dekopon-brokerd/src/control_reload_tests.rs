@@ -10,7 +10,10 @@ use dekopon_broker::{Broker, InvocationRequest};
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind,
     GenerationOutcome, Trigger,
-    gateway_control::{INSPECT_OPERATION, Verifier},
+    gateway_control::{
+        INSPECT_OPERATION, INSPECT_PATH, RequestBody, SETTINGS_PATCH_OPERATION, SETTINGS_PATH,
+        Verifier,
+    },
 };
 use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, InvocationId};
@@ -20,6 +23,7 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair as _},
 };
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     CONTROL_RELOAD_HTTPS_PIN, Coordination, Mode, RECONCILIATION_OWNER, current_uid,
@@ -28,17 +32,51 @@ use crate::{
     tests::{candidate_or_refusal, write_config, write_owner_only},
 };
 
-const CAPABILITY: &str = "gateway-control.agent.inspect";
+#[derive(Clone, Copy)]
+struct Operation {
+    capability: &'static str,
+    claim: &'static str,
+    method: &'static str,
+    path: &'static str,
+    body: Option<&'static str>,
+}
+
+const INSPECT: Operation = Operation {
+    capability: "gateway-control.agent.inspect",
+    claim: INSPECT_OPERATION,
+    method: "GET",
+    path: INSPECT_PATH,
+    body: None,
+};
+
+const PATCH: Operation = Operation {
+    capability: "gateway-control.settings.patch",
+    claim: SETTINGS_PATCH_OPERATION,
+    method: "PATCH",
+    path: SETTINGS_PATH,
+    body: Some(r#"{"set":{"progressDetail":"off"}}"#),
+};
+
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 const ISSUER: &str = "https://broker.example";
 const POLICIES: &str = r#"
 @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
-@id("inspect") permit(principal, action == Dekopon::Action::"gateway-control.agent.inspect", resource);
+@id("inspect") permit(principal, action == Dekopon::Action::"CAPABILITY", resource);
 @id("secret") permit(principal, action == Dekopon::Action::"secret.use", resource);
 "#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admitted_gateway_inspection_finishes_while_new_calls_use_the_reloaded_policy() {
+    assert_policy_reload(INSPECT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_settings_patch_finishes_while_fresh_writes_use_the_reloaded_policy() {
+    assert_policy_reload(PATCH).await;
+}
+
+async fn assert_policy_reload(operation: Operation) {
+    let policy = POLICIES.replace("CAPABILITY", operation.capability);
     let tls = TestTls::new();
     let (release, released) = mpsc::channel();
     let api = TokenApi::serving_with(
@@ -73,7 +111,14 @@ async fn an_admitted_gateway_inspection_finishes_while_new_calls_use_the_reloade
         .as_ref()
         .try_into()
         .unwrap();
-    let path = configure_broker(&root, &authority, &audience, key.as_ref());
+    let path = configure_broker(
+        &root,
+        &authority,
+        &audience,
+        key.as_ref(),
+        operation,
+        &policy,
+    );
     let uid = current_uid();
     let (loaded, report) = CONTROL_RELOAD_HTTPS_PIN
         .scope(pin, candidate_or_refusal(&path, Mode::Boot))
@@ -87,12 +132,18 @@ async fn an_admitted_gateway_inspection_finishes_while_new_calls_use_the_reloade
         Arc::clone(&owner.active().ready.broker),
         peer.clone(),
         "old",
+        operation,
     ));
 
     let request = api.requests.recv_timeout(Duration::from_secs(5)).unwrap();
     let request = std::str::from_utf8(&request).unwrap();
-    assert!(request.starts_with("GET /v1/agent HTTP/1.1\r\n"));
-    let token = request
+    assert!(request.starts_with(&format!(
+        "{} {} HTTP/1.1\r\n",
+        operation.method, operation.path
+    )));
+    let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body, operation.body.unwrap_or(""));
+    let token = headers
         .lines()
         .filter_map(|line| line.split_once(": "))
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -102,21 +153,38 @@ async fn an_admitted_gateway_inspection_finishes_while_new_calls_use_the_reloade
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let scope = Verifier::new(ISSUER.to_owned(), audience, public)
-        .verify(token, INSPECT_OPERATION, now)
+    let request_body = if operation.body.is_some() {
+        RequestBody::Sha256
+    } else {
+        RequestBody::Empty
+    };
+    let proof = Verifier::new(ISSUER.to_owned(), audience, public)
+        .verify_http(token, operation.claim, now, request_body)
         .unwrap();
-    assert_eq!(scope.invocation.as_str(), "old");
+    assert_eq!(proof.scope.invocation.as_str(), "old");
+    assert_eq!(
+        proof.body_sha256,
+        operation
+            .body
+            .map(|body| <[u8; 32]>::from(Sha256::digest(body)))
+    );
     assert!(!old.is_finished());
 
     write_owner_only(
         &root.join("policies.cedar"),
-        format!("{POLICIES}\n@id(\"deny-inspect\") forbid(principal, action == Dekopon::Action::\"{CAPABILITY}\", resource);\n").as_bytes(),
+        format!("{policy}\n@id(\"deny-operation\") forbid(principal, action == Dekopon::Action::\"{}\", resource);\n", operation.capability).as_bytes(),
     );
     let (next_digest, prepared) = owner.prepare(&old_digest, uid).await;
     assert_eq!(prepared, GenerationOutcome::Prepared);
     assert_eq!(owner.commit(&next_digest, uid), GenerationOutcome::Applied);
 
-    let fresh = inspect(Arc::clone(&owner.active().ready.broker), peer, "fresh").await;
+    let fresh = inspect(
+        Arc::clone(&owner.active().ready.broker),
+        peer,
+        "fresh",
+        operation,
+    )
+    .await;
     assert_eq!(fresh.outcome, InvocationOutcome::Denied, "{fresh:?}");
     assert_eq!(fresh.error.as_deref(), Some("policy-denied"));
     assert!(api.requests.try_recv().is_err());
@@ -127,14 +195,28 @@ async fn an_admitted_gateway_inspection_finishes_while_new_calls_use_the_reloade
     assert_eq!(old.outcome, InvocationOutcome::Succeeded, "{old:?}");
 }
 
-fn configure_broker(root: &Path, authority: &str, audience: &str, private: &[u8]) -> PathBuf {
+fn configure_broker(
+    root: &Path,
+    authority: &str,
+    audience: &str,
+    private: &[u8],
+    operation: Operation,
+    policy: &str,
+) -> PathBuf {
+    let Operation {
+        capability,
+        claim,
+        method,
+        path: endpoint,
+        ..
+    } = operation;
     let component = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/providers/gateway-control-provider.wasm");
     write_owner_only(
         &root.join("gateway-control.wasm"),
         &std::fs::read(component).unwrap(),
     );
-    write_owner_only(&root.join("policies.cedar"), POLICIES.as_bytes());
+    write_owner_only(&root.join("policies.cedar"), policy.as_bytes());
     let secret = "drn:secret:control/assertion";
     let key = root.join("signing-key.der");
     write_owner_only(&key, private);
@@ -150,15 +232,15 @@ secrets:
       privateKey: {}
       issuer: {ISSUER}
       audience: {audience}
-      operation: {INSPECT_OPERATION}
+      operation: {claim}
     destinations: [{authority}]
     bindings:
       - id: inspect
-        capabilities: [{CAPABILITY}]
+        capabilities: [{capability}]
         sink: httpBearer
         allowedHosts: [{authority}]
-        allowedMethods: [GET]
-        allowedPaths: [{{ match: exact, path: /v1/agent }}]
+        allowedMethods: [{method}]
+        allowedPaths: [{{ match: exact, path: {endpoint} }}]
 "#,
             key.display()
         )
@@ -186,10 +268,10 @@ secrets:
                     "defaultSecretUse": {"drn": secret, "sink": "httpBearer"},
                     "constraints": {
                         "timeoutMs": 15_000,
-                        "http": {"allowedHosts": [authority], "allowedMethods": ["GET"],
+                        "http": {"allowedHosts": [authority], "allowedMethods": [method],
                                  "maxRequests": 1, "maxRequestBytes": 4096, "maxResponseBytes": 4096}
                     },
-                    "capabilities": {(CAPABILITY): {}}
+                    "capabilities": {(capability): {}}
                 }
             }
         }),
@@ -197,17 +279,22 @@ secrets:
     path
 }
 
-async fn inspect(broker: Arc<Broker>, peer: MappedPeer, id: &str) -> InvocationResult {
+async fn inspect(
+    broker: Arc<Broker>,
+    peer: MappedPeer,
+    id: &str,
+    operation: Operation,
+) -> InvocationResult {
     let invocation = id.parse::<InvocationId>().unwrap();
     let attestation = Attestation::for_chat(
         AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap(),
         "reviewer".parse().unwrap(),
         ChatScopeClaim {
-            kind: ChatTransportKind::Local,
+            kind: ChatTransportKind::Slack,
             transport: "dev".parse().unwrap(),
             conversation: Conversation {
                 kind: ConversationKind::DirectMessage,
-                container: None,
+                container: Some("t0123abc".to_owned()),
                 id: "first".to_owned(),
                 thread: None,
             },
@@ -229,8 +316,10 @@ async fn inspect(broker: Arc<Broker>, peer: MappedPeer, id: &str) -> InvocationR
                 trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
                     .parse()
                     .unwrap(),
-                capability: CAPABILITY.parse().unwrap(),
-                input: json!({}),
+                capability: operation.capability.parse().unwrap(),
+                input: operation
+                    .body
+                    .map_or_else(|| json!({}), |body| json!({"json": body})),
                 secret_use: None,
             },
             dekopon_broker_host::asset::AssetInputs {

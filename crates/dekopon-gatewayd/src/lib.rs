@@ -31,6 +31,7 @@ pub use control::openapi as control_openapi;
 mod pull_request_links;
 mod routes;
 mod session;
+mod settings;
 mod store;
 mod threads;
 mod transport;
@@ -383,6 +384,7 @@ where
     let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
     let control_listener = config.control_api.clone();
+    let control_store = durable.clone();
     let runner_threads = runner.shell_threads.clone();
     let gateway = gateway::Gateway::serving(
         runner,
@@ -408,7 +410,7 @@ where
     }
     if let Some(control) = control_listener {
         control
-            .listen(generation.clone(), &mut owned_tasks)
+            .listen(generation.clone(), control_store, &mut owned_tasks)
             .await
             .map_err(GatewaydError::ControlApi)?;
     }

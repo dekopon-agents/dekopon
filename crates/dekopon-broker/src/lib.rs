@@ -3855,12 +3855,15 @@ where
                     .clone(),
                 agent: agent.clone(),
                 transport: chat.transport.clone(),
+                transport_kind: Some(chat.kind),
                 conversation: chat.conversation.clone(),
                 invocation: invocation.clone(),
             };
             let audience = signer.audience().to_owned();
-            let issue = Arc::new(move |now, deadline| {
-                signer.sign(&operation, scope.clone(), now, deadline).ok()
+            let issue = Arc::new(move |now, deadline, body_sha256| {
+                signer
+                    .sign_http(&operation, scope.clone(), now, deadline, body_sha256)
+                    .ok()
             });
             return Ok(Some(BoundCredential::attested_bearer(
                 grant, audience, issue,

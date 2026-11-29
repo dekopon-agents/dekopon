@@ -66,7 +66,7 @@ use crate::{
         record::GrantDigest,
     },
     metering::ChatProviderGovernor,
-    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal},
+    progress::{Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal},
     routes::BoundRoute,
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
@@ -2923,6 +2923,7 @@ async fn session_turn(
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
+    let detail = personal_progress_detail(runner, route, message, principal.as_ref()).await;
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     if is_follow || is_space_wake {
         settings.mode = crate::config::LivenessMode::Off;
@@ -2935,7 +2936,7 @@ async fn session_turn(
         target: message.liveness.clone(),
         reply: message.reply.clone(),
         transport: message.transport.clone(),
-        detail: route.progress_detail,
+        detail,
         liveness: Arc::clone(&liveness),
         settings,
         keep_alive,
@@ -4018,6 +4019,39 @@ pub(crate) fn durable_home(
             })
         }
         crate::store::Durability::Memory => None,
+    }
+}
+
+async fn personal_progress_detail(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> ProgressDetail {
+    let default = route.progress_detail;
+    if message.transport_kind != ChatTransportKind::Slack
+        || message.conversation.kind != ConversationKind::DirectMessage
+        || !matches!(message.message_id, MessageId::Native(_))
+    {
+        return default;
+    }
+    let (Some(store), Some(principal)) = (&runner.durable, principal) else {
+        return default;
+    };
+    let store = Arc::clone(store);
+    let principal = principal.clone();
+    let agent = route.agent.clone();
+    match offload(move || store.settings(&principal, &agent)).await {
+        Ok(Ok(overrides)) => overrides.progress_detail().unwrap_or(default),
+        Ok(Err(crate::store::StoreFailed)) => default,
+        Err(error) => {
+            tracing::warn!(
+                event = "personal_settings_read_task_failed",
+                error = %error,
+                "personal.settings.read.task.failed"
+            );
+            default
+        }
     }
 }
 

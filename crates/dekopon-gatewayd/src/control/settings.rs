@@ -1,0 +1,168 @@
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Json,
+    body::{Body, HttpBody as _},
+    extract::State,
+    http::{Method, Request, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse as _, Response},
+};
+use dekopon_broker_protocol::{
+    ChatTransportKind, ConversationKind,
+    gateway_control::{
+        MAX_SETTINGS_BODY_BYTES, RequestBody, SETTINGS_PATCH_OPERATION, SETTINGS_READ_OPERATION,
+        Scope,
+    },
+};
+use dekopon_core::{PrincipalId, offload, strict_json};
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    settings::{Patch, PatchError, Table},
+    store::{DurableStore, SettingsWriteError, StoreFailed},
+};
+
+use super::{Control, clock, verify};
+
+struct Target {
+    store: Arc<DurableStore>,
+    principal: PrincipalId,
+    agent: dekopon_core::AgentId,
+    defaults: Table,
+}
+
+fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
+    if scope.transport_kind != Some(ChatTransportKind::Slack)
+        || scope.conversation.kind != ConversationKind::DirectMessage
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let generation = state.generation.load();
+    let (_, route) = generation
+        .routes
+        .find(
+            scope.transport.as_str(),
+            &scope.conversation,
+            &scope.subject,
+        )
+        .filter(|(_, route)| route.agent == scope.agent)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let store = state
+        .durable
+        .clone()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Target {
+        store,
+        principal: scope.principal,
+        agent: scope.agent,
+        defaults: Table {
+            progress_detail: route.progress_detail,
+        },
+    })
+}
+
+pub(super) async fn read(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    if request.method() != Method::GET || !request.body().is_end_stream() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = verify(
+        &state,
+        &request,
+        SETTINGS_READ_OPERATION,
+        RequestBody::Empty,
+    )
+    .and_then(|assertion| target(&state, assertion.scope));
+    let target = match result {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
+    };
+    match offload(move || target.store.settings(&target.principal, &target.agent)).await {
+        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
+        Ok(Err(StoreFailed)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => {
+            tracing::warn!(event = "control_settings_read_task_failed", error = %error);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let assertion = match verify(
+        &state,
+        &request,
+        SETTINGS_PATCH_OPERATION,
+        RequestBody::Sha256,
+    ) {
+        Ok(assertion) => assertion,
+        Err(status) => return status.into_response(),
+    };
+    let Some(expected_body) = assertion.body_sha256 else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = match target(&state, assertion.scope) {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
+    };
+    let mut media = request.headers().get_all(CONTENT_TYPE).iter();
+    if !media
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(strict_json::is_json)
+        || media.next().is_some()
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let Ok(now) = clock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let remaining = Duration::from_secs(assertion.expires_at).saturating_sub(now);
+    let bytes = match tokio::time::timeout(
+        remaining,
+        axum::body::to_bytes(request.into_body(), MAX_SETTINGS_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_error)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_elapsed) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    match clock() {
+        Ok(now) if now.as_secs() < assertion.expires_at => {}
+        Ok(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
+    }
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(fields) = strict_json::object(&bytes) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match offload(move || {
+        target
+            .store
+            .patch_settings(&target.principal, &target.agent, patch)
+    })
+    .await
+    {
+        Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
+        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndResetProgressDetail))) => {
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Ok(Err(SettingsWriteError::Store | SettingsWriteError::Patch(PatchError::Encode(_)))) => {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(error) => {
+            tracing::warn!(event = "control_settings_patch_task_failed", error = %error);
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod mounted;

@@ -1,0 +1,376 @@
+use std::{
+    collections::BTreeMap,
+    future::pending,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use async_trait::async_trait;
+use dekopon_broker::{
+    Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
+    CapabilityRoute, ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse,
+    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    SecretResolutionError, SecretResolver, SecretUseBinding, TraceOnlyAuditLog,
+};
+use dekopon_broker_host::{
+    BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
+};
+use dekopon_broker_protocol::{
+    ChatScopeClaim, CommandRunOutcome, Trigger,
+    gateway_control::{SETTINGS_PATH, Signer, Verifier},
+};
+use dekopon_capability::{
+    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
+};
+use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
+use dekopon_http_host::LoopbackHttpsPin;
+use dekopon_model_proxy::tls::{Listener, server_only_config};
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair as _},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    control::{
+        router,
+        tests::{ISSUER, routes, scope},
+    },
+    store::{DurableSettings, LegacyInputs, SyncMode},
+};
+
+use super::*;
+
+const READ: &str = "gateway-control.settings.read";
+const PATCH: &str = "gateway-control.settings.patch";
+const READ_SECRET: &str = "drn:secret:settings/read";
+const PATCH_SECRET: &str = "drn:secret:settings/patch";
+
+struct SettingsSigner(Arc<Signer>);
+
+impl std::fmt::Debug for SettingsSigner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SettingsSigner")
+    }
+}
+
+#[async_trait]
+impl SecretResolver for SettingsSigner {
+    async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
+        let operation = match secret.as_str() {
+            READ_SECRET => SETTINGS_READ_OPERATION,
+            PATCH_SECRET => SETTINGS_PATCH_OPERATION,
+            _ => {
+                return Err(SecretResolutionError {
+                    category: "unknown-settings-fixture",
+                });
+            }
+        };
+        Ok(SecretMaterial::http_assertion(
+            Arc::clone(&self.0),
+            operation.into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = DurableStore::acquire(
+        &DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: SyncMode::Normal,
+        },
+        &LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    let tls = rcgen::generate_simple_self_signed(vec!["settings.test".to_owned()]).unwrap();
+    let certificate = tls.cert.pem();
+    let cert = directory.path().join("cert.pem");
+    let key_file = directory.path().join("key.pem");
+    std::fs::write(&cert, &certificate).unwrap();
+    std::fs::write(&key_file, tls.signing_key.serialize_pem()).unwrap();
+    let listener = Listener::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        server_only_config(&cert, &key_file).unwrap(),
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+    let authority = format!("settings.test:{}", address.port());
+    let origin = format!("https://{authority}");
+    let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let public = Ed25519KeyPair::from_pkcs8(private.as_ref())
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let signer = Signer::from_pkcs8(private.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&count);
+    let app = router(
+        routes().await,
+        Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+        Some(store),
+    )
+    .layer(axum::middleware::from_fn(
+        move |request, next: axum::middleware::Next| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            next.run(request)
+        },
+    ));
+    let server = tokio::spawn(listener.serve(app, 1, pending()));
+    let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
+    let broker = broker(authority, origin, pin, signer).await;
+    for (ordinal, (patch, expected)) in [
+        (None, Some("plain")),
+        (
+            Some(r#"{"set":{"progressDetail":"detailed"}}"#),
+            Some("detailed"),
+        ),
+        (None, Some("detailed")),
+        (Some(r#"{"set":{"progressDetail":"off"}}"#), None),
+        (Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#), None),
+        (Some(r#"{"reset":["progressDetail"]}"#), Some("plain")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = count.load(Ordering::Relaxed);
+        let (outcome, bytes) = invoke(&broker, patch, ordinal).await;
+        if let Some(expected) = expected {
+            assert_eq!(outcome, InvocationOutcome::Succeeded);
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(view["effective"]["progressDetail"], expected);
+            assert!(view["schema"]["description"].is_string());
+            assert_eq!(count.load(Ordering::Relaxed), before + 1);
+        } else {
+            assert_eq!(outcome, InvocationOutcome::Failed);
+            assert!(bytes.is_empty());
+            assert_eq!(count.load(Ordering::Relaxed), before);
+        }
+    }
+    server.abort();
+    let _stopped = server.await;
+}
+
+async fn invoke(
+    broker: &Broker,
+    patch: Option<&str>,
+    ordinal: usize,
+) -> (InvocationOutcome, Vec<u8>) {
+    let mut scope = scope("reviewer", "first");
+    scope.conversation.container = Some("t0123abc".to_owned());
+    let principal: PrincipalId = "gateway".parse().unwrap();
+    let peer = AuthenticatedContext::new(principal.clone(), Actor::Service { principal }).unwrap();
+    let grant = AttestorGrant { namespaces: None };
+    let invocation: dekopon_core::InvocationId = format!("settings-{ordinal}").parse().unwrap();
+    let attestation = Attestation::for_chat(
+        AttestedSubject::one(scope.subject).unwrap(),
+        scope.agent,
+        ChatScopeClaim {
+            kind: ChatTransportKind::Slack,
+            transport: scope.transport,
+            conversation: scope.conversation,
+            trigger: Trigger::Message,
+            delivery: None,
+            participant: None,
+            github: None,
+        },
+    )
+    .bound_to(invocation.clone());
+    let mut argv = vec!["settings".to_owned()];
+    if let Some(patch) = patch {
+        argv.extend(["patch".to_owned(), "--json".to_owned(), patch.to_owned()]);
+    } else {
+        argv.push("show".to_owned());
+    }
+    let outcome = broker
+        .run_command(
+            &peer,
+            Some(&grant),
+            Some(&attestation),
+            "dekopon",
+            &argv,
+            false,
+        )
+        .await
+        .unwrap();
+    let CommandRunOutcome::Proposed {
+        capability,
+        input,
+        secret_use,
+    } = outcome
+    else {
+        panic!("the mounted command refused to propose: {outcome:?}");
+    };
+    assert_eq!(
+        capability.as_str(),
+        if patch.is_some() { PATCH } else { READ }
+    );
+    let (host, mut output) = std::os::unix::net::UnixStream::pair().unwrap();
+    let stdout = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let result = broker
+        .invoke(
+            &peer,
+            Some(&grant),
+            Some(&attestation),
+            InvocationRequest {
+                id: invocation,
+                trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                    .parse()
+                    .unwrap(),
+                capability,
+                input,
+                secret_use,
+            },
+            AssetInputs {
+                streams: Some(Streams {
+                    stdin: None,
+                    stdout: host.into(),
+                }),
+                ..AssetInputs::default()
+            },
+        )
+        .await
+        .unwrap()
+        .result;
+    if result.outcome != InvocationOutcome::Succeeded {
+        assert_eq!(result.error.as_deref(), Some("denied"), "{result:?}");
+    }
+    (result.outcome, stdout.join().unwrap())
+}
+
+async fn broker(
+    authority: String,
+    origin: String,
+    pin: LoopbackHttpsPin,
+    signer: Signer,
+) -> Broker {
+    let provider = "gateway-control"
+        .parse::<dekopon_core::ProviderId>()
+        .unwrap();
+    let actor = "alice".parse::<PrincipalId>().unwrap();
+    let cases = [
+        (READ, READ_SECRET, "GET", EffectKind::ReadOnly),
+        (PATCH, PATCH_SECRET, "PATCH", EffectKind::LocalWrite),
+    ];
+    let mut bindings = Vec::new();
+    let mut constraints = Vec::new();
+    for (capability, secret, method, effect) in cases {
+        let capability = capability.parse::<CapabilityId>().unwrap();
+        let secret = secret.parse::<SecretDrn>().unwrap();
+        bindings.push(SecretUseBinding {
+            binding_id: method.to_ascii_lowercase(),
+            secret: secret.clone(),
+            capabilities: [capability.clone()].into(),
+            sink: SecretSinkKind::HttpBearer,
+            basic_username: None,
+            allowed_hosts: vec![authority.clone()],
+            allowed_methods: vec![method.to_owned()],
+            allowed_paths: vec![HttpPathRule::Exact {
+                path: SETTINGS_PATH.to_owned(),
+            }],
+            allow_query: false,
+            max_injections: 1,
+        });
+        constraints.push((
+            capability,
+            ConstraintSet {
+                default_secret_use: Some(DefaultSecretUse {
+                    drn: secret,
+                    sink: DefaultSecretSink::HttpBearer,
+                }),
+                provider: provider.clone(),
+                egress_profile: None,
+                route: CapabilityRoute::Generic,
+                effect,
+                risk: RiskLevel::Low,
+                constraints: ExecutionConstraints {
+                    timeout_ms: 5_000,
+                    http: Some(HttpConstraints {
+                        allowed_hosts: vec![authority.clone()],
+                        allowed_methods: vec![method.to_owned()],
+                        max_requests: 1,
+                        max_request_bytes: 4096,
+                        max_response_bytes: 4096,
+                        allow_plaintext_loopback: false,
+                        propagate_trace: false,
+                        request_templates: Vec::new(),
+                        signed_download: None,
+                    }),
+                    storage: None,
+                    asset: None,
+                    secret_use: None,
+                },
+            },
+        ));
+    }
+    let host = BrokerHostOptions {
+        provider_settings: Arc::new(BTreeMap::from([(
+            provider.clone(),
+            json!({"origin": origin}).to_string(),
+        )])),
+        loopback_https_pin: Some(pin),
+        ..BrokerHostOptions::default()
+    };
+    let artifact = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/providers/gateway-control-provider.wasm");
+    let registry = BrokerProviderRegistry::load_with_options(
+        [artifact],
+        BrokerHostLimits::default(),
+        None,
+        &host,
+    )
+    .await
+    .unwrap();
+    let world = PolicyWorld::new(
+        [actor.clone()],
+        constraints
+            .iter()
+            .map(|(capability, _)| (capability.clone(), provider.clone())),
+    )
+    .unwrap()
+    .with_secrets(bindings.iter().map(|binding| binding.secret.clone()));
+    let cedar = format!(
+        r#"
+        @id("prompt")
+        permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("reads")
+        permit(principal, action == Dekopon::Action::"{READ}", resource);
+        @id("patches")
+        permit(principal, action == Dekopon::Action::"{PATCH}", resource);
+        @id("secret")
+        permit(principal, action == Dekopon::Action::"secret.use", resource);
+        @id("deny-off")
+        forbid(principal, action == Dekopon::Action::"{PATCH}", resource)
+          when {{ context has request }}
+          when {{ context.request has body
+            && context.request.body has set
+            && context.request.body.set has progressDetail
+            && context.request.body.set.progressDetail == "off" }};
+    "#
+    );
+    Broker::new(
+        registry,
+        "broker".parse().unwrap(),
+        PolicyEngine::new(&cedar, &world).unwrap(),
+        ConstraintCatalog::new(constraints).unwrap(),
+        IdentityDirectory::new([("drn:slack:user:t0123abc:u9xyz".parse().unwrap(), actor)])
+            .unwrap(),
+        Arc::new(AuditSink::TraceOnly(TraceOnlyAuditLog)),
+        BrokerLimits::default(),
+    )
+    .unwrap()
+    .with_secret_catalog(
+        SecretCatalog::new(bindings, Arc::new(SettingsSigner(Arc::new(signer)))).unwrap(),
+    )
+    .unwrap()
+}

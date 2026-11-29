@@ -2037,7 +2037,10 @@ fn entry_bindings(
         && (entry.bindings.is_empty()
             || entry.bindings.iter().any(|binding| {
                 binding.sink != SecretSinkKind::HttpBearer
-                    || binding.allowed_methods.as_slice() != ["GET"]
+                    || !matches!(
+                        binding.allowed_methods.as_slice(),
+                        [method] if method == "GET" || method == "PATCH"
+                    )
                     || binding.max_injections != 1
                     || binding.allow_query
                     || !matches!(
@@ -2050,7 +2053,7 @@ fn entry_bindings(
             || entry.projection.decode_base64)
     {
         problems.push(format!(
-            "{} HTTP assertion requires one exact GET per bearer binding and raw key material",
+            "{} HTTP assertion requires one exact GET or PATCH per bearer binding and raw key material",
             entry.drn
         ));
     }

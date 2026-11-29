@@ -1,9 +1,11 @@
+mod settings;
+
 use std::{
     future::pending,
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -16,7 +18,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, Verifier,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, RequestBody, SETTINGS_PATH,
+    VerifiedAssertion, Verifier,
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
 use rustls::ServerConfig;
@@ -24,7 +27,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinSet;
 
-use crate::gateway::CurrentGeneration;
+use crate::{gateway::CurrentGeneration, store::DurableStore};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -90,12 +93,14 @@ impl ResolvedControl {
     pub(crate) async fn listen(
         self,
         generation: CurrentGeneration,
+        durable: Option<Arc<DurableStore>>,
         tasks: &mut JoinSet<()>,
     ) -> Result<(), ListenError> {
         let listener = Listener::bind_server(self.bind, self.tls).await?;
         let app = router(
             generation,
             Verifier::new(self.issuer, self.audience, self.key),
+            durable,
         );
         tasks.spawn(listener.serve(app, 16, pending()));
         Ok(())
@@ -113,6 +118,7 @@ pub fn openapi() -> serde_json::Value {
             }
         },
         "paths": {
+            (SETTINGS_PATH): settings_openapi(),
             (INSPECT_PATH): {
                 "get": {
                     "operationId": "inspectAgent",
@@ -134,26 +140,89 @@ pub fn openapi() -> serde_json::Value {
     })
 }
 
-fn router(generation: CurrentGeneration, verifier: Verifier) -> Router {
+fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
+    schemars::generate::SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>()
+}
+
+fn settings_openapi() -> serde_json::Value {
+    let response = serde_json::json!({
+        "description": "The owned settings table and its schema",
+        "content": {"application/json": {"schema": inline_schema::<crate::settings::View>()}}
+    });
+    serde_json::json!({
+        "get": {
+            "operationId": "readPersonalSettings",
+            "summary": "Read the described settings table for the authenticated Slack direct message",
+            "security": [{"brokerAssertion": []}],
+            "responses": {
+                "200": response,
+                "400": {"description": "Unexpected request input"},
+                "401": {"description": "Missing or invalid broker assertion"},
+                "403": {"description": "The conversation is outside the settings scope"},
+                "404": {"description": "No route for the authorized agent and conversation"},
+                "503": {"description": "Personal settings are unavailable"}
+            }
+        },
+        "patch": {
+            "operationId": "patchPersonalSettings",
+            "summary": "Set or reset properties on the authenticated user's settings table",
+            "security": [{"brokerAssertion": []}],
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": inline_schema::<crate::settings::Patch>()}}
+            },
+            "responses": {
+                "200": response,
+                "400": {"description": "The settings patch is invalid"},
+                "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                "403": {"description": "The conversation is outside the settings scope"},
+                "404": {"description": "No route for the authorized agent and conversation"},
+                "413": {"description": "The settings patch is too large"},
+                "415": {"description": "The settings patch must be JSON"},
+                "503": {"description": "Personal settings are unavailable"}
+            }
+        }
+    })
+}
+
+fn router(
+    generation: CurrentGeneration,
+    verifier: Verifier,
+    durable: Option<Arc<DurableStore>>,
+) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
-        .with_state(Arc::new(Inspect {
+        .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
+        .with_state(Arc::new(Control {
             generation,
             verifier,
+            durable,
         }))
 }
 
-struct Inspect {
+struct Control {
     generation: CurrentGeneration,
     verifier: Verifier,
+    durable: Option<Arc<DurableStore>>,
 }
 
-async fn inspect(State(state): State<Arc<Inspect>>, request: Request<Body>) -> Response {
-    if request.method() != Method::GET
-        || request.uri().query().is_some()
-        || !request.body().is_end_stream()
-    {
-        return StatusCode::BAD_REQUEST.into_response();
+fn clock() -> Result<Duration, StatusCode> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_error| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn verify(
+    state: &Control,
+    request: &Request<Body>,
+    operation: &str,
+    body: RequestBody,
+) -> Result<VerifiedAssertion, StatusCode> {
+    if request.uri().query().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
     }
     let mut headers = request.headers().get_all(AUTHORIZATION).iter();
     let bearer = headers
@@ -161,16 +230,21 @@ async fn inspect(State(state): State<Arc<Inspect>>, request: Request<Body>) -> R
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
     let (Some(bearer), None) = (bearer, headers.next()) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return Err(StatusCode::UNAUTHORIZED);
     };
-    let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(scope) = state
+    state
         .verifier
-        .verify(bearer, INSPECT_OPERATION, time.as_secs())
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        .verify_http(bearer, operation, clock()?.as_secs(), body)
+        .map_err(|_error| StatusCode::UNAUTHORIZED)
+}
+
+async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    if request.method() != Method::GET || !request.body().is_end_stream() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let scope = match verify(&state, &request, INSPECT_OPERATION, RequestBody::Empty) {
+        Ok(assertion) => assertion.scope,
+        Err(status) => return status.into_response(),
     };
     let generation = state.generation.load();
     let Some((_, route)) = generation
