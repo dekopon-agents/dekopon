@@ -133,14 +133,16 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let server = tokio::spawn(listener.serve(app, 1, pending()));
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = broker(authority, origin, pin, signer).await;
+    let authored = "Answer briefly and never claim authority.";
+    const PRIVATE: &str = "Use the saved private instructions.";
     for (ordinal, (patch, expected, reaches_gateway)) in [
-        (None, Some("plain"), true),
+        (None, Some(("plain", authored)), true),
         (
             Some(r#"{"set":{"progressDetail":"detailed"}}"#),
-            Some("detailed"),
+            Some(("detailed", authored)),
             true,
         ),
-        (None, Some("detailed"), true),
+        (None, Some(("detailed", authored)), true),
         (Some(r#"{"set":{"progressDetail":"off"}}"#), None, false),
         (
             Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#),
@@ -148,18 +150,36 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
             false,
         ),
         (Some(r#"{"set":["off"]}"#), None, true),
-        (None, Some("detailed"), true),
-        (Some(r#"{"reset":["progressDetail"]}"#), Some("plain"), true),
+        (None, Some(("detailed", authored)), true),
+        (
+            Some(r#"{"set":{"promptInstructions":"Use the saved private instructions."}}"#),
+            Some(("detailed", PRIVATE)),
+            true,
+        ),
+        (None, Some(("detailed", PRIVATE)), true),
+        (
+            Some(r#"{"set":{"promptInstructions":true,"progressDetail":"plain"}}"#),
+            None,
+            true,
+        ),
+        (None, Some(("detailed", PRIVATE)), true),
+        (
+            Some(r#"{"reset":["progressDetail","promptInstructions"]}"#),
+            Some(("plain", authored)),
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let before = count.load(Ordering::Relaxed);
         let (result, bytes) = invoke(&broker, patch, ordinal).await;
-        if let Some(expected) = expected {
+        if let Some((progress_detail, prompt_instructions)) = expected {
             assert_eq!(result.outcome, InvocationOutcome::Succeeded);
             let view: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(view["effective"]["progressDetail"], expected);
+            assert_eq!(view["effective"]["progressDetail"], progress_detail);
+            assert_eq!(view["effective"]["promptInstructions"], prompt_instructions);
+            assert_eq!(view["defaults"]["promptInstructions"], authored);
             assert!(view["schema"]["description"].is_string());
         } else {
             assert_eq!(result.outcome, InvocationOutcome::Failed);

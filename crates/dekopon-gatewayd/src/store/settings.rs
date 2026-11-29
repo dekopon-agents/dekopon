@@ -164,7 +164,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             invalid.validate(),
-            Err(PatchError::SetAndResetProgressDetail)
+            Err(PatchError::SetAndReset("progressDetail"))
         ));
         assert_eq!(
             load(&db, &alice, &agent).unwrap().progress_detail(),
@@ -208,7 +208,8 @@ mod tests {
         let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
         let saved = acquired.store.settings(&owner, &agent).unwrap();
         let view = json!(saved.view(Table {
-            progress_detail: ProgressDetail::Plain
+            progress_detail: ProgressDetail::Plain,
+            prompt_instructions: None,
         }));
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");

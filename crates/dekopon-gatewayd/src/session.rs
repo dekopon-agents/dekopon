@@ -66,8 +66,9 @@ use crate::{
         record::GrantDigest,
     },
     metering::ChatProviderGovernor,
-    progress::{Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal},
+    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal},
     routes::BoundRoute,
+    settings::Overrides,
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         PastMessage, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -2597,6 +2598,7 @@ async fn session_turn(
     let window = route.memory.window();
     let mut memory_facts = Vec::new();
     let principal = leg.principal().cloned();
+    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(_) => WakeReasonView::Chat {
             transport_kind: message.transport_kind,
@@ -2751,8 +2753,13 @@ async fn session_turn(
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
     };
+    let authored_instructions = match personalization.prompt_instructions() {
+        Some("") => None,
+        Some(prompt) => Some(prompt),
+        None => route.instructions.as_deref(),
+    };
     let instructions = [
-        route.instructions.as_deref(),
+        authored_instructions,
         memory_surface
             .as_ref()
             .map(|memory| memory.prompt_note.as_str()),
@@ -2923,7 +2930,9 @@ async fn session_turn(
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
-    let detail = personal_progress_detail(runner, route, message, principal.as_ref()).await;
+    let detail = personalization
+        .progress_detail()
+        .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     if is_follow || is_space_wake {
         settings.mode = crate::config::LivenessMode::Off;
@@ -4022,35 +4031,34 @@ pub(crate) fn durable_home(
     }
 }
 
-async fn personal_progress_detail(
+async fn personal_settings(
     runner: &SessionRunner,
     route: &BoundRoute,
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
-) -> ProgressDetail {
-    let default = route.progress_detail;
+) -> Overrides {
     if message.transport_kind != ChatTransportKind::Slack
         || message.conversation.kind != ConversationKind::DirectMessage
         || !matches!(message.message_id, MessageId::Native(_))
     {
-        return default;
+        return Overrides::default();
     }
     let (Some(store), Some(principal)) = (&runner.durable, principal) else {
-        return default;
+        return Overrides::default();
     };
     let store = Arc::clone(store);
     let principal = principal.clone();
     let agent = route.agent.clone();
     match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(overrides)) => overrides.progress_detail().unwrap_or(default),
-        Ok(Err(crate::store::StoreFailed)) => default,
+        Ok(Ok(overrides)) => overrides,
+        Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
         Err(error) => {
             tracing::warn!(
                 event = "personal_settings_read_task_failed",
                 error = %error,
                 "personal.settings.read.task.failed"
             );
-            default
+            Overrides::default()
         }
     }
 }
