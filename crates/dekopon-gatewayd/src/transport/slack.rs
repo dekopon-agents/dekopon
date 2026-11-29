@@ -1,5 +1,8 @@
+mod trailer;
+
 use parking_lot::Mutex;
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     sync::{
         Arc, OnceLock,
@@ -2009,13 +2012,17 @@ fn recalled_text<'a>(message: &'a Value, bot: &str) -> &'a str {
     {
         return text;
     }
-    let Some(footer) = marked_footer(&message["blocks"]) else {
+    let blocks = &message["blocks"];
+    let footer = marked_footer(blocks)
+        .map(Cow::Borrowed)
+        .or_else(|| trailer::flattened_tail(blocks.as_array()?).map(Cow::Owned));
+    let Some(footer) = footer else {
         return text;
     };
     if text == footer {
         return "";
     }
-    text.strip_suffix(footer)
+    text.strip_suffix(footer.as_ref())
         .and_then(|answer| answer.strip_suffix(' '))
         .unwrap_or(text)
 }
@@ -4291,6 +4298,25 @@ mod driver_tests {
             message["files"] = photo();
         }
         message
+    }
+
+    #[test]
+    fn cold_slack_recall_preserves_answers_and_attachments_across_trailer_versions() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/slack-trailers.json")).unwrap();
+        let bot = fixture["bot"].as_str().unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let message = &case["message"];
+            let answer = case["answer"].as_str().unwrap();
+            let past = super::past_message(message, TEAM, bot).unwrap();
+            assert_eq!(past.text, answer, "{}", case["case"]);
+            if let Some(files) = message["files"].as_array() {
+                assert_eq!(past.assets.len(), files.len(), "{}", case["case"]);
+                assert_eq!(past.assets[0].name, files[0]["name"].as_str().unwrap());
+            } else {
+                assert!(past.assets.is_empty(), "{}", case["case"]);
+            }
+        }
     }
 
     #[test]
