@@ -41,7 +41,7 @@ impl CallBudget {
 
     pub fn charge(&self) -> Result<(), LimitExceeded> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(1).filter(|next| *next <= self.maximum)
             })
             .map(|_| ())
@@ -84,7 +84,7 @@ impl RetainedBytes {
 
     pub fn grow(&mut self, bytes: u64) -> Result<(), LimitExceeded> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|next| *next <= self.maximum)
             })
             .map_err(|_used| LimitExceeded::ValueBytes {
@@ -146,7 +146,7 @@ impl TreeContext {
             });
         }
         self.steps
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(1)
                     .filter(|next| *next <= self.limits.max_steps)
             })
@@ -158,7 +158,7 @@ impl TreeContext {
 
     pub fn retain(&self, bytes: u64) -> Result<RetainedBytes, LimitExceeded> {
         self.retained
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes)
                     .filter(|next| *next <= self.limits.max_value_bytes)
             })

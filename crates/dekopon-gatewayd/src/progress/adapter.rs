@@ -84,7 +84,7 @@ impl ProgressSink for ProgressAdapter {
         if matches!(event, ProgressEvent::Note { .. })
             && self
                 .notes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
                 })
                 .is_err()

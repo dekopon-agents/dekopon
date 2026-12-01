@@ -926,7 +926,7 @@ pub(crate) fn mint_turn_id() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = millis(SystemTime::now()).saturating_mul(1_000_000);
     let next = |last: u64| now.max(last.saturating_add(1));
-    LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+    LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
         Some(next(last))
     })
     .map_or(now, next)

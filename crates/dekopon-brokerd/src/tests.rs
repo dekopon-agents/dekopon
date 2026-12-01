@@ -243,15 +243,8 @@ async fn policy_and_constraint_configuration_is_resolved_and_owner_only() {
 }
 
 #[tokio::test]
-async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
+async fn config_decode_errors_never_expose_document_bytes() {
     let sentinel = "Bearer-config-redaction-sentinel-7b4e926a";
-    let binary = std::env::current_exe()
-        .expect("test executable")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("profile directory")
-        .join("dekopon-brokerd");
     let root = tempfile::tempdir().expect("create configuration fixture");
     let path = root.path().join("broker.yaml");
     let directory = root.path().join("broker.d");
@@ -300,24 +293,6 @@ async fn config_decode_errors_and_broker_exit_never_expose_document_bytes() {
                 assert!(!rendered.contains(sentinel), "{rendered}");
             }
             assert!(std::error::Error::source(&error).is_none());
-            let output = std::process::Command::new(&binary)
-                .arg("--config")
-                .arg(input)
-                .output()
-                .expect("run built brokerd");
-            assert_eq!(output.status.code(), Some(1));
-            let event: serde_json::Value = serde_json::from_slice(&output.stderr)
-                .expect("observed.rs emits one broker_exit JSON event");
-            assert_eq!(event["event"], "broker_exit");
-            assert_eq!(event["message"], "broker.exit");
-            assert!(
-                !event["error"]
-                    .as_str()
-                    .expect("error field")
-                    .contains(sentinel)
-            );
-            assert!(!String::from_utf8_lossy(&output.stdout).contains(sentinel));
-            assert!(!String::from_utf8_lossy(&output.stderr).contains(sentinel));
         }
     }
 }

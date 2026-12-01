@@ -183,7 +183,7 @@ impl AssetDirectory {
     pub async fn allocate(&self) -> Result<Spool, AssetIoError> {
         self.slots
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(1)
                     .filter(|next| *next <= self.slots.maximum)
             })
@@ -225,7 +225,7 @@ impl Reservation {
     fn grow(&mut self, bytes: u64) -> Result<(), AssetIoError> {
         self.budget
             .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= self.budget.maximum)
