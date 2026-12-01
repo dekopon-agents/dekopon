@@ -1,0 +1,282 @@
+use std::time::Duration;
+
+use dekopon_test_support::{CaptureLayer, Record};
+use tracing_subscriber::layer::SubscriberExt as _;
+
+use super::{
+    AssistantTurn, ModelFunctionCall, ModelMessage, ModelToolCall, Mutex, PromptError,
+    PromptOutcome, RecordingRuntime, ScriptedModel, SessionInputs, answer, limits,
+    run_prompt_session,
+};
+use crate::wake::{WAKE_TOOL_NAME, WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary};
+
+#[derive(Default)]
+struct PendingWake(Mutex<Option<WakeSummary>>);
+
+impl WakeRegistrar for PendingWake {
+    fn list_subscriptions(&self) -> Result<Vec<WakeSummary>, WakeRefusal> {
+        Ok(Vec::new())
+    }
+
+    fn cancel_subscription(&self, _id: WakeId) -> Result<(), WakeRefusal> {
+        Err(WakeRefusal::NotFound)
+    }
+
+    fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal> {
+        let (note, after) = match request {
+            WakeRequest::Once { note, after } => (note, after),
+            WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
+                panic!("only a one-shot wake should reach the registrar");
+            }
+        };
+        let mut pending = self.0.lock();
+        if pending.is_some() {
+            return Err(WakeRefusal::Full { maximum: 1 });
+        }
+        let summary = WakeSummary {
+            id: WakeId(1),
+            note,
+            due_in: after,
+            watch: None,
+        };
+        *pending = Some(summary.clone());
+        Ok(summary)
+    }
+
+    fn list(&self) -> Vec<WakeSummary> {
+        self.0.lock().iter().cloned().collect()
+    }
+
+    fn cancel(&self, id: WakeId) -> Result<(), WakeRefusal> {
+        let mut pending = self.0.lock();
+        if pending.as_ref().is_some_and(|wake| wake.id == id) {
+            *pending = None;
+            Ok(())
+        } else {
+            Err(WakeRefusal::NotFound)
+        }
+    }
+}
+
+fn wake_call(id: &str, arguments: &str) -> AssistantTurn {
+    AssistantTurn::new(
+        None,
+        vec![ModelToolCall {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: WAKE_TOOL_NAME.to_owned(),
+                arguments: arguments.to_owned(),
+            },
+        }],
+        None,
+    )
+}
+
+const OBSERVED: &str = r#"{"action":"schedule","note":"probe ping","afterSeconds":120,"script":"","everySeconds":1,"forSeconds":1,"id":0}"#;
+const LIST: &str = r#"{"action":"list"}"#;
+const REPEAT_FIELDS: &str = "action, note, script, everySeconds, forSeconds";
+const SCHEDULE_FIELDS: &str = "action, note, afterSeconds";
+
+enum Expected {
+    Scheduled,
+    Listed,
+    Cancelled,
+    Rejected {
+        fields: &'static str,
+        cause: &'static str,
+    },
+}
+
+const CASES: &[(&str, Expected)] = &[
+    (OBSERVED, Expected::Scheduled),
+    (
+        r#"{"action":"list","note":"","afterSeconds":1,"script":"","everySeconds":0,"forSeconds":1,"id":0}"#,
+        Expected::Listed,
+    ),
+    (
+        r#"{"action":"cancel","note":"","afterSeconds":0,"script":"","everySeconds":1,"forSeconds":0,"id":1}"#,
+        Expected::Cancelled,
+    ),
+    (
+        r#"{"action":"watch","note":"probe","afterSeconds":1,"script":"true","everySeconds":60,"forSeconds":120,"id":0}"#,
+        Expected::Rejected {
+            fields: REPEAT_FIELDS,
+            cause: "unknown field `afterSeconds`",
+        },
+    ),
+    (
+        r#"{"action":"digest","note":"probe","afterSeconds":1,"script":"true","everySeconds":86400,"forSeconds":172800,"id":0}"#,
+        Expected::Rejected {
+            fields: REPEAT_FIELDS,
+            cause: "unknown field `afterSeconds`",
+        },
+    ),
+    (
+        r#"{"action":"listSubscriptions","note":"","afterSeconds":1,"script":"","everySeconds":1,"forSeconds":1,"id":0}"#,
+        Expected::Rejected {
+            fields: "action",
+            cause: "unknown field `note`",
+        },
+    ),
+    (
+        r#"{"action":"cancelSubscription","note":"","afterSeconds":1,"script":"","everySeconds":1,"forSeconds":1,"id":1}"#,
+        Expected::Rejected {
+            fields: "action, id",
+            cause: "unknown field `note`",
+        },
+    ),
+    (
+        r#"{"action":"schedule","note":"probe","afterSeconds":120,"script":"true","everySeconds":1,"forSeconds":1,"id":0}"#,
+        Expected::Rejected {
+            fields: SCHEDULE_FIELDS,
+            cause: "unknown field `script`",
+        },
+    ),
+    (
+        r#"{"action":"schedule","afterSeconds":120,"script":"","everySeconds":1,"forSeconds":1,"id":0}"#,
+        Expected::Rejected {
+            fields: SCHEDULE_FIELDS,
+            cause: "missing field `note`",
+        },
+    ),
+    (
+        r#"{"action":"schedule","script":"","note":"a","note":"b","afterSeconds":120}"#,
+        Expected::Rejected {
+            fields: SCHEDULE_FIELDS,
+            cause: "duplicate field `note`",
+        },
+    ),
+];
+
+#[test]
+fn strict_wake_calls_run_or_return_actionable_feedback() {
+    let registrar = PendingWake::default();
+    for &(arguments, ref expected) in CASES {
+        let mut turns = vec![wake_call("first", arguments)];
+        if matches!(expected, Expected::Rejected { .. }) {
+            turns.push(wake_call("retry", LIST));
+        }
+        turns.push(answer("done"));
+
+        let model = ScriptedModel::new(turns);
+        let (result, records) = run_wake_session(&model, &registrar);
+        let outcome = result.unwrap_or_else(|error| {
+            panic!("the first wake must be handled for {arguments}: {error}")
+        });
+
+        assert_eq!(outcome.answer, "done");
+        let requests = model.observed_messages.lock();
+        let messages = requests.last().expect("model received wake results");
+        let tool_results = messages
+            .iter()
+            .filter_map(|message| match message {
+                ModelMessage::ToolResults {
+                    content,
+                    tool_call_id,
+                } => Some((tool_call_id.as_str(), content.as_str())),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            })
+            .collect::<Vec<_>>();
+
+        let events = wake_rejections(&records);
+        match expected {
+            Expected::Scheduled => {
+                assert_eq!(
+                    registrar.list(),
+                    [WakeSummary {
+                        id: WakeId(1),
+                        note: "probe ping".to_owned(),
+                        due_in: Duration::from_secs(120),
+                        watch: None,
+                    }]
+                );
+                assert_eq!(
+                    tool_results,
+                    [(
+                        "first",
+                        "Scheduled.\nwake 1: next in 120 seconds\nnote: probe ping"
+                    )]
+                );
+                assert!(events.is_empty(), "{events:?}");
+            }
+            Expected::Listed => {
+                assert_eq!(
+                    tool_results,
+                    [("first", "wake 1: next in 120 seconds\nnote: probe ping")]
+                );
+                assert!(events.is_empty(), "{events:?}");
+            }
+            Expected::Cancelled => {
+                assert_eq!(tool_results, [("first", "Cancelled wake 1.")]);
+                assert!(registrar.list().is_empty());
+                assert!(events.is_empty(), "{events:?}");
+            }
+            Expected::Rejected { fields, cause } => {
+                let [("first", feedback), ("retry", "No pending wakes.")] = tool_results.as_slice()
+                else {
+                    panic!("expected rejection and retry for {arguments}: {tool_results:?}");
+                };
+                let guidance = format!("dekopon: wake requires {fields} for this action. ");
+                let error = feedback.strip_prefix(&guidance).expect(feedback);
+                assert!(error.starts_with(cause), "{arguments}: {error}");
+                assert_eq!(events, [("first", "true")]);
+            }
+        }
+    }
+
+    let mut first = wake_call("first", r#"{"action":"schedule"}"#);
+    first
+        .tool_calls
+        .extend(wake_call("parallel", r#"{"action":"watch"}"#).tool_calls);
+    let model = ScriptedModel::new([first, wake_call("retry", r#"{"action":"cancel"}"#)]);
+    let (result, records) = run_wake_session(&model, &registrar);
+    assert!(matches!(result, Err(PromptError::InvalidWake { source, .. }) if source.is_data()));
+    assert_eq!(model.tool_messages().len(), 2);
+    assert!(registrar.list().is_empty());
+    assert_eq!(
+        wake_rejections(&records),
+        [("first", "true"), ("parallel", "true"), ("retry", "false")],
+    );
+}
+
+fn run_wake_session(
+    model: &ScriptedModel,
+    registrar: &PendingWake,
+) -> (Result<PromptOutcome, PromptError>, Vec<Record>) {
+    let capture = CaptureLayer::workspace();
+    let result = tracing::subscriber::with_default(
+        tracing_subscriber::registry().with(capture.clone()),
+        || {
+            run_prompt_session(
+                model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("wake", limits(4, 2)).with_wakes(registrar),
+                &[],
+            )
+            .0
+        },
+    );
+    (result, capture.records())
+}
+
+fn wake_rejections(records: &[Record]) -> Vec<(&str, &str)> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Event { .. }
+                if record.field("audit.event") == Some("agent.tool.rejected")
+                    && record.field("error.type") == Some("invalid-wake") =>
+            {
+                Some((
+                    record.field("gen_ai.tool.call.id").expect("call id"),
+                    record.field("rejection.fed_back").expect("feedback flag"),
+                ))
+            }
+            Record::Event { .. } | Record::Span { .. } => None,
+        })
+        .collect()
+}

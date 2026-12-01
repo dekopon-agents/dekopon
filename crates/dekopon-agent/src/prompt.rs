@@ -1292,7 +1292,13 @@ where
             if call.function.name == WAKE_TOOL_NAME
                 && let Some(registrar) = wakes
             {
-                let outcome = wake::wake_into(&mut messages, registrar, &call, model_turns)?;
+                let outcome = wake::wake_into(
+                    &mut messages,
+                    registrar,
+                    &call,
+                    model_turns,
+                    &mut first_rejected_turn,
+                )?;
                 record.result(&call, &messages, outcome);
                 continue;
             }
@@ -1563,7 +1569,7 @@ fn unknown_tool_feedback(tools: &[ModelTool]) -> String {
     )
 }
 
-fn feed_back_rejection(
+pub(crate) fn feed_back_rejection(
     messages: &mut Vec<ModelMessage>,
     first_rejected_turn: &mut Option<u32>,
     model_turn: u32,
@@ -2151,7 +2157,10 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 }
 
 #[cfg(test)]
+#[path = "prompt"]
 mod tests {
+    mod wake_rejection_tests;
+
     use parking_lot::Mutex;
     use std::{
         collections::{BTreeMap, VecDeque},
