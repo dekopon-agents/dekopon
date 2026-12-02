@@ -3479,7 +3479,7 @@ mod tests {
 
     #[test]
     fn a_secret_file_that_cannot_be_opened_still_names_its_errno() {
-        use std::fs;
+        use std::{fs, os::unix::fs::OpenOptionsExt as _};
 
         use tracing_subscriber::{layer::SubscriberExt as _, registry};
 
@@ -3489,11 +3489,13 @@ mod tests {
             .expect("test runtime");
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("token");
-        fs::write(&path, b"secret-bytes-that-must-not-be-logged").expect("write fixture");
-        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod fixture");
+        std::os::unix::fs::symlink(directory.path(), &path).expect("link to directory fixture");
 
-        let expected = fs::File::open(&path)
-            .expect_err("the fixture cannot be opened by its owner")
+        let expected = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .expect_err("opening the fixture without following the link fails")
             .raw_os_error()
             .expect("an unreadable file fails with an errno");
 
