@@ -7,6 +7,26 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.105.0] - 2026-12-01
+
+### Added
+
+- Slack cold recall recognizes versioned reply trailers.
+- Personal Slack progress settings through mounted gateway control commands.
+- Optional broker-authorized HTTPS agent inspection and a mountable gateway-control provider.
+- Maintainers can generate the core release prep diff with scripts/release-prep.sh.
+- Release prep generates chart notes and requires a new chart version.
+
+### Fixed
+
+- Wake calls accept strict-mode placeholders for schedule, list, and cancel and return argument rejection details to the model.
+
+## [dekopon-chart-0.92.0] - 2026-12-01
+
+### Changed
+
+- Chart 0.92.0 targets core v0.105.0 and renders the `v0.105.0` image tag.
+
 ## [0.104.0] - 2026-11-29
 
 ### Added
