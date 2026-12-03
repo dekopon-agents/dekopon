@@ -57,6 +57,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
         agent: scope.agent,
         defaults: Table {
             progress_detail: route.progress_detail,
+            prompt_instructions: route.instructions.clone(),
         },
     })
 }
@@ -148,7 +149,7 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     .await
     {
         Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
-        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndResetProgressDetail))) => {
+        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndReset(_)))) => {
             StatusCode::BAD_REQUEST.into_response()
         }
         Ok(Err(SettingsWriteError::Store | SettingsWriteError::Patch(PatchError::Encode(_)))) => {
