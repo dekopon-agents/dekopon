@@ -5357,6 +5357,7 @@ fn asset_response(bytes: &[u8], label: &str) -> (ResponseEnvelope, Vec<std::os::
         encoding: dekopon_broker_protocol::AssetEncoding::Identity,
         bytes: bytes.len() as u64,
         sha256: "0".repeat(64),
+        heic_derivation: None,
     };
     (
         ResponseEnvelope::invocation(record_success(), vec![metadata], Vec::new(), Vec::new()),
@@ -16976,6 +16977,127 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
         }
         peer.finish().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn later_heic_shell_calls_offer_the_previously_attached_asset_to_the_broker() {
+    use crate::transport::whatsapp::tests_media::{
+        HEIC, JPEG, MediaPeer, admitted_photo, bytes_reply, metadata,
+    };
+    use dekopon_broker_protocol::{BrokerResponse, HeicDerivation, HeicFormat};
+
+    let peer = MediaPeer::new(|origin, index| match index {
+        0 => metadata(origin, "image/heic", HEIC),
+        1 => bytes_reply(HEIC),
+        _ => panic!("the retained HEIC should only be downloaded once"),
+    })
+    .await;
+    let (transport, inbound) = admitted_photo(&peer.origin, "image/heic", None).await;
+    let listing = ResponseEnvelope::capabilities(
+        vec![capability("heic.convert")],
+        vec!["heic".to_owned()],
+        BTreeMap::new(),
+    );
+    let proposal = ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": "heic.convert",
+            "input": {"format":"auto", "source":"chat-asset:1"}
+        }))
+        .unwrap(),
+    );
+    let (success, descriptors) = asset_response(JPEG, "image/jpeg");
+    let BrokerResponse::Invocation {
+        result,
+        mut attached,
+        ..
+    } = success.response
+    else {
+        panic!("expected an attachment response");
+    };
+    let conversion = HeicDerivation {
+        source: 1,
+        format: HeicFormat::Auto,
+        artifact_sha256: "a".repeat(64),
+        width: 1,
+        height: 1,
+    };
+    attached[0].heic_derivation = Some(conversion.clone());
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(listing.clone()),
+            plain_response(proposal.clone()),
+            (
+                ResponseEnvelope::invocation(result, attached, vec![], vec![]),
+                descriptors,
+            ),
+            plain_response(listing),
+            plain_response(proposal),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![],
+            )),
+        ],
+    )
+    .await;
+    let models = ModelScript::new((0..2).flat_map(|_| {
+        [
+            script_call("heic --format auto chat-asset:1"),
+            answer("Converted."),
+        ]
+    }));
+    let mut runner = runner(broker, Arc::clone(&models), 4);
+    Arc::get_mut(&mut runner)
+        .expect("unique runner")
+        .asset_fetchers
+        .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    let mut route = persistent_route(model, window());
+    route.transport = "wa".to_owned();
+    let driver = Arc::new(RecordingDriver::default());
+    let mut followup = inbound.clone();
+    followup.assets.clear();
+    followup.message_id = MessageId::Native("heic-followup".to_owned());
+    for message in [inbound, followup] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let mut requests = Vec::new();
+    while let Ok(request) = observed.try_recv() {
+        if let BrokerRequest::Run { assets, .. } = request.request {
+            requests.push(assets);
+        }
+    }
+    let [first, repeated] = requests.as_slice() else {
+        panic!("expected two HEIC runs, saw {requests:?}");
+    };
+    assert_eq!(first[0].heic_conversions.as_deref(), Some([].as_slice()));
+    let [retained] = repeated[0].heic_conversions.as_deref().unwrap() else {
+        panic!("expected the converted attachment on the repeated call");
+    };
+    assert_eq!(retained.id, 2);
+    assert_eq!(retained.derivation, conversion);
+    assert!(
+        models
+            .prompt(2)
+            .iter()
+            .any(|(_, text)| text.contains("converted from chat-asset:1"))
+    );
+    peer.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -492,6 +492,17 @@ pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResolvedInput, ChatAssetRefusal>> + Send + 'a>>;
 pub trait ChatAssetSource: Send + Sync {
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
+
+    fn heic_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
+
+    fn retained_heic(
+        &self,
+        _source: u64,
+    ) -> Vec<(dekopon_broker_protocol::RetainedHeic, DiskBlob)> {
+        Vec::new()
+    }
 }
 
 pub trait ThreadAssetImport: Send + Sync {
@@ -508,6 +519,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
+    pub(crate) heic_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub struct ChatAssetInputs {
@@ -523,6 +535,16 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<PreparedRun, ChatAssetRefusal> {
+        self.prepare_run_with_heic(argv, sends_remaining, false)
+            .await
+    }
+
+    pub(crate) async fn prepare_run_with_heic(
+        &self,
+        argv: &[dekopon_shell::Arg],
+        sends_remaining: u8,
+        heic: bool,
+    ) -> Result<PreparedRun, ChatAssetRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
             sends_remaining,
@@ -530,8 +552,10 @@ impl ChatAssetInputs {
         };
         let mut pins = Vec::with_capacity(ids.len());
         let mut total = 0;
+        let with_heic = heic && ids.len() == 1;
+        let mut heic_guard = None;
         for id in ids {
-            let ResolvedInput { row, blob } = self.source.resolve_input(id).await?;
+            let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
                 .decoded_len()
                 .map_err(ChatAssetRefusal::Storage)?;
@@ -539,10 +563,28 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
+            if with_heic && let Some(lock) = self.source.heic_lock(id) {
+                // Hold through registration so the next call can see the finished asset.
+                heic_guard = Some(lock.lock_owned().await);
+                let candidates =
+                    self.source
+                        .retained_heic(id)
+                        .into_iter()
+                        .map(|(candidate, retained)| {
+                            pins.push(retained);
+                            candidate
+                        });
+                row.heic_conversions = Some(candidates.collect());
+            }
             assets.rows.push(row);
             pins.push(blob);
         }
-        Ok(PreparedRun { argv, assets, pins })
+        Ok(PreparedRun {
+            argv,
+            assets,
+            pins,
+            heic_guard,
+        })
     }
 }
 fn input_total(total: usize, bytes: usize) -> Result<usize, ChatAssetRefusal> {
@@ -624,6 +666,7 @@ mod tests {
             bytes: Some(blob.len() as u64),
             origin: "chat".to_owned(),
             sent: false,
+            heic_conversions: None,
         }
     }
     impl ChatAssetSource for Source {
@@ -656,8 +699,9 @@ mod tests {
                 .map(|id| DiskBlob::from_bytes(&[id]).unwrap())
                 .collect(),
         }));
-        let PreparedRun { argv, assets, pins } =
-            inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
+        let PreparedRun {
+            argv, assets, pins, ..
+        } = inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
         assert_eq!(
             assets.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [7, 3]
@@ -812,6 +856,7 @@ mod tests {
                 encoding: AssetEncoding::Identity,
                 bytes: 10,
                 sha256: String::new(),
+                heic_derivation: None,
             };
             assert!(
                 queue

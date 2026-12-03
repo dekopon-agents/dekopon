@@ -729,6 +729,7 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
         inventory[1].source = Some(AssetSourceRef::Generated {
             capability: "image.generate".into(),
             invocation: "generated".into(),
+            heic: None,
         });
         let turn = captured("attachments", Some("kept"));
         for _ in 0..2 {
