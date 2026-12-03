@@ -58,6 +58,27 @@ const MAX_TRACKED_CHANNEL_KINDS: usize = 512;
 const HISTORY_PAGE_LIMIT: usize = 200;
 const LATE_FORWARD_CAPACITY: usize = 256;
 
+fn slack_message_identity<'a>(
+    frame: &'a Value,
+    installed_team: Option<&'a str>,
+) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
+    let event = &frame["payload"]["event"];
+    if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
+        return None;
+    }
+    let message = if event["subtype"] == "message_changed" {
+        &event["message"]
+    } else {
+        event
+    };
+    Some((
+        frame["payload"]["team_id"].as_str().or(installed_team)?,
+        event["channel"].as_str()?,
+        message["ts"].as_str()?,
+        message["user"].as_str()?,
+    ))
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) struct SlackTransport {
@@ -70,6 +91,7 @@ pub(crate) struct SlackTransport {
     identity: TransportIdentity,
     team_id: Option<String>,
     seen: SeenIds,
+    receipt_traces: Tracked<dekopon_telemetry::TraceContextParts>,
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
     late_forwards: Tracked<LateForward>,
@@ -113,6 +135,7 @@ impl SlackTransport {
             identity: TransportIdentity::default(),
             team_id: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
+            receipt_traces: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
@@ -199,6 +222,22 @@ impl SlackTransport {
         let received = match frame["envelope_id"].as_str() {
             Some(envelope) => {
                 let received = receive_span(ChatTransportKind::Slack);
+                if let Some((team, channel, ts, user)) =
+                    slack_message_identity(&frame, self.team_id.as_deref())
+                {
+                    let key = format!("{team}:{channel}:{ts}:{user}");
+                    if let Some(parent) = self.receipt_traces.get(&key) {
+                        if let Err(error) = dekopon_telemetry::parent_remote(&received, *parent) {
+                            tracing::debug!(%error, "failed to join Slack receipt trace");
+                        }
+                    } else if let Some(context) = dekopon_telemetry::span_trace_context(&received) {
+                        self.receipt_traces.insert(key, context);
+                    }
+                    received.record("message.id", ts);
+                    if let Ok(subject) = Subject::slack_user(team, user) {
+                        received.record("subject", tracing::field::display(subject));
+                    }
+                }
                 let ack = json!({ "envelope_id": envelope }).to_string();
                 socket
                     .send(Message::text(ack))
@@ -333,13 +372,13 @@ impl SlackTransport {
                     .push_back(TransportEvent::CancelRequested(stopped));
             }
         } else {
-            match self.late_forward(event, received) {
+            match self.late_forward(&team, event, received) {
                 LateEvent::Forward(late) => self.deliver_late_forward(*late),
                 LateEvent::Held => {}
                 LateEvent::Unrelated => {
                     if let Some(message) = self.routable(&team, event, received).await? {
                         received.record("message.id", message.message_id.to_string().as_str());
-                        self.remember_for_late_forward(event, &message);
+                        self.remember_for_late_forward(&team, event, &message);
                         self.pending
                             .push_back(TransportEvent::Message(Box::new(message)));
                     }
@@ -501,14 +540,11 @@ impl SlackTransport {
         // the authoritative app_mention event arrives.
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
-        let delivery_key = format!("{channel}:{ts}");
+        let delivery_key = format!("{team}:{channel}:{ts}");
         if self.seen.contains(&delivery_key) {
             return Ok(None);
         }
-        let Some(posted_in) = self
-            .channel_kind(channel, event, received, explicitly_addressed)
-            .await
-        else {
+        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
             return Ok(None);
         };
         let kind = posted_in.conversation_kind(thread_ts.is_some());
@@ -624,7 +660,7 @@ impl SlackTransport {
         }))
     }
 
-    fn remember_for_late_forward(&mut self, event: &Value, message: &InboundMessage) {
+    fn remember_for_late_forward(&mut self, team: &str, event: &Value, message: &InboundMessage) {
         let requested = message.addressed == Some(true)
             || message.conversation.kind == ConversationKind::DirectMessage
             || message
@@ -640,12 +676,14 @@ impl SlackTransport {
         };
         if requested && message.pull_request_links.is_none() && forward_attachment(event).is_none()
         {
-            self.late_forwards
-                .insert(format!("{channel}:{ts}"), LateForward::of(user, message));
+            self.late_forwards.insert(
+                format!("{team}:{channel}:{ts}"),
+                LateForward::of(user, message),
+            );
         }
     }
 
-    fn late_forward(&mut self, event: &Value, received: &Span) -> LateEvent {
+    fn late_forward(&mut self, team: &str, event: &Value, received: &Span) -> LateEvent {
         let message = match event["subtype"].as_str() {
             Some("message_changed") => &event["message"],
             _ => event,
@@ -657,7 +695,7 @@ impl SlackTransport {
         ) else {
             return LateEvent::Unrelated;
         };
-        let key = format!("{channel}:{ts}");
+        let key = format!("{team}:{channel}:{ts}");
         let Some(record) = self.late_forwards.get(&key) else {
             return LateEvent::Unrelated;
         };
@@ -727,29 +765,29 @@ impl SlackTransport {
 
     async fn channel_kind(
         &mut self,
+        team: &str,
         channel: &str,
         event: &Value,
         received: &Span,
-        explicitly_addressed: bool,
     ) -> Option<SlackChannelKind> {
-        if let Some(channel_type) = event["channel_type"].as_str() {
-            return Some(SlackChannelKind::of_channel_type(channel_type));
-        }
-        if let Some(kind) = self.channel_kinds.get(channel).copied() {
-            return Some(kind);
-        }
-        let kind = match self.lookup_channel_kind(channel).await {
-            Ok(kind) => kind,
-            Err(error) => match error.fallback().filter(|_| explicitly_addressed) {
-                Some(ChannelKindFallback::Cache) => SlackChannelKind::Channel,
-                Some(ChannelKindFallback::UseOnce) => return Some(SlackChannelKind::Channel),
-                None => {
+        let key = format!("{team}:{channel}");
+        let kind = if let Some(kind) = event["channel_type"]
+            .as_str()
+            .and_then(SlackChannelKind::of_channel_type)
+        {
+            kind
+        } else if let Some(kind) = self.channel_kinds.get(&key) {
+            return Some(*kind);
+        } else {
+            match self.lookup_channel_kind(channel).await {
+                Ok(kind) => kind,
+                Err(error) => {
                     error.record_drop(received);
                     return None;
                 }
-            },
+            }
         };
-        self.channel_kinds.insert(channel.to_owned(), kind);
+        self.channel_kinds.insert(key, kind);
         Some(kind)
     }
 
@@ -784,6 +822,9 @@ impl SlackTransport {
         let body = check_ok(response)
             .await
             .map_err(ChannelKindLookupError::Response)?;
+        if body["channel"]["id"].as_str() != Some(channel) {
+            return Err(ChannelKindLookupError::Flags);
+        }
         SlackChannelKind::of_info(&body["channel"]).ok_or(ChannelKindLookupError::Flags)
     }
 
@@ -826,63 +867,7 @@ enum ChannelKindLookupError {
     Flags,
 }
 
-enum ChannelKindFallback {
-    Cache,
-    UseOnce,
-}
-
 impl ChannelKindLookupError {
-    fn fallback(&self) -> Option<ChannelKindFallback> {
-        match self {
-            Self::InvalidChannelId => None,
-            Self::Response(TransportError::Service { code }) => {
-                let fallback = if matches!(
-                    code.as_str(),
-                    "missing_scope"
-                        | "access_denied"
-                        | "channel_is_limited_access"
-                        | "channel_not_found"
-                        | "no_permission"
-                        | "not_allowed_token_type"
-                        | "team_access_not_granted"
-                ) {
-                    ChannelKindFallback::Cache
-                } else {
-                    ChannelKindFallback::UseOnce
-                };
-                Some(fallback)
-            }
-            Self::RateLimited
-            | Self::Request(_)
-            | Self::Flags
-            | Self::Response(
-                TransportError::AssetType { .. }
-                | TransportError::MediaSend(_)
-                | TransportError::Attachment(_)
-                | TransportError::AttachmentTask { .. }
-                | TransportError::MissingCredential { .. }
-                | TransportError::EmptyCredential { .. }
-                | TransportError::NonUtf8Credential { .. }
-                | TransportError::Request(_)
-                | TransportError::AssetTooLarge { .. }
-                | TransportError::AssetRefused { .. }
-                | TransportError::DisallowedIntents
-                | TransportError::Response
-                | TransportError::MalformedResponse(_)
-                | TransportError::PartialDelivery { .. }
-                | TransportError::AttachmentsMissing { .. }
-                | TransportError::ConnectTimeout
-                | TransportError::RecoveryExhausted { .. }
-                | TransportError::IdentityChanged
-                | TransportError::Closed
-                | TransportError::Io(_)
-                | TransportError::InsecureSocket { .. }
-                | TransportError::Subject(_)
-                | TransportError::Entropy(_),
-            ) => Some(ChannelKindFallback::UseOnce),
-        }
-    }
-
     fn record_drop(&self, received: &Span) {
         let (cause, cause_type) = match self {
             Self::InvalidChannelId => ("channel-id", None),
@@ -912,11 +897,12 @@ enum SlackChannelKind {
 }
 
 impl SlackChannelKind {
-    fn of_channel_type(value: &str) -> Self {
+    fn of_channel_type(value: &str) -> Option<Self> {
         match value {
-            "im" => Self::Im,
-            "mpim" => Self::Mpim,
-            _ => Self::Channel,
+            "im" => Some(Self::Im),
+            "mpim" => Some(Self::Mpim),
+            "channel" | "group" => Some(Self::Channel),
+            _ => None,
         }
     }
 
@@ -935,9 +921,9 @@ impl SlackChannelKind {
     const fn conversation_kind(self, threaded: bool) -> ConversationKind {
         match (self, threaded) {
             (Self::Im, _) => ConversationKind::DirectMessage,
-            (Self::Mpim, false) => ConversationKind::GroupDirectMessage,
+            (Self::Mpim, _) => ConversationKind::GroupDirectMessage,
             (Self::Channel, false) => ConversationKind::Channel,
-            (Self::Mpim | Self::Channel, true) => ConversationKind::Thread,
+            (Self::Channel, true) => ConversationKind::Thread,
         }
     }
 }
@@ -3996,34 +3982,59 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_mention_caches_the_channel_kind_when_team_access_is_not_granted() {
+    async fn an_addressed_message_requires_a_verified_conversation() {
         let mock = spawn_slack_mock(|_, _| {
             (
                 200,
                 json!({"ok": false, "error": "team_access_not_granted"}),
             )
         });
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
-
-        for ts in [INBOUND_TS, POSTED_TS] {
-            let mention = json!({
-                "type": "app_mention",
-                "channel": CHANNEL,
-                "user": USER,
-                "ts": ts,
-                "text": "how are things?",
-            });
-            let routed = transport
-                .routable(TEAM, &mention, &Span::none())
-                .await
-                .expect("readable")
-                .expect("the mention routes through a definitive rejection");
-            assert_eq!(routed.conversation.kind, ConversationKind::Channel);
+        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut event = json!({"type":"app_mention","channel":CHANNEL,"ts":POSTED_TS,
+            "thread_ts":INBOUND_TS,"user":USER,"text":"hello"});
+        for channel_type in [Value::Null, json!("unknown")] {
+            event["channel_type"] = channel_type;
+            assert!(
+                transport
+                    .routable(TEAM, &event, &Span::none())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                transport
+                    .channel_kinds
+                    .get(&format!("{TEAM}:{CHANNEL}"))
+                    .is_none()
+            );
         }
+        event["channel_type"] = json!("mpim");
+        let reply = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            mock.body(&format!("/api/conversations.info?channel={CHANNEL}")),
-            Value::Null
+            reply.conversation.kind,
+            ConversationKind::GroupDirectMessage
         );
+        assert_eq!(reply.conversation.thread.as_deref(), Some(INBOUND_TS));
+        event["channel_type"] = Value::Null;
+        assert!(
+            transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        event["ts"] = json!(STREAM_TS);
+        let next = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.conversation.kind, ConversationKind::GroupDirectMessage);
+        assert_eq!(mock.calls().len(), 2);
     }
 
     #[tokio::test]
@@ -4063,7 +4074,7 @@ mod driver_tests {
                     .unwrap_or_else(|| accepting(path, body))
             });
             let mut transport = transport(&mock.base, SlackExperience::Classic);
-            let mut mention = json!({
+            let mention = json!({
                 "type": "app_mention",
                 "channel": CHANNEL,
                 "user": USER,
@@ -4074,16 +4085,13 @@ mod driver_tests {
             let first = transport
                 .routable(TEAM, &mention, &Span::none())
                 .await
-                .expect("readable")
-                .expect("the mention routes through a transient failure");
-            assert_eq!(
-                first.conversation.kind,
-                ConversationKind::Channel,
-                "{status} {code}"
-            );
+                .expect("readable");
+            assert!(first.is_none(), "{status} {code}");
             assert!(
-                transport.channel_kinds.get(CHANNEL).is_none(),
-                "{status} {code}"
+                transport
+                    .channel_kinds
+                    .get(&format!("{TEAM}:{CHANNEL}"))
+                    .is_none()
             );
             assert_eq!(
                 transport.replier.progress_cooldown().is_some(),
@@ -4097,20 +4105,15 @@ mod driver_tests {
                 transport
                     .routable(TEAM, &mention, &Span::none())
                     .await
-                    .expect("readable")
-                    .is_none(),
-                "a routed mention is deduplicated"
+                    .unwrap()
+                    .is_some()
             );
-            assert_eq!(mock.calls().len(), 1, "a duplicate makes no lookup");
-
-            mention["ts"] = json!(POSTED_TS);
             assert!(
                 transport
                     .routable(TEAM, &mention, &Span::none())
                     .await
-                    .expect("readable")
-                    .is_some(),
-                "a subsequent mention routes after retrying the lookup"
+                    .unwrap()
+                    .is_none()
             );
             assert_eq!(
                 mock.calls(),

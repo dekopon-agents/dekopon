@@ -7605,6 +7605,47 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
 }
 
 #[test]
+fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let incoming = |user, ts: &str| {
+        let mut msg = message(ts);
+        msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+        msg.conversation.kind = ConversationKind::GroupDirectMessage;
+        msg.subject =
+            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+        msg.message_id = MessageId::Native(ts.into());
+        msg
+    };
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(mut admission, _, _) = admit(incoming("u1", "1")) else {
+        panic!("first turn admitted");
+    };
+    let arrivals = [("u1", "2"), ("u2", "3"), ("u2", "4"), ("u1", "5")];
+    for (user, ts) in arrivals {
+        assert!(matches!(
+            admit(incoming(user, ts)),
+            crate::session::Admit::Queued
+        ));
+    }
+    for (user, ts) in arrivals {
+        let (next, queued) = admission.next_or_release().unwrap();
+        let expected = incoming(user, ts);
+        assert_eq!(queued.message.subject, expected.subject);
+        assert_eq!(queued.message.message_id, expected.message_id);
+        assert_eq!(queued.message.text, expected.text);
+        admission = next;
+    }
+    assert!(admission.next_or_release().is_none());
+}
+
+#[test]
 fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let gate = SessionGate::new(2);
     let route = route(model_config());
@@ -10656,29 +10697,67 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_redelivered_slack_envelope_is_routed_once() {
-    let event = direct_message("u9xyz", "1700000000.000001", "hello");
+#[tokio::test]
+async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("slack-ingress-test")))
+        .set_default();
+    let ts = "1700000000.000001";
+    let mut event = channel_message("u9xyz", ts, None, "<@u0botbot> hello");
+    event["channel_type"] = json!("mpim");
     let socket = spawn_socket_mock(vec![
-        events_envelope("envelope-1", event.clone()),
-        events_envelope("envelope-2", event),
+        events_envelope("envelope-1", event),
+        events_envelope(
+            "envelope-2",
+            app_mention("u9xyz", ts, None, "<@u0botbot> hello"),
+        ),
+        events_envelope(
+            "envelope-3",
+            direct_message("u9xyz", "1700000000.000002", "next"),
+        ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
     let mut transport = slack(&http.base);
     transport.connect().await.expect("slack transport connects");
-
-    let first = expect_message(transport.next().await.expect("the first delivery routes"));
-    assert_eq!(first.text, "hello");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), transport.next())
-            .await
-            .is_err(),
-        "a redelivery of the same message must not route a second session"
+    let first = next_message(&mut transport).await;
+    assert_eq!(
+        first.conversation.kind,
+        ConversationKind::GroupDirectMessage
     );
+    let subject = first.subject.name().canonical();
+    drop(first);
+    let next = next_message(&mut transport).await;
+    assert_eq!(next.text, "next");
+    drop(next);
+    provider.force_flush().unwrap();
+    {
+        let spans = exported.0.lock();
+        let receipts: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "transport.receive")
+            .collect();
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(
+            receipts[0].span_context.trace_id(),
+            receipts[1].span_context.trace_id()
+        );
+        assert_ne!(
+            receipts[0].span_context.trace_id(),
+            receipts[2].span_context.trace_id()
+        );
+        for receipt in receipts {
+            assert!(receipt.attributes.iter().any(|attr| attr.key.as_str() == "subject" && attr.value.to_string() == subject));
+        }
+    }
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
+async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lacks_scope() {
     use dekopon_test_support::Record;
 
     const FIRST: &str = "1700000000.000001";
@@ -10724,12 +10803,8 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =
-        stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([
-        answer("First answer."),
-        answer("Second answer."),
-        answer("Direct answer."),
-    ]);
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Direct answer.")]);
     let runner = runner(broker, models, 1);
     let mut dispatcher = Dispatcher::new(&runner, &routes)
         .with_identities(BTreeMap::from([("scientist-slack".to_owned(), identity)]))
@@ -10739,25 +10814,12 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         )]));
     let (capture, _guard) = capture_spans();
 
-    for ts in [FIRST, SECOND] {
-        let mention = next_message(&mut transport).await;
-        assert_eq!(mention.message_id, MessageId::Native(ts.to_owned()));
-        assert_eq!(mention.conversation.kind, ConversationKind::Channel);
-        dispatcher.dispatch(NO_STOP_WORDS, mention);
-        dispatcher
-            .sessions
-            .join_next()
-            .await
-            .expect("the mention starts a gateway session")
-            .expect("the session completes");
-    }
     let lookups = || {
         http.calls()
             .into_iter()
             .filter_map(|(path, _)| path.starts_with(LOOKUP).then_some(path))
             .collect::<Vec<_>>()
     };
-    assert_eq!(lookups(), ["/api/conversations.info?channel=c0123abc"]);
 
     let dm = next_message(&mut transport).await;
     assert_eq!(dm.conversation.kind, ConversationKind::DirectMessage);
@@ -10772,6 +10834,7 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         lookups(),
         [
             "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0123abc",
             "/api/conversations.info?channel=c0456def"
         ],
     );
@@ -10780,11 +10843,12 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         "dekopon_gatewayd::transport::slack",
         &[("event", "gateway_conversation_unresolved")],
     );
+    assert_eq!(unresolved.len(), 3);
     assert!(
-        matches!(&unresolved[..], [Record::Event { level: "DEBUG", .. }]),
-        "{unresolved:?}"
+        unresolved
+            .iter()
+            .all(|entry| entry.field("cause") == Some("response"))
     );
-    assert_eq!(unresolved[0].field("cause"), Some("response"));
     assert_eq!(
         capture
             .records()
@@ -10799,7 +10863,7 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
                 ) && record.field("drop.reason") == Some("conversation-unresolved")
             })
             .count(),
-        1,
+        3,
     );
 
     let replies = http
@@ -10808,16 +10872,9 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         .filter(|(path, _)| path == "/api/chat.postMessage")
         .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
         .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 3);
-    for (reply, (channel, thread, text)) in replies.iter().zip([
-        ("c0123abc", json!(FIRST), "First answer."),
-        ("c0123abc", json!(SECOND), "Second answer."),
-        ("d0123abc", Value::Null, "Direct answer."),
-    ]) {
-        assert_eq!(reply["channel"], channel);
-        assert_eq!(reply["thread_ts"], thread);
-        assert_eq!(reply["text"], text);
-    }
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["channel"], "d0123abc");
+    assert_eq!(replies[0]["text"], "Direct answer.");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -713,7 +713,7 @@ impl SessionGate {
             }
             let participant = running.participation == TurnParticipation::Ordinary
                 && message.subject.name() != &running.subject
-                && participants::native_chat(&message)
+                && participants::steerable_chat(&message)
                 && match running.mapping {
                     participants::Mapping::Mapped => true,
                     participants::Mapping::Pending | participants::Mapping::Unmapped => false,
@@ -725,7 +725,7 @@ impl SessionGate {
             }
             if message.subject.name() == &running.subject
                 && match message.message_id {
-                    MessageId::Native(_) => participants::native_chat(&message),
+                    MessageId::Native(_) => participants::steerable_chat(&message),
                     MessageId::Job { .. } => receipts.deliveries.is_empty(),
                     MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(_) => false,
                 }
@@ -748,7 +748,7 @@ impl SessionGate {
             }
             let kind = if running.participation == TurnParticipation::Ordinary
                 && running.mapping == participants::Mapping::Pending
-                && participants::native_chat(&message)
+                && participants::steerable_chat(&message)
                 && message.subject.name() != &running.subject
                 && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
             {
@@ -1110,7 +1110,7 @@ impl SessionAdmission {
 
 fn folds_in(message: &InboundMessage) -> bool {
     match message.message_id {
-        MessageId::Native(_) => true,
+        MessageId::Native(_) => !message.is_slack_group_dm(),
         MessageId::Wake { .. }
         | MessageId::Github(_)
         | MessageId::Job { .. }

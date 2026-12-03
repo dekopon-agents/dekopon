@@ -67,6 +67,12 @@ pub(crate) struct InboundMessage {
 }
 
 impl InboundMessage {
+    pub(crate) fn is_slack_group_dm(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && self.conversation.kind
+                == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
+    }
+
     pub(crate) fn control_text(&self) -> &str {
         self.control_text.as_deref().unwrap_or(&self.text)
     }
@@ -159,6 +165,7 @@ pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
     tracing::info_span!(
         "transport.receive",
         transport.kind = %kind,
+        subject = tracing::field::Empty,
         message.id = tracing::field::Empty,
         drop.reason = tracing::field::Empty,
         mention.roles = tracing::field::Empty,

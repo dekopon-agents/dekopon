@@ -411,6 +411,12 @@ async fn mapped_channels_and_their_threads_require_both_principals_and_list_the_
             ChatTransportKind::Slack,
             ConversationKind::GroupDirectMessage,
             "g0123abc",
+            true,
+        ),
+        (
+            ChatTransportKind::Slack,
+            ConversationKind::GroupDirectMessage,
+            "gother",
             false,
         ),
     ]
@@ -678,9 +684,12 @@ async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or
         dekopon_core::AttestedSubject::one("drn:slack:channel:t0123abc:c0123abc".parse().unwrap())
             .unwrap();
     let grant = AttestorGrant { namespaces: None };
-    let changes: [fn(&mut Attestation); 4] = [
+    let changes: [fn(&mut Attestation); 5] = [
         |claim| claim.scope.as_mut().unwrap().conversation.id = "g0123abc".into(),
         |claim| claim.scope.as_mut().unwrap().conversation.kind = ConversationKind::DirectMessage,
+        |claim| {
+            claim.scope.as_mut().unwrap().conversation.kind = ConversationKind::GroupDirectMessage
+        },
         |claim| claim.scope.as_mut().unwrap().participant = Some("p1".into()),
         |claim| claim.scope.as_mut().unwrap().trigger = dekopon_broker::Trigger::Message,
     ];
