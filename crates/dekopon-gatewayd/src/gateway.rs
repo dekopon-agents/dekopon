@@ -699,12 +699,26 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         collector: &mut collection::Collector,
         follow_pending: &mut follow::Debounce,
-        mut message: InboundMessage,
+        message: InboundMessage,
     ) {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
         // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
         let generation = self.active.load();
+        let route = generation.routes.route_index(&message);
+        if matches!(message.message_id, MessageId::Follow(..))
+            && !route.is_some_and(|(_, route)| {
+                route.follow
+                    && self.runner.follow.as_ref().is_some_and(|table| {
+                        table
+                            .ticket(&route.follow_key(&message.conversation), SystemTime::now())
+                            .admits(&message.message_id)
+                    })
+            })
+        {
+            collection::disposition(&message.receive_span, "follow-inactive");
+            return;
+        }
         let follow_mute = message.transport_kind
             == dekopon_broker_protocol::ChatTransportKind::Slack
             && generation
@@ -830,7 +844,7 @@ impl Gateway {
                 .get(&message.transport)
                 .is_some_and(|identity| identity.is_addressed(&message.text))
         });
-        let Some((route_id, route)) = generation.routes.route_index(&message) else {
+        let Some((route_id, route)) = route else {
             let direct_message = message.conversation.kind == ConversationKind::DirectMessage;
             if addressed || direct_message {
                 tracing::info!(
@@ -858,14 +872,12 @@ impl Gateway {
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        if addressed
-            && let Some(route) = generation.routes.route(&message)
-            && route.follow
-        {
+        if addressed && route.follow && !message.is_slack_group_dm() {
             let key = route.follow_key(&message.conversation);
             follow_pending.cancel(&key, message.subject.name());
         }
-        if message.conversation.kind != ConversationKind::DirectMessage
+        if !matches!(message.message_id, MessageId::Follow(..))
+            && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
             && !(route.ambient.pull_request_links && message.pull_request_links.is_some())
             && ((route.follow
@@ -874,34 +886,28 @@ impl Gateway {
                     && !collector
                         .is_native_continuation(&RouteIdentity::of(route, &message), &message)))
         {
-            if let Some(route) = generation.routes.route(&message)
+            if !message.is_slack_group_dm()
                 && route.follow
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
                 match table.ticket(&key, SystemTime::now()) {
                     follow::FollowTicket::Active { invitation, .. } => {
-                        if message.is_slack_group_dm() {
-                            if let MessageId::Native(id) = message.message_id {
-                                message.message_id = MessageId::Follow(id, invitation);
-                            }
-                        } else {
-                            if !follow_pending.offer(
-                                key,
-                                invitation,
-                                message,
-                                tokio::time::Instant::now(),
-                            ) {
-                                tracing::info!(
-                                    audit.event = "gateway.follow",
-                                    operation = "refused",
-                                    route = route_id,
-                                    reason = "capacity",
-                                    "gateway.follow"
-                                );
-                            }
-                            return;
+                        if !follow_pending.offer(
+                            key,
+                            invitation,
+                            message,
+                            tokio::time::Instant::now(),
+                        ) {
+                            tracing::info!(
+                                audit.event = "gateway.follow",
+                                operation = "refused",
+                                route = route_id,
+                                reason = "capacity",
+                                "gateway.follow"
+                            );
                         }
+                        return;
                     }
                     follow::FollowTicket::Lapsed => {
                         self.leave_follow(
@@ -916,7 +922,7 @@ impl Gateway {
                     follow::FollowTicket::Absent => {}
                 }
             }
-            if !inherited_thread && !matches!(message.message_id, MessageId::Follow(..)) {
+            if !inherited_thread || message.is_slack_group_dm() {
                 tracing::debug!(
                     event = "gateway_message_ignored",
                     transport = %message.transport,

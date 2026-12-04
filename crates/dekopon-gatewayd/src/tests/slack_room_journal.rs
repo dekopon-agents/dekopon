@@ -106,13 +106,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     first.assets = vec![pending("private-asset.txt", "text/plain", 8)];
     let second_id = "1700000000.000003";
     let mut second = room_message("u2", second_id, "1700000000.000002", "silent room message");
-    second.message_id = MessageId::Follow(second_id.into(), 0);
-    let follow_key = crate::follow::follow_key(
-        &route.transport,
-        route.agent.as_str(),
-        &route.conversation,
-        &second.conversation.key(),
-    );
+    let follow_key = route.follow_key(&second.conversation);
     follow
         .stay_and_write(
             &follow_key,
@@ -120,6 +114,12 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             SystemTime::now(),
         )
         .unwrap();
+    let crate::follow::FollowTicket::Active { invitation, .. } =
+        follow.ticket(&follow_key, SystemTime::now())
+    else {
+        panic!("group invitation is active");
+    };
+    second.message_id = MessageId::Follow(second_id.into(), invitation);
     let stranger = room_message(
         "u3",
         "1700000000.000004",

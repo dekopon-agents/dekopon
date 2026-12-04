@@ -7626,7 +7626,8 @@ fn group_turn(user: &str, ts: &str) -> InboundMessage {
 #[test]
 fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     let gate = SessionGate::new(2);
-    let route = route(model_config());
+    let mut route = route(model_config());
+    route.job_timeout = Some(Duration::from_secs(60));
     let admit = |msg| {
         gate.admit(
             &route,
@@ -7648,6 +7649,49 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
         first.next_or_release().unwrap().1.message.conversation,
         original
     );
+}
+
+#[test]
+fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
+    let mut original = route(model_config());
+    original.wakes = true;
+    original.job_timeout = Some(Duration::from_secs(60));
+    let mut changed = original.clone();
+    changed.agent = "replacement".parse().unwrap();
+    let mut disabled = original.clone();
+    disabled.wakes = false;
+    disabled.job_timeout = None;
+    for resolved in [changed, disabled] {
+        let gate = SessionGate::new(1);
+        let admit = |message| {
+            gate.admit(
+                &original,
+                message,
+                crate::collection::Dispositions::new(Vec::new()),
+            )
+        };
+        let crate::session::Admit::Admitted(holder, _, _) = admit(group_turn("u1", "first")) else {
+            panic!("first turn admitted");
+        };
+        let mut job = group_turn("u2", "later");
+        job.message_id = MessageId::Job {
+            id: dekopon_process::JobId::new(1),
+            agent: original.agent.clone(),
+        };
+        assert!(matches!(admit(job), crate::session::Admit::Queued));
+        let mut wake = group_turn("u2", "another");
+        wake.message_id = MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(1),
+            notice: String::new(),
+            origin: crate::wake::WakeOrigin::Scheduled,
+        };
+        assert!(matches!(admit(wake), crate::session::Admit::Queued));
+        assert!(
+            holder
+                .next_or_release_resolving(|_, _| Some(resolved.clone()))
+                .is_none()
+        );
+    }
 }
 
 #[test]

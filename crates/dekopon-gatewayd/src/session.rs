@@ -841,7 +841,7 @@ impl SessionGate {
             return Err(late);
         };
         let matches_late = |message: &InboundMessage| {
-            matches!(&message.message_id, MessageId::Native(native) | MessageId::Follow(native, _) if *native == id)
+            message.message_id.native_id() == Some(id.as_str())
                 && message.subject == late.subject
                 && message.conversation == late.conversation
         };
@@ -1114,9 +1114,14 @@ impl SessionAdmission {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 };
-                if crate::wake::space_wake(&next.message)
-                    && (!route.wakes || route.agent != next.route.agent)
-                {
+                let eligible = match &next.message.message_id {
+                    MessageId::Wake { .. } => route.wakes && route.agent == next.route.agent,
+                    MessageId::Job { agent, .. } => {
+                        route.job_timeout.is_some() && route.agent == *agent
+                    }
+                    MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
+                };
+                if !eligible {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 }

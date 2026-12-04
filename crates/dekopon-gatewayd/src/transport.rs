@@ -128,6 +128,13 @@ pub(crate) enum MessageId {
 }
 
 impl MessageId {
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        match self {
+            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
@@ -207,7 +214,7 @@ pub(crate) enum TransportEvent {
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
     FollowLeave {
-        subject: AttestedSubject,
+        subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,
         received: tracing::Span,

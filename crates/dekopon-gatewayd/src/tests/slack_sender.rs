@@ -18,6 +18,9 @@ struct Sender {
     user: &'static str,
     principal: &'static str,
     service: &'static str,
+    command: &'static str,
+    capability: &'static str,
+    method: &'static str,
 }
 
 impl Sender {
@@ -46,11 +49,17 @@ const ALICE: Sender = Sender {
     user: "u0alice",
     principal: "alice",
     service: "wikipedia",
+    command: "fetch",
+    capability: "http-probe.fetch",
+    method: "GET",
 };
 const BOB: Sender = Sender {
     user: "u0bob",
     principal: "bob",
     service: "exa",
+    command: "purge",
+    capability: "http-probe.purge",
+    method: "DELETE",
 };
 
 fn write_private(path: &Path, contents: &[u8]) {
@@ -75,10 +84,7 @@ async fn start_broker(
     let mut policy = String::from(
         r#"@id("prompt")
            permit(principal, action == Dekopon::Action::"agent.prompt",
-                  resource == Dekopon::Agent::"reviewer");
-           @id("fetch")
-           permit(principal, action == Dekopon::Action::"http-probe.fetch",
-                  resource == Dekopon::Provider::"http-probe");"#,
+                  resource == Dekopon::Agent::"reviewer");"#,
     );
     let secrets = [ALICE, BOB].map(|sender| {
         let secret = sender.secret();
@@ -88,9 +94,12 @@ async fn start_broker(
         writeln!(
             policy,
             r#"@id("{0}-credential")
+               permit(principal == Dekopon::Principal::"{0}", action == Dekopon::Action::"{1}",
+                      resource == Dekopon::Provider::"http-probe");
+               @id("{0}-secret")
                permit(principal == Dekopon::Principal::"{0}", action == Dekopon::Action::"secret.use",
                       resource == Dekopon::Secret::"{secret}");"#,
-            sender.principal
+            sender.principal, sender.capability
         )
         .unwrap();
         json!({
@@ -98,8 +107,8 @@ async fn start_broker(
             "source": {"kind": "secureFile", "path": credential},
             "destinations": [authority],
             "bindings": [{
-                "id": sender.service, "capabilities": ["http-probe.fetch"], "sink": "httpBearer",
-                "allowedHosts": [authority], "allowedMethods": ["GET"],
+                "id": sender.service, "capabilities": [sender.capability], "sink": "httpBearer",
+                "allowedHosts": [authority], "allowedMethods": [sender.method],
                 "allowedPaths": [{"match": "exact", "path": sender.path()}]
             }]
         })
@@ -125,10 +134,13 @@ async fn start_broker(
         },
         "capabilities": {"http-probe": {
             "constraints": {"timeoutMs": 5000, "http": {
-                "allowedHosts": [authority], "allowedMethods": ["GET"], "maxRequests": 1,
+                "allowedHosts": [authority], "allowedMethods": ["GET","DELETE"], "maxRequests": 1,
                 "maxRequestBytes": 65536, "maxResponseBytes": 65536, "allowPlaintextLoopback": true
             }},
-            "capabilities": {"http-probe.fetch": {}}
+            "capabilities": {
+                (ALICE.capability): {"defaultSecretUse": {"drn": ALICE.secret(), "sink":"httpBearer"}},
+                (BOB.capability): {"defaultSecretUse": {"drn": BOB.secret(), "sink":"httpBearer"}}
+            }
         }}
     });
     write_private(&config_path, &serde_json::to_vec(&config).unwrap());
@@ -164,12 +176,7 @@ async fn start_broker(
     )
 }
 
-async fn replay(
-    directory: &Path,
-    broker: &ResolvedBroker,
-    models: Arc<ModelScript>,
-    order: [Sender; 2],
-) {
+async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>, String) {
     let mut doc = document(directory);
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
@@ -197,10 +204,23 @@ async fn replay(
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
     generation.set_follow(Some(Arc::clone(&follow)));
+    (generation, follow, key)
+}
 
+async fn replay(
+    directory: &Path,
+    broker: &ResolvedBroker,
+    models: Arc<ModelScript>,
+    order: [Sender; 2],
+) {
+    let (generation, follow, _) = invited_group(directory).await;
+    let mut second = group_message(order[1], REPLY, Some(ROOT));
+    if order[1].principal == ALICE.principal {
+        second["type"] = json!("app_mention");
+    }
     let socket = spawn_socket_mock(vec![
         events_envelope("first", group_message(order[0], ROOT, None)),
-        events_envelope("second", group_message(order[1], REPLY, Some(ROOT))),
+        events_envelope("second", second),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url]));
     let mut transport = crate::transport::slack::SlackTransport::new(
@@ -223,9 +243,12 @@ async fn replay(
     );
 
     let (send, receive) = mpsc::channel(2);
-    for _ in 0..order.len() {
+    for (index, sender) in order.into_iter().enumerate() {
         let message = next_message(&mut transport).await;
-        assert_eq!(message.addressed, Some(false));
+        assert_eq!(
+            message.addressed,
+            Some(index == 1 && sender.principal == ALICE.principal)
+        );
         send.try_send(TransportEvent::Message(Box::new(message)))
             .unwrap();
     }
@@ -254,6 +277,64 @@ fn group_message(sender: Sender, timestamp: &str, thread: Option<&str>) -> Value
     event
 }
 
+#[tokio::test]
+async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_join_a_new_invitation()
+{
+    let directory = temporary();
+    let (generation, follow, key) = invited_group(directory.path()).await;
+    let mut later = unfurled_forward("image");
+    later["channel"] = json!(ROOM);
+    later["channel_type"] = json!("mpim");
+    later["message"]["user"] = json!(ALICE.user);
+    let socket = spawn_socket_mock(vec![
+        events_envelope("original", group_message(ALICE, ROOT, None)),
+        events_envelope("unfurl", later),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url]));
+    let mut transport = crate::transport::slack::SlackTransport::new(
+        TRANSPORT.into(),
+        http.base,
+        "app-fixture".into(),
+        "bot-fixture".into(),
+        SlackExperience::Agent,
+    )
+    .unwrap()
+    .with_generation(generation.clone());
+    transport.connect().await.unwrap();
+    let original = next_message(&mut transport).await;
+    assert!(matches!(&original.message_id, MessageId::Follow(id, _) if id == ROOT));
+    let TransportEvent::LateForward(late) = transport.next().await.unwrap() else {
+        panic!("expected late group attachment");
+    };
+    assert_eq!(late.subject, original.subject);
+    assert_eq!(late.conversation, original.conversation);
+    assert_eq!(late.reply, original.reply);
+    assert_eq!(late.message_id.native_id(), original.message_id.native_id());
+    assert_eq!(late.assets[0].name, "scene.png");
+
+    follow.leave(&key).unwrap();
+    follow
+        .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    let (broker, _) = stub_broker(directory.path(), Vec::new()).await;
+    let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+    running.follow = Some(follow);
+    let gateway = Gateway::serving(
+        Arc::new(running),
+        generation,
+        Arc::default(),
+        Arc::new(BTreeMap::from([(TRANSPORT.into(), transport.driver())])),
+    );
+    let mut sessions = tokio::task::JoinSet::new();
+    gateway.dispatch(
+        &mut sessions,
+        &mut Collector::new(&[], 1),
+        &mut crate::follow::Debounce::default(),
+        original,
+    );
+    assert!(sessions.is_empty());
+}
+
 fn assert_broker_decisions(capture: &CaptureLayer, order: [Sender; 2]) {
     let target = "dekopon_broker::audit";
     let decisions = capture.events_where(
@@ -263,43 +344,30 @@ fn assert_broker_decisions(capture: &CaptureLayer, order: [Sender; 2]) {
             ("decision.point", "invocation"),
         ],
     );
-    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    assert_eq!(decisions.len(), order.len(), "{decisions:?}");
     let executions = capture.events_where(target, &[("audit.event", "broker.execution")]);
-    assert_eq!(executions.len(), 2, "the denied calls must never execute");
-    let mut invocations = std::collections::BTreeSet::new();
-    for ((sender, timestamp), turn) in order
-        .into_iter()
-        .zip([ROOT, REPLY])
-        .zip(decisions.as_chunks::<2>().0)
-    {
-        for (decision, requested) in turn.iter().zip([ALICE, BOB]) {
-            assert_eq!(decision.field("principal"), Some(sender.principal));
-            assert_eq!(decision.field("subject"), Some(sender.subject().as_str()));
-            assert_eq!(decision.field("capability.id"), Some("http-probe.fetch"));
-            assert_eq!(decision.field("transport.id"), Some(TRANSPORT));
-            assert_eq!(
-                decision.field("conversation.kind"),
-                Some("groupDirectMessage")
-            );
-            assert_eq!(decision.field("conversation.container"), Some(TEAM));
-            assert_eq!(decision.field("conversation.id"), Some(ROOM));
-            assert_eq!(decision.field("conversation.thread"), Some(ROOT));
-            assert_eq!(decision.field("delivery.id"), Some(timestamp));
-            assert_eq!(decision.field("secret"), Some(requested.secret().as_str()));
-            let invocation = decision.field("invocation.id").unwrap();
-            assert!(invocations.insert(invocation));
-            let execution = executions
-                .iter()
-                .find(|event| event.field("invocation.id") == Some(invocation));
-            if sender.principal == requested.principal {
-                assert_eq!(decision.field("decision.allowed"), Some("true"));
-                assert_eq!(execution.unwrap().field("outcome"), Some("Succeeded"));
-            } else {
-                assert_eq!(decision.field("decision.allowed"), Some("false"));
-                assert_eq!(decision.field("decision.reason"), Some("secret-denied"));
-                assert!(execution.is_none());
-            }
-        }
+    assert_eq!(executions.len(), order.len());
+    for ((sender, timestamp), decision) in order.into_iter().zip([ROOT, REPLY]).zip(decisions) {
+        assert_eq!(decision.field("principal"), Some(sender.principal));
+        assert_eq!(decision.field("subject"), Some(sender.subject().as_str()));
+        assert_eq!(decision.field("capability.id"), Some(sender.capability));
+        assert_eq!(decision.field("transport.id"), Some(TRANSPORT));
+        assert_eq!(
+            decision.field("conversation.kind"),
+            Some("groupDirectMessage")
+        );
+        assert_eq!(decision.field("conversation.container"), Some(TEAM));
+        assert_eq!(decision.field("conversation.id"), Some(ROOM));
+        assert_eq!(decision.field("conversation.thread"), Some(ROOT));
+        assert_eq!(decision.field("delivery.id"), Some(timestamp));
+        assert_eq!(decision.field("decision.allowed"), Some("true"));
+        assert_eq!(decision.field("secret"), Some(sender.secret().as_str()));
+        let invocation = decision.field("invocation.id").unwrap();
+        let execution = executions
+            .iter()
+            .find(|event| event.field("invocation.id") == Some(invocation))
+            .unwrap();
+        assert_eq!(execution.field("outcome"), Some("Succeeded"));
     }
 }
 
@@ -314,10 +382,10 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
     let script = [ALICE, BOB]
         .map(|request| {
             format!(
-                "httpprobe fetch --uri {}{} --bearer {}",
+                "httpprobe {} --uri {}{}",
+                request.command,
                 upstream.base,
-                request.path(),
-                request.secret()
+                request.path()
             )
         })
         .join("\n");
@@ -338,6 +406,14 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
         );
         for (index, sender) in order.into_iter().enumerate() {
             let prompt = models.prompt(2 * index);
+            let denied = order[1 - index].capability;
+            let result = models.prompt(2 * index + 1);
+            assert!(
+                result.iter().any(|(_, text)| text.contains(&format!(
+                    "requires capability {denied}, which is not granted"
+                ))),
+                "{result:?}"
+            );
             let users = prompt
                 .iter()
                 .filter(|(role, _)| role == "user")
@@ -370,7 +446,7 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
         assert!(body.is_empty());
         assert_eq!(
             headers.lines().next(),
-            Some(format!("GET {} HTTP/1.1", sender.path()).as_str())
+            Some(format!("{} {} HTTP/1.1", sender.method, sender.path()).as_str())
         );
         let authorization = headers
             .lines()

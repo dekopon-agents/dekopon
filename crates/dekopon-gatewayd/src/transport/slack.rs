@@ -465,13 +465,10 @@ impl SlackTransport {
             .routes
             .follow_routes(&self.name, &conversation)
             .any(|route| {
-                let key = route.follow_key(&conversation);
-                generation.follow_table().is_some_and(|table| {
-                    matches!(
-                        table.ticket(&key, SystemTime::now()),
-                        crate::follow::FollowTicket::Active { .. }
-                    )
-                })
+                matches!(
+                    self.follow_ticket(route, &conversation),
+                    crate::follow::FollowTicket::Active { .. }
+                )
             })
         {
             return Ok(());
@@ -497,12 +494,25 @@ impl SlackTransport {
             .and_then(AttestedSubject::one)
             .map_err(TransportError::Subject)?;
         self.pending.push_back(TransportEvent::FollowLeave {
-            subject,
+            subject: Box::new(subject),
             transport: self.name.clone(),
             conversation,
             received: received.clone(),
         });
         Ok(())
+    }
+
+    fn follow_ticket(
+        &self,
+        route: &crate::routes::BoundRoute,
+        conversation: &Conversation,
+    ) -> crate::follow::FollowTicket {
+        self.generation
+            .as_ref()
+            .and_then(crate::gateway::CurrentGeneration::follow_table)
+            .map_or(crate::follow::FollowTicket::Absent, |table| {
+                table.ticket(&route.follow_key(conversation), SystemTime::now())
+            })
     }
 
     async fn routable(
@@ -582,19 +592,18 @@ impl SlackTransport {
                 .follow_routes(&self.name, &conversation)
                 .next()
         });
-        let followed = follow_route.is_some_and(|route| {
-            let key = route.follow_key(&conversation);
-            self.generation
-                .as_ref()
-                .and_then(crate::gateway::CurrentGeneration::follow_table)
-                .is_some_and(|table| {
-                    table.ticket(&key, SystemTime::now()) != crate::follow::FollowTicket::Absent
-                })
+        let ticket = follow_route.map_or(crate::follow::FollowTicket::Absent, |route| {
+            self.follow_ticket(route, &conversation)
         });
+        let followed = ticket != crate::follow::FollowTicket::Absent;
+        let mut message_id = MessageId::Native(ts.to_owned());
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _) if kind == ConversationKind::GroupDirectMessage && follow_route.is_some() => {
-                if !explicitly_addressed && !followed {
-                    return Ok(None);
+                if !explicitly_addressed {
+                    let crate::follow::FollowTicket::Active { invitation, .. } = ticket else {
+                        return Ok(None);
+                    };
+                    message_id = MessageId::Follow(ts.to_owned(), invitation);
                 }
                 None
             }
@@ -640,7 +649,7 @@ impl SlackTransport {
             transport_kind: ChatTransportKind::Slack,
             subject,
             conversation,
-            message_id: MessageId::Native(ts.to_owned()),
+            message_id,
             text: projection.text,
             control_text: Some(projection.control),
             slack_room_text: (kind == ConversationKind::GroupDirectMessage)
@@ -670,7 +679,8 @@ impl SlackTransport {
     }
 
     fn remember_for_late_forward(&mut self, team: &str, event: &Value, message: &InboundMessage) {
-        let requested = message.addressed == Some(true)
+        let requested = matches!(message.message_id, MessageId::Follow(..))
+            || message.addressed == Some(true)
             || message.conversation.kind == ConversationKind::DirectMessage
             || message
                 .thread_continuation
@@ -757,7 +767,8 @@ impl SlackTransport {
     fn deliver_late_forward(&mut self, late: InboundMessage) {
         let queued = self.pending.iter_mut().find_map(|event| {
             if let TransportEvent::Message(message) = event
-                && message.message_id == late.message_id
+                && message.message_id.native_id() == late.message_id.native_id()
+                && message.subject == late.subject
                 && message.conversation == late.conversation
             {
                 Some(message)
