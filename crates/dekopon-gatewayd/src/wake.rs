@@ -506,6 +506,7 @@ impl From<ScriptOutcome> for Verdict {
 
 pub(crate) struct SessionWakes {
     anchor: Anchor,
+    turn_received_at: std::time::Instant,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -518,7 +519,7 @@ pub(crate) struct SessionWakes {
 
 impl SessionWakes {
     pub(crate) fn new(
-        anchor: Anchor,
+        (anchor, turn_received_at): (Anchor, std::time::Instant),
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -527,6 +528,7 @@ impl SessionWakes {
     ) -> Self {
         Self {
             job_control,
+            turn_received_at,
             bounds: store.bounds(),
             anchor,
             store,
@@ -640,6 +642,7 @@ impl WakeRegistrar for SessionWakes {
                         self.broker.clone(),
                         self.runtime.clone(),
                         *limits,
+                        self.turn_received_at,
                     )));
                 }
                 let probe = Probe::baseline(script, &leg, &self.shell)?;
@@ -717,6 +720,7 @@ pub(crate) fn run_tick(
                         broker.clone(),
                         runtime.clone(),
                         job_limits,
+                        std::time::Instant::now(),
                     )));
                 }
                 tick.run(&leg, &shell)

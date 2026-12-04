@@ -655,6 +655,7 @@ impl JobContext {
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
         limits: ShellLimits,
+        turn_received_at: Instant,
     ) -> Self {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
@@ -664,7 +665,7 @@ impl JobContext {
         Self {
             jobs,
             owner,
-            turn_received_at: Instant::now(),
+            turn_received_at,
             anchor,
             broker,
             runtime,

@@ -16,7 +16,10 @@ const ALICE: &str = "u0alice";
 const BOB: &str = "u0bob";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn room_config(directory: &Path) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
+async fn room_config(
+    directory: &Path,
+    watch_jobs: bool,
+) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
     let mut doc = document(directory);
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
@@ -27,6 +30,11 @@ async fn room_config(directory: &Path) -> (crate::ResolvedConfig, Arc<RoutingTab
     doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
         "durable": {"path": directory.join("state").join("state.sqlite")}});
+    if watch_jobs {
+        doc["routes"][0]["wakes"] = json!(true);
+        doc["routes"][0]["limits"] = json!({"jobTimeoutMs": 10000});
+        doc["sessions"]["wakes"] = json!({});
+    }
     let config = resolved(directory, &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     (config, routes)
@@ -195,7 +203,7 @@ enum Stop {
 
 async fn pending_room_stop(stop: Stop) {
     let directory = temporary();
-    let (_, routes) = room_config(directory.path()).await;
+    let (_, routes) = room_config(directory.path(), false).await;
     let socket_path = directory.path().join("broker.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -384,7 +392,7 @@ async fn slack_events(
 }
 
 async fn invite_restart_stop(directory: &Path, broker: ResolvedBroker) {
-    let (config, routes) = room_config(directory).await;
+    let (config, routes) = room_config(directory, false).await;
     let key = routes.routes()[0].follow_key(&native_message(ALICE, FIRST, FIRST, "").conversation);
     {
         let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
@@ -575,7 +583,7 @@ async fn answer_stay(listener: &UnixListener) {
 async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorization_and_storage() {
     for approved in [true, false] {
         let dir = temporary();
-        let (config, routes) = room_config(dir.path()).await;
+        let (config, routes) = room_config(dir.path(), false).await;
         let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
         let store = store.unwrap();
         let table = Arc::new(FollowTable::restored(
@@ -685,4 +693,87 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
             matches!(restored.follows.as_slice(), [(FollowHome::Retained, row)] if row.key == key)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() {
+    let dir = temporary();
+    let (_, routes) = room_config(dir.path(), true).await;
+    let socket_path = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let broker = ResolvedBroker {
+        socket_path,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    let models = ModelScript::new([
+        super::wakes::wake_call(
+            &json!({"action":"watch", "note":"report", "script":"true & wait $!; exit 1",
+            "everySeconds":60,"forSeconds":3600}),
+        ),
+        answer("Registered."),
+    ]);
+    let mut running = Arc::into_inner(runner(broker, models, 2)).unwrap();
+    running.wakes = Some(super::wakes::wake_store(dir.path()));
+    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+    let message = native_message(ALICE, FIRST, FIRST, "Register a watch.");
+    let key = routes.routes()[0].follow_key(&message.conversation);
+    table
+        .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    let old = invitation(&table, &key);
+    running.follow = Some(Arc::clone(&table));
+    let jobs = Arc::clone(&running.jobs);
+    let owner = crate::jobs::JobOwner::of(&message);
+    let (sender, task) = start_gateway(
+        Arc::new(running),
+        CurrentGeneration::boot(routes, Arc::new(vec!["stop".into()])),
+        None,
+        Arc::new(RecordingDriver::default()),
+    );
+    send(&sender, message);
+    let lead = Exchange::accept(&listener).await;
+    send(
+        &sender,
+        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
+    );
+    let leave = Exchange::accept(&listener).await;
+    assert_leave(&leave.request, ALICE, FIRST);
+    lead.answer(listing("alice", vec![capability("cli-probe.upper")]))
+        .await;
+    let baseline = Exchange::accept(&listener).await;
+    baseline.answer(probe_listing()).await;
+    let child = Exchange::accept(&listener).await;
+    assert!(
+        matches!(&child.request.request, BrokerRequest::Capabilities {attestation: Some(claim), ..}
+        if claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Probe))
+    );
+    assert_eq!(jobs.list(&owner).len(), 1);
+    leave
+        .answer(ResponseEnvelope::invocation(
+            record_success(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .await;
+    tokio::time::timeout(TIMEOUT, table.wait_for_group_stop(&key))
+        .await
+        .expect("the broker's stop decision was applied");
+    assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+    child.answer(probe_listing()).await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let rows = jobs.list(&owner);
+            if let dekopon_process::JobState::Finished { outcome, .. } = rows[0].state {
+                assert_eq!(outcome, dekopon_process::JobOutcome::Cancelled);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("approved stop cancelled the baseline probe job");
+    finish_gateway(sender, task).await;
 }
