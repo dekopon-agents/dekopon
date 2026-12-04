@@ -214,6 +214,7 @@ impl LeaveCause {
 pub(crate) struct FollowTable {
     store: Option<Arc<DurableStore>>,
     homes: Mutex<HashMap<String, FollowHome>>,
+    duplicate_homes: Mutex<HashMap<String, Vec<FollowHome>>>,
     resident: Mutex<HashMap<String, Marked>>,
     written: Mutex<HashMap<String, MarkerSeq>>,
     writer: Mutex<HashSet<String>>,
@@ -300,16 +301,25 @@ impl FollowTable {
         follows: Vec<(FollowHome, FollowRow)>,
         now: SystemTime,
     ) -> Self {
-        let mut resident = HashMap::new();
+        let mut resident = HashMap::<String, Marked>::new();
+        let mut duplicate_homes = HashMap::<String, Vec<FollowHome>>::new();
         let mut written = HashMap::new();
         let mut live: Vec<_> = follows
             .into_iter()
             .filter(|(_, row)| row.marker.until_ms > millis(now))
             .collect();
         live.sort_by_key(|(_, row)| std::cmp::Reverse(row.marker.until_ms));
-        live.truncate(MAX_TICKETS);
-        for (index, (home, row)) in live.into_iter().enumerate() {
-            let seq = MarkerSeq(index as u64);
+        for (home, row) in live {
+            if let Some(current) = resident.get(&row.key) {
+                if current.home != home {
+                    duplicate_homes.entry(row.key).or_default().push(home);
+                }
+                continue;
+            }
+            if resident.len() == MAX_TICKETS {
+                continue;
+            }
+            let seq = MarkerSeq(resident.len() as u64);
             resident.insert(
                 row.key.clone(),
                 Marked {
@@ -330,6 +340,7 @@ impl FollowTable {
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
             homes: Mutex::new(HashMap::new()),
+            duplicate_homes: Mutex::new(duplicate_homes),
             store,
         }
     }
@@ -485,9 +496,16 @@ impl FollowTable {
         let home = resident.or_else(|| self.homes.lock().get(key).cloned());
         self.suspend(key);
         let _disk = self.disk.lock();
+        let mut duplicates = self.duplicate_homes.lock();
+        if let Some(homes) = duplicates.get(key) {
+            for prior in homes {
+                self.persist(key, prior, Persist::Unfollow)?;
+            }
+        }
         if let Some(home) = home {
             self.persist(key, &home, Persist::Leave)?;
         }
+        duplicates.remove(key);
         self.homes.lock().remove(key);
         self.written.lock().remove(key);
         let mut writer = self.writer.lock();
@@ -497,8 +515,20 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend(&self, key: &str) -> bool {
+        self.suspend_if(key, |_| true)
+    }
+
+    pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
+        self.suspend_if(key, |entry| entry.marker.until_ms <= millis(now))
+    }
+
+    fn suspend_if(&self, key: &str, eligible: impl FnOnce(&Marked) -> bool) -> bool {
         let mut writer = self.writer.lock();
-        let removed = self.resident.lock().remove(key);
+        let mut resident = self.resident.lock();
+        if !resident.get(key).is_some_and(eligible) {
+            return false;
+        }
+        let removed = resident.remove(key);
         if let Some(marked) = &removed {
             self.homes
                 .lock()
@@ -1354,6 +1384,56 @@ mod tests {
         ));
         table.leave(&key).unwrap();
         assert!(table.stay_and_write(&key, home(), now).is_ok());
+    }
+
+    #[test]
+    fn a_stale_lapse_cannot_suspend_a_new_invitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "d".repeat(64);
+        let now = SystemTime::now();
+        lapse(&table, &key, now);
+        assert_eq!(table.ticket(&key, now), FollowTicket::Lapsed);
+        table.stay_and_write(&key, home(), now).unwrap();
+        let renewed = table.ticket(&key, now);
+        assert!(!table.suspend_lapsed(&key, now));
+        assert_eq!(table.ticket(&key, now), renewed);
+        assert!(matches!(renewed, FollowTicket::Active { .. }));
+    }
+
+    #[test]
+    fn duplicate_restored_homes_keep_the_latest_ticket_and_reinvitation_has_a_fresh_id() {
+        let now = SystemTime::now();
+        let key = "a".repeat(64);
+        let row = |duration| FollowRow {
+            key: key.clone(),
+            marker: FollowMarker {
+                at_ms: millis(now),
+                until_ms: millis(now) + duration,
+            },
+        };
+        let (_dir, store, seed) = follow_table();
+        let rows = vec![(home(), row(10_000)), (FollowHome::Retained, row(20_000))];
+        for (home, row) in &rows {
+            seed.persist(&key, home, Persist::Follow(row.marker))
+                .unwrap();
+        }
+        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), rows, now));
+        let FollowTicket::Active {
+            invitation,
+            until_ms,
+        } = table.ticket(&key, now)
+        else {
+            panic!("latest ticket restored");
+        };
+        assert_eq!(until_ms, millis(now) + 20_000);
+        table.leave(&key).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
+        table.stay_and_write(&key, home(), now).unwrap();
+        assert!(
+            !table
+                .ticket(&key, now)
+                .admits(&MessageId::Follow("old".into(), invitation))
+        );
     }
 
     #[test]

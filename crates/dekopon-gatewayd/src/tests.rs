@@ -7604,26 +7604,27 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
     assert_eq!(models.requests(), 0);
 }
 
+fn group_turn(user: &str, ts: &str) -> InboundMessage {
+    let mut msg = message(ts);
+    msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+    msg.conversation.kind = ConversationKind::GroupDirectMessage;
+    msg.conversation.container = Some(TEAM.to_ascii_lowercase());
+    msg.conversation.thread = Some(format!("root-{ts}"));
+    msg.reply = ReplyTarget::Slack {
+        channel: msg.conversation.id.to_uppercase(),
+        thread_ts: msg.conversation.thread.clone(),
+    };
+    msg.assets = vec![pending(ts, "text/plain", 8)];
+    msg.subject =
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+    msg.message_id = MessageId::Native(ts.into());
+    msg
+}
+
 #[test]
-fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     let gate = SessionGate::new(2);
     let route = route(model_config());
-    let incoming = |user, ts: &str| {
-        let mut msg = message(ts);
-        msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
-        msg.conversation.kind = ConversationKind::GroupDirectMessage;
-        msg.conversation.container = Some(TEAM.to_ascii_lowercase());
-        msg.conversation.thread = Some(format!("root-{ts}"));
-        msg.reply = ReplyTarget::Slack {
-            channel: msg.conversation.id.to_uppercase(),
-            thread_ts: msg.conversation.thread.clone(),
-        };
-        msg.assets = vec![pending(ts, "text/plain", 8)];
-        msg.subject =
-            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
-        msg.message_id = MessageId::Native(ts.into());
-        msg
-    };
     let admit = |msg| {
         gate.admit(
             &route,
@@ -7631,23 +7632,78 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
             crate::collection::Dispositions::new(Vec::new()),
         )
     };
-    let crate::session::Admit::Admitted(mut admission, _, _) = admit(incoming("u1", "1")) else {
+    let crate::session::Admit::Admitted(first, _, _) = admit(group_turn("u1", "b")) else {
+        panic!("running group turn");
+    };
+    let mut job = group_turn("u1", "a");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    let original = job.conversation.clone();
+    assert!(matches!(admit(job), crate::session::Admit::Queued));
+    assert_eq!(
+        first.next_or_release().unwrap().1.message.conversation,
+        original
+    );
+}
+
+#[test]
+fn a_native_stop_reaches_running_and_queued_work_across_agent_changes() {
+    let gate = SessionGate::new(2);
+    let old = route(model_config());
+    let mut new = route(model_config());
+    new.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(_first, _, _) = admit(&old, group_turn("u1", "a")) else {
+        panic!("old agent running");
+    };
+    let crate::session::Admit::Admitted(second, _, _) = admit(&new, group_turn("u2", "b")) else {
+        panic!("new agent running");
+    };
+    let target = group_turn("u1", "a");
+    let stop = crate::transport::CancelRequest {
+        transport: target.transport.clone(),
+        conversation_id: target.conversation.key(),
+        subject: target.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
+    let outcome = gate.cancel(&stop);
+    assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
+    assert!(outcome.dropped);
+    assert!(second.next_or_release().is_none());
+}
+
+#[test]
+fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(mut admission, _, _) = admit(group_turn("u1", "1")) else {
         panic!("first turn admitted");
     };
     let arrivals = [("u1", "2"), ("u2", "3"), ("u2", "4"), ("u1", "5")];
     for (user, ts) in arrivals {
         assert!(matches!(
-            admit(incoming(user, ts)),
+            admit(group_turn(user, ts)),
             crate::session::Admit::Queued
         ));
     }
-    let mut other_room = incoming("u1", "1");
+    let mut other_room = group_turn("u1", "1");
     other_room.conversation.id = "other-room".into();
     assert!(matches!(
         admit(other_room),
         crate::session::Admit::Admitted(..)
     ));
-    let stopped = incoming("u1", "cancelled");
+    let stopped = group_turn("u1", "cancelled");
     let request = crate::transport::CancelRequest {
         transport: stopped.transport.clone(),
         conversation_id: stopped.conversation.key(),
@@ -7656,13 +7712,13 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
     };
     assert!(matches!(admit(stopped), crate::session::Admit::Queued));
     assert!(gate.cancel(&request).dropped);
-    let mut late = incoming("u2", "3");
+    let mut late = group_turn("u2", "3");
     late.assets = vec![pending("late", "image/png", 16)];
     late.text = "late attachment".into();
     gate.enrich(Box::new(late)).unwrap();
     for (user, ts) in arrivals {
         let (next, queued) = admission.next_or_release().unwrap();
-        let expected = incoming(user, ts);
+        let expected = group_turn(user, ts);
         assert_eq!(queued.message.subject, expected.subject);
         assert_eq!(queued.message.message_id, expected.message_id);
         if ts == "3" {

@@ -745,7 +745,10 @@ impl SessionGate {
             if message.subject.name() == &running.subject
                 && match message.message_id {
                     MessageId::Native(_) => participants::steerable_chat(&message),
-                    MessageId::Job { .. } => receipts.deliveries.is_empty(),
+                    MessageId::Job { .. } => {
+                        receipts.deliveries.is_empty()
+                            && running.native_conversation == message.conversation.key()
+                    }
                     MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => false,
                 }
                 && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
@@ -932,36 +935,31 @@ impl SessionGate {
     }
 
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
-        let key = (request.transport.clone(), request.conversation_id.clone());
-        let mut entries = self.in_flight.lock();
-        // Native controls still name a thread. Search the bounded room queues for that
-        // sender and native target when the ordinary thread key has no holder.
-        let target = if entries.contains_key(&key) {
-            Some(key)
-        } else {
-            entries.iter().find_map(|(key, holder)| {
-                let Holder::Session(running) = holder else {
-                    return None;
-                };
-                (key.0 == request.transport
-                    && key.1.starts_with("group/")
-                    && ((running.subject.canonical() == request.subject
-                        && running.native_conversation == request.conversation_id)
-                        || running.follow_ups.iter().any(|next| {
-                            next.message.subject.name().canonical() == request.subject
-                                && next.message.conversation.key() == request.conversation_id
-                        })))
-                .then(|| key.clone())
-            })
+        let mut outcome = StopOutcome {
+            running: CancelOutcome::NoSession,
+            dropped: false,
         };
-        let Some(Holder::Session(running)) = target.and_then(|key| entries.get_mut(&key)) else {
-            return StopOutcome {
-                running: CancelOutcome::NoSession,
-                dropped: false,
+        for ((transport, scope), holder) in self.in_flight.lock().iter_mut() {
+            if transport != &request.transport
+                || (scope != &request.conversation_id && !scope.starts_with("group/"))
+            {
+                continue;
+            }
+            let Holder::Session(running) = holder else {
+                continue;
             };
-        };
-        let before = running.steers.len() + running.follow_ups.len();
-        running.steers.retain(|queued| {
+            let stop = running.stop_native(request);
+            outcome.dropped |= stop.dropped;
+            outcome.running = outcome.running.max(stop.running);
+        }
+        outcome
+    }
+}
+
+impl Running {
+    fn stop_native(&mut self, request: &CancelRequest) -> StopOutcome {
+        let before = self.steers.len() + self.follow_ups.len();
+        self.steers.retain(|queued| {
             let keep = queued.message().subject.name().canonical() != request.subject
                 || queued.message().conversation.key() != request.conversation_id;
             if !keep {
@@ -978,7 +976,7 @@ impl SessionGate {
             }
             keep
         });
-        running.follow_ups.retain_mut(|followup| {
+        self.follow_ups.retain_mut(|followup| {
             let keep = followup.message.subject.name().canonical() != request.subject
                 || followup.message.conversation.key() != request.conversation_id;
             if !keep {
@@ -988,22 +986,21 @@ impl SessionGate {
             }
             keep
         });
-        if running.native_conversation == request.conversation_id {
-            running
-                .turn
+        if self.native_conversation == request.conversation_id {
+            self.turn
                 .retain(|turn| turn.subject.canonical() != request.subject);
         }
-        let dropped = before != running.steers.len() + running.follow_ups.len();
-        let outcome = if running.subject.canonical() != request.subject
-            || running.native_conversation != request.conversation_id
-        {
+        let dropped = before != self.steers.len() + self.follow_ups.len();
+        let outcome = if self.native_conversation != request.conversation_id {
+            CancelOutcome::NoSession
+        } else if self.subject.canonical() != request.subject {
             CancelOutcome::OtherSubject
-        } else if running
+        } else if self
             .cancellation
             .cancel(CancelSource::User { via: request.via })
         {
             CancelOutcome::Cancelled
-        } else if running.cancellation.is_cancelled() {
+        } else if self.cancellation.is_cancelled() {
             CancelOutcome::AlreadyCancelled
         } else {
             CancelOutcome::Completing
@@ -1346,13 +1343,14 @@ impl Drop for CancellationOnDrop {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// When multiple generations hold a native target, report the strongest stop outcome.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum CancelOutcome {
-    Cancelled,
     NoSession,
     OtherSubject,
-    AlreadyCancelled,
     Completing,
+    AlreadyCancelled,
+    Cancelled,
 }
 
 impl CancelOutcome {

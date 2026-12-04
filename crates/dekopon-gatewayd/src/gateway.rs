@@ -960,13 +960,18 @@ impl Gateway {
         route: usize,
         cause: follow::LeaveCause,
     ) {
-        pending.remove(&key);
         let Some(table) = self.runner.follow.as_ref() else {
             return;
         };
-        if !table.suspend(&key) {
+        let suspended = if matches!(cause, follow::LeaveCause::Lapse) {
+            table.suspend_lapsed(&key, SystemTime::now())
+        } else {
+            table.suspend(&key)
+        };
+        if !suspended {
             return;
         }
+        pending.remove(&key);
         tracing::info!(
             audit.event = "gateway.follow",
             operation = "banished",
