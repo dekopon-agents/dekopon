@@ -3145,13 +3145,12 @@ async fn session_turn(
                 (
                     Arc::clone(table),
                     route.follow_key(&message.conversation),
-                    if message.is_slack_group_dm() {
-                        crate::follow::FollowHome::Retained
-                    } else {
-                        durable_home(route, message).map_or(
-                            crate::follow::FollowHome::Memory,
-                            crate::follow::FollowHome::Conversation,
-                        )
+                    match durable_home(route, message) {
+                        None => crate::follow::FollowHome::Memory,
+                        Some(_) if message.is_slack_group_dm() => {
+                            crate::follow::FollowHome::Retained
+                        }
+                        Some(home) => crate::follow::FollowHome::Conversation(home),
                     },
                     route.route_index,
                 )
