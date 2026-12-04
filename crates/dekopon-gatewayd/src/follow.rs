@@ -214,7 +214,6 @@ impl LeaveCause {
 pub(crate) struct FollowTable {
     store: Option<Arc<DurableStore>>,
     homes: Mutex<HashMap<String, FollowHome>>,
-    duplicate_homes: Mutex<HashMap<String, Vec<FollowHome>>>,
     resident: Mutex<HashMap<String, Marked>>,
     written: Mutex<HashMap<String, MarkerSeq>>,
     writer: Mutex<HashSet<String>>,
@@ -292,7 +291,6 @@ impl PendingFollow {
 enum Persist {
     Follow(FollowMarker),
     Unfollow,
-    Leave,
 }
 
 impl FollowTable {
@@ -301,8 +299,7 @@ impl FollowTable {
         follows: Vec<(FollowHome, FollowRow)>,
         now: SystemTime,
     ) -> Self {
-        let mut resident = HashMap::<String, Marked>::new();
-        let mut duplicate_homes = HashMap::<String, Vec<FollowHome>>::new();
+        let mut resident = HashMap::new();
         let mut written = HashMap::new();
         let mut live: Vec<_> = follows
             .into_iter()
@@ -310,13 +307,10 @@ impl FollowTable {
             .collect();
         live.sort_by_key(|(_, row)| std::cmp::Reverse(row.marker.until_ms));
         for (home, row) in live {
-            if let Some(current) = resident.get(&row.key) {
-                if current.home != home {
-                    duplicate_homes.entry(row.key).or_default().push(home);
-                }
-                continue;
-            }
             if resident.len() == MAX_TICKETS {
+                break;
+            }
+            if resident.contains_key(&row.key) {
                 continue;
             }
             let seq = MarkerSeq(resident.len() as u64);
@@ -340,7 +334,6 @@ impl FollowTable {
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
             homes: Mutex::new(HashMap::new()),
-            duplicate_homes: Mutex::new(duplicate_homes),
             store,
         }
     }
@@ -366,15 +359,7 @@ impl FollowTable {
                     follow: key.to_owned(),
                 },
             )]),
-            (FollowHome::Conversation(conversation), Persist::Leave) => store.commit(vec![(
-                conversation.clone(),
-                Change::Leave {
-                    follow: key.to_owned(),
-                },
-            )]),
-            (FollowHome::Retained, Persist::Unfollow | Persist::Leave) => {
-                store.forget_retained_follow(key)
-            }
+            (FollowHome::Retained, Persist::Unfollow) => store.forget_retained_follow(key),
             (FollowHome::Retained, Persist::Follow(marker)) => store.retain_follow(key, marker),
         };
         result.map_err(|StoreFailed| FollowError::Store)
@@ -496,16 +481,15 @@ impl FollowTable {
         let home = resident.or_else(|| self.homes.lock().get(key).cloned());
         self.suspend(key);
         let _disk = self.disk.lock();
-        let mut duplicates = self.duplicate_homes.lock();
-        if let Some(homes) = duplicates.get(key) {
-            for prior in homes {
-                self.persist(key, prior, Persist::Unfollow)?;
-            }
+        if let (Some(store), Some(home)) = (&self.store, home) {
+            let owner = match &home {
+                FollowHome::Conversation(owner) => Some(owner),
+                FollowHome::Retained | FollowHome::Memory => None,
+            };
+            store
+                .leave_follow(key, owner)
+                .map_err(|StoreFailed| FollowError::Store)?;
         }
-        if let Some(home) = home {
-            self.persist(key, &home, Persist::Leave)?;
-        }
-        duplicates.remove(key);
         self.homes.lock().remove(key);
         self.written.lock().remove(key);
         let mut writer = self.writer.lock();
@@ -1434,6 +1418,49 @@ mod tests {
                 .ticket(&key, now)
                 .admits(&MessageId::Follow("old".into(), invitation))
         );
+    }
+
+    #[test]
+    fn leaving_a_reinvited_overflow_key_erases_both_durable_markers() {
+        let (_dir, store, seed) = follow_table();
+        let now = SystemTime::now();
+        let key = "f".repeat(64);
+        let marker = FollowMarker {
+            at_ms: millis(now),
+            until_ms: millis(now) + 60_000,
+        };
+        for home in [home(), FollowHome::Retained] {
+            seed.persist(&key, &home, Persist::Follow(marker)).unwrap();
+        }
+        let mut rows: Vec<_> = (0..MAX_TICKETS)
+            .map(|i| {
+                (
+                    FollowHome::Memory,
+                    FollowRow {
+                        key: format!("{i:064x}"),
+                        marker: FollowMarker {
+                            until_ms: marker.until_ms + 1,
+                            ..marker
+                        },
+                    },
+                )
+            })
+            .collect();
+        for home in [home(), FollowHome::Retained] {
+            rows.push((
+                home,
+                FollowRow {
+                    key: key.clone(),
+                    marker,
+                },
+            ));
+        }
+        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), rows, now));
+        assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
+        table.leave(&format!("{:064x}", 0)).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
+        table.leave(&key).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
     }
 
     #[test]
