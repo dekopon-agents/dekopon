@@ -3730,6 +3730,7 @@ async fn session_turn(
                 || crate::memory::generation::keep(window.recall),
                 |(source, text)| journal::Keep::SlackRoom {
                     message: source,
+                    delivered_reply: None,
                     text: dekopon_agent::memory::Kept::new(
                         &attributed_prompt(principal.as_ref(), text),
                         capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
@@ -3922,6 +3923,20 @@ async fn session_turn(
     let delivery = progress.terminal(terminal).await;
     let delivered = delivery.accepted();
     if delivered {
+        if let Some(answer) = delivered_answer.as_deref()
+            && let Some(PostReply {
+                keep:
+                    journal::Keep::SlackRoom {
+                        delivered_reply, ..
+                    },
+                ..
+            }) = deferred.record.as_mut()
+        {
+            *delivered_reply = Some(dekopon_agent::memory::Kept::new(
+                answer,
+                capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+            ));
+        }
         reply_delivered(completed_outcome);
     }
     attachments.finish(match (&outcome, delivery) {

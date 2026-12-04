@@ -72,13 +72,13 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             mapped("alice", "cli-probe.upper"),
             mapped("bob", "cli-probe.reverse"),
             ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
-            mapped("bob", "cli-probe.reverse"),
+            mapped("carol", "cli-probe.count"),
         ],
     )
     .await;
     let models = ModelScript::new([
         script_call("printf PRIVATE-TOOL-OUTPUT"),
-        answer("PRIVATE-ANSWER"),
+        answer("Public answer naming a kumquat"),
         decline_reply(),
         answer("third reply"),
     ]);
@@ -127,7 +127,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         "UNMAPPED-TEXT",
     );
     let third = room_message(
-        "u2",
+        "u4",
         "1700000000.000006",
         "1700000000.000005",
         "third room message",
@@ -185,9 +185,16 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         !prompt.contains("PRIVATE-") && !prompt.contains("UNMAPPED-TEXT"),
         "{prompt}"
     );
+    assert!(
+        prompt.contains("Public answer naming a kumquat"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("private-asset.txt"), "{prompt}");
     let replies = driver.0.lock();
-    assert_eq!(replies[0], (first.reply.clone(), "PRIVATE-ANSWER".into()));
+    assert_eq!(
+        replies[0],
+        (first.reply.clone(), "Public answer naming a kumquat".into())
+    );
     assert_eq!(
         replies.last().unwrap(),
         &(third.reply.clone(), "third reply".into())
@@ -216,7 +223,16 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             json!(inbound.message_id.to_string())
         );
         assert_eq!(header["assets"], json!([]));
-        assert_eq!(body.as_array().unwrap().len(), 1);
+        let items = body.as_array().unwrap();
+        match i {
+            0 => assert_eq!(
+                items[1]["assistant"]["text"],
+                "Public answer naming a kumquat"
+            ),
+            1 => assert_eq!(items.len(), 1, "silent turn contains only the question"),
+            2 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
+            _ => unreachable!(),
+        }
         assert!(
             body[0]["user"]["text"]
                 .as_str()
@@ -251,6 +267,49 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         assert_eq!(claim.scope.unwrap().conversation, inbound.conversation);
     }
     assert!(observed.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() {
+    struct Offline;
+    #[async_trait]
+    impl ChatDriver for Offline {
+        fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+            RecordingDriver::default().attachments_per_reply()
+        }
+
+        async fn reply(&self, _: &ReplyTarget, _: OutboundReply) -> Result<(), TransportError> {
+            Err(TransportError::Closed)
+        }
+    }
+
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let models = ModelScript::new([answer("undelivered draft")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let route = room_route();
+    let msg = room_message(
+        "u1",
+        "1700000000.000001",
+        "1700000000.000001",
+        "original question",
+    );
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room()
+        .journal_stem();
+    run_session(runner, route, msg, Arc::new(Offline)).await;
+    let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(records.len(), 1);
+    let items = records[0].1.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        items[0]["user"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("original question")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

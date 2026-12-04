@@ -101,7 +101,11 @@ pub(crate) struct Recalled {
 pub(crate) enum Keep {
     Everything,
     ExchangesOnly,
-    SlackRoom { message: RoomMessage, text: Kept },
+    SlackRoom {
+        message: RoomMessage,
+        text: Kept,
+        delivered_reply: Option<Kept>,
+    },
 }
 
 pub(crate) struct Entry<'a> {
@@ -140,9 +144,16 @@ impl Entry<'_> {
         let exchanges_only = match &self.keep {
             Keep::Everything => false,
             Keep::ExchangesOnly => true,
-            Keep::SlackRoom { message, text } => {
+            Keep::SlackRoom {
+                message,
+                text,
+                delivered_reply,
+            } => {
                 record.room_message = Some(message.clone());
                 record.original.push(Item::User(text.clone()));
+                if let Some(reply) = delivered_reply {
+                    record.original.push(Item::Assistant(reply.clone()));
+                }
                 return Ok((record, Vec::new()));
             }
         };
