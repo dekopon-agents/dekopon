@@ -852,7 +852,8 @@ async fn pending_room_stop(stop: Stop) {
         None,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     );
-    send(&sender, first);
+    // This case tests the denied room leave independently of a speaker stopping explicit work.
+    send(&sender, followed(first, old));
     let lead = Exchange::accept(&listener).await;
     assert!(matches!(
         lead.request.request,
@@ -1014,6 +1015,82 @@ async fn slack_events(
     .with_generation(generation);
     let identity = transport.connect().await.unwrap();
     (transport, identity)
+}
+
+#[tokio::test]
+async fn a_bare_room_stop_cancels_its_senders_explicit_turn_independently_of_leave() {
+    for invited in [false, true] {
+        let directory = temporary();
+        let (_, routes) = room_config(directory.path(), false).await;
+        let route = &routes.routes()[0];
+        let path = directory.path().join("broker.sock");
+        let listener = listen(&path);
+        let broker = ResolvedBroker {
+            socket_path: path,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        };
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        let explicit = native_message(ALICE, FIRST, FIRST, "own explicit turn");
+        let key = route.follow_key(&explicit.conversation);
+        if invited {
+            table
+                .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+                .unwrap();
+        }
+        let original = table.ticket(&key, SystemTime::now());
+        let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        running.follow = Some(Arc::clone(&table));
+        let crate::session::Admit::Admitted(admission, _, _) = running.gate.admit(
+            route,
+            explicit,
+            crate::collection::Dispositions::new(Vec::new()),
+        ) else {
+            panic!("explicit turn must start");
+        };
+        let generation =
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()]));
+        generation.set_follow(Some(Arc::clone(&table)));
+        let (mut slack, identity) = slack_events(
+            generation.clone(),
+            vec![events_envelope(
+                "own-stop",
+                group_event(ALICE, STOP, Some(FIRST), "stop"),
+            )],
+        )
+        .await;
+        let msg = tokio::time::timeout(TIMEOUT, next_message(&mut slack))
+            .await
+            .expect("bare stop reaches dispatch");
+        assert_eq!(matches!(msg.message_id, MessageId::Follow(..)), invited);
+        let (sender, task) = start_gateway(
+            Arc::new(running),
+            generation,
+            Some(identity),
+            Arc::new(RecordingDriver::default()),
+        );
+        send(&sender, msg);
+        tokio::time::timeout(TIMEOUT, admission.cancellation().cancelled())
+            .await
+            .expect("a sender can cancel their explicit turn before the leave decision");
+        if invited {
+            let leave = Exchange::accept(&listener).await;
+            assert_leave(&leave.request, ALICE, FIRST);
+            leave
+                .answer(ResponseEnvelope::invocation(
+                    record_result(InvocationOutcome::Denied, None),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
+                .await;
+        }
+        finish_gateway(sender, task).await;
+        assert_eq!(table.ticket(&key, SystemTime::now()), original);
+        let next = listener.accept();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+    }
 }
 
 #[tokio::test]
@@ -1374,7 +1451,10 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
         release.send(()).unwrap();
         blocker.await.unwrap();
         answer_stay(&listener).await;
-        assert_eq!(job.signal.is_cancelled(), approved);
+        assert!(
+            job.signal.is_cancelled(),
+            "the stopping sender owns the explicit parent"
+        );
         drop(job);
         finish_gateway(sender, task).await;
         assert_eq!(driver.replies(), ["Invited."]);
@@ -1427,12 +1507,6 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     );
     send(&sender, message);
     let lead = Exchange::accept(&listener).await;
-    send(
-        &sender,
-        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
-    );
-    let leave = Exchange::accept(&listener).await;
-    assert_leave(&leave.request, ALICE, FIRST);
     lead.answer(listing("alice", vec![capability("cli-probe.upper")]))
         .await;
     let baseline = Exchange::accept(&listener).await;
@@ -1443,6 +1517,12 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
         if claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Probe))
     );
     assert_eq!(jobs.list(&owner).len(), 1);
+    send(
+        &sender,
+        followed(native_message(ALICE, STOP, FIRST, "stop"), old),
+    );
+    let leave = Exchange::accept(&listener).await;
+    assert_leave(&leave.request, ALICE, FIRST);
     leave
         .answer(ResponseEnvelope::invocation(
             record_success(),

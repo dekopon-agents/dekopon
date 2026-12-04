@@ -934,7 +934,7 @@ impl SessionGate {
     }
 
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
-        self.cancel_through(request, None)
+        self.cancel_owner_work(request, crate::transport::OwnerStop::All)
     }
 
     pub(crate) fn cancel_invitation(
@@ -961,10 +961,10 @@ impl SessionGate {
         }
     }
 
-    pub(crate) fn cancel_through(
+    pub(crate) fn cancel_owner_work(
         &self,
         request: &CancelRequest,
-        cutoff: Option<tokio::time::Instant>,
+        scope: crate::transport::OwnerStop,
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
@@ -981,13 +981,13 @@ impl SessionGate {
                 Some(crate::transport::slack::group_scope(team, room))
             });
         let mut entries = self.in_flight.lock();
-        for scope in std::iter::once(request.conversation_id.clone()).chain(group) {
+        for conversation_id in std::iter::once(request.conversation_id.clone()).chain(group) {
             let Some(Holder::Session(running)) =
-                entries.get_mut(&(request.transport.clone(), scope))
+                entries.get_mut(&(request.transport.clone(), conversation_id))
             else {
                 continue;
             };
-            let stop = running.stop_native(request, cutoff);
+            let stop = running.stop_native(request, scope);
             outcome.dropped |= stop.dropped;
             outcome.running = outcome.running.max(stop.running);
         }
@@ -999,12 +999,17 @@ impl Running {
     fn stop_native(
         &mut self,
         request: &CancelRequest,
-        cutoff: Option<tokio::time::Instant>,
+        scope: crate::transport::OwnerStop,
     ) -> StopOutcome {
-        let later = |received| cutoff.is_some_and(|stop| received > stop);
+        let accepts = |msg: &InboundMessage| {
+            scope.includes(
+                msg.received_at.into_std(),
+                matches!(msg.message_id, MessageId::Follow(..)),
+            )
+        };
         let before = self.steers.len() + self.follow_ups.len();
         self.steers.retain(|queued| {
-            let keep = later(queued.message().received_at)
+            let keep = !accepts(queued.message())
                 || queued.message().subject.name().canonical() != request.subject
                 || queued.message().conversation.key() != request.conversation_id;
             if !keep {
@@ -1022,7 +1027,7 @@ impl Running {
             keep
         });
         self.follow_ups.retain_mut(|followup| {
-            let keep = later(followup.message.received_at)
+            let keep = !accepts(&followup.message)
                 || followup.message.subject.name().canonical() != request.subject
                 || followup.message.conversation.key() != request.conversation_id;
             if !keep {
@@ -1032,8 +1037,10 @@ impl Running {
             }
             keep
         });
-        let own_root =
-            !later(self.received_at) && self.native_conversation == request.conversation_id;
+        let own_root = scope.includes(
+            self.received_at.into_std(),
+            self.follow_invitation.is_some(),
+        ) && self.native_conversation == request.conversation_id;
         if own_root {
             self.turn
                 .retain(|turn| turn.subject.canonical() != request.subject);

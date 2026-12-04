@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use crate::{
     config::ResolvedBroker,
     transport::{
-        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, bound_inbound,
+        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
         floor_boundary,
     },
     wake::Anchor,
@@ -468,7 +468,7 @@ impl Jobs {
     }
 
     pub(crate) fn cancel_owner(&self, request: &CancelRequest) -> bool {
-        self.cancel_owner_through(request, None)
+        self.cancel_owner_work(request, OwnerStop::All)
     }
 
     pub(crate) fn cancel_invitation(
@@ -490,15 +490,11 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn cancel_owner_through(
-        &self,
-        request: &CancelRequest,
-        cutoff: Option<Instant>,
-    ) -> bool {
+    pub(crate) fn cancel_owner_work(&self, request: &CancelRequest, scope: OwnerStop) -> bool {
         let mut table = self.table.lock();
         let mut stopped = false;
         for row in &mut table.rows {
-            if cutoff.is_none_or(|stop| row.turn_received_at <= stop)
+            if scope.includes(row.turn_received_at, row.invitation.is_some())
                 && row.owner.transport == request.transport
                 && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject

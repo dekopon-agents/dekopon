@@ -224,6 +224,21 @@ pub(crate) enum TransportEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum OwnerStop {
+    All,
+    ExplicitThrough(std::time::Instant),
+}
+
+impl OwnerStop {
+    pub(crate) fn includes(self, received: std::time::Instant, followed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExplicitThrough(cutoff) => !followed && received <= cutoff,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CancelRequest {
     pub transport: String,

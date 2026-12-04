@@ -86,22 +86,23 @@ fn group_message_id(
     observed: Option<u64>,
     current: crate::follow::FollowTicket,
 ) -> Option<MessageId> {
-    if addressed && (!stop || observed.is_none()) {
-        return Some(MessageId::Native(ts.to_owned()));
+    if let Some(id) = observed.filter(|id| Some(*id) == current.invitation())
+        && (!addressed || stop)
+    {
+        return Some(MessageId::Follow(ts.to_owned(), id));
     }
-    let invitation = observed.filter(|id| Some(*id) == current.invitation())?;
-    Some(MessageId::Follow(ts.to_owned(), invitation))
+    // A stop can still cancel the speaker's own explicitly addressed work.
+    (addressed || stop).then(|| MessageId::Native(ts.to_owned()))
 }
 
 struct Receipt {
     trace: Option<dekopon_telemetry::TraceContextParts>,
-    invitation: Option<u64>,
-    thread_invitation: Option<u64>,
-    invitations: Arc<[u64]>,
+    observation: Observation,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Observation {
+    received_at: tokio::time::Instant,
     invitation: Option<u64>,
     thread_invitation: Option<u64>,
     invitations: Arc<[u64]>,
@@ -390,11 +391,7 @@ impl SlackTransport {
             {
                 tracing::debug!(%error, "failed to join Slack receipt trace");
             }
-            return Some(Observation {
-                invitation: first.invitation,
-                thread_invitation: first.thread_invitation,
-                invitations: Arc::clone(&first.invitations),
-            });
+            return Some(first.observation.clone());
         }
         let invitation = self.group_invitation_at_receipt(team, event);
         let thread_invitation = self.thread_invitation_at_receipt(team, event);
@@ -408,20 +405,20 @@ impl SlackTransport {
         } else {
             Arc::default()
         };
+        let observation = Observation {
+            received_at: tokio::time::Instant::now(),
+            invitation,
+            thread_invitation,
+            invitations,
+        };
         self.receipts.insert(
             key,
             Receipt {
                 trace: dekopon_telemetry::span_trace_context(received),
-                invitation,
-                thread_invitation,
-                invitations: Arc::clone(&invitations),
+                observation: observation.clone(),
             },
         );
-        Some(Observation {
-            invitation,
-            thread_invitation,
-            invitations,
-        })
+        Some(observation)
     }
 
     fn thread_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
@@ -492,6 +489,7 @@ impl SlackTransport {
         let event = &payload["event"];
         let team = payload["team_id"].as_str().or(self.team_id.as_deref());
         let observed = Some(Observation {
+            received_at: tokio::time::Instant::now(),
             invitation: self.group_invitation_at_receipt(team, event),
             thread_invitation: self.thread_invitation_at_receipt(team, event),
             invitations: self
@@ -513,6 +511,7 @@ impl SlackTransport {
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
         let observed = Some(Observation {
+            received_at: tokio::time::Instant::now(),
             invitation: self.group_invitation_at_receipt(Some(team), event),
             thread_invitation: self.thread_invitation_at_receipt(Some(team), event),
             invitations: Arc::default(),
@@ -791,6 +790,7 @@ impl SlackTransport {
         let followed = ticket != crate::follow::FollowTicket::Absent;
         let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
+        let mut room_received_at = None;
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
@@ -798,6 +798,8 @@ impl SlackTransport {
                         && kind == ConversationKind::Thread))
                     && follow_route.is_some() =>
             {
+                // Use the original receipt so a redelivered stop cannot cancel newer explicit work.
+                room_received_at = observed.as_ref().map(|first| first.received_at);
                 let stop = generation.as_ref().is_some_and(|active| {
                     active
                         .stop_cause(Some(&self.identity), &projection.control, true)
@@ -882,7 +884,7 @@ impl SlackTransport {
                 conversation_id,
             }),
             receive_span: received.clone(),
-            received_at: tokio::time::Instant::now(),
+            received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
@@ -4368,6 +4370,22 @@ mod driver_tests {
                 "{status} {code}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redelivered_room_stops_keep_the_first_receipt_cutoff() {
+        let mut transport = transport("http://127.0.0.1", SlackExperience::Classic);
+        let mut frame = json!({"payload": {"team_id": TEAM, "event": {
+            "type": "message", "channel": CHANNEL, "user": USER, "ts": INBOUND_TS, "text": "stop"
+        }}});
+        let first = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        frame["payload"]["event"]["ts"] = json!(POSTED_TS);
+        let newer = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        frame["payload"]["event"]["ts"] = json!(INBOUND_TS);
+        let retry = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        assert_eq!(first.received_at, retry.received_at);
+        assert!(newer.received_at > retry.received_at);
     }
 
     #[tokio::test]

@@ -1254,20 +1254,9 @@ fn spawn_tick(
     Ok(())
 }
 
-fn cancel_session(
-    runner: &Arc<SessionRunner>,
-    request: &CancelRequest,
-    cutoff: Option<tokio::time::Instant>,
-) {
-    runner
-        .jobs
-        .cancel_owner_through(request, cutoff.map(tokio::time::Instant::into_std));
-    match runner
-        .gate
-        .cancel_through(request, cutoff)
-        .running
-        .ignored_reason()
-    {
+fn cancel_session(runner: &Arc<SessionRunner>, request: &CancelRequest) {
+    runner.jobs.cancel_owner(request);
+    match runner.gate.cancel(request).running.ignored_reason() {
         None => tracing::info!(
             event = "gateway_session_stop_requested",
             transport = %request.transport,

@@ -1147,7 +1147,7 @@ async fn stopping_a_persons_jobs_does_not_stop_someone_elses() {
         subject: message("start").subject.name().canonical(),
         via: dekopon_agent::CancelVia::NativeStop,
     };
-    crate::cancel_session(&runner, &request, None);
+    crate::cancel_session(&runner, &request);
     let rows = settled(
         &runner.jobs,
         &JobOwner::of(&message("start")),
