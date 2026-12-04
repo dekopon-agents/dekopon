@@ -119,8 +119,7 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
         .unwrap();
     let old = invitation(&table, &key);
     let followed = followed(msg.clone(), old);
-    let signal = table.invitation_signal(&key, old).unwrap();
-    let scope = (key.clone(), old, signal);
+    let scope = table.running_invitation(key.clone(), old).unwrap();
     let jobs = Arc::new(crate::jobs::Jobs::new(3, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&followed, route).unwrap();
     let threads = dekopon_test_support::shell_threads();
@@ -171,7 +170,7 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
     assert_ne!(invitation(&table, &key), old);
-    assert!(scope.2.is_cancelled());
+    assert!(scope.signal.is_cancelled());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -363,11 +362,15 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
         let (reply, _) =
             dekopon_test_support::next_broker_reply(&first.request, &mut replies).unwrap();
         first.answer(reply).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err(),
-            "a pending stop holds the next call"
+        let (mut waiting, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for_blocked_send(&table, &key).await;
+        let mut first_byte = [0u8; 1];
+        assert_eq!(
+            waiting.try_read(&mut first_byte).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
         let outcome = if authorized {
             InvocationOutcome::Succeeded
@@ -382,8 +385,19 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                 Vec::new(),
             ))
             .await;
-        if !authorized {
-            let second = Exchange::accept(&listener).await;
+        if authorized {
+            use tokio::io::AsyncReadExt as _;
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, waiting.read(&mut first_byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        } else {
+            let mut peer = dekopon_broker_protocol::DescriptorStream::new(waiting);
+            let (request, _) = peer.read_frame(FrameLimits::default()).await.unwrap();
+            let second = Exchange { request, peer };
             assert!(
                 matches!(&second.request.request, BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects.name() == &Subject::slack_user(TEAM, BOB).unwrap())
             );
@@ -411,6 +425,181 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
                 .is_err()
         );
     }
+}
+
+async fn wait_for_blocked_send(table: &FollowTable, key: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !table.waiting_for_group_stop_for_test(key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a send subscribed to the pending decision");
+}
+
+fn gated_client(path: &Path) -> (dekopon_broker_protocol::BrokerClient, Arc<FollowTable>, u64) {
+    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+    table
+        .stay_and_write(ROOM, FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    let id = invitation(&table, ROOM);
+    let mut client = dekopon_broker_protocol::BrokerClient::new(
+        path,
+        crate::current_uid(),
+        FrameLimits::default(),
+    )
+    .unwrap();
+    client.set_send_gate(table.running_invitation(ROOM.to_owned(), id).unwrap().gate);
+    (client, table, id)
+}
+
+fn listen(path: &Path) -> UnixListener {
+    let listener = UnixListener::bind(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener
+}
+
+#[tokio::test]
+async fn a_connected_run_or_invoke_waiting_at_stop_sends_no_bytes_after_reinvitation() {
+    use dekopon_broker_protocol::{
+        ClientError, InvocationRequest, InvokeAssets, RunRequest, Streams,
+    };
+    use tokio::io::AsyncReadExt as _;
+
+    for run in [true, false] {
+        let dir = temporary();
+        let path = dir.path().join("broker.sock");
+        let (client, table, id) = gated_client(&path);
+        let ids = dekopon_agent::IdSequence::for_session();
+        let call = async {
+            if run {
+                let request = RunRequest {
+                    invocation: ids.next_invocation(),
+                    trace_parent: ids.trace_parent(),
+                    word: "probe".into(),
+                    argv: vec![],
+                };
+                let assets = InvokeAssets {
+                    streams: Some(Streams {
+                        stdin: None,
+                        stdout: tempfile::tempfile().unwrap().into(),
+                    }),
+                    ..Default::default()
+                };
+                client
+                    .run(None, request, assets, async |_| unreachable!())
+                    .await
+                    .map(|_| ())
+            } else {
+                let request = InvocationRequest {
+                    id: ids.next_invocation(),
+                    trace_parent: ids.trace_parent(),
+                    capability: "cli-probe.upper".parse().unwrap(),
+                    secret_use: None,
+                    input: json!({}),
+                };
+                client
+                    .invoke(
+                        None,
+                        request,
+                        InvokeAssets::default(),
+                        async |_| unreachable!(),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        };
+        tokio::pin!(call);
+        let listener = listen(&path);
+        let stop = table.begin_group_stop(ROOM, id, SystemTime::now()).unwrap();
+        let mut peer = tokio::select! {
+            biased;
+            _ = &mut call => panic!("call ended before the decision"),
+            peer = async {
+                let (peer, _) = listener.accept().await.unwrap();
+                wait_for_blocked_send(&table, ROOM).await;
+                peer
+            } => peer,
+        };
+        drop(stop.suspend(&table, ROOM).await.unwrap());
+        table.finish_group_stop(ROOM, id).unwrap();
+        drop(stop);
+        table
+            .stay_and_write(ROOM, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        assert_ne!(invitation(&table, ROOM), id);
+        let result = tokio::time::timeout(TIMEOUT, call).await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        assert!(matches!(result, Err(ClientError::AdmissionEnded)));
+    }
+}
+
+#[tokio::test]
+async fn stop_waits_for_the_complete_request_frame_and_finishes_before_the_reply() {
+    use dekopon_broker_protocol::{InvocationRequest, InvokeAssets};
+    let dir = temporary();
+    let path = dir.path().join("broker.sock");
+    let listener = listen(&path);
+    let (client, table, id) = gated_client(&path);
+    let ids = dekopon_agent::IdSequence::for_session();
+    let payload = "a".repeat(FrameLimits::default().max_frame_bytes / 2);
+    let request = InvocationRequest {
+        id: ids.next_invocation(),
+        trace_parent: ids.trace_parent(),
+        capability: "cli-probe.upper".parse().unwrap(),
+        secret_use: None,
+        input: json!({"text": payload}),
+    };
+    let call = client.invoke(
+        None,
+        request,
+        InvokeAssets::default(),
+        async |_| unreachable!(),
+    );
+    tokio::pin!(call);
+    let peer = tokio::select! {
+        biased;
+        _ = &mut call => panic!("call completed before a broker response"),
+        peer = async {
+            let (peer, _) = listener.accept().await.unwrap();
+            peer.readable().await.unwrap();
+            peer
+        } => peer,
+    };
+    let stop = table.begin_group_stop(ROOM, id, SystemTime::now()).unwrap();
+    let commit = stop.suspend(&table, ROOM);
+    tokio::pin!(commit);
+    assert!(
+        futures_util::poll!(&mut commit).is_pending(),
+        "the peer has only part of the request"
+    );
+    let mut peer = DescriptorStream::new(peer);
+    let received = tokio::select! {
+        biased;
+        _ = &mut call => panic!("call completed before a broker response"),
+        frame = peer.read_frame::<RequestEnvelope>(FrameLimits::default()) => frame.unwrap().0,
+    };
+    assert!(
+        matches!(received.request, BrokerRequest::Invoke { invocation, .. } if invocation.input["text"] == payload)
+    );
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("call completed before a broker response"),
+        exclusive = &mut commit => drop(exclusive.unwrap()),
+    }
+    table.finish_group_stop(ROOM, id).unwrap();
+    assert_eq!(table.ticket(ROOM, SystemTime::now()), FollowTicket::Absent);
+    peer.write_frame(
+        &ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+        &[],
+        FrameLimits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call.await.unwrap().result.outcome,
+        InvocationOutcome::Succeeded
+    );
 }
 
 fn send(sender: &mpsc::Sender<TransportEvent>, msg: InboundMessage) {

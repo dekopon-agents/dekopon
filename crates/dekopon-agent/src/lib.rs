@@ -309,9 +309,6 @@ pub enum BrokerLegError {
 }
 
 #[cfg(unix)]
-pub type CallGate = Arc<dyn Fn() -> bool + Send + Sync>;
-
-#[cfg(unix)]
 pub struct BrokerLeg {
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
@@ -325,7 +322,6 @@ pub struct BrokerLeg {
     principal: Option<PrincipalId>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
-    before_call: Option<CallGate>,
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
@@ -375,7 +371,6 @@ impl BrokerLeg {
             principal,
             space,
             cancel: CancelSignal::never(),
-            before_call: None,
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
@@ -412,8 +407,8 @@ impl BrokerLeg {
         self
     }
 
-    pub fn with_before_call(mut self, guard: Option<CallGate>) -> Self {
-        self.before_call = guard;
+    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
+        self.client.set_send_gate(gate);
         self
     }
 
@@ -626,11 +621,6 @@ impl CapabilityInvoker for BrokerLeg {
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        if self.before_call.as_ref().is_some_and(|guard| !guard()) {
-            return dekopon_shell::RunResult::Returned(CapabilityCallResult::Denied {
-                reason: "session-cancelled".to_owned(),
-            });
-        }
         let reported = self.command_words.contains(&call.word).then(|| {
             let word = CommandWord::new(&call.word);
             self.emit(ProgressEvent::ToolStarted {
@@ -670,9 +660,7 @@ impl CapabilityInvoker for BrokerLeg {
             report,
         } = proposal;
         let capability = capability.as_str();
-        let cancelled = self.cancel.is_cancelled()
-            || tree.is_cancelled()
-            || self.before_call.as_ref().is_some_and(|guard| !guard());
+        let cancelled = self.cancel.is_cancelled() || tree.is_cancelled();
         let calls_used = self.calls.used();
         // Checks the capability exists before reporting it on the progress surface, since reporting
         // an unvalidated identifier first would let a model put invented text on a person's chat
@@ -751,6 +739,27 @@ impl CapabilityInvoker for BrokerLeg {
 
     fn job_control(&self) -> Option<&dyn JobControl> {
         self.jobs.as_deref()
+    }
+}
+
+#[cfg(unix)]
+fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
+    use dekopon_shell::RunResult;
+    if matches!(error, ClientError::AdmissionEnded) {
+        RunResult::Returned(CapabilityCallResult::Denied {
+            reason: "session-cancelled".to_owned(),
+        })
+    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+        RunResult::Uncertain(CapabilityCallResult::Denied {
+            reason: format!(
+                "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
+            ),
+        })
+    } else {
+        RunResult::Returned(CapabilityCallResult::Failed {
+            error: error.to_string(),
+            detail: None,
+        })
     }
 }
 
@@ -886,19 +895,7 @@ impl BrokerLeg {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             }),
-            Some(Err(error))
-                if !matches!(&error, ClientError::Remote { .. }) && !error.may_have_executed() =>
-            {
-                RunResult::Returned(CapabilityCallResult::Failed {
-                    error: error.to_string(),
-                    detail: None,
-                })
-            }
-            Some(Err(error)) => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: format!(
-                    "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
-                ),
-            }),
+            Some(Err(error)) => run_failure(error),
             Some(Ok(response)) => {
                 let streams = dekopon_shell::Streams {
                     stdin: None,
@@ -1127,6 +1124,9 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, receipt)
             }
+            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
+                reason: "session-cancelled".to_owned(),
+            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {
@@ -2211,7 +2211,6 @@ mod tests {
                 principal: None,
                 space: None,
                 cancel: CancelSignal::never(),
-                before_call: None,
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,

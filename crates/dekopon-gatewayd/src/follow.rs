@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_broker_protocol::ConversationMatch;
+use dekopon_broker_protocol::{ConversationMatch, SendDecision, SendGate};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
@@ -15,7 +15,7 @@ use dekopon_shell::{
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 
 use crate::{
     journal::FollowMarker,
@@ -178,14 +178,37 @@ struct Marked {
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
+    writes: Arc<RwLock<()>>,
     stopping: Weak<watch::Sender<()>>,
     cancel: CancelHandle,
     signal: CancelSignal,
 }
 
+#[derive(Clone)]
+pub(crate) struct RunningInvitation {
+    pub(crate) key: String,
+    pub(crate) id: u64,
+    pub(crate) signal: CancelSignal,
+    pub(crate) gate: SendGate,
+}
+
 pub(crate) struct GroupStop {
+    writes: Arc<RwLock<()>>,
     pub(crate) invitation: u64,
     _pending: Arc<watch::Sender<()>>,
+}
+
+impl GroupStop {
+    pub(crate) async fn suspend<'a>(
+        &'a self,
+        table: &FollowTable,
+        key: &str,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'a, ()>> {
+        let exclusive = self.writes.write().await;
+        table
+            .suspend_invitation(key, self.invitation)
+            .then_some(exclusive)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -347,6 +370,7 @@ impl FollowTable {
                     marker: row.marker,
                     seq,
                     home,
+                    writes: Arc::default(),
                     stopping: Weak::new(),
                     cancel,
                     signal,
@@ -405,6 +429,7 @@ impl FollowTable {
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
+            writes: Arc::default(),
             stopping: Weak::new(),
             cancel,
             signal,
@@ -422,12 +447,35 @@ impl FollowTable {
         }
     }
 
-    pub(crate) fn invitation_signal(&self, key: &str, invitation: u64) -> Option<CancelSignal> {
-        self.resident
-            .lock()
-            .get(key)
-            .filter(|entry| entry.invitation.0 == invitation)
-            .map(|entry| entry.signal.clone())
+    pub(crate) fn running_invitation(
+        self: &Arc<Self>,
+        key: String,
+        id: u64,
+    ) -> Option<RunningInvitation> {
+        let resident = self.resident.lock();
+        let marked = resident.get(&key).filter(|entry| {
+            entry.invitation.0 == id && millis(SystemTime::now()) < entry.marker.until_ms
+        })?;
+        let table = Arc::clone(self);
+        let room = key.clone();
+        let gate = SendGate::new(Arc::clone(&marked.writes), move || {
+            let resident = table.resident.lock();
+            let Some(entry) = resident.get(&room).filter(|entry| {
+                entry.invitation.0 == id && millis(SystemTime::now()) < entry.marker.until_ms
+            }) else {
+                return SendDecision::Ended;
+            };
+            match entry.stopping.upgrade() {
+                Some(stop) => SendDecision::Pending(stop.subscribe()),
+                None => SendDecision::Admit,
+            }
+        });
+        Some(RunningInvitation {
+            key,
+            id,
+            signal: marked.signal.clone(),
+            gate,
+        })
     }
 
     pub(crate) fn begin_group_stop(
@@ -449,6 +497,7 @@ impl FollowTable {
         });
         Some(GroupStop {
             invitation,
+            writes: Arc::clone(&marked.writes),
             _pending: pending,
         })
     }
@@ -507,6 +556,7 @@ impl FollowTable {
         }
         if let Some(active) = resident.get(key) {
             marked.invitation = active.invitation;
+            marked.writes.clone_from(&active.writes);
             marked.stopping.clone_from(&active.stopping);
             marked.cancel.clone_from(&active.cancel);
             marked.signal.clone_from(&active.signal);
@@ -531,6 +581,7 @@ impl FollowTable {
         };
         let mut marked = self.mark(now, current.home)?;
         marked.invitation = current.invitation;
+        marked.writes.clone_from(&current.writes);
         marked.cancel.clone_from(&current.cancel);
         marked.signal.clone_from(&current.signal);
         match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
@@ -1256,6 +1307,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
+                writes: Arc::default(),
                 stopping: Weak::new(),
                 cancel,
                 signal,
@@ -1718,7 +1770,7 @@ mod tests {
         let now = SystemTime::now();
         table.stay_and_write(&key, home(), now).unwrap();
         let old = table.ticket(&key, now).invitation().unwrap();
-        let signal = table.invitation_signal(&key, old).unwrap();
+        let signal = table.running_invitation(key.clone(), old).unwrap().signal;
         table.refresh(&key, now).unwrap();
         assert!(!signal.is_cancelled());
         assert!(table.suspend_invitation(&key, old));
@@ -1727,7 +1779,13 @@ mod tests {
         table.stay_and_write(&key, home(), now).unwrap();
         let new = table.ticket(&key, now).invitation().unwrap();
         assert_ne!(old, new);
-        assert!(!table.invitation_signal(&key, new).unwrap().is_cancelled());
+        assert!(
+            !table
+                .running_invitation(key.clone(), new)
+                .unwrap()
+                .signal
+                .is_cancelled()
+        );
     }
 
     #[test]

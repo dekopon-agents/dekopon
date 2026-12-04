@@ -762,6 +762,7 @@ impl Gateway {
                 .to_owned();
             let mut banished = false;
             if !message.is_slack_group_dm()
+                && !message.slack_private_follow
                 && let Some(route) = generation.routes.route(&message)
                 && route.follow
                 && let Some(table) = self.runner.follow.as_ref()
@@ -1085,14 +1086,14 @@ impl Gateway {
                 let (reason, error) = match timeout(runner.broker.frame.io_timeout, invoke).await {
                     Ok(Ok(InvocationOutcome::Succeeded)) => {
                         let invitation = stop.invitation;
-                        if table.suspend_invitation(&key, invitation) {
+                        if let Some(exclusive) = stop.suspend(&table, &key).await {
                             runner.gate.cancel_invitation(&key, invitation, &stopper);
                             runner.jobs.cancel_invitation(&key, invitation, &stopper);
                             if let Some(request) = request {
                                 cancel_session(&runner, &request, cutoff);
                             }
+                            drop(exclusive);
                             persist_follow_leave(table, key, route, cause, Some(invitation)).await;
-                            drop(stop);
                         }
                         return;
                     }

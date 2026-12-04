@@ -66,7 +66,7 @@ struct Row {
     state: RowState,
     started: Instant,
     turn_received_at: Instant,
-    invitation: Option<(String, u64, CancelSignal)>,
+    invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: bool,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
@@ -227,13 +227,13 @@ impl Jobs {
         starter: Option<TraceParent>,
         text: Arc<str>,
         threads: &dekopon_process::ShellThreads,
-        invitation: Option<&(String, u64, CancelSignal)>,
+        invitation: Option<&crate::follow::RunningInvitation>,
     ) -> Result<Admitted, JobRefusal> {
         let full = JobRefusal::Full {
             maximum: self.maximum,
         };
         let mut table = self.table.lock();
-        if invitation.is_some_and(|(_, _, signal)| signal.is_cancelled()) {
+        if invitation.is_some_and(|invitation| invitation.signal.is_cancelled()) {
             return Err(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
         }
         if table.sealed {
@@ -305,7 +305,7 @@ impl Jobs {
                 && row
                     .invitation
                     .as_ref()
-                    .is_some_and(|(_, _, signal)| signal.is_cancelled())
+                    .is_some_and(|invitation| invitation.signal.is_cancelled())
             {
                 row.stop = Some(Stop::Cancelled);
                 row.ended_by_invitation = true;
@@ -482,7 +482,7 @@ impl Jobs {
             if row
                 .invitation
                 .as_ref()
-                .is_some_and(|(current, id, _)| current == key && *id == invitation)
+                .is_some_and(|current| current.key == key && current.id == invitation)
                 && (row.stop_running() || std::mem::take(&mut row.ended_by_invitation))
             {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
@@ -656,8 +656,7 @@ pub(crate) struct JobContext {
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
-    invitation: Option<(String, u64, CancelSignal)>,
-    before_call: Option<dekopon_agent::CallGate>,
+    invitation: Option<crate::follow::RunningInvitation>,
 }
 
 impl JobContext {
@@ -687,7 +686,6 @@ impl JobContext {
             participant_delivery,
             thread_asset_import: None,
             invitation: None,
-            before_call: None,
         }
     }
 
@@ -701,14 +699,9 @@ impl JobContext {
 
     pub(crate) fn with_invitation(
         mut self,
-        invitation: Option<(String, u64, CancelSignal)>,
+        invitation: Option<crate::follow::RunningInvitation>,
     ) -> Self {
         self.invitation = invitation;
-        self
-    }
-
-    pub(crate) fn with_before_call(mut self, guard: Option<dekopon_agent::CallGate>) -> Self {
-        self.before_call = guard;
         self
     }
 
@@ -751,7 +744,6 @@ impl JobContext {
             participant_delivery: None,
             thread_asset_import: None,
             invitation: None,
-            before_call: None,
         }
     }
 
@@ -792,13 +784,16 @@ impl JobContext {
                 );
             })
             .ok()?;
+        let leg = match &self.invitation {
+            Some(invitation) => leg.with_send_gate(invitation.gate.clone()),
+            None => leg,
+        };
         let nested = Self {
             origin: Origin::Tree(self.trigger()),
             ..self.clone()
         };
         Some(
             leg.with_cancel_signal(signal)
-                .with_before_call(self.before_call.clone())
                 .with_thread_asset_import(self.thread_asset_import.clone())
                 .with_job_control(Arc::new(nested)),
         )
@@ -817,7 +812,11 @@ impl JobContext {
 
     fn run(&self, seed: JobSeed, tree: &TreeContext, signal: CancelSignal) -> Ended {
         let mut signals = vec![signal.clone()];
-        signals.extend(self.invitation.iter().map(|(_, _, signal)| signal.clone()));
+        signals.extend(
+            self.invitation
+                .iter()
+                .map(|invitation| invitation.signal.clone()),
+        );
         let tree = tree.clone().with_cancel(signals).with_script_timer(None);
         if tree.is_cancelled() {
             return Ended {

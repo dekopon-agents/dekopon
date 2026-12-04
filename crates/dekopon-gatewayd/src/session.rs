@@ -2498,38 +2498,9 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
-    let invitation_signal = if let MessageId::Follow(_, invitation) = &message.message_id {
+    let invitation = if let MessageId::Follow(_, id) = &message.message_id {
         let key = route.follow_key(&message.conversation);
-        follow.and_then(|table| {
-            table
-                .invitation_signal(&key, *invitation)
-                .map(|signal| (key, *invitation, signal))
-        })
-    } else {
-        None
-    };
-    let before_call: Option<dekopon_agent::CallGate> =
-        invitation_signal.as_ref().and_then(|(key, _, signal)| {
-            let table = Arc::clone(follow?);
-            let key = key.clone();
-            let signal = signal.clone();
-            let runtime = tokio::runtime::Handle::current();
-            Some(Arc::new(move || {
-                runtime.block_on(async {
-                    tokio::select! {
-                        () = signal.cancelled() => false,
-                        () = table.wait_for_group_stop(&key) => !signal.is_cancelled(),
-                    }
-                })
-            }) as dekopon_agent::CallGate)
-        });
-    if is_follow {
-        let active = follow.is_some_and(|table| {
-            table
-                .ticket(&route.follow_key(&message.conversation), SystemTime::now())
-                .admits(&message.message_id)
-        });
-        if !active || invitation_signal.is_none() {
+        let Some(invitation) = follow.and_then(|table| table.running_invitation(key, *id)) else {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",
@@ -2538,8 +2509,11 @@ async fn session_turn(
                 "gateway.follow"
             );
             return MessageOutcome::FollowInactive.into();
-        }
-    }
+        };
+        Some(invitation)
+    } else {
+        None
+    };
     let mut sealed = sealed_conversation(
         runner,
         &key,
@@ -3091,9 +3065,10 @@ async fn session_turn(
         .get(&message.conversation.kind)
         .cloned()
         .unwrap_or_default();
-    let leg = leg
-        .with_cancel_signal(cancellation.signal())
-        .with_before_call(before_call.clone());
+    let mut leg = leg.with_cancel_signal(cancellation.signal());
+    if let Some(invitation) = &invitation {
+        leg = leg.with_send_gate(invitation.gate.clone());
+    }
     // A digest reply is posted as text alone, so its turn offers no attachment sends.
     let attachments = Arc::new(
         ReplyAttachments::new(
@@ -3180,8 +3155,7 @@ async fn session_turn(
                     ..ShellLimits::default()
                 },
             )
-            .with_invitation(invitation_signal.clone())
-            .with_before_call(before_call.clone())
+            .with_invitation(invitation.clone())
             .with_thread_asset_import(thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str)),
         ));
@@ -3246,8 +3220,7 @@ async fn session_turn(
                     )
                 }),
             )
-            .with_invitation(invitation_signal.clone())
-            .with_before_call(before_call.clone())
+            .with_invitation(invitation.clone())
             .with_space_access(space_access)
         });
     let follow_ticket = route
