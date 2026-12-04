@@ -158,8 +158,17 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     )
     .await;
     assert_eq!(models.requests(), 4);
-    let prompt = models
-        .prompt(3)
+    let messages = models.prompt(3);
+    let (role, current) = messages.last().unwrap();
+    assert_eq!(role, "user");
+    assert!(current.starts_with("[gateway: current Slack message]"));
+    assert!(current.contains("third room message"));
+    for (role, text) in &messages[..messages.len() - 1] {
+        if role == "user" {
+            assert!(!text.starts_with("[gateway: current Slack message]"));
+        }
+    }
+    let prompt = messages
         .into_iter()
         .map(|(_, text)| text)
         .collect::<Vec<_>>()

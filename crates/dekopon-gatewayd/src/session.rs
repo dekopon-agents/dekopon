@@ -3008,7 +3008,12 @@ async fn session_turn(
     );
     let text = participants::with_handle(text, asker_handle);
     let text = participants::with_join(text, asker_join.as_deref());
-    let text = format!("{text}\n\n{time_reference}");
+    let current = if room_message.is_some() {
+        "[gateway: current Slack message]\n"
+    } else {
+        ""
+    };
+    let text = format!("{current}{text}\n\n{time_reference}");
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.pull_request_links.is_none(),
         &cancellation,
