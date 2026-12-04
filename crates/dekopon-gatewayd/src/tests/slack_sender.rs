@@ -1,0 +1,386 @@
+use super::*;
+use crate::{
+    collection::Collector,
+    follow::{FollowHome, FollowTable, follow_key},
+    gateway::{CurrentGeneration, Gateway},
+};
+use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use std::os::unix::fs::OpenOptionsExt as _;
+use tracing::instrument::WithSubscriber as _;
+
+const TRANSPORT: &str = "fixture-slack";
+const ROOM: &str = "g0123abc";
+const ROOT: &str = "1700000000.000001";
+const REPLY: &str = "1700000000.000002";
+
+#[derive(Clone, Copy)]
+struct Sender {
+    user: &'static str,
+    principal: &'static str,
+    service: &'static str,
+}
+
+impl Sender {
+    fn subject(self) -> String {
+        format!("drn:slack:user:{TEAM}:{}", self.user)
+    }
+
+    fn secret(self) -> String {
+        format!("drn:secret:{}/fixture-token", self.service)
+    }
+
+    fn path(self) -> String {
+        format!("/{}/search", self.service)
+    }
+
+    fn token(self) -> String {
+        format!("{}-fixture-bearer", self.service)
+    }
+
+    fn text(self) -> String {
+        format!("Look up a topic for {}.", self.principal)
+    }
+}
+
+const ALICE: Sender = Sender {
+    user: "u0alice",
+    principal: "alice",
+    service: "wikipedia",
+};
+const BOB: Sender = Sender {
+    user: "u0bob",
+    principal: "bob",
+    service: "exa",
+};
+
+fn write_private(path: &Path, contents: &[u8]) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, contents).unwrap();
+}
+
+async fn start_broker(
+    directory: &Path,
+    authority: &str,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
+    let socket_path = directory.join("broker.sock");
+    let config_path = directory.join("broker.json");
+    let policy_path = directory.join("policies.cedar");
+    let secret_map_path = directory.join("secret-map.json");
+    let mut policy = String::from(
+        r#"@id("prompt")
+           permit(principal, action == Dekopon::Action::"agent.prompt",
+                  resource == Dekopon::Agent::"reviewer");
+           @id("fetch")
+           permit(principal, action == Dekopon::Action::"http-probe.fetch",
+                  resource == Dekopon::Provider::"http-probe");"#,
+    );
+    let secrets = [ALICE, BOB].map(|sender| {
+        let secret = sender.secret();
+        let credential = directory.join(sender.service);
+        write_private(&credential, sender.token().as_bytes());
+        use std::fmt::Write as _;
+        writeln!(
+            policy,
+            r#"@id("{0}-credential")
+               permit(principal == Dekopon::Principal::"{0}", action == Dekopon::Action::"secret.use",
+                      resource == Dekopon::Secret::"{secret}");"#,
+            sender.principal
+        )
+        .unwrap();
+        json!({
+            "drn": secret,
+            "source": {"kind": "secureFile", "path": credential},
+            "destinations": [authority],
+            "bindings": [{
+                "id": sender.service, "capabilities": ["http-probe.fetch"], "sink": "httpBearer",
+                "allowedHosts": [authority], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": sender.path()}]
+            }]
+        })
+    });
+    write_private(&policy_path, policy.as_bytes());
+    let secret_map = json!({
+        "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
+        "mapRevision": "sender-fixture",
+        "secrets": secrets
+    });
+    write_private(&secret_map_path, &serde_json::to_vec(&secret_map).unwrap());
+    let uid = crate::current_uid();
+    let config = json!({
+        "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
+        "socketPath": socket_path, "policiesPath": policy_path, "secretMapPath": secret_map_path,
+        "providers": [provider_fixture("http-probe-provider.wasm")],
+        "identities": [{"uid": uid, "principal": "gateway",
+            "actor": {"type": "service", "principal": "gateway"},
+            "attestor": {"namespaces": [format!("drn:slack:user:{TEAM}:*")]}}],
+        "principals": {
+            (ALICE.principal): {"subjects": [ALICE.subject()]},
+            (BOB.principal): {"subjects": [BOB.subject()]}
+        },
+        "capabilities": {"http-probe": {
+            "constraints": {"timeoutMs": 5000, "http": {
+                "allowedHosts": [authority], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 65536, "maxResponseBytes": 65536, "allowPlaintextLoopback": true
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        }}
+    });
+    write_private(&config_path, &serde_json::to_vec(&config).unwrap());
+
+    dekopon_brokerd::enable_test_component_memoization();
+    let task = tokio::spawn(
+        async move {
+            dekopon_brokerd::run(
+                config_path,
+                shutdown_on(stopped),
+                dekopon_brokerd::ShutdownDeadline::default(),
+            )
+            .await
+            .expect("the real broker runs");
+        }
+        .with_current_subscriber(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket_path.exists() {
+            assert!(!task.is_finished(), "broker exited before binding");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("broker binds its test socket");
+    (
+        ResolvedBroker {
+            socket_path,
+            server_uid: uid,
+            frame: FrameLimits::default(),
+        },
+        task,
+    )
+}
+
+async fn replay(
+    directory: &Path,
+    broker: &ResolvedBroker,
+    models: Arc<ModelScript>,
+    order: [Sender; 2],
+) {
+    let mut doc = document(directory);
+    doc["routes"][0]["transport"] = json!(TRANSPORT);
+    doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
+    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
+        "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
+        "assets": {"path": directory.join("assets")}});
+    let mut config = resolved(directory, &doc).await;
+    config.routes[0].follow = true;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let generation = CurrentGeneration::boot(routes, Arc::default());
+    let follow = Arc::new(FollowTable::restored(
+        Some(durable_store(directory)),
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let route = &config.routes[0];
+    let key = follow_key(
+        TRANSPORT,
+        route.agent.as_str(),
+        &route.conversation,
+        &format!("{ROOM}:{ROOT}"),
+    );
+    follow
+        .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    generation.set_follow(Some(Arc::clone(&follow)));
+
+    let socket = spawn_socket_mock(vec![
+        events_envelope("first", group_message(order[0], ROOT, None)),
+        events_envelope("second", group_message(order[1], REPLY, Some(ROOT))),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url]));
+    let mut transport = crate::transport::slack::SlackTransport::new(
+        TRANSPORT.to_owned(),
+        http.base,
+        "xapp-fixture".to_owned(),
+        "xoxb-fixture".to_owned(),
+        SlackExperience::Classic,
+    )
+    .unwrap()
+    .with_generation(generation.clone());
+    let identity = transport.connect().await.unwrap();
+    let mut running = Arc::into_inner(runner(broker.clone(), models, 4)).unwrap();
+    running.follow = Some(follow);
+    let gateway = Gateway::serving(
+        Arc::new(running),
+        generation,
+        Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), identity)])),
+        Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), transport.driver())])),
+    );
+
+    let (send, receive) = mpsc::channel(2);
+    for _ in 0..order.len() {
+        let message = next_message(&mut transport).await;
+        assert_eq!(message.addressed, Some(false));
+        send.try_send(TransportEvent::Message(Box::new(message)))
+            .unwrap();
+    }
+    drop(send);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        gateway.serve(
+            receive,
+            std::future::pending(),
+            Duration::from_secs(10),
+            Collector::new(&[], 4),
+        ),
+    )
+    .await
+    .expect("gateway drains the two back-to-back deliveries");
+    assert!(
+        matches!(outcome, crate::ServeOutcome::TransportsLost),
+        "{outcome:?}"
+    );
+}
+
+fn group_message(sender: Sender, timestamp: &str, thread: Option<&str>) -> Value {
+    let mut event = channel_message(sender.user, timestamp, thread, &sender.text());
+    event["channel"] = json!(ROOM);
+    event["channel_type"] = json!("mpim");
+    event
+}
+
+fn assert_broker_decisions(capture: &CaptureLayer, order: [Sender; 2]) {
+    let target = "dekopon_broker::audit";
+    let decisions = capture.events_where(
+        target,
+        &[
+            ("audit.event", "broker.decision"),
+            ("decision.point", "invocation"),
+        ],
+    );
+    assert_eq!(decisions.len(), 4, "{decisions:?}");
+    let executions = capture.events_where(target, &[("audit.event", "broker.execution")]);
+    assert_eq!(executions.len(), 2, "the denied calls must never execute");
+    let mut invocations = std::collections::BTreeSet::new();
+    for ((sender, timestamp), turn) in order
+        .into_iter()
+        .zip([ROOT, REPLY])
+        .zip(decisions.as_chunks::<2>().0)
+    {
+        for (decision, requested) in turn.iter().zip([ALICE, BOB]) {
+            assert_eq!(decision.field("principal"), Some(sender.principal));
+            assert_eq!(decision.field("subject"), Some(sender.subject().as_str()));
+            assert_eq!(decision.field("capability.id"), Some("http-probe.fetch"));
+            assert_eq!(decision.field("transport.id"), Some(TRANSPORT));
+            assert_eq!(
+                decision.field("conversation.kind"),
+                Some("groupDirectMessage")
+            );
+            assert_eq!(decision.field("conversation.container"), Some(TEAM));
+            assert_eq!(decision.field("conversation.id"), Some(ROOM));
+            assert_eq!(decision.field("conversation.thread"), Some(ROOT));
+            assert_eq!(decision.field("delivery.id"), Some(timestamp));
+            assert_eq!(decision.field("secret"), Some(requested.secret().as_str()));
+            let invocation = decision.field("invocation.id").unwrap();
+            assert!(invocations.insert(invocation));
+            let execution = executions
+                .iter()
+                .find(|event| event.field("invocation.id") == Some(invocation));
+            if sender.principal == requested.principal {
+                assert_eq!(decision.field("decision.allowed"), Some("true"));
+                assert_eq!(execution.unwrap().field("outcome"), Some("Succeeded"));
+            } else {
+                assert_eq!(decision.field("decision.allowed"), Some("false"));
+                assert_eq!(decision.field("decision.reason"), Some("secret-denied"));
+                assert!(execution.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn followed_slack_group_messages_use_each_senders_own_credential_in_arrival_order() {
+    let upstream = spawn_http_mock(|_, _| json!({"fixture": "ok"}));
+    let directory = temporary();
+    let (capture, _guard) = capture_spans();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let authority = upstream.base.strip_prefix("http://").unwrap();
+    let (broker, task) = start_broker(directory.path(), authority, stopped).await;
+    let script = [ALICE, BOB]
+        .map(|request| {
+            format!(
+                "httpprobe fetch --uri {}{} --bearer {}",
+                upstream.base,
+                request.path(),
+                request.secret()
+            )
+        })
+        .join("\n");
+    for order in [[ALICE, BOB], [BOB, ALICE]] {
+        capture.clear();
+        let models = ModelScript::new([
+            script_call(&script),
+            answer("First reply."),
+            script_call(&script),
+            answer("Second reply."),
+        ]);
+        let room = temporary();
+        replay(room.path(), &broker, Arc::clone(&models), order).await;
+        assert_eq!(
+            models.requests(),
+            4,
+            "each followed message starts its own turn"
+        );
+        for (index, sender) in order.into_iter().enumerate() {
+            let prompt = models.prompt(2 * index);
+            let users = prompt
+                .iter()
+                .filter(|(role, _)| role == "user")
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                users,
+                [format!(
+                    "[gateway: authenticated participant: {}]\n{}",
+                    sender.principal,
+                    sender.text()
+                )]
+            );
+        }
+        assert_broker_decisions(&capture, order);
+    }
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let calls = upstream.calls();
+    let headers = upstream.headers();
+    let expected = [ALICE, BOB, BOB, ALICE];
+    assert_eq!(calls.len(), expected.len());
+    assert_eq!(headers.len(), expected.len());
+    for (((path, body), headers), sender) in calls.iter().zip(&headers).zip(expected) {
+        assert_eq!(path, &sender.path());
+        assert!(body.is_empty());
+        assert_eq!(
+            headers.lines().next(),
+            Some(format!("GET {} HTTP/1.1", sender.path()).as_str())
+        );
+        let authorization = headers
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(authorization, [format!("Bearer {}", sender.token())]);
+    }
+}
