@@ -7649,19 +7649,20 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
 }
 
 #[test]
-fn a_native_stop_reaches_running_and_queued_work_across_agent_changes() {
+fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() {
     let gate = SessionGate::new(2);
     let old = route(model_config());
     let mut new = route(model_config());
     new.agent = "replacement".parse().unwrap();
     let admit =
         |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
-    let crate::session::Admit::Admitted(_first, _, _) = admit(&old, group_turn("u1", "a")) else {
+    let crate::session::Admit::Admitted(first, _, _) = admit(&old, group_turn("u1", "a")) else {
         panic!("old agent running");
     };
-    let crate::session::Admit::Admitted(second, _, _) = admit(&new, group_turn("u2", "b")) else {
-        panic!("new agent running");
-    };
+    assert!(matches!(
+        admit(&new, group_turn("u2", "b")),
+        crate::session::Admit::Queued
+    ));
     let target = group_turn("u1", "a");
     let stop = crate::transport::CancelRequest {
         transport: target.transport.clone(),
@@ -7673,6 +7674,12 @@ fn a_native_stop_reaches_running_and_queued_work_across_agent_changes() {
     let outcome = gate.cancel(&stop);
     assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
     assert!(outcome.dropped);
+    let (second, queued) = first.next_or_release().unwrap();
+    assert_eq!(queued.route.agent, new.agent);
+    assert_eq!(
+        queued.message.conversation,
+        group_turn("u2", "b").conversation
+    );
     assert!(second.next_or_release().is_none());
 }
 

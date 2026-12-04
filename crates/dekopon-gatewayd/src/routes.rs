@@ -53,6 +53,25 @@ pub(crate) struct BoundRoute {
     pub ambient: crate::config::AmbientConfig,
 }
 
+impl BoundRoute {
+    pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
+        let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
+            crate::transport::slack::group_scope(
+                conversation.container.as_deref().unwrap_or_default(),
+                &conversation.id,
+            )
+        } else {
+            conversation.key()
+        };
+        crate::follow::follow_key(
+            &self.transport,
+            self.agent.as_str(),
+            &self.conversation,
+            &scope,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingTable {
     routes: Vec<BoundRoute>,

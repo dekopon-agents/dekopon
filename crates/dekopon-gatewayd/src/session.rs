@@ -111,19 +111,18 @@ const SESSION_COMPLETING: u8 = 2;
 
 type AdmissionKey = (String, String);
 
-fn admission_key(route: &BoundRoute, message: &InboundMessage) -> AdmissionKey {
-    let conversation = &message.conversation;
+fn admission_key(message: &InboundMessage) -> AdmissionKey {
     let scope = if message.is_slack_group_dm() {
-        // Native Slack identifiers cannot contain a slash. Keep the native root on the
-        // envelope for replies, cancellation and attachment access.
-        format!(
-            "group/{}/{}/{}",
-            conversation.container.as_deref().unwrap_or_default(),
-            route.agent,
-            conversation.id
+        crate::transport::slack::group_scope(
+            message
+                .conversation
+                .container
+                .as_deref()
+                .unwrap_or_default(),
+            &message.conversation.id,
         )
     } else {
-        conversation.key()
+        message.conversation.key()
     };
     (message.transport.clone(), scope)
 }
@@ -499,11 +498,8 @@ impl Queued {
 
 fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
     let lead = match &message.message_id {
-        MessageId::Native(id) => Some(id.clone()),
-        MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. }
-        | MessageId::Follow(..) => None,
+        MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.clone()),
+        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
     };
     let mut ids: VecDeque<TurnId> = lead
         .into_iter()
@@ -699,7 +695,7 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
-        let key = admission_key(route, &message);
+        let key = admission_key(&message);
         let mut entries = self.in_flight.lock();
         if let Some(holder) = entries.get_mut(&key) {
             let Holder::Session(running) = holder else {
@@ -841,35 +837,13 @@ impl SessionGate {
             | MessageId::Follow(..) => return Err(late),
         };
         let mut entries = self.in_flight.lock();
-        let native = late.conversation.key();
+        let Some(Holder::Session(running)) = entries.get_mut(&admission_key(&late)) else {
+            return Err(late);
+        };
         let matches_late = |message: &InboundMessage| {
-            message.message_id == late.message_id
+            matches!(&message.message_id, MessageId::Native(native) | MessageId::Follow(native, _) if *native == id)
                 && message.subject == late.subject
                 && message.conversation == late.conversation
-        };
-        let running = if late.is_slack_group_dm() {
-            entries.iter_mut().find_map(|((transport, _), holder)| {
-                let Holder::Session(running) = holder else {
-                    return None;
-                };
-                (transport == &late.transport
-                    && ((running.native_conversation == native
-                        && running.subject == *late.subject.name()
-                        && running.turn.iter().any(|turn| turn.id == id))
-                        || running
-                            .follow_ups
-                            .iter()
-                            .any(|next| matches_late(&next.message))))
-                .then_some(running)
-            })
-        } else {
-            match entries.get_mut(&(late.transport.clone(), native)) {
-                Some(Holder::Session(running)) => Some(running),
-                _ => None,
-            }
-        };
-        let Some(running) = running else {
-            return Err(late);
         };
         if let Some(followup) = running
             .follow_ups
@@ -888,6 +862,7 @@ impl SessionGate {
         }
         let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
         if running.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
+            || (late.is_slack_group_dm() && running.native_conversation != late.conversation.key())
             || depth >= MAILBOX_CAPACITY
             || !running
                 .turn
@@ -939,13 +914,21 @@ impl SessionGate {
             running: CancelOutcome::NoSession,
             dropped: false,
         };
-        for ((transport, scope), holder) in self.in_flight.lock().iter_mut() {
-            if transport != &request.transport
-                || (scope != &request.conversation_id && !scope.starts_with("group/"))
-            {
-                continue;
-            }
-            let Holder::Session(running) = holder else {
+        let group = request
+            .subject
+            .parse::<dekopon_core::Subject>()
+            .ok()
+            .filter(|subject| subject.namespace() == dekopon_core::Namespace::Slack)
+            .and_then(|subject| {
+                let team = subject.tenant()?;
+                let (room, _) = request.conversation_id.split_once(':')?;
+                Some(crate::transport::slack::group_scope(team, room))
+            });
+        let mut entries = self.in_flight.lock();
+        for scope in std::iter::once(request.conversation_id.clone()).chain(group) {
+            let Some(Holder::Session(running)) =
+                entries.get_mut(&(request.transport.clone(), scope))
+            else {
                 continue;
             };
             let stop = running.stop_native(request);
@@ -1131,12 +1114,6 @@ impl SessionAdmission {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 };
-                if next.message.is_slack_group_dm()
-                    && admission_key(&route, &next.message) != self.key
-                {
-                    next.receipts.finish(MessageOutcome::RouteLost);
-                    continue;
-                }
                 if crate::wake::space_wake(&next.message)
                     && (!route.wakes || route.agent != next.route.agent)
                 {
@@ -1343,7 +1320,6 @@ impl Drop for CancellationOnDrop {
     }
 }
 
-// When multiple generations hold a native target, report the strongest stop outcome.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum CancelOutcome {
     NoSession,
@@ -2395,7 +2371,7 @@ async fn session(
     .await;
     runner
         .gate
-        .resolve_mapping(&admission_key(route, message), &cancellation, false);
+        .resolve_mapping(&admission_key(message), &cancellation, false);
     drop(publication);
     runner.assets.finish_publications().await;
     ended
@@ -2432,12 +2408,7 @@ async fn session_turn(
         .is_some_and(crate::wake::WakeOrigin::is_digest);
     if is_follow {
         let ticket = runner.follow.as_ref().map(|table| {
-            let follow_key = crate::follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &message.conversation.key(),
-            );
+            let follow_key = route.follow_key(&message.conversation);
             table.ticket(&follow_key, SystemTime::now())
         });
         if !route.follow || !ticket.is_some_and(|ticket| ticket.admits(&message.message_id)) {
@@ -2645,11 +2616,9 @@ async fn session_turn(
         == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
-    runner.gate.resolve_mapping(
-        &admission_key(route, message),
-        &cancellation,
-        mapped_participants,
-    );
+    runner
+        .gate
+        .resolve_mapping(&admission_key(message), &cancellation, mapped_participants);
     let asker_handle = mapped_participants.then_some(participants::Handle::ASKER);
     let asker_join = mapped_participants.then(|| participants::join_line(&leg));
     let granted = space_grants.map_or(granted, |grants| {
@@ -2943,7 +2912,7 @@ async fn session_turn(
     let steers = Arc::new(SessionSteers {
         inventory,
         gate: runner.gate.clone(),
-        key: admission_key(route, message),
+        key: admission_key(message),
         cancellation: cancellation.clone(),
         store: Arc::clone(&runner.assets),
         access: asset_access,
@@ -3137,16 +3106,15 @@ async fn session_turn(
             runner.follow.as_ref().map(|table| {
                 (
                     Arc::clone(table),
-                    crate::follow::follow_key(
-                        &route.transport,
-                        route.agent.as_str(),
-                        &route.conversation,
-                        &message.conversation.key(),
-                    ),
-                    durable_home(route, message).map_or(
-                        crate::follow::FollowHome::Memory,
-                        crate::follow::FollowHome::Conversation,
-                    ),
+                    route.follow_key(&message.conversation),
+                    if message.is_slack_group_dm() {
+                        crate::follow::FollowHome::Retained
+                    } else {
+                        durable_home(route, message).map_or(
+                            crate::follow::FollowHome::Memory,
+                            crate::follow::FollowHome::Conversation,
+                        )
+                    },
                     route.route_index,
                 )
             })
@@ -3170,7 +3138,7 @@ async fn session_turn(
             broker: runner.broker.clone(),
             route: route.clone(),
             gate: runner.gate.clone(),
-            key: admission_key(route, message),
+            key: admission_key(message),
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),
@@ -3818,12 +3786,7 @@ async fn session_turn(
         {
             release_thread_ownership(runner, message).await;
             let table = Arc::clone(table);
-            let follow_key = crate::follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &message.conversation.key(),
-            );
+            let follow_key = route.follow_key(&message.conversation);
             let index = route.route_index;
             let transitioned = table.suspend(&follow_key);
             match offload(move || table.leave(&follow_key)).await {
@@ -3850,12 +3813,7 @@ async fn session_turn(
             && let Some(table) = runner.follow.as_ref()
         {
             let table = Arc::clone(table);
-            let follow_key = crate::follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &message.conversation.key(),
-            );
+            let follow_key = route.follow_key(&message.conversation);
             let index = route.route_index;
             match offload(move || table.refresh(&follow_key, SystemTime::now())).await {
                 Ok(Ok(())) => tracing::info!(
@@ -3968,12 +3926,7 @@ pub(crate) async fn seal_conversation(
         && let Some(table) = runner.follow.as_ref()
     {
         let table = Arc::clone(table);
-        let follow_key = crate::follow::follow_key(
-            &route.transport,
-            route.agent.as_str(),
-            &route.conversation,
-            &message.conversation.key(),
-        );
+        let follow_key = route.follow_key(&message.conversation);
         let left = offload(move || table.leave(&follow_key)).await;
         match left {
             Ok(Ok(())) => tracing::info!(

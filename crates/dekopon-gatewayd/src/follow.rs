@@ -502,6 +502,10 @@ impl FollowTable {
         self.suspend_if(key, |_| true)
     }
 
+    pub(crate) fn suspend_invitation(&self, key: &str, invitation: u64) -> bool {
+        self.suspend_if(key, |entry| entry.invitation.0 == invitation)
+    }
+
     pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
         self.suspend_if(key, |entry| entry.marker.until_ms <= millis(now))
     }

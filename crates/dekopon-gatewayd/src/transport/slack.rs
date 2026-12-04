@@ -81,6 +81,10 @@ fn slack_message_identity<'a>(
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+pub(crate) fn group_scope(team: &str, room: &str) -> String {
+    format!("group/{team}/{room}")
+}
+
 pub(crate) struct SlackTransport {
     name: String,
     endpoint: String,
@@ -413,7 +417,7 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let Some(generation) = &self.generation else {
+        let Some(generation) = self.generation.clone() else {
             return Ok(());
         };
         if generation.follow_table().is_none() {
@@ -441,29 +445,27 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let Some(root) = target["thread_ts"]
+        let root = target["thread_ts"]
             .as_str()
-            .filter(|root| canonical_timestamp(root))
-        else {
+            .filter(|root| canonical_timestamp(root));
+        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
             return Ok(());
         };
+        if root.is_none() && posted_in != SlackChannelKind::Mpim {
+            return Ok(());
+        }
         let conversation = Conversation {
-            kind: ConversationKind::Thread,
+            kind: posted_in.conversation_kind(root.is_some()),
             container: Some(team.to_ascii_lowercase()),
             id: channel.to_ascii_lowercase(),
-            thread: Some(root.to_owned()),
+            thread: Some(root.unwrap_or(ts).to_owned()),
         };
         let active = generation.load();
         if !active
             .routes
             .follow_routes(&self.name, &conversation)
             .any(|route| {
-                let key = crate::follow::follow_key(
-                    &route.transport,
-                    route.agent.as_str(),
-                    &route.conversation,
-                    &conversation.key(),
-                );
+                let key = route.follow_key(&conversation);
                 generation.follow_table().is_some_and(|table| {
                     matches!(
                         table.ticket(&key, SystemTime::now()),
@@ -491,7 +493,11 @@ impl SlackTransport {
         {
             return Ok(());
         }
+        let subject = Subject::slack_user(team, user)
+            .and_then(AttestedSubject::one)
+            .map_err(TransportError::Subject)?;
         self.pending.push_back(TransportEvent::FollowLeave {
+            subject,
             transport: self.name.clone(),
             conversation,
             received: received.clone(),
@@ -577,12 +583,7 @@ impl SlackTransport {
                 .next()
         });
         let followed = follow_route.is_some_and(|route| {
-            let key = crate::follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &conversation.key(),
-            );
+            let key = route.follow_key(&conversation);
             self.generation
                 .as_ref()
                 .and_then(crate::gateway::CurrentGeneration::follow_table)
@@ -591,6 +592,12 @@ impl SlackTransport {
                 })
         });
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
+            (true, _) if kind == ConversationKind::GroupDirectMessage && follow_route.is_some() => {
+                if !explicitly_addressed && !followed {
+                    return Ok(None);
+                }
+                None
+            }
             (true, SlackExperience::Agent) => {
                 let claim = ThreadClaim::Slack {
                     team_id: team.to_owned(),

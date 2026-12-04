@@ -544,7 +544,7 @@ impl Gateway {
                             && route.follow
                             && let Some(table) = self.runner.follow.as_ref()
                         {
-                            let key = follow::follow_key(&route.transport, route.agent.as_str(), &route.conversation, &message.conversation.key());
+                            let key = route.follow_key(&message.conversation);
                             match table.ticket(&key, SystemTime::now()) {
                                 ticket @ follow::FollowTicket::Active { .. } => {
                                     if ticket.admits(&message.message_id) { self.start_session(&mut sessions, &generation, message); }
@@ -619,11 +619,16 @@ impl Gateway {
                                 self.dispatch_delivery(&mut sessions, *message, ticket);
                             });
                         }
-                        TransportEvent::FollowLeave { transport, conversation, received } => {
+                        TransportEvent::FollowLeave { transport, conversation, subject, received } => {
                             let generation = self.active.load();
                             for route in generation.routes.follow_routes(&transport, &conversation) {
-                                let key = follow::follow_key(&route.transport, route.agent.as_str(), &route.conversation, &conversation.key());
-                                received.in_scope(|| self.leave_follow(&mut sessions, &mut follow_pending, key, route.route_index, follow::LeaveCause::Reaction));
+                                received.in_scope(|| {
+                                    if conversation.kind == ConversationKind::GroupDirectMessage {
+                                        self.stop_group_follow(&mut sessions, route, &conversation, &subject, follow::LeaveCause::Reaction);
+                                    } else {
+                                        self.leave_follow(&mut sessions, &mut follow_pending, route.follow_key(&conversation), route.route_index, follow::LeaveCause::Reaction);
+                                    }
+                                });
                             }
                         }
                         TransportEvent::CancelRequested(request) => {
@@ -694,7 +699,7 @@ impl Gateway {
         sessions: &mut JoinSet<()>,
         collector: &mut collection::Collector,
         follow_pending: &mut follow::Debounce,
-        message: InboundMessage,
+        mut message: InboundMessage,
     ) {
         // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
@@ -731,24 +736,24 @@ impl Gateway {
                 && route.follow
                 && let Some(table) = self.runner.follow.as_ref()
             {
-                let key = follow::follow_key(
-                    &route.transport,
-                    route.agent.as_str(),
-                    &route.conversation,
-                    &message.conversation.key(),
-                );
+                let key = route.follow_key(&message.conversation);
                 banished = table.ticket(&key, SystemTime::now()) != follow::FollowTicket::Absent;
-                self.leave_follow(
-                    sessions,
-                    follow_pending,
-                    key,
-                    route.route_index,
-                    if follow_mute {
-                        follow::LeaveCause::Mute
-                    } else {
-                        follow::LeaveCause::StopWord
-                    },
-                );
+                let cause = if follow_mute {
+                    follow::LeaveCause::Mute
+                } else {
+                    follow::LeaveCause::StopWord
+                };
+                if message.is_slack_group_dm() {
+                    self.stop_group_follow(
+                        sessions,
+                        route,
+                        &message.conversation,
+                        &message.subject,
+                        cause,
+                    );
+                } else {
+                    self.leave_follow(sessions, follow_pending, key, route.route_index, cause);
+                }
             }
             let request = CancelRequest {
                 transport: message.transport.clone(),
@@ -857,12 +862,7 @@ impl Gateway {
             && let Some(route) = generation.routes.route(&message)
             && route.follow
         {
-            let key = follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &message.conversation.key(),
-            );
+            let key = route.follow_key(&message.conversation);
             follow_pending.cancel(&key, message.subject.name());
         }
         if message.conversation.kind != ConversationKind::DirectMessage
@@ -878,29 +878,30 @@ impl Gateway {
                 && route.follow
                 && let Some(table) = self.runner.follow.as_ref()
             {
-                let key = follow::follow_key(
-                    &route.transport,
-                    route.agent.as_str(),
-                    &route.conversation,
-                    &message.conversation.key(),
-                );
+                let key = route.follow_key(&message.conversation);
                 match table.ticket(&key, SystemTime::now()) {
                     follow::FollowTicket::Active { invitation, .. } => {
-                        if !follow_pending.offer(
-                            key,
-                            invitation,
-                            message,
-                            tokio::time::Instant::now(),
-                        ) {
-                            tracing::info!(
-                                audit.event = "gateway.follow",
-                                operation = "refused",
-                                route = route_id,
-                                reason = "capacity",
-                                "gateway.follow"
-                            );
+                        if message.is_slack_group_dm() {
+                            if let MessageId::Native(id) = message.message_id {
+                                message.message_id = MessageId::Follow(id, invitation);
+                            }
+                        } else {
+                            if !follow_pending.offer(
+                                key,
+                                invitation,
+                                message,
+                                tokio::time::Instant::now(),
+                            ) {
+                                tracing::info!(
+                                    audit.event = "gateway.follow",
+                                    operation = "refused",
+                                    route = route_id,
+                                    reason = "capacity",
+                                    "gateway.follow"
+                                );
+                            }
+                            return;
                         }
-                        return;
                     }
                     follow::FollowTicket::Lapsed => {
                         self.leave_follow(
@@ -915,7 +916,7 @@ impl Gateway {
                     follow::FollowTicket::Absent => {}
                 }
             }
-            if !inherited_thread {
+            if !inherited_thread && !matches!(message.message_id, MessageId::Follow(..)) {
                 tracing::debug!(
                     event = "gateway_message_ignored",
                     transport = %message.transport,
@@ -952,6 +953,61 @@ impl Gateway {
         }
     }
 
+    fn stop_group_follow(
+        &self,
+        sessions: &mut JoinSet<()>,
+        route: &crate::routes::BoundRoute,
+        conversation: &Conversation,
+        subject: &dekopon_core::AttestedSubject,
+        cause: follow::LeaveCause,
+    ) {
+        let Some(table) = self.runner.follow.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let key = route.follow_key(conversation);
+        let follow::FollowTicket::Active { invitation, .. } = table.ticket(&key, SystemTime::now())
+        else {
+            return;
+        };
+        let Some(permit) = self.runner.gate.refusal() else {
+            tracing::warn!(
+                audit.event = "gateway.follow",
+                operation = "refused",
+                reason = "capacity",
+                "gateway.follow"
+            );
+            return;
+        };
+        let broker = self.runner.broker.clone();
+        let agent = route.agent.clone();
+        let transport = route.transport.clone();
+        let conversation = conversation.clone();
+        let subject = subject.clone();
+        let route = route.route_index;
+        sessions.spawn(async move {
+            let _permit = permit;
+            let allowed = async {
+                use dekopon_broker_protocol::{Attestation, ChatScopeClaim, ChatTransportKind, Trigger};
+                use dekopon_shell::CapabilityInvoker as _;
+                let claim = Attestation::for_chat(subject, agent, ChatScopeClaim {
+                    transport: transport.parse().map_err(session::SessionError::TransportId)?,
+                    kind: ChatTransportKind::Slack, conversation, participant: None, delivery: None,
+                    github: None, trigger: Trigger::Message,
+                });
+                let leg = dekopon_agent::BrokerLeg::connect(broker.leg_client()?, Some(claim)).await?;
+                Ok::<_, session::SessionError>(leg.is_granted("dekopon-provider-follow.leave"))
+            }.await;
+            match allowed {
+                Ok(true) if table.suspend_invitation(&key, invitation) => {
+                    persist_follow_leave(table, key, route, cause).await;
+                }
+                Ok(true) => {}
+                Ok(false) => tracing::info!(audit.event = "gateway.follow", operation = "refused", route, reason = "unauthorized", "gateway.follow"),
+                Err(error) => tracing::warn!(audit.event = "gateway.follow", operation = "refused", route, reason = error.category(), %error, "gateway.follow"),
+            }
+        }.in_current_span());
+    }
+
     fn leave_follow(
         &self,
         sessions: &mut JoinSet<()>,
@@ -972,26 +1028,8 @@ impl Gateway {
             return;
         }
         pending.remove(&key);
-        tracing::info!(
-            audit.event = "gateway.follow",
-            operation = "banished",
-            cause = cause.label(),
-            route,
-            "gateway.follow"
-        );
-        let table = Arc::clone(table);
-        sessions.spawn(async move {
-            match offload(move || table.leave(&key)).await {
-                Ok(Ok(())) => {}
-                _ => tracing::warn!(
-                    audit.event = "gateway.follow",
-                    operation = "refused",
-                    route,
-                    reason = "persistence",
-                    "gateway.follow"
-                ),
-            }
-        });
+        sessions
+            .spawn(persist_follow_leave(Arc::clone(table), key, route, cause).in_current_span());
     }
 
     pub(crate) fn dispatch_delivery(
@@ -1255,6 +1293,33 @@ impl Gateway {
             sessions.spawn(async move {
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             });
+        }
+    }
+}
+
+fn persist_follow_leave(
+    table: Arc<follow::FollowTable>,
+    key: String,
+    route: usize,
+    cause: follow::LeaveCause,
+) -> impl Future<Output = ()> {
+    tracing::info!(
+        audit.event = "gateway.follow",
+        operation = "banished",
+        cause = cause.label(),
+        route,
+        "gateway.follow"
+    );
+    async move {
+        match offload(move || table.leave(&key)).await {
+            Ok(Ok(())) => {}
+            _ => tracing::warn!(
+                audit.event = "gateway.follow",
+                operation = "refused",
+                route,
+                reason = "persistence",
+                "gateway.follow"
+            ),
         }
     }
 }

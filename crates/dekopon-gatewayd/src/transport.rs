@@ -206,6 +206,7 @@ pub(crate) enum TransportEvent {
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
     FollowLeave {
+        subject: AttestedSubject,
         transport: String,
         conversation: Conversation,
         received: tracing::Span,
