@@ -520,30 +520,24 @@ impl SlackTransport {
         event: &Value,
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
-        if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
-            return Ok(None);
-        }
-        if !event["bot_id"].is_null() {
-            return Ok(None);
-        }
-        let Some(user) = event["user"].as_str() else {
+        let (Some(user), Some(channel), Some(ts)) = (
+            event["user"].as_str(),
+            event["channel"].as_str(),
+            event["ts"].as_str(),
+        ) else {
             return Ok(None);
         };
-        if self.identity.user_id.as_deref() == Some(user) {
-            return Ok(None);
-        }
-        if let Some(subtype) = event["subtype"].as_str()
-            && !REQUEST_SUBTYPES.contains(&subtype)
+        if !matches!(event["type"].as_str(), Some("message" | "app_mention"))
+            || !event["bot_id"].is_null()
+            || self.identity.user_id.as_deref() == Some(user)
+            || event["subtype"]
+                .as_str()
+                .is_some_and(|kind| !REQUEST_SUBTYPES.contains(&kind))
+            || !has_request_content(event)
         {
             return Ok(None);
         }
-        let (Some(channel), Some(ts)) = (event["channel"].as_str(), event["ts"].as_str()) else {
-            return Ok(None);
-        };
         let top_text = event["text"].as_str().unwrap_or_default();
-        if !has_request_content(event) {
-            return Ok(None);
-        }
         // Slack sets thread_ts equal to the message's own ts on a post threaded later; treating
         // that as a reply would self-parent it.
         let thread_ts = event["thread_ts"]
