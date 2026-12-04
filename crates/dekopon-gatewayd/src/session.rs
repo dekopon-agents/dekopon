@@ -458,6 +458,7 @@ impl TurnParticipation {
 }
 
 struct Running {
+    agent: dekopon_core::AgentId,
     participation: TurnParticipation,
     native_conversation: String,
     subject: dekopon_core::Subject,
@@ -531,6 +532,7 @@ impl Running {
 
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self {
+            agent: route.agent.clone(),
             subject: message.subject.name().clone(),
             native_conversation: message.conversation.key(),
             cancellation: SessionCancellation::new(),
@@ -741,8 +743,9 @@ impl SessionGate {
             if message.subject.name() == &running.subject
                 && match message.message_id {
                     MessageId::Native(_) => participants::steerable_chat(&message),
-                    MessageId::Job { .. } => {
+                    MessageId::Job { ref agent, .. } => {
                         receipts.deliveries.is_empty()
+                            && agent == &running.agent
                             && running.native_conversation == message.conversation.key()
                     }
                     MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => false,
@@ -1138,6 +1141,7 @@ impl SessionAdmission {
                     }
                 }
                 next.route = route;
+                running.agent.clone_from(&next.route.agent);
                 running.native_conversation = next.message.conversation.key();
                 running.subject = next.message.subject.name().clone();
                 running.cancellation = SessionCancellation::new();
