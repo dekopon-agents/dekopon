@@ -2418,12 +2418,22 @@ async fn session_turn(
         .message_id
         .wake_origin()
         .is_some_and(crate::wake::WakeOrigin::is_digest);
-    if is_follow {
-        let ticket = runner.follow.as_ref().map(|table| {
+    if let MessageId::Follow(_, invitation) = &message.message_id {
+        let active = if route.follow
+            && let Some(table) = runner.follow.as_ref()
+        {
             let follow_key = route.follow_key(&message.conversation);
-            table.ticket(&follow_key, SystemTime::now())
-        });
-        if !route.follow || !ticket.is_some_and(|ticket| ticket.admits(&message.message_id)) {
+            if message.is_slack_group_dm() {
+                table.admits_group_turn(&follow_key, *invitation).await
+            } else {
+                table
+                    .ticket(&follow_key, SystemTime::now())
+                    .admits(&message.message_id)
+            }
+        } else {
+            false
+        };
+        if !active {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",

@@ -217,6 +217,7 @@ pub(crate) enum TransportEvent {
         subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,
+        invitation: u64,
         received: tracing::Span,
     },
 }

@@ -461,18 +461,16 @@ impl SlackTransport {
             thread: Some(root.unwrap_or(ts).to_owned()),
         };
         let active = generation.load();
-        if !active
+        let Some(invitation) = active
             .routes
             .follow_routes(&self.name, &conversation)
-            .any(|route| {
-                matches!(
-                    self.follow_ticket(route, &conversation),
-                    crate::follow::FollowTicket::Active { .. }
-                )
+            .find_map(|route| match self.follow_ticket(route, &conversation) {
+                crate::follow::FollowTicket::Active { invitation, .. } => Some(invitation),
+                crate::follow::FollowTicket::Lapsed | crate::follow::FollowTicket::Absent => None,
             })
-        {
+        else {
             return Ok(());
-        }
+        };
         let reactor = match self
             .replier
             .liveness_call("users.info", &json!({"user": user}))
@@ -497,6 +495,7 @@ impl SlackTransport {
             subject: Box::new(subject),
             transport: self.name.clone(),
             conversation,
+            invitation,
             received: received.clone(),
         });
         Ok(())

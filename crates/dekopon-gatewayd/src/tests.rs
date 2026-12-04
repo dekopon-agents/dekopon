@@ -18556,6 +18556,7 @@ mod reply_attachments;
 mod sealed_handoff;
 #[path = "tests/slack_room_journal.rs"]
 mod slack_room_journal;
+mod slack_room_stop;
 mod slack_sender;
 #[path = "tests/steering.rs"]
 mod steering;

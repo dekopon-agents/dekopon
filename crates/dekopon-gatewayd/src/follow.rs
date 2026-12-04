@@ -1,7 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,6 +15,7 @@ use dekopon_shell::{
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::{
     journal::FollowMarker,
@@ -26,6 +27,7 @@ const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
 const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
 struct Pending {
     invitation: u64,
@@ -169,6 +171,12 @@ struct Marked {
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
+    stopping: Weak<watch::Sender<()>>,
+}
+
+pub(crate) struct GroupStop {
+    pub(crate) invitation: u64,
+    _pending: Arc<watch::Sender<()>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,10 +221,9 @@ impl LeaveCause {
 
 pub(crate) struct FollowTable {
     store: Option<Arc<DurableStore>>,
-    homes: Mutex<HashMap<String, FollowHome>>,
     resident: Mutex<HashMap<String, Marked>>,
     written: Mutex<HashMap<String, MarkerSeq>>,
-    writer: Mutex<HashSet<String>>,
+    leaving: Mutex<HashMap<String, Marked>>,
     disk: Mutex<()>,
     next_seq: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -254,7 +261,7 @@ impl PendingFollow {
             .lock()
             .get(&self.key)
             .is_some_and(|marked| marked.seq == self.marked.seq);
-        if !current || table.writer.lock().contains(&self.key) {
+        if !current || table.leaving.lock().contains_key(&self.key) {
             return;
         }
         match table.persist(
@@ -321,6 +328,7 @@ impl FollowTable {
                     marker: row.marker,
                     seq,
                     home,
+                    stopping: Weak::new(),
                 },
             );
             written.insert(row.key, seq);
@@ -329,11 +337,10 @@ impl FollowTable {
             next_seq: std::sync::atomic::AtomicU64::new(resident.len() as u64),
             resident: Mutex::new(resident),
             written: Mutex::new(written),
-            writer: Mutex::new(HashSet::new()),
+            leaving: Mutex::new(HashMap::new()),
             disk: Mutex::new(()),
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
-            homes: Mutex::new(HashMap::new()),
             store,
         }
     }
@@ -376,6 +383,7 @@ impl FollowTable {
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
+            stopping: Weak::new(),
         })
     }
 
@@ -390,6 +398,48 @@ impl FollowTable {
         }
     }
 
+    pub(crate) fn begin_group_stop(
+        &self,
+        key: &str,
+        expected: u64,
+        now: SystemTime,
+    ) -> Option<GroupStop> {
+        let mut resident = self.resident.lock();
+        let marked = resident.get_mut(key)?;
+        let invitation = marked.invitation.0;
+        if marked.marker.until_ms <= millis(now) || expected != invitation {
+            return None;
+        }
+        let pending = marked.stopping.upgrade().unwrap_or_else(|| {
+            let pending = Arc::new(watch::Sender::new(()));
+            marked.stopping = Arc::downgrade(&pending);
+            pending
+        });
+        Some(GroupStop {
+            invitation,
+            _pending: pending,
+        })
+    }
+
+    pub(crate) async fn admits_group_turn(&self, key: &str, invitation: u64) -> bool {
+        loop {
+            let mut waiting = {
+                let resident = self.resident.lock();
+                let Some(marked) = resident.get(key).filter(|marked| {
+                    marked.invitation.0 == invitation
+                        && millis(SystemTime::now()) < marked.marker.until_ms
+                }) else {
+                    return false;
+                };
+                let Some(pending) = marked.stopping.upgrade() else {
+                    return true;
+                };
+                pending.subscribe()
+            };
+            let _decision = waiting.changed().await;
+        }
+    }
+
     pub(crate) fn stay(
         self: &Arc<Self>,
         key: &str,
@@ -398,8 +448,8 @@ impl FollowTable {
         route: usize,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
-        let writer = self.writer.lock();
-        if writer.contains(key) {
+        let leaving = self.leaving.lock();
+        if leaving.contains_key(key) {
             return Err(FollowError::Leaving);
         }
         let mut resident = self.resident.lock();
@@ -409,7 +459,10 @@ impl FollowTable {
             .map(|(key, marked)| (key.clone(), marked.home.clone()))
             .collect();
         for (old, _) in &lapsed {
-            if resident.remove(old).is_some() {
+            if let Some(removed) = resident.remove(old) {
+                if let Some(pending) = removed.stopping.upgrade() {
+                    pending.send_replace(());
+                }
                 tracing::info!(
                     audit.event = "gateway.follow",
                     operation = "banished",
@@ -418,11 +471,12 @@ impl FollowTable {
                 );
             }
         }
-        if !resident.contains_key(key) && resident.len() + writer.len() >= MAX_TICKETS {
+        if !resident.contains_key(key) && resident.len() + leaving.len() >= MAX_TICKETS {
             return Err(FollowError::Full);
         }
         if let Some(active) = resident.get(key) {
             marked.invitation = active.invitation;
+            marked.stopping.clone_from(&active.stopping);
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
@@ -438,7 +492,7 @@ impl FollowTable {
         let _disk = self.disk.lock();
         let current = self.resident.lock().get(key).cloned();
         let Some(current) = current.filter(|current| {
-            !self.writer.lock().contains(key) && millis(now) < current.marker.until_ms
+            !self.leaving.lock().contains_key(key) && millis(now) < current.marker.until_ms
         }) else {
             return Err(FollowError::Absent);
         };
@@ -446,16 +500,16 @@ impl FollowTable {
         marked.invitation = current.invitation;
         match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
             Ok(()) => {
-                if self.writer.lock().contains(key) {
+                if self.leaving.lock().contains_key(key) {
                     return Err(FollowError::Leaving);
                 }
                 self.written.lock().insert(key.to_owned(), marked.seq);
                 let mut resident = self.resident.lock();
-                if resident
-                    .get(key)
-                    .is_some_and(|entry| entry.seq == current.seq)
+                if let Some(entry) = resident.get_mut(key)
+                    && entry.seq == current.seq
                 {
-                    resident.insert(key.to_owned(), marked);
+                    marked.stopping.clone_from(&entry.stopping);
+                    *entry = marked;
                 }
                 Ok(())
             }
@@ -473,15 +527,26 @@ impl FollowTable {
     }
 
     pub(crate) fn leave(&self, key: &str) -> Result<(), FollowError> {
-        let resident = self
-            .resident
-            .lock()
-            .get(key)
-            .map(|marked| marked.home.clone());
-        let home = resident.or_else(|| self.homes.lock().get(key).cloned());
         self.suspend(key);
         let _disk = self.disk.lock();
-        if let (Some(store), Some(home)) = (&self.store, home) {
+        self.persist_leave(key, None)
+    }
+
+    pub(crate) fn finish_group_stop(&self, key: &str, invitation: u64) -> Result<(), FollowError> {
+        let _disk = self.disk.lock();
+        self.persist_leave(key, Some(invitation))
+    }
+
+    fn persist_leave(&self, key: &str, expected: Option<u64>) -> Result<(), FollowError> {
+        let home = self.leaving.lock().get(key).and_then(|marked| {
+            expected
+                .is_none_or(|id| id == marked.invitation.0)
+                .then(|| marked.home.clone())
+        });
+        let Some(home) = home else {
+            return Ok(());
+        };
+        if let Some(store) = &self.store {
             let owner = match &home {
                 FollowHome::Conversation(owner) => Some(owner),
                 FollowHome::Retained | FollowHome::Memory => None,
@@ -490,11 +555,8 @@ impl FollowTable {
                 .leave_follow(key, owner)
                 .map_err(|StoreFailed| FollowError::Store)?;
         }
-        self.homes.lock().remove(key);
         self.written.lock().remove(key);
-        let mut writer = self.writer.lock();
-        writer.remove(key);
-        self.resident.lock().remove(key);
+        self.leaving.lock().remove(key);
         Ok(())
     }
 
@@ -511,19 +573,19 @@ impl FollowTable {
     }
 
     fn suspend_if(&self, key: &str, eligible: impl FnOnce(&Marked) -> bool) -> bool {
-        let mut writer = self.writer.lock();
+        let mut leaving = self.leaving.lock();
         let mut resident = self.resident.lock();
         if !resident.get(key).is_some_and(eligible) {
             return false;
         }
-        let removed = resident.remove(key);
-        if let Some(marked) = &removed {
-            self.homes
-                .lock()
-                .insert(key.to_owned(), marked.home.clone());
-            writer.insert(key.to_owned());
+        if let Some(marked) = resident.remove(key) {
+            if let Some(pending) = marked.stopping.upgrade() {
+                pending.send_replace(());
+            }
+            leaving.insert(key.to_owned(), marked);
+            return true;
         }
-        removed.is_some()
+        false
     }
 }
 
@@ -730,7 +792,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         let stay = capability == "dekopon-provider-follow.stay"
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
-        let leave = capability == "dekopon-provider-follow.leave"
+        let leave = capability == LEAVE
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
         if leave
@@ -796,6 +858,15 @@ impl FollowTable {
 
     pub(crate) fn writing_for_test(&self) -> bool {
         self.disk.try_lock().is_none()
+    }
+
+    pub(crate) fn waiting_for_group_stop_for_test(&self, key: &str) -> bool {
+        self.resident.lock().get(key).is_some_and(|marked| {
+            marked
+                .stopping
+                .upgrade()
+                .is_some_and(|pending| pending.receiver_count() > 0)
+        })
     }
 }
 
@@ -1138,6 +1209,7 @@ mod tests {
                 invitation: seq,
                 seq,
                 home: home(),
+                stopping: Weak::new(),
             },
         );
         table.written.lock().insert(key.to_owned(), seq);
