@@ -596,14 +596,21 @@ impl SlackTransport {
             self.follow_ticket(route, &conversation)
         });
         let followed = ticket != crate::follow::FollowTicket::Absent;
+        let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _) if kind == ConversationKind::GroupDirectMessage && follow_route.is_some() => {
-                if !explicitly_addressed {
-                    let crate::follow::FollowTicket::Active { invitation, .. } = ticket else {
-                        return Ok(None);
-                    };
+                let stop = generation.as_ref().is_some_and(|active| {
+                    active
+                        .stop_cause(Some(&self.identity), &projection.control, true)
+                        .is_some()
+                });
+                if let crate::follow::FollowTicket::Active { invitation, .. } = ticket
+                    && (!explicitly_addressed || stop)
+                {
                     message_id = MessageId::Follow(ts.to_owned(), invitation);
+                } else if !explicitly_addressed {
+                    return Ok(None);
                 }
                 None
             }
@@ -642,7 +649,6 @@ impl SlackTransport {
         // The conversation key is minted once and carried rather than re-derived, since a Stop
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
-        let projection = project_message(event, event["text"].as_str().unwrap_or_default());
         Ok(Some(InboundMessage {
             pull_request_links,
             transport: self.name.clone(),

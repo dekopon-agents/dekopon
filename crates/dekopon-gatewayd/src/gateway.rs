@@ -87,6 +87,22 @@ pub(crate) struct ServingGeneration {
     _broker_digest: String,
 }
 
+impl ServingGeneration {
+    pub(crate) fn stop_cause(
+        &self,
+        identity: Option<&TransportIdentity>,
+        control: &str,
+        slack_follow: bool,
+    ) -> Option<follow::LeaveCause> {
+        if slack_follow && transport::is_stop_word(identity, control, &["mute".to_owned()]) {
+            Some(follow::LeaveCause::Mute)
+        } else {
+            transport::is_stop_word(identity, control, &self.stop_words)
+                .then_some(follow::LeaveCause::StopWord)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CurrentGeneration(
     Arc<ArcSwap<ServingGeneration>>,

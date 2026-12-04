@@ -286,9 +286,13 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
     later["channel"] = json!(ROOM);
     later["channel_type"] = json!("mpim");
     later["message"]["user"] = json!(ALICE.user);
+    let mut stop_event = group_message(BOB, REPLY, Some(ROOT));
+    stop_event["type"] = json!("app_mention");
+    stop_event["text"] = json!(format!("<@{BOT_USER}> mute"));
     let socket = spawn_socket_mock(vec![
         events_envelope("original", group_message(ALICE, ROOT, None)),
         events_envelope("unfurl", later),
+        events_envelope("stop", stop_event),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url]));
     let mut transport = crate::transport::slack::SlackTransport::new(
@@ -312,6 +316,10 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
     assert_eq!(late.message_id.native_id(), original.message_id.native_id());
     assert_eq!(late.assets[0].name, "scene.png");
 
+    let stop = next_message(&mut transport).await;
+    assert_eq!(stop.addressed, Some(true));
+    assert!(matches!((&stop.message_id, &original.message_id),
+        (MessageId::Follow(id, observed), MessageId::Follow(_, original)) if id == REPLY && observed == original));
     follow.leave(&key).unwrap();
     follow
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
