@@ -356,6 +356,7 @@ impl Anchor {
         }
         InboundMessage {
             control_text: None,
+            slack_room_text: None,
             pull_request_links: None,
             transport: self.transport.to_string(),
             transport_kind: self.kind,

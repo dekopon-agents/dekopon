@@ -159,7 +159,8 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         (Summarize, Summarize, None, Everything, vec![0, 0, 0, 0]),
         (Summarize, Summarize, Some(plan), ExchangesOnly, vec![]),
     ] {
-        let planned = plan.is_some() && keep == Everything;
+        let keeps_everything = matches!(keep, Everything);
+        let planned = plan.is_some() && keeps_everything;
         journal
             .append(
                 &stem,
@@ -189,7 +190,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         for asset in &head.arrived {
             assert!(asset.summaries.iter().all(|slot| *slot == Slot::Queued));
         }
-        if keep == Everything {
+        if keeps_everything {
             assert_eq!(
                 head.arrived
                     .iter()
@@ -2505,7 +2506,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
         journal
             .recall(
                 &stem,
-                grant,
+                &crate::memory::journal::records::Audience::Grant(grant.clone()),
                 recall_window(RecallSource::Journal),
                 SystemTime::now(),
             )
@@ -2516,7 +2517,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             &journal,
             stem.clone(),
             crate::memory::journal::tools::Admission {
-                grant: grant.clone(),
+                audience: crate::memory::journal::records::Audience::Grant(grant.clone()),
                 horizon_ms: 0,
                 sealed_at_ms,
             },
@@ -2775,7 +2776,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         &world.journal,
         world.stem.clone(),
         Admission {
-            grant: fixture().grant,
+            audience: crate::memory::journal::records::Audience::Grant(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

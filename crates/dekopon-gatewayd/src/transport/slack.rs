@@ -643,6 +643,8 @@ impl SlackTransport {
             message_id: MessageId::Native(ts.to_owned()),
             text: projection.text,
             control_text: Some(projection.control),
+            slack_room_text: (kind == ConversationKind::GroupDirectMessage)
+                .then(|| bound_inbound(&decode_slack_text(top_text))),
             assets: projection.assets,
             addressed: Some(explicitly_addressed),
             thread_continuation,
@@ -736,6 +738,7 @@ impl SlackTransport {
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
+            slack_room_text: None,
             assets,
             addressed: late.addressed,
             thread_continuation: late.thread_continuation,
@@ -4527,6 +4530,28 @@ mod driver_tests {
                 "text": "what is this?", "attachments": [attachment],
             },
         })
+    }
+
+    #[tokio::test]
+    async fn room_journal_text_excludes_slack_forward_contents() {
+        let mut event = bare_forward();
+        event["type"] = json!("app_mention");
+        event["channel"] = json!(GROUP_CHANNEL);
+        event["channel_type"] = json!("mpim");
+        event["text"] = json!("Look &amp; compare");
+        event["attachments"] = json!([message_unfurl(
+            json!("quoted from another conversation"),
+            photo()
+        )]);
+        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let message = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(message.text.contains("quoted from another conversation"));
+        assert_eq!(message.slack_room_text.as_deref(), Some("Look & compare"));
+        assert_eq!(message.assets.len(), 1);
     }
 
     const RECEIVE_FIELDS: [&str; 13] = [

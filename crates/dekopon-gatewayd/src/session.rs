@@ -62,8 +62,8 @@ use crate::{
     journal::{self, Journal},
     memory::{
         generation::{Deferred, PostReply},
-        journal::{CorruptStem, RecallFailure, tools::Admission},
-        record::GrantDigest,
+        journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
+        record::{GrantDigest, RoomMessage},
     },
     metering::ChatProviderGovernor,
     progress::{Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal},
@@ -1414,7 +1414,7 @@ impl Recall<'_> {
     async fn window(
         &self,
         key: &ConversationKey,
-        granted: &[String],
+        audience: &Audience,
         window: MemoryWindow,
         facts: &mut Vec<MemoryFact>,
         corrupt: &mut Option<CorruptStem>,
@@ -1425,9 +1425,10 @@ impl Recall<'_> {
             RecallSource::Journal => {
                 let journal = Arc::clone(self.runner.journal.as_ref()?);
                 let stem = key.journal_stem();
-                let grant = GrantDigest::of(granted);
+                let audience = audience.clone();
                 let recalled =
-                    offload(move || journal.recall(&stem, &grant, window, SystemTime::now())).await;
+                    offload(move || journal.recall(&stem, &audience, window, SystemTime::now()))
+                        .await;
                 match recalled {
                     Ok(Ok(recalled)) => {
                         span.record("conversation.recall_source", "journal");
@@ -1728,24 +1729,16 @@ impl Delta {
     }
 }
 
-fn conversation_key(route: &BoundRoute, message: &InboundMessage) -> ConversationKey {
-    let subject = match route.memory {
-        MemoryPolicy::Persistent(MemoryWindow {
-            scope: MemoryScope::SharedConversation,
-            ..
-        }) => None,
-        MemoryPolicy::OneShot
-        | MemoryPolicy::Persistent(MemoryWindow {
-            scope: MemoryScope::PrivateConversation,
-            ..
-        }) => Some(message.subject.name()),
-    };
-    ConversationKey::of(
-        &route.agent,
-        &route.transport,
-        &message.conversation,
-        subject,
-    )
+fn slack_room_journal(route: &BoundRoute, message: &InboundMessage) -> bool {
+    message.is_slack_group_dm()
+        && matches!(
+            route.memory,
+            MemoryPolicy::Persistent(MemoryWindow {
+                scope: MemoryScope::SharedConversation,
+                recall: RecallSource::Journal,
+                ..
+            })
+        )
 }
 
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
@@ -2397,9 +2390,23 @@ async fn session_turn(
             return MessageOutcome::Failed.into();
         }
     };
-    // Only trusted route configuration decides whether the subject participates in the state key;
-    // message text, transport presentation, and model output never influence that choice.
-    let mut key = conversation_key(route, message);
+    let room_journal = slack_room_journal(route, message);
+    let shared_state = matches!(
+        route.memory,
+        MemoryPolicy::Persistent(MemoryWindow {
+            scope: MemoryScope::SharedConversation,
+            ..
+        })
+    ) && !room_journal;
+    let mut key = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &message.conversation,
+        (!shared_state && !room_journal).then(|| message.subject.name()),
+    );
+    if room_journal {
+        key = key.slack_room_participant(message.subject.name());
+    }
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
     let is_space_wake = crate::wake::space_wake(message);
     let is_digest = message
@@ -2543,16 +2550,10 @@ async fn session_turn(
     };
     let identifiers = IdSequence::for_session();
     let leg = leg.with_identifiers(identifiers.clone());
-    let space_grants = match route.memory {
-        MemoryPolicy::Persistent(MemoryWindow {
-            scope: MemoryScope::SharedConversation,
-            ..
-        }) => leg.space_grants(),
-        MemoryPolicy::OneShot
-        | MemoryPolicy::Persistent(MemoryWindow {
-            scope: MemoryScope::PrivateConversation,
-            ..
-        }) => None,
+    let space_grants = if shared_state {
+        leg.space_grants()
+    } else {
+        None
     };
     if space_grants.is_some() {
         key = ConversationKey::for_space(
@@ -2639,9 +2640,41 @@ async fn session_turn(
         &leg,
     );
 
-    let window = route.memory.window();
     let mut memory_facts = Vec::new();
     let principal = leg.principal().cloned();
+    let room_message = match (&message.message_id, message.slack_room_text.as_deref()) {
+        (MessageId::Native(id) | MessageId::Follow(id, _), Some(text))
+            if room_journal && principal.is_some() =>
+        {
+            Some((
+                RoomMessage {
+                    author: message.subject.name().clone(),
+                    message_id: id.clone(),
+                    native_root: message.conversation.thread.as_ref().unwrap_or(id).clone(),
+                },
+                text,
+            ))
+        }
+        (
+            MessageId::Native(_)
+            | MessageId::Follow(..)
+            | MessageId::Wake { .. }
+            | MessageId::Github(_)
+            | MessageId::Job { .. },
+            _,
+        ) => None,
+    };
+    let window = if room_journal && room_message.is_none() {
+        None
+    } else {
+        route.memory.window()
+    };
+    // The room owns its text history; live asset access stays with the sender and native root.
+    let (journal_key, audience) = if room_message.is_some() {
+        (key.slack_room(), Audience::SlackRoom)
+    } else {
+        (key.clone(), Audience::Grant(GrantDigest::of(&granted)))
+    };
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
             transport_kind: message.transport_kind,
@@ -2687,8 +2720,8 @@ async fn session_turn(
                 Residency::Cold => (
                     recall
                         .window(
-                            &key,
-                            &granted,
+                            &journal_key,
+                            &audience,
                             window,
                             &mut memory_facts,
                             &mut deferred.corrupt,
@@ -2699,8 +2732,8 @@ async fn session_turn(
                 Residency::Since(_) | Residency::Resident if journal_recall => (
                     recall
                         .window(
-                            &key,
-                            &granted,
+                            &journal_key,
+                            &audience,
                             window,
                             &mut memory_facts,
                             &mut deferred.corrupt,
@@ -3169,6 +3202,7 @@ async fn session_turn(
     let knobs = route.memory_knobs.clone();
     let attachment_targets = knobs
         .as_ref()
+        .filter(|_| !room_journal)
         .and_then(|knobs| knobs.summaries.as_ref())
         .map_or(
             dekopon_agent::memory_tools::AttachmentTargets::Off,
@@ -3181,10 +3215,9 @@ async fn session_turn(
     let memory_journal = runner
         .journal
         .as_ref()
-        .filter(|_| matches!(route.memory, MemoryPolicy::Persistent(_)))
+        .filter(|_| window.is_some())
         .cloned();
-    let memory_stem = key.journal_stem();
-    let memory_grant = GrantDigest::of(&granted);
+    let memory_stem = journal_key.journal_stem();
     let memory_window = window;
     let memory_seal = sealed.map(|seal| seal.at);
     let journal_age = runner
@@ -3361,7 +3394,11 @@ async fn session_turn(
                 }
             } else {
                 memory_facts.push(MemoryFact::Fidelity {
-                    source: replay_source,
+                    source: if room_journal {
+                        ReplaySource::RoomJournal
+                    } else {
+                        replay_source
+                    },
                 });
             }
             let memory_notice = MemoryNotice::new(&memory_facts, None);
@@ -3406,7 +3443,7 @@ async fn session_turn(
                     journal,
                     memory_stem,
                     Admission {
-                        grant: memory_grant,
+                        audience,
                         horizon_ms: journal_age.unwrap_or(0).max(memory_window.map_or(
                             0,
                             |window| {
@@ -3586,8 +3623,18 @@ async fn session_turn(
         if lease.commit(window, commit, taken, &cache_key, Instant::now())
             && runner.journal.is_some()
         {
+            let keep = room_message.map_or_else(
+                || crate::memory::generation::keep(window.recall),
+                |(source, text)| journal::Keep::SlackRoom {
+                    message: source,
+                    text: dekopon_agent::memory::Kept::new(
+                        &attributed_prompt(principal.as_ref(), text),
+                        capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+                    ),
+                },
+            );
             deferred.record = Some(PostReply {
-                key: key.clone(),
+                key: journal_key,
                 granted,
                 access: journal_access,
                 publication: publication.take().map(asset::Publication::seal),
@@ -3606,7 +3653,7 @@ async fn session_turn(
                     .as_ref()
                     .and_then(|knobs| knobs.summaries.as_ref())
                     .map_or_default(|summaries| summaries.attachments),
-                keep: crate::memory::generation::keep(window.recall),
+                keep,
                 plan: crate::memory::generation::plan(route),
                 recalled,
             });

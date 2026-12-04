@@ -4867,6 +4867,7 @@ fn model_config() -> ModelConfig {
 fn message(text: &str) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_room_text: None,
         pull_request_links: None,
         transport: "dev".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Local,
@@ -4954,6 +4955,7 @@ fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_room_text: None,
         pull_request_links: None,
         transport: "scientist-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
@@ -18508,6 +18510,8 @@ mod reload_watch;
 mod reply_attachments;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;
+#[path = "tests/slack_room_journal.rs"]
+mod slack_room_journal;
 mod slack_sender;
 #[path = "tests/steering.rs"]
 mod steering;
@@ -22716,7 +22720,9 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
             .unwrap()
             .recall(
                 &key.journal_stem(),
-                &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                &crate::memory::journal::records::Audience::Grant(
+                    crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                ),
                 recall_window(RecallSource::Journal),
                 SystemTime::now()
             )
@@ -22881,7 +22887,9 @@ async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_c
         runner.journal.as_ref().unwrap(),
         key.journal_stem(),
         crate::memory::journal::tools::Admission {
-            grant: crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            audience: crate::memory::journal::records::Audience::Grant(
+                crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            ),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

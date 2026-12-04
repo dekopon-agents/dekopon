@@ -22,6 +22,8 @@ use crate::{
 enum ConversationAudience {
     Private(Subject),
     Shared,
+    SlackRoom,
+    SlackRoomParticipant(Subject),
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -88,6 +90,19 @@ impl ConversationKey {
         }
     }
 
+    pub(crate) fn slack_room(&self) -> Self {
+        Self {
+            space: self.space.clone(),
+            thread: None,
+            audience: ConversationAudience::SlackRoom,
+        }
+    }
+
+    pub(crate) fn slack_room_participant(mut self, subject: &Subject) -> Self {
+        self.audience = ConversationAudience::SlackRoomParticipant(subject.clone());
+        self
+    }
+
     pub(crate) fn absorb(&self, digest: &mut impl Update) {
         cache_key::absorb(digest, self.space.agent.as_str().as_bytes());
         cache_key::absorb(digest, self.space.transport.0.as_bytes());
@@ -112,6 +127,11 @@ impl ConversationKey {
                 cache_key::absorb(digest, subject.canonical().as_bytes());
             }
             ConversationAudience::Shared => digest.update(&[0]),
+            ConversationAudience::SlackRoom => digest.update(&[2]),
+            ConversationAudience::SlackRoomParticipant(subject) => {
+                digest.update(&[3]);
+                cache_key::absorb(digest, subject.canonical().as_bytes());
+            }
         }
     }
 
