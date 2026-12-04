@@ -746,6 +746,16 @@ pub(crate) trait ChatHistory: Send + Sync {
         limit: usize,
     ) -> Result<Vec<PastMessage>, TransportError>;
 
+    async fn shared_at_group_move(
+        &self,
+        _conversation: &Conversation,
+        _before: &str,
+        _known_roots: &HashSet<String>,
+        _limit: usize,
+    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+        Ok(None)
+    }
+
     async fn attachment(
         &self,
         _conversation: &Conversation,

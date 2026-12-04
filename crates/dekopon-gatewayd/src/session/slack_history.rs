@@ -124,3 +124,82 @@ pub(super) async fn record_refusal(
         );
     }
 }
+
+pub(super) async fn visible_at_move(
+    recall: &Recall<'_>,
+    window: Option<MemoryWindow>,
+    snapshot: Option<&journal::records::Snapshot>,
+) -> Option<(String, String)> {
+    let window = window?;
+    let history = recall.driver.history()?;
+    let known = snapshot
+        .into_iter()
+        .flat_map(|s| &s.records)
+        .filter_map(|r| {
+            r.header
+                .room_message
+                .as_ref()
+                .map(|room| room.native_root.clone())
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + PLATFORM_RECALL_TIMEOUT;
+    let before = recall.message.message_id.native_id()?;
+    let (at, mut messages) = match tokio::time::timeout_at(
+        deadline,
+        history.shared_at_group_move(
+            &recall.message.conversation,
+            before,
+            &known,
+            window.limits.max_turns.min(PLATFORM_RECALL_MAX_MESSAGES),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result?,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                event = "gateway_recall_failed",
+                reason = error.category(),
+                "gateway.recall.failed"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                event = "gateway_recall_failed",
+                reason = "timeout",
+                "gateway.recall.failed"
+            );
+            return None;
+        }
+    };
+    let cutoff = recall
+        .sealed_at
+        .map_or(horizon(window), |seal| horizon(window).max(seal));
+    messages.retain(|msg| msg.at >= cutoff);
+    let names = recall.names(&messages, window.scope, deadline).await;
+    let header = "[gateway: earlier messages visible in this Slack group when membership changed]";
+    let mut bytes = header.len();
+    let mut lines = Vec::new();
+    for msg in messages.into_iter().rev() {
+        let line = if msg.from_bot {
+            format!("[Dekopon] {}", msg.text)
+        } else if let Some(principal) = names.principals.get(&msg.subject) {
+            attributed_prompt(Some(principal), &msg.text)
+        } else if names.unregistered.contains(&msg.subject) {
+            UNREGISTERED_ROOM_MESSAGE.to_owned()
+        } else {
+            continue;
+        };
+        bytes += line.len() + 1;
+        if bytes > window.limits.max_bytes / 2 {
+            break;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some((at, format!("{header}\n{}", lines.join("\n"))))
+}

@@ -1344,6 +1344,93 @@ impl ChatDriver for SlackReplier {
 
 #[async_trait]
 impl ChatHistory for SlackReplier {
+    async fn shared_at_group_move(
+        &self,
+        conversation: &Conversation,
+        before: &str,
+        known_roots: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+        if conversation.kind != ConversationKind::GroupDirectMessage || limit == 0 {
+            return Ok(None);
+        }
+        let team = conversation
+            .container
+            .as_deref()
+            .ok_or(TransportError::Response)?;
+        let bot = self.bot_user.get().ok_or(TransportError::Closed)?;
+        let channel = conversation.id.to_ascii_uppercase();
+        let count = limit.min(HISTORY_PAGE_LIMIT).to_string();
+        let page = self
+            .history_page(
+                "conversations.history",
+                &[
+                    ("channel", &channel),
+                    ("latest", before),
+                    ("inclusive", "false"),
+                    ("limit", &count),
+                ],
+            )
+            .await?;
+        let rows = page["messages"]
+            .as_array()
+            .ok_or(TransportError::Response)?;
+        let Some(moved) = rows
+            .iter()
+            .filter(|row| row["subtype"] == "mpdm_move")
+            .filter_map(|row| row["ts"].as_str())
+            .filter(|ts| canonical_timestamp(ts))
+            .max()
+        else {
+            return Ok(None);
+        };
+        let mut visible = Vec::new();
+        for row in rows {
+            let Some(root) = row["ts"]
+                .as_str()
+                .filter(|ts| canonical_timestamp(ts) && *ts < moved)
+            else {
+                continue;
+            };
+            if known_roots.contains(root) {
+                continue;
+            }
+            if let Some(message) = visible_room_message(row, team, bot) {
+                visible.push(message);
+            }
+            if row["reply_count"].as_u64().unwrap_or(0) > 0 {
+                let replies = self
+                    .history_page(
+                        "conversations.replies",
+                        &[
+                            ("channel", &channel),
+                            ("ts", root),
+                            ("latest", moved),
+                            ("inclusive", "false"),
+                            ("limit", &count),
+                        ],
+                    )
+                    .await?;
+                let thread = replies["messages"]
+                    .as_array()
+                    .ok_or(TransportError::Response)?;
+                visible.extend(
+                    thread
+                        .iter()
+                        .filter_map(|row| visible_room_message(row, team, bot))
+                        .filter(|m| m.id != root && m.id.as_str() < moved),
+                );
+            }
+            if visible.len() >= limit {
+                break;
+            }
+        }
+        visible.sort_by(|left, right| left.id.cmp(&right.id));
+        visible.dedup_by(|left, right| left.id == right.id);
+        visible.drain(..visible.len().saturating_sub(limit));
+        Ok(Some((moved.to_owned(), visible)))
+    }
+
     async fn attachment(
         &self,
         conversation: &Conversation,
@@ -3018,6 +3105,32 @@ fn past_messages(
             message.at < range.before && range.after.is_none_or(|after| message.at > after)
         })
         .collect())
+}
+
+fn visible_room_message(row: &Value, team: &str, bot: &str) -> Option<PastMessage> {
+    let user = row["user"].as_str()?;
+    if user != bot && !row["bot_id"].is_null() {
+        return None;
+    }
+    if row["subtype"].as_str().is_some_and(|tag| {
+        !REQUEST_SUBTYPES.contains(&tag) && !(user == bot && tag == "bot_message")
+    }) {
+        return None;
+    }
+    let id = row["ts"].as_str()?;
+    let text = recalled_text(row, bot);
+    if text.is_empty() {
+        return None;
+    }
+    Some(PastMessage {
+        id: id.to_owned(),
+        from_bot: user == bot,
+        author: user.to_owned(),
+        subject: Subject::slack_user(team, user).ok()?,
+        text: bound_inbound(&decode_slack_text(text)),
+        assets: Vec::new(),
+        at: slack_instant(id)?,
+    })
 }
 
 fn past_message(message: &Value, team: &str, bot: &str) -> Option<PastMessage> {
@@ -5530,6 +5643,42 @@ mod driver_tests {
             1
         );
         assert!(ingress.text.len() > 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn group_move_reads_the_destination_root_and_its_native_bot_reply() {
+        let mock = spawn_slack_mock(|path, _| {
+            if path.starts_with("/api/conversations.history?") {
+                let mut root = said(USER, INBOUND_TS, "choose a detail");
+                root["reply_count"] = json!(1);
+                return (
+                    200,
+                    json!({"ok":true,"messages":[
+                        {"subtype":"mpdm_move","ts":"1700000000.000010","mpdm_move":{"dest_channel_is_new":false}},
+                        root
+                    ]}),
+                );
+            }
+            assert!(path.starts_with("/api/conversations.replies?"));
+            assert!(path.contains(&format!("channel={DIRECT_CHANNEL}&ts={INBOUND_TS}")));
+            (
+                200,
+                json!({"ok":true,"messages":[said(USER, INBOUND_TS,"choose a detail"),
+                said(BOT_USER,"1700000000.000003","red plum")]}),
+            )
+        });
+        let replier = replier(&mock.base, SlackExperience::Classic);
+        let mut group = direct_conversation();
+        group.kind = ConversationKind::GroupDirectMessage;
+        let (at, messages) = replier
+            .shared_at_group_move(&group, POSTED_TS, &Default::default(), 20)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, "1700000000.000010");
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].from_bot);
+        assert_eq!(messages[1].text, "red plum");
     }
 
     #[tokio::test]

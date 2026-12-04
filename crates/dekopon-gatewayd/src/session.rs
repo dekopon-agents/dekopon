@@ -1464,6 +1464,7 @@ struct Delta {
 }
 
 struct Names {
+    unregistered: BTreeSet<Subject>,
     principals: HashMap<Subject, PrincipalId>,
     scope: MemoryScope,
 }
@@ -1674,6 +1675,7 @@ impl Recall<'_> {
         scope: MemoryScope,
         deadline: tokio::time::Instant,
     ) -> Names {
+        let mut unregistered = BTreeSet::new();
         let mut principals = HashMap::new();
         if let Some(sender) = self.sender {
             principals.insert(self.message.subject.name().clone(), sender.clone());
@@ -1696,13 +1698,24 @@ impl Recall<'_> {
             let lookups = futures_util::stream::iter(claims)
                 .map(|claim| async move {
                     let subject = claim.subjects.name().clone();
-                    let surface = client.session_surface(Some(claim)).await.ok()?;
-                    Some((subject, surface.principal?))
+                    let principal = match client.session_surface(Some(claim)).await {
+                        Ok(surface) => surface.principal,
+                        Err(ClientError::SessionRefused(SessionRefusal::AgentDenied {
+                            principal,
+                        })) => Some(principal),
+                        Err(ClientError::SessionRefused(SessionRefusal::UnmappedSubject)) => None,
+                        Err(_) => return None,
+                    };
+                    Some((subject, principal))
                 })
                 .buffer_unordered(PRINCIPAL_LOOKUPS_IN_FLIGHT)
                 .for_each(|named| {
                     if let Some((subject, principal)) = named {
-                        principals.insert(subject, principal);
+                        if let Some(principal) = principal {
+                            principals.insert(subject, principal);
+                        } else {
+                            unregistered.insert(subject);
+                        }
                     }
                     std::future::ready(())
                 });
@@ -1710,7 +1723,11 @@ impl Recall<'_> {
                 .await
                 .unwrap_or_default();
         }
-        Names { principals, scope }
+        Names {
+            principals,
+            unregistered,
+            scope,
+        }
     }
 }
 
@@ -2930,6 +2947,11 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
+    let mut moved_history = if message.is_slack_group_dm() && room_journal {
+        slack_history::visible_at_move(&recall, window, recalled_journal.as_ref()).await
+    } else {
+        None
+    };
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
     let model_config = Arc::clone(&route.model);
@@ -3383,7 +3405,7 @@ async fn session_turn(
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;
-            let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
+            let (mut prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), memory_window) =>
                 {
@@ -3410,7 +3432,9 @@ async fn session_turn(
                             prior,
                             hot_turns: knobs.hot_turns.get(),
                             max_turns: window.limits.max_turns,
-                            max_bytes: window.limits.max_bytes,
+                            max_bytes: window.limits.max_bytes.saturating_sub(
+                                moved_history.as_ref().map_or(0, |(_, text)| text.len()),
+                            ),
                             model: &model_key,
                             assets: match attachment_targets {
                                 dekopon_agent::memory_tools::AttachmentTargets::Off => None,
@@ -3420,7 +3444,17 @@ async fn session_turn(
                             },
                         },
                     ) {
-                        Ok(projected) => {
+                        Ok(mut projected) => {
+                            if let Some((id, text)) = moved_history.take() {
+                                let at = projected
+                                    .room_offsets
+                                    .iter()
+                                    .find(|(ts, _)| ts > &id)
+                                    .map_or(projected.messages.len(), |(_, at)| *at);
+                                projected
+                                    .messages
+                                    .insert(at, dekopon_model::model::ModelMessage::user(text));
+                            }
                             native_asset_bytes = projected.assets.native_bytes as usize;
                             let ids: Vec<String> = projected
                                 .prior
@@ -3510,6 +3544,9 @@ async fn session_turn(
                 (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
                 (Window::Owned(history), _) => (history.replay(), None, ReplaySource::Conversation),
             };
+            if let Some((_, text)) = moved_history.take() {
+                prior.push(dekopon_model::model::ModelMessage::user(text));
+            }
             if prior.is_empty() {
                 if thread_reply && recalled_empty {
                     memory_facts.push(MemoryFact::ThreadWithoutMemory);
