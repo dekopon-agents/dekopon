@@ -43,7 +43,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             MessageId::Wake { .. } => true,
             MessageId::Native(_)
             | MessageId::Github(_)
-            | MessageId::Follow(_)
+            | MessageId::Follow(..)
             | MessageId::Job { .. } => false,
         }
 }

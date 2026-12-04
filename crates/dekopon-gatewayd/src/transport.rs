@@ -114,7 +114,7 @@ impl InputRefusal {
 pub(crate) enum MessageId {
     Native(String),
     Github(Box<dekopon_core::github::GithubBatch>),
-    Follow(String),
+    Follow(String, u64),
     Wake {
         id: WakeId,
         notice: String,
@@ -130,13 +130,13 @@ impl MessageId {
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(_) | Self::Job { .. } => None,
+            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(_) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
@@ -153,7 +153,7 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id) => formatter.write_str(id),
+            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),

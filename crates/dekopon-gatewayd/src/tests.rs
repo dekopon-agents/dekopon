@@ -7587,7 +7587,7 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
         .expect("the first session is admitted");
     let driver = Arc::new(RecordingDriver::default());
     let mut followed = message("ambient");
-    followed.message_id = MessageId::Follow("native-id".into());
+    followed.message_id = MessageId::Follow("native-id".into(), 0);
 
     run_session(
         Arc::clone(&runner),
@@ -7606,12 +7606,19 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
 
 #[test]
 fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
-    let gate = SessionGate::new(1);
+    let gate = SessionGate::new(2);
     let route = route(model_config());
     let incoming = |user, ts: &str| {
         let mut msg = message(ts);
         msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
         msg.conversation.kind = ConversationKind::GroupDirectMessage;
+        msg.conversation.container = Some(TEAM.to_ascii_lowercase());
+        msg.conversation.thread = Some(format!("root-{ts}"));
+        msg.reply = ReplyTarget::Slack {
+            channel: msg.conversation.id.to_uppercase(),
+            thread_ts: msg.conversation.thread.clone(),
+        };
+        msg.assets = vec![pending(ts, "text/plain", 8)];
         msg.subject =
             dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
         msg.message_id = MessageId::Native(ts.into());
@@ -7634,12 +7641,42 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
             crate::session::Admit::Queued
         ));
     }
+    let mut other_room = incoming("u1", "1");
+    other_room.conversation.id = "other-room".into();
+    assert!(matches!(
+        admit(other_room),
+        crate::session::Admit::Admitted(..)
+    ));
+    let stopped = incoming("u1", "cancelled");
+    let request = crate::transport::CancelRequest {
+        transport: stopped.transport.clone(),
+        conversation_id: stopped.conversation.key(),
+        subject: stopped.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(stopped), crate::session::Admit::Queued));
+    assert!(gate.cancel(&request).dropped);
+    let mut late = incoming("u2", "3");
+    late.assets = vec![pending("late", "image/png", 16)];
+    late.text = "late attachment".into();
+    gate.enrich(Box::new(late)).unwrap();
     for (user, ts) in arrivals {
         let (next, queued) = admission.next_or_release().unwrap();
         let expected = incoming(user, ts);
         assert_eq!(queued.message.subject, expected.subject);
         assert_eq!(queued.message.message_id, expected.message_id);
-        assert_eq!(queued.message.text, expected.text);
+        if ts == "3" {
+            assert_eq!(queued.message.text, "3\nlate attachment");
+            assert_eq!(
+                queued.message.assets,
+                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            );
+        } else {
+            assert_eq!(queued.message.text, expected.text);
+            assert_eq!(queued.message.assets, expected.assets);
+        }
+        assert_eq!(queued.message.reply, expected.reply);
+        assert_eq!(queued.message.conversation, expected.conversation);
         admission = next;
     }
     assert!(admission.next_or_release().is_none());
@@ -7658,7 +7695,7 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
         panic!("first turn admitted")
     };
     let mut follow = message("ambient");
-    follow.message_id = MessageId::Follow("next".into());
+    follow.message_id = MessageId::Follow("next".into(), 0);
     assert!(matches!(
         gate.admit(&route, follow, crate::collection::Dispositions::new(vec![])),
         crate::session::Admit::Queued
@@ -7679,8 +7716,13 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
             .expect("one-form subject");
     let later = message("newest");
-    assert!(pending.offer("key".into(), earlier, first));
-    assert!(pending.offer("key".into(), later.clone(), first + Duration::from_secs(20)));
+    assert!(pending.offer("key".into(), 0, earlier, first));
+    assert!(pending.offer(
+        "key".into(),
+        0,
+        later.clone(),
+        first + Duration::from_secs(20)
+    ));
     assert!(pending.due(first + Duration::from_secs(49)).is_empty());
     let [fired] = pending
         .due(first + Duration::from_secs(50))
@@ -7691,23 +7733,24 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         fired.text,
         "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
     );
-    assert!(pending.offer("key".into(), later.clone(), first));
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
     for second in [29, 58, 87, 116] {
         assert!(pending.offer(
             "key".into(),
+            0,
             later.clone(),
             first + Duration::from_secs(second)
         ));
     }
     assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
     assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
-    assert!(pending.offer("key".into(), later.clone(), first));
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
     pending.cancel("key", later.subject.name());
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
-        assert!(pending.offer(index.to_string(), later.clone(), first));
+        assert!(pending.offer(index.to_string(), 0, later.clone(), first));
     }
-    assert!(!pending.offer("overflow".into(), later, first));
+    assert!(!pending.offer("overflow".into(), 0, later, first));
 }
 
 #[tokio::test]
@@ -9752,7 +9795,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let fired = dispatcher
         .pending
         .due(tokio::time::Instant::now() + Duration::from_secs(30));
-    assert!(matches!(fired[0].message_id, MessageId::Follow(_)));
+    assert!(matches!(fired[0].message_id, MessageId::Follow(..)));
     assert!(
         dispatcher.sessions.is_empty(),
         "follow waits for the debounce deadline"
@@ -16242,7 +16285,7 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("ambient");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     inbound.liveness = Some(LivenessTarget::Discord {
         channel_id: "200000000000000001".into(),
         message_id: "300000000000000002".into(),
@@ -18655,7 +18698,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message_from("drn:tel:number::16034700183", "check hello");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
@@ -18672,7 +18715,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
         "drn:tel:number::16034700182",
         "owner invites another speaker",
     );
-    owner.message_id = MessageId::Follow("owner-id".into());
+    owner.message_id = MessageId::Follow("owner-id".into(), 0);
     for speaker in [owner.clone(), inbound.clone()] {
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -18799,7 +18842,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         let mut route = route(model_config());
         route.follow = true;
         let mut inbound = message_from("drn:tel:number::16034700183", "ambient sentinel");
-        inbound.message_id = MessageId::Follow("native-id".into());
+        inbound.message_id = MessageId::Follow("native-id".into(), 0);
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
@@ -18858,7 +18901,7 @@ async fn an_inactive_follow_turn_records_only_category_metadata() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message_from("drn:tel:number::16034700183", "private payload sentinel");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(runner),
@@ -18933,7 +18976,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
     route.follow = true;
     route.limits.max_steps = 2;
     let mut inbound = message("work and leave");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
@@ -19078,7 +19121,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("leaving");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),

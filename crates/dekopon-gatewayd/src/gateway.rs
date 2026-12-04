@@ -546,7 +546,9 @@ impl Gateway {
                         {
                             let key = follow::follow_key(&route.transport, route.agent.as_str(), &route.conversation, &message.conversation.key());
                             match table.ticket(&key, SystemTime::now()) {
-                                follow::FollowTicket::Active { .. } => self.start_session(&mut sessions, &generation, message),
+                                ticket @ follow::FollowTicket::Active { .. } => {
+                                    if ticket.admits(&message.message_id) { self.start_session(&mut sessions, &generation, message); }
+                                },
                                 follow::FollowTicket::Lapsed => message.receive_span.in_scope(|| self.leave_follow(&mut sessions, &mut follow_pending, key, route.route_index, follow::LeaveCause::Lapse)),
                                 follow::FollowTicket::Absent => {},
                             }
@@ -883,8 +885,13 @@ impl Gateway {
                     &message.conversation.key(),
                 );
                 match table.ticket(&key, SystemTime::now()) {
-                    follow::FollowTicket::Active { .. } => {
-                        if !follow_pending.offer(key, message, tokio::time::Instant::now()) {
+                    follow::FollowTicket::Active { invitation, .. } => {
+                        if !follow_pending.offer(
+                            key,
+                            invitation,
+                            message,
+                            tokio::time::Instant::now(),
+                        ) {
                             tracing::info!(
                                 audit.event = "gateway.follow",
                                 operation = "refused",
@@ -1000,7 +1007,7 @@ impl Gateway {
                 )
                 .is_some(),
             MessageId::Native(_)
-            | MessageId::Follow(_)
+            | MessageId::Follow(..)
             | MessageId::Wake { .. }
             | MessageId::Job { .. } => false,
         };

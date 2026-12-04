@@ -111,6 +111,23 @@ const SESSION_COMPLETING: u8 = 2;
 
 type AdmissionKey = (String, String);
 
+fn admission_key(route: &BoundRoute, message: &InboundMessage) -> AdmissionKey {
+    let conversation = &message.conversation;
+    let scope = if message.is_slack_group_dm() {
+        // Native Slack identifiers cannot contain a slash. Keep the native root on the
+        // envelope for replies, cancellation and attachment access.
+        format!(
+            "group/{}/{}/{}",
+            conversation.container.as_deref().unwrap_or_default(),
+            route.agent,
+            conversation.id
+        )
+    } else {
+        conversation.key()
+    };
+    (message.transport.clone(), scope)
+}
+
 pub(crate) type SharedModel = Arc<dyn ChatModel + Send + Sync>;
 
 pub(crate) trait ModelFactory: Send + Sync {
@@ -443,6 +460,7 @@ impl TurnParticipation {
 
 struct Running {
     participation: TurnParticipation,
+    native_conversation: String,
     subject: dekopon_core::Subject,
     cancellation: SessionCancellation,
     steering: Steering,
@@ -485,7 +503,7 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
         MessageId::Github(_)
         | MessageId::Wake { .. }
         | MessageId::Job { .. }
-        | MessageId::Follow(_) => None,
+        | MessageId::Follow(..) => None,
     };
     let mut ids: VecDeque<TurnId> = lead
         .into_iter()
@@ -518,6 +536,7 @@ impl Running {
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
         Self {
             subject: message.subject.name().clone(),
+            native_conversation: message.conversation.key(),
             cancellation: SessionCancellation::new(),
             steering: route.steering,
             aborts: 0,
@@ -629,7 +648,7 @@ pub(crate) fn record_admission(
     let deliveries = match &message.message_id {
         MessageId::Github(batch) => Some(batch.deliveries()),
         MessageId::Native(_)
-        | MessageId::Follow(_)
+        | MessageId::Follow(..)
         | MessageId::Wake { .. }
         | MessageId::Job { .. } => None,
     };
@@ -680,7 +699,7 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
-        let key = (message.transport.clone(), message.conversation.key());
+        let key = admission_key(route, &message);
         let mut entries = self.in_flight.lock();
         if let Some(holder) = entries.get_mut(&key) {
             let Holder::Session(running) = holder else {
@@ -727,13 +746,13 @@ impl SessionGate {
                 && match message.message_id {
                     MessageId::Native(_) => participants::steerable_chat(&message),
                     MessageId::Job { .. } => receipts.deliveries.is_empty(),
-                    MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(_) => false,
+                    MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => false,
                 }
                 && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
             {
                 let interrupts = match message.message_id {
                     MessageId::Native(_) | MessageId::Wake { .. } => true,
-                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(_) => false,
+                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(..) => false,
                 };
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
                 running.queue_request(message);
@@ -816,24 +835,49 @@ impl SessionGate {
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Follow(_) => return Err(late),
+            | MessageId::Follow(..) => return Err(late),
         };
-        let key = (late.transport.clone(), late.conversation.key());
         let mut entries = self.in_flight.lock();
-        let running = match entries.get_mut(&key) {
-            Some(Holder::Session(running)) => running,
-            Some(Holder::Probe) | None => return Err(late),
+        let native = late.conversation.key();
+        let matches_late = |message: &InboundMessage| {
+            message.message_id == late.message_id
+                && message.subject == late.subject
+                && message.conversation == late.conversation
+        };
+        let running = if late.is_slack_group_dm() {
+            entries.iter_mut().find_map(|((transport, _), holder)| {
+                let Holder::Session(running) = holder else {
+                    return None;
+                };
+                (transport == &late.transport
+                    && ((running.native_conversation == native
+                        && running.subject == *late.subject.name()
+                        && running.turn.iter().any(|turn| turn.id == id))
+                        || running
+                            .follow_ups
+                            .iter()
+                            .any(|next| matches_late(&next.message))))
+                .then_some(running)
+            })
+        } else {
+            match entries.get_mut(&(late.transport.clone(), native)) {
+                Some(Holder::Session(running)) => Some(running),
+                _ => None,
+            }
+        };
+        let Some(running) = running else {
+            return Err(late);
         };
         if let Some(followup) = running
             .follow_ups
             .iter_mut()
-            .find(|followup| followup.message.message_id == late.message_id)
+            .find(|followup| matches_late(&followup.message))
         {
             followup.message.absorb(*late);
             return Ok(());
         }
         if let Some(steer) = running.steers.iter_mut().find_map(|queued| match queued {
-            Queued::Request(message) if message.message_id == late.message_id => Some(message),
+            Queued::Request(message) if matches_late(message) => Some(message),
             Queued::Request(_) | Queued::Enrichment(_) => None,
         }) {
             steer.absorb(*late);
@@ -842,7 +886,10 @@ impl SessionGate {
         let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
         if running.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
             || depth >= MAILBOX_CAPACITY
-            || !running.turn.iter().any(|turn| turn.id == id)
+            || !running
+                .turn
+                .iter()
+                .any(|turn| turn.id == id && &turn.subject == late.subject.name())
         {
             return Err(late);
         }
@@ -887,7 +934,27 @@ impl SessionGate {
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         let key = (request.transport.clone(), request.conversation_id.clone());
         let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(running)) = entries.get_mut(&key) else {
+        // Native controls still name a thread. Search the bounded room queues for that
+        // sender and native target when the ordinary thread key has no holder.
+        let target = if entries.contains_key(&key) {
+            Some(key)
+        } else {
+            entries.iter().find_map(|(key, holder)| {
+                let Holder::Session(running) = holder else {
+                    return None;
+                };
+                (key.0 == request.transport
+                    && key.1.starts_with("group/")
+                    && ((running.subject.canonical() == request.subject
+                        && running.native_conversation == request.conversation_id)
+                        || running.follow_ups.iter().any(|next| {
+                            next.message.subject.name().canonical() == request.subject
+                                && next.message.conversation.key() == request.conversation_id
+                        })))
+                .then(|| key.clone())
+            })
+        };
+        let Some(Holder::Session(running)) = target.and_then(|key| entries.get_mut(&key)) else {
             return StopOutcome {
                 running: CancelOutcome::NoSession,
                 dropped: false,
@@ -895,7 +962,8 @@ impl SessionGate {
         };
         let before = running.steers.len() + running.follow_ups.len();
         running.steers.retain(|queued| {
-            let keep = queued.message().subject.name().canonical() != request.subject;
+            let keep = queued.message().subject.name().canonical() != request.subject
+                || queued.message().conversation.key() != request.conversation_id;
             if !keep {
                 match queued {
                     Queued::Request(message) => {
@@ -911,7 +979,8 @@ impl SessionGate {
             keep
         });
         running.follow_ups.retain_mut(|followup| {
-            let keep = followup.message.subject.name().canonical() != request.subject;
+            let keep = followup.message.subject.name().canonical() != request.subject
+                || followup.message.conversation.key() != request.conversation_id;
             if !keep {
                 for receipt in followup.receipts.spans.drain(..) {
                     crate::collection::disposition(&receipt, "stopped");
@@ -919,11 +988,15 @@ impl SessionGate {
             }
             keep
         });
-        running
-            .turn
-            .retain(|turn| turn.subject.canonical() != request.subject);
+        if running.native_conversation == request.conversation_id {
+            running
+                .turn
+                .retain(|turn| turn.subject.canonical() != request.subject);
+        }
         let dropped = before != running.steers.len() + running.follow_ups.len();
-        let outcome = if running.subject.canonical() != request.subject {
+        let outcome = if running.subject.canonical() != request.subject
+            || running.native_conversation != request.conversation_id
+        {
             CancelOutcome::OtherSubject
         } else if running
             .cancellation
@@ -1034,7 +1107,7 @@ impl SessionAdmission {
             while let Some(mut message) = requests.pop_front() {
                 let folds = match message.message_id {
                     MessageId::Native(_) | MessageId::Wake { .. } => true,
-                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(_) => false,
+                    MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(..) => false,
                 };
                 if folds {
                     let mut grouped = Vec::new();
@@ -1061,6 +1134,12 @@ impl SessionAdmission {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 };
+                if next.message.is_slack_group_dm()
+                    && admission_key(&route, &next.message) != self.key
+                {
+                    next.receipts.finish(MessageOutcome::RouteLost);
+                    continue;
+                }
                 if crate::wake::space_wake(&next.message)
                     && (!route.wakes || route.agent != next.route.agent)
                 {
@@ -1080,6 +1159,7 @@ impl SessionAdmission {
                     }
                 }
                 next.route = route;
+                running.native_conversation = next.message.conversation.key();
                 running.subject = next.message.subject.name().clone();
                 running.cancellation = SessionCancellation::new();
                 running.steering = next.route.steering;
@@ -1114,7 +1194,7 @@ fn folds_in(message: &InboundMessage) -> bool {
         MessageId::Wake { .. }
         | MessageId::Github(_)
         | MessageId::Job { .. }
-        | MessageId::Follow(_) => false,
+        | MessageId::Follow(..) => false,
     }
 }
 
@@ -1505,7 +1585,7 @@ impl Recall<'_> {
             .saturating_mul(2)
             .min(PLATFORM_RECALL_MAX_MESSAGES);
         let before = match &self.message.message_id {
-            MessageId::Native(id) | MessageId::Follow(id) => Some(id.as_str()),
+            MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.as_str()),
             MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
         };
         let read = tokio::time::timeout_at(
@@ -1861,7 +1941,7 @@ pub(crate) fn run_session_resolving(
     let receipts = match &message.message_id {
         MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
         MessageId::Native(_)
-        | MessageId::Follow(_)
+        | MessageId::Follow(..)
         | MessageId::Wake { .. }
         | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
     }
@@ -1931,7 +2011,7 @@ fn admit(
         MessageId::Github(_)
         | MessageId::Wake { .. }
         | MessageId::Job { .. }
-        | MessageId::Follow(_) => true,
+        | MessageId::Follow(..) => true,
     };
     let notice = crate::jobs::Notice::of(&message);
     let admitted = runner.gate.admit(route, message, receipts);
@@ -2015,7 +2095,7 @@ async fn execute(
                 "gateway.session.rejected"
             );
             let can_reply = match &message.message_id {
-                MessageId::Github(_) | MessageId::Follow(_) => false,
+                MessageId::Github(_) | MessageId::Follow(..) => false,
                 MessageId::Wake { .. } => !crate::wake::space_wake(&message),
                 MessageId::Native(_) | MessageId::Job { .. } => true,
             };
@@ -2226,7 +2306,7 @@ impl SessionSteers {
                             return Steer::Notice(std::mem::take(&mut steer.text));
                         }
                         MessageId::Native(id) => self.taken.lock().push(id.clone()),
-                        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(_) => {}
+                        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Follow(..) => {}
                     }
                     self.taken.lock().append(&mut steer.folded);
                     let seconds = steer
@@ -2315,11 +2395,9 @@ async fn session(
         &mut publication,
     )
     .await;
-    runner.gate.resolve_mapping(
-        &(message.transport.clone(), message.conversation.key()),
-        &cancellation,
-        false,
-    );
+    runner
+        .gate
+        .resolve_mapping(&admission_key(route, message), &cancellation, false);
     drop(publication);
     runner.assets.finish_publications().await;
     ended
@@ -2348,7 +2426,7 @@ async fn session_turn(
     // Only trusted route configuration decides whether the subject participates in the state key;
     // message text, transport presentation, and model output never influence that choice.
     let mut key = conversation_key(route, message);
-    let is_follow = matches!(message.message_id, MessageId::Follow(_));
+    let is_follow = matches!(message.message_id, MessageId::Follow(..));
     let is_space_wake = crate::wake::space_wake(message);
     let is_digest = message
         .message_id
@@ -2364,7 +2442,7 @@ async fn session_turn(
             );
             table.ticket(&follow_key, SystemTime::now())
         });
-        if !matches!(ticket, Some(crate::follow::FollowTicket::Active { .. })) {
+        if !route.follow || !ticket.is_some_and(|ticket| ticket.admits(&message.message_id)) {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",
@@ -2570,7 +2648,7 @@ async fn session_turn(
         && leg.space_grants().is_some()
         && !is_space_wake;
     runner.gate.resolve_mapping(
-        &(message.transport.clone(), message.conversation.key()),
+        &admission_key(route, message),
         &cancellation,
         mapped_participants,
     );
@@ -2598,7 +2676,7 @@ async fn session_turn(
     let mut memory_facts = Vec::new();
     let principal = leg.principal().cloned();
     let wake_reason = match &message.message_id {
-        MessageId::Native(_) | MessageId::Follow(_) => WakeReasonView::Chat {
+        MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
             transport_kind: message.transport_kind,
             principal: principal.clone(),
             admission,
@@ -2627,7 +2705,7 @@ async fn session_turn(
         sealed_at: sealed.map(|seal| seal.at),
     };
     let mut newest_seen = match &message.message_id {
-        MessageId::Native(id) | MessageId::Follow(id) => Some(id.clone()),
+        MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.clone()),
         MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
     };
     let mut deferred = Deferred::default();
@@ -2867,7 +2945,7 @@ async fn session_turn(
     let steers = Arc::new(SessionSteers {
         inventory,
         gate: runner.gate.clone(),
-        key: (message.transport.clone(), message.conversation.key()),
+        key: admission_key(route, message),
         cancellation: cancellation.clone(),
         store: Arc::clone(&runner.assets),
         access: asset_access,
@@ -3094,7 +3172,7 @@ async fn session_turn(
             broker: runner.broker.clone(),
             route: route.clone(),
             gate: runner.gate.clone(),
-            key: (message.transport.clone(), message.conversation.key()),
+            key: admission_key(route, message),
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),
@@ -3112,7 +3190,7 @@ async fn session_turn(
         leg,
         if matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::Follow(_)
+            MessageId::Native(_) | MessageId::Follow(..)
         ) {
             follow_ticket
         } else {
@@ -3154,7 +3232,7 @@ async fn session_turn(
             .thread
             .as_ref()
             .is_some_and(|thread| match &message.message_id {
-                MessageId::Native(id) | MessageId::Follow(id) => thread != id,
+                MessageId::Native(id) | MessageId::Follow(id, _) => thread != id,
                 MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
             });
     let model_runtime = tokio::runtime::Handle::current();
@@ -3837,7 +3915,7 @@ async fn reject_sealed_thread(
                 reason = "sealed",
                 "gateway.session.rejected"
             );
-            if !matches!(message.message_id, MessageId::Follow(_))
+            if !matches!(message.message_id, MessageId::Follow(..))
                 && !crate::wake::space_wake(message)
                 && !message
                     .thread_continuation
@@ -4222,21 +4300,21 @@ fn chat_claim_for(
                     })
                 }
                 MessageId::Native(_)
-                | MessageId::Follow(_)
+                | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
             },
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
                 MessageId::Native(_)
-                | MessageId::Follow(_)
+                | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
             },
             trigger: message.message_id.trigger(),
         },
     );
-    if let MessageId::Native(id) | MessageId::Follow(id) = &message.message_id {
+    if let MessageId::Native(id) | MessageId::Follow(id, _) = &message.message_id {
         let delivery = delivery_identity(message, id, &claim);
         if let Some(scope) = &mut claim.scope {
             scope.delivery = delivery;

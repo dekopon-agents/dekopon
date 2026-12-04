@@ -164,7 +164,7 @@ pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Follow(_) => false,
+            | MessageId::Follow(..) => false,
         }
 }
 

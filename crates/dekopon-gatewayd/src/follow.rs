@@ -28,6 +28,7 @@ const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
 
 struct Pending {
+    invitation: u64,
     message: InboundMessage,
     speakers: Vec<dekopon_core::Subject>,
     text: String,
@@ -44,9 +45,17 @@ impl Debounce {
     pub(crate) fn offer(
         &mut self,
         key: String,
+        invitation: u64,
         message: InboundMessage,
         now: tokio::time::Instant,
     ) -> bool {
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|pending| pending.invitation != invitation)
+        {
+            self.pending.remove(&key);
+        }
         if let Some(pending) = self.pending.get_mut(&key) {
             let speaker = pending
                 .speakers
@@ -76,6 +85,7 @@ impl Debounce {
         self.pending.insert(
             key,
             Pending {
+                invitation,
                 speakers: vec![message.subject.name().clone()],
                 text: crate::transport::bound_inbound(&format!(
                     "[follow speaker 1]\n{}",
@@ -122,7 +132,7 @@ impl Debounce {
             .map(|mut pending| {
                 pending.message.text = pending.text;
                 if let MessageId::Native(id) = pending.message.message_id {
-                    pending.message.message_id = MessageId::Follow(id);
+                    pending.message.message_id = MessageId::Follow(id, pending.invitation);
                 }
                 pending.message
             })
@@ -132,9 +142,15 @@ impl Debounce {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FollowTicket {
-    Active { until_ms: u64 },
+    Active { until_ms: u64, invitation: u64 },
     Lapsed,
     Absent,
+}
+
+impl FollowTicket {
+    pub(crate) fn admits(self, message: &MessageId) -> bool {
+        matches!((self, message), (Self::Active { invitation, .. }, MessageId::Follow(_, accepted)) if invitation == *accepted)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +165,7 @@ pub(crate) enum FollowHome {
 
 #[derive(Clone)]
 struct Marked {
+    invitation: MarkerSeq,
     marker: FollowMarker,
     seq: MarkerSeq,
     home: FollowHome,
@@ -296,6 +313,7 @@ impl FollowTable {
             resident.insert(
                 row.key.clone(),
                 Marked {
+                    invitation: seq,
                     marker: row.marker,
                     seq,
                     home,
@@ -356,9 +374,11 @@ impl FollowTable {
         let until_ms = at_ms
             .checked_add(LAPSE.as_millis() as u64)
             .ok_or(FollowError::Clock)?;
+        let seq = MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
         Ok(Marked {
+            invitation: seq,
             marker: FollowMarker { at_ms, until_ms },
-            seq: MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed)),
+            seq,
             home,
         })
     }
@@ -367,6 +387,7 @@ impl FollowTable {
         match self.resident.lock().get(key) {
             Some(marked) if millis(now) < marked.marker.until_ms => FollowTicket::Active {
                 until_ms: marked.marker.until_ms,
+                invitation: marked.invitation.0,
             },
             Some(_) => FollowTicket::Lapsed,
             None => FollowTicket::Absent,
@@ -380,7 +401,7 @@ impl FollowTable {
         now: SystemTime,
         route: usize,
     ) -> Result<PendingFollow, FollowError> {
-        let marked = self.mark(now, home)?;
+        let mut marked = self.mark(now, home)?;
         let writer = self.writer.lock();
         if writer.contains(key) {
             return Err(FollowError::Leaving);
@@ -404,6 +425,9 @@ impl FollowTable {
         if !resident.contains_key(key) && resident.len() + writer.len() >= MAX_TICKETS {
             return Err(FollowError::Full);
         }
+        if let Some(active) = resident.get(key) {
+            marked.invitation = active.invitation;
+        }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
             table: Arc::clone(self),
@@ -416,25 +440,27 @@ impl FollowTable {
 
     pub(crate) fn refresh(&self, key: &str, now: SystemTime) -> Result<(), FollowError> {
         let _disk = self.disk.lock();
-        let home = self
-            .resident
-            .lock()
-            .get(key)
-            .map(|marked| marked.home.clone());
-        let Some(home) = home.filter(|_| {
-            !self.writer.lock().contains(key)
-                && matches!(self.ticket(key, now), FollowTicket::Active { .. })
+        let current = self.resident.lock().get(key).cloned();
+        let Some(current) = current.filter(|current| {
+            !self.writer.lock().contains(key) && millis(now) < current.marker.until_ms
         }) else {
             return Err(FollowError::Absent);
         };
-        let marked = self.mark(now, home)?;
+        let mut marked = self.mark(now, current.home)?;
+        marked.invitation = current.invitation;
         match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
             Ok(()) => {
                 if self.writer.lock().contains(key) {
                     return Err(FollowError::Leaving);
                 }
                 self.written.lock().insert(key.to_owned(), marked.seq);
-                self.resident.lock().insert(key.to_owned(), marked);
+                let mut resident = self.resident.lock();
+                if resident
+                    .get(key)
+                    .is_some_and(|entry| entry.seq == current.seq)
+                {
+                    resident.insert(key.to_owned(), marked);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -1091,6 +1117,7 @@ mod tests {
             key.to_owned(),
             Marked {
                 marker,
+                invitation: seq,
                 seq,
                 home: home(),
             },
@@ -1424,6 +1451,32 @@ mod tests {
             &[("audit.event", "gateway.follow"), ("operation", "refused")],
         );
         assert_eq!(refused.len(), 1);
+    }
+
+    #[test]
+    fn an_invitation_survives_renewal_and_excludes_pending_work_after_stop_or_expiry() {
+        let (_dir, _store, table) = follow_table();
+        let key = "e".repeat(64);
+        let now = SystemTime::now();
+        let invite = |at| {
+            table.stay_and_write(&key, home(), at).unwrap();
+            let FollowTicket::Active { invitation, .. } = table.ticket(&key, at) else {
+                panic!("invite should be active")
+            };
+            MessageId::Follow("message".into(), invitation)
+        };
+        let original = invite(now);
+        table.refresh(&key, now).unwrap();
+        assert!(table.ticket(&key, now).admits(&original));
+        assert_eq!(invite(now), original);
+        table.leave(&key).unwrap();
+        let second = invite(now);
+        assert!(!table.ticket(&key, now).admits(&original));
+        let after_lapse = now + LAPSE;
+        assert!(!table.ticket(&key, after_lapse).admits(&second));
+        let fresh = invite(after_lapse);
+        assert!(!table.ticket(&key, after_lapse).admits(&second));
+        assert!(table.ticket(&key, after_lapse).admits(&fresh));
     }
 
     #[test]
