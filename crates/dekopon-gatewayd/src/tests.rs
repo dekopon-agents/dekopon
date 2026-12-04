@@ -4867,6 +4867,7 @@ fn model_config() -> ModelConfig {
 fn message(text: &str) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_private_follow: false,
         slack_room_text: None,
         pull_request_links: None,
         transport: "dev".to_owned(),
@@ -4955,6 +4956,7 @@ fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_private_follow: false,
         slack_room_text: None,
         pull_request_links: None,
         transport: "scientist-slack".to_owned(),

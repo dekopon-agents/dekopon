@@ -8,7 +8,7 @@ use std::{
 };
 
 use dekopon_broker_protocol::ConversationMatch;
-use dekopon_process::TreeContext;
+use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
@@ -179,6 +179,8 @@ struct Marked {
     seq: MarkerSeq,
     home: FollowHome,
     stopping: Weak<watch::Sender<()>>,
+    cancel: CancelHandle,
+    signal: CancelSignal,
 }
 
 pub(crate) struct GroupStop {
@@ -308,6 +310,15 @@ enum Persist {
 }
 
 impl FollowTable {
+    pub(crate) fn active_invitations(&self, now: SystemTime) -> Arc<[u64]> {
+        self.resident
+            .lock()
+            .values()
+            .filter(|entry| millis(now) < entry.marker.until_ms)
+            .map(|entry| entry.invitation.0)
+            .collect::<Vec<_>>()
+            .into()
+    }
     pub(crate) fn restored(
         store: Option<Arc<DurableStore>>,
         follows: Vec<(FollowHome, FollowRow)>,
@@ -328,6 +339,7 @@ impl FollowTable {
                 continue;
             }
             let seq = MarkerSeq(resident.len() as u64);
+            let (cancel, signal) = CancelSignal::pair();
             resident.insert(
                 row.key.clone(),
                 Marked {
@@ -336,6 +348,8 @@ impl FollowTable {
                     seq,
                     home,
                     stopping: Weak::new(),
+                    cancel,
+                    signal,
                 },
             );
             written.insert(row.key, seq);
@@ -385,12 +399,15 @@ impl FollowTable {
             .checked_add(LAPSE.as_millis() as u64)
             .ok_or(FollowError::Clock)?;
         let seq = MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
+        let (cancel, signal) = CancelSignal::pair();
         Ok(Marked {
             invitation: seq,
             marker: FollowMarker { at_ms, until_ms },
             seq,
             home,
             stopping: Weak::new(),
+            cancel,
+            signal,
         })
     }
 
@@ -403,6 +420,14 @@ impl FollowTable {
             Some(_) => FollowTicket::Lapsed,
             None => FollowTicket::Absent,
         }
+    }
+
+    pub(crate) fn invitation_signal(&self, key: &str, invitation: u64) -> Option<CancelSignal> {
+        self.resident
+            .lock()
+            .get(key)
+            .filter(|entry| entry.invitation.0 == invitation)
+            .map(|entry| entry.signal.clone())
     }
 
     pub(crate) fn begin_group_stop(
@@ -483,6 +508,8 @@ impl FollowTable {
         if let Some(active) = resident.get(key) {
             marked.invitation = active.invitation;
             marked.stopping.clone_from(&active.stopping);
+            marked.cancel.clone_from(&active.cancel);
+            marked.signal.clone_from(&active.signal);
         }
         resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
@@ -504,6 +531,8 @@ impl FollowTable {
         };
         let mut marked = self.mark(now, current.home)?;
         marked.invitation = current.invitation;
+        marked.cancel.clone_from(&current.cancel);
+        marked.signal.clone_from(&current.signal);
         match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
             Ok(()) => {
                 if self.leaving.lock().contains_key(key) {
@@ -575,7 +604,14 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend_invitation(&self, key: &str, invitation: u64) -> bool {
-        self.suspend_if(key, |entry| entry.invitation.0 == invitation)
+        self.suspend_if(key, |entry| {
+            if entry.invitation.0 == invitation {
+                entry.cancel.cancel();
+                true
+            } else {
+                false
+            }
+        })
     }
 
     pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
@@ -1212,6 +1248,7 @@ mod tests {
             .persist(key, &home(), Persist::Follow(marker))
             .unwrap();
         let seq = MarkerSeq(table.next_seq.fetch_add(1, Ordering::Relaxed));
+        let (cancel, signal) = CancelSignal::pair();
         table.resident.lock().insert(
             key.to_owned(),
             Marked {
@@ -1220,6 +1257,8 @@ mod tests {
                 seq,
                 home: home(),
                 stopping: Weak::new(),
+                cancel,
+                signal,
             },
         );
         table.written.lock().insert(key.to_owned(), seq);
@@ -1670,6 +1709,25 @@ mod tests {
         let fresh = invite(after_lapse);
         assert!(!table.ticket(&key, after_lapse).admits(&second));
         assert!(table.ticket(&key, after_lapse).admits(&fresh));
+    }
+
+    #[test]
+    fn stop_signal_survives_renewal_but_not_reinvitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "c".repeat(64);
+        let now = SystemTime::now();
+        table.stay_and_write(&key, home(), now).unwrap();
+        let old = table.ticket(&key, now).invitation().unwrap();
+        let signal = table.invitation_signal(&key, old).unwrap();
+        table.refresh(&key, now).unwrap();
+        assert!(!signal.is_cancelled());
+        assert!(table.suspend_invitation(&key, old));
+        assert!(signal.is_cancelled());
+        table.finish_group_stop(&key, old).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
+        let new = table.ticket(&key, now).invitation().unwrap();
+        assert_ne!(old, new);
+        assert!(!table.invitation_signal(&key, new).unwrap().is_cancelled());
     }
 
     #[test]

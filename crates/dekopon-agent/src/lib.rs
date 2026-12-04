@@ -309,6 +309,9 @@ pub enum BrokerLegError {
 }
 
 #[cfg(unix)]
+pub type CallGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[cfg(unix)]
 pub struct BrokerLeg {
     client: BrokerClient,
     runtime: tokio::runtime::Handle,
@@ -322,6 +325,7 @@ pub struct BrokerLeg {
     principal: Option<PrincipalId>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
+    before_call: Option<CallGate>,
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
@@ -371,6 +375,7 @@ impl BrokerLeg {
             principal,
             space,
             cancel: CancelSignal::never(),
+            before_call: None,
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
@@ -404,6 +409,11 @@ impl BrokerLeg {
 
     pub fn with_cancel_signal(mut self, signal: CancelSignal) -> Self {
         self.cancel = signal;
+        self
+    }
+
+    pub fn with_before_call(mut self, guard: Option<CallGate>) -> Self {
+        self.before_call = guard;
         self
     }
 
@@ -616,6 +626,11 @@ impl CapabilityInvoker for BrokerLeg {
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
+        if self.before_call.as_ref().is_some_and(|guard| !guard()) {
+            return dekopon_shell::RunResult::Returned(CapabilityCallResult::Denied {
+                reason: "session-cancelled".to_owned(),
+            });
+        }
         let reported = self.command_words.contains(&call.word).then(|| {
             let word = CommandWord::new(&call.word);
             self.emit(ProgressEvent::ToolStarted {
@@ -655,7 +670,9 @@ impl CapabilityInvoker for BrokerLeg {
             report,
         } = proposal;
         let capability = capability.as_str();
-        let cancelled = self.cancel.is_cancelled() || tree.is_cancelled();
+        let cancelled = self.cancel.is_cancelled()
+            || tree.is_cancelled()
+            || self.before_call.as_ref().is_some_and(|guard| !guard());
         let calls_used = self.calls.used();
         // Checks the capability exists before reporting it on the progress surface, since reporting
         // an unvalidated identifier first would let a model put invented text on a person's chat
@@ -2194,6 +2211,7 @@ mod tests {
                 principal: None,
                 space: None,
                 cancel: CancelSignal::never(),
+                before_call: None,
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,

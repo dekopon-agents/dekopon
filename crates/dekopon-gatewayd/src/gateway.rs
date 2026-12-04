@@ -644,11 +644,11 @@ impl Gateway {
                                 self.dispatch_delivery(&mut sessions, *message, ticket);
                             });
                         }
-                        TransportEvent::FollowLeave { transport, conversation, subject, invitation, received } => {
+                        TransportEvent::FollowLeave { transport, conversation, subject, invitation, private_thread, received } => {
                             let generation = self.active.load();
                             for route in generation.routes.follow_routes(&transport, &conversation) {
                                 received.in_scope(|| {
-                                    if conversation.kind == ConversationKind::GroupDirectMessage {
+                                    if conversation.kind == ConversationKind::GroupDirectMessage || private_thread {
                                         self.stop_group_follow(&mut group_stops, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, None));
                                     } else {
                                         self.leave_follow(&mut sessions, &mut follow_pending, route.follow_key(&conversation), route.route_index, follow::LeaveCause::Reaction);
@@ -977,7 +977,10 @@ impl Gateway {
     }
 
     fn dispatch_group_stop(&self, stops: &mut JoinSet<()>, message: &InboundMessage) -> bool {
-        if !message.is_slack_group_dm() {
+        if !message.is_slack_group_dm()
+            && !(message.slack_private_follow
+                && matches!(message.message_id, MessageId::Follow(..)))
+        {
             return false;
         }
         let generation = self.active.load();
@@ -1024,6 +1027,7 @@ impl Gateway {
         let transport = route.transport.clone();
         let conversation = conversation.clone();
         let subject = subject.clone();
+        let stopper = subject.name().clone();
         let route = route.route_index;
         stops.spawn(
             async move {
@@ -1082,6 +1086,8 @@ impl Gateway {
                     Ok(Ok(InvocationOutcome::Succeeded)) => {
                         let invitation = stop.invitation;
                         if table.suspend_invitation(&key, invitation) {
+                            runner.gate.cancel_invitation(&key, invitation, &stopper);
+                            runner.jobs.cancel_invitation(&key, invitation, &stopper);
                             if let Some(request) = request {
                                 cancel_session(&runner, &request, cutoff);
                             }

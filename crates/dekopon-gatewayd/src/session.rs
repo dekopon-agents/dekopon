@@ -462,6 +462,7 @@ struct Running {
     participation: TurnParticipation,
     native_conversation: String,
     subject: dekopon_core::Subject,
+    follow_invitation: Option<(String, u64)>,
     cancellation: SessionCancellation,
     steering: Steering,
     aborts: u8,
@@ -516,6 +517,22 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
     ids
 }
 
+fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(String, u64)> {
+    match &message.message_id {
+        MessageId::Follow(_, invitation) => {
+            Some((route.follow_key(&message.conversation), *invitation))
+        }
+        MessageId::Native(_)
+        | MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. } => None,
+    }
+}
+
+fn independent_follow_thread(route: &BoundRoute, message: &InboundMessage) -> bool {
+    route.follow && message.slack_private_follow
+}
+
 impl Running {
     pub(crate) fn queue_request(&mut self, message: InboundMessage) {
         if let MessageId::Native(id) = &message.message_id {
@@ -534,6 +551,7 @@ impl Running {
         Self {
             agent: route.agent.clone(),
             subject: message.subject.name().clone(),
+            follow_invitation: turn_invitation(route, message),
             native_conversation: message.conversation.key(),
             cancellation: SessionCancellation::new(),
             steering: route.steering,
@@ -729,6 +747,7 @@ impl SessionGate {
                 return Admit::Full(message, receipts);
             }
             let participant = running.participation == TurnParticipation::Ordinary
+                && !independent_follow_thread(route, &message)
                 && message.subject.name() != &running.subject
                 && participants::steerable_chat(&message)
                 && match running.mapping {
@@ -741,6 +760,7 @@ impl SessionGate {
                 return Admit::Steered(receipts);
             }
             if message.subject.name() == &running.subject
+                && !independent_follow_thread(route, &message)
                 && match message.message_id {
                     MessageId::Native(_) => participants::steerable_chat(&message),
                     MessageId::Job { ref agent, .. } => {
@@ -769,6 +789,7 @@ impl SessionGate {
             }
             let kind = if running.participation == TurnParticipation::Ordinary
                 && running.mapping == participants::Mapping::Pending
+                && !independent_follow_thread(route, &message)
                 && participants::steerable_chat(&message)
                 && message.subject.name() != &running.subject
                 && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
@@ -914,6 +935,30 @@ impl SessionGate {
 
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
         self.cancel_through(request, None)
+    }
+
+    pub(crate) fn cancel_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stopper: &dekopon_core::Subject,
+    ) {
+        let mut entries = self.in_flight.lock();
+        for holder in entries.values_mut() {
+            let Holder::Session(running) = holder else {
+                continue;
+            };
+            if running
+                .follow_invitation
+                .as_ref()
+                .is_some_and(|(current, id)| current == key && *id == invitation)
+                && running.cancellation.cancel(CancelSource::User {
+                    via: dekopon_agent::CancelVia::StopReply,
+                })
+            {
+                tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stopper, turn.owner = %running.subject, invitation, "gateway.follow");
+            }
+        }
     }
 
     pub(crate) fn cancel_through(
@@ -1106,7 +1151,8 @@ impl SessionAdmission {
             let mut leftovers = Vec::new();
             while let Some(mut message) = requests.pop_front() {
                 let folds = match message.message_id {
-                    MessageId::Native(_) | MessageId::Wake { .. } => true,
+                    MessageId::Native(_) => !independent_follow_thread(&self.route, &message),
+                    MessageId::Wake { .. } => true,
                     MessageId::Github(_) | MessageId::Job { .. } | MessageId::Follow(..) => false,
                 };
                 if folds {
@@ -1145,7 +1191,7 @@ impl SessionAdmission {
                     next.receipts.finish(MessageOutcome::RouteLost);
                     continue;
                 }
-                if folds_in(&next.message) {
+                if !independent_follow_thread(&route, &next.message) && folds_in(&next.message) {
                     let mut grouped = Vec::new();
                     while let Some(mut same) = running.follow_ups.pop_front_if(|queued| {
                         folds_in(&queued.message) && queued.message.subject == next.message.subject
@@ -1161,6 +1207,7 @@ impl SessionAdmission {
                 running.agent.clone_from(&next.route.agent);
                 running.native_conversation = next.message.conversation.key();
                 running.subject = next.message.subject.name().clone();
+                running.follow_invitation = turn_invitation(&next.route, &next.message);
                 running.cancellation = SessionCancellation::new();
                 running.steering = next.route.steering;
                 running.aborts = 0;
@@ -2440,7 +2487,7 @@ async fn session_turn(
         .wake_origin()
         .is_some_and(crate::wake::WakeOrigin::is_digest);
     let follow = runner.follow.as_ref().filter(|_| route.follow);
-    if message.is_slack_group_dm()
+    if (message.is_slack_group_dm() || independent_follow_thread(route, message))
         && matches!(
             message.message_id,
             MessageId::Native(_) | MessageId::Follow(..)
@@ -2451,13 +2498,38 @@ async fn session_turn(
             .wait_for_group_stop(&route.follow_key(&message.conversation))
             .await;
     }
+    let invitation_signal = if let MessageId::Follow(_, invitation) = &message.message_id {
+        let key = route.follow_key(&message.conversation);
+        follow.and_then(|table| {
+            table
+                .invitation_signal(&key, *invitation)
+                .map(|signal| (key, *invitation, signal))
+        })
+    } else {
+        None
+    };
+    let before_call: Option<dekopon_agent::CallGate> =
+        invitation_signal.as_ref().and_then(|(key, _, signal)| {
+            let table = Arc::clone(follow?);
+            let key = key.clone();
+            let signal = signal.clone();
+            let runtime = tokio::runtime::Handle::current();
+            Some(Arc::new(move || {
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = signal.cancelled() => false,
+                        () = table.wait_for_group_stop(&key) => !signal.is_cancelled(),
+                    }
+                })
+            }) as dekopon_agent::CallGate)
+        });
     if is_follow {
         let active = follow.is_some_and(|table| {
             table
                 .ticket(&route.follow_key(&message.conversation), SystemTime::now())
                 .admits(&message.message_id)
         });
-        if !active {
+        if !active || invitation_signal.is_none() {
             tracing::info!(
                 audit.event = "gateway.follow",
                 operation = "refused",
@@ -3019,7 +3091,9 @@ async fn session_turn(
         .get(&message.conversation.kind)
         .cloned()
         .unwrap_or_default();
-    let leg = leg.with_cancel_signal(cancellation.signal());
+    let leg = leg
+        .with_cancel_signal(cancellation.signal())
+        .with_before_call(before_call.clone());
     // A digest reply is posted as text alone, so its turn offers no attachment sends.
     let attachments = Arc::new(
         ReplyAttachments::new(
@@ -3106,6 +3180,8 @@ async fn session_turn(
                     ..ShellLimits::default()
                 },
             )
+            .with_invitation(invitation_signal.clone())
+            .with_before_call(before_call.clone())
             .with_thread_asset_import(thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str)),
         ));
@@ -3170,6 +3246,8 @@ async fn session_turn(
                     )
                 }),
             )
+            .with_invitation(invitation_signal.clone())
+            .with_before_call(before_call.clone())
             .with_space_access(space_access)
         });
     let follow_ticket = route
@@ -3179,7 +3257,7 @@ async fn session_turn(
                 (
                     Arc::clone(table),
                     route.follow_key(&message.conversation),
-                    if message.is_slack_group_dm() {
+                    if message.is_slack_group_dm() || independent_follow_thread(route, message) {
                         crate::follow::FollowHome::Retained
                     } else {
                         durable_home(route, message).map_or(

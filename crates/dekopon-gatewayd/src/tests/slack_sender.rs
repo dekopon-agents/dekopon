@@ -86,6 +86,9 @@ async fn start_broker(
            permit(principal, action == Dekopon::Action::"agent.prompt",
                   resource == Dekopon::Agent::"reviewer");"#,
     );
+    policy.push_str(r#"@id("alice-leave")
+        permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"dekopon-provider-follow.leave",
+               resource == Dekopon::Provider::"dekopon-provider-follow");"#);
     let secrets = [ALICE, BOB].map(|sender| {
         let secret = sender.secret();
         let credential = directory.join(sender.service);
@@ -124,7 +127,7 @@ async fn start_broker(
     let config = json!({
         "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
         "socketPath": socket_path, "policiesPath": policy_path, "secretMapPath": secret_map_path,
-        "providers": [provider_fixture("http-probe-provider.wasm")],
+        "providers": [provider_fixture("http-probe-provider.wasm"), provider_fixture("follow-provider.wasm")],
         "identities": [{"uid": uid, "principal": "gateway",
             "actor": {"type": "service", "principal": "gateway"},
             "attestor": {"namespaces": [format!("drn:slack:user:{TEAM}:*")]}}],
@@ -132,7 +135,9 @@ async fn start_broker(
             (ALICE.principal): {"subjects": [ALICE.subject()]},
             (BOB.principal): {"subjects": [BOB.subject()]}
         },
-        "capabilities": {"http-probe": {
+        "capabilities": {"dekopon-provider-follow": {"capabilities": {
+            "dekopon-provider-follow.leave": {"constraints": {"timeoutMs": 5000}}
+        }}, "http-probe": {
             "constraints": {"timeoutMs": 5000, "http": {
                 "allowedHosts": [authority], "allowedMethods": ["GET","DELETE"], "maxRequests": 1,
                 "maxRequestBytes": 65536, "maxResponseBytes": 65536, "allowPlaintextLoopback": true
@@ -465,6 +470,137 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
             })
             .collect::<Vec<_>>();
         assert_eq!(authorization, [format!("Bearer {}", sender.token())]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authorized_stop_blocks_only_follow_admitted_provider_calls_after_reinvitation() {
+    for explicit in [false, true] {
+        let directory = temporary();
+        let (entered, first_call) = std::sync::mpsc::sync_channel(1);
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&counter);
+        let upstream = spawn_http_mock(move |_, _| {
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                entered.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            json!({"fixture": "ok"})
+        });
+        let (stop_broker, stopped) = tokio::sync::oneshot::channel();
+        let authority = upstream.base.strip_prefix("http://").unwrap();
+        let (broker, broker_task) = start_broker(directory.path(), authority, stopped).await;
+        let room = temporary();
+        let (generation, follow, key) = invited_group(room.path()).await;
+        let old = follow.ticket(&key, SystemTime::now()).invitation().unwrap();
+        let mut first = group_message(BOB, ROOT, None);
+        if explicit {
+            first["text"] = json!(format!("<@{BOT_USER}> two calls"));
+        }
+        let mut stop = group_message(ALICE, "1700000000.000003", None);
+        stop["text"] = json!("mute");
+        let socket = spawn_socket_mock(vec![
+            events_envelope("first", first),
+            events_envelope("queued", group_message(BOB, REPLY, None)),
+            events_envelope("stop", stop),
+        ]);
+        let slack_http = spawn_http_mock(slack_handler(vec![socket.url]));
+        let mut slack = crate::transport::slack::SlackTransport::new(
+            TRANSPORT.into(),
+            slack_http.base,
+            "app-fixture".into(),
+            "bot-fixture".into(),
+            SlackExperience::Classic,
+        )
+        .unwrap()
+        .with_generation(generation.clone());
+        let identity = slack.connect().await.unwrap();
+        let script = format!(
+            "httpprobe purge --uri {}{}; httpprobe purge --uri {}{}",
+            upstream.base,
+            BOB.path(),
+            upstream.base,
+            BOB.path()
+        );
+        let models = ModelScript::new([script_call(&script), answer("Done.")]);
+        let mut running = Arc::into_inner(runner(broker, models, 2)).unwrap();
+        running.follow = Some(Arc::clone(&follow));
+        let gateway = Gateway::serving(
+            Arc::new(running),
+            generation,
+            Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), identity)])),
+            Arc::new(BTreeMap::from([(
+                TRANSPORT.to_owned(),
+                Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+            )])),
+        );
+        let (sender, receiver) = mpsc::channel(8);
+        let gateway_task = tokio::spawn(gateway.serve(
+            receiver,
+            std::future::pending(),
+            Duration::from_secs(10),
+            Collector::new(&[], 4),
+        ));
+        let lead = next_message(&mut slack).await;
+        assert_eq!(lead.addressed, Some(explicit));
+        sender
+            .send(TransportEvent::Message(Box::new(lead)))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || first_call.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap();
+        sender
+            .send(TransportEvent::Message(Box::new(
+                next_message(&mut slack).await,
+            )))
+            .await
+            .unwrap();
+        sender
+            .send(TransportEvent::Message(Box::new(
+                next_message(&mut slack).await,
+            )))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while follow.ticket(&key, SystemTime::now()) != crate::follow::FollowTicket::Absent {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("authorized stop ends the invitation");
+        follow.wait_for_group_stop(&key).await;
+        follow
+            .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        assert_ne!(
+            follow.ticket(&key, SystemTime::now()).invitation(),
+            Some(old)
+        );
+        release.send(()).unwrap();
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), gateway_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upstream.calls().len(), if explicit { 2 } else { 1 });
+        assert!(
+            upstream
+                .headers()
+                .iter()
+                .all(|header| header.contains(&BOB.token()))
+        );
+        stop_broker.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), broker_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

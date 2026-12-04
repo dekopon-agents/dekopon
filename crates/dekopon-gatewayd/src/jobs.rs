@@ -66,6 +66,8 @@ struct Row {
     state: RowState,
     started: Instant,
     turn_received_at: Instant,
+    invitation: Option<(String, u64, CancelSignal)>,
+    ended_by_invitation: bool,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
@@ -195,6 +197,7 @@ impl Jobs {
             .expect("one serve loop owns job notices")
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(
         self: &Arc<Self>,
         (owner, turn_received_at): (JobOwner, Instant),
@@ -203,10 +206,36 @@ impl Jobs {
         text: Arc<str>,
         threads: &dekopon_process::ShellThreads,
     ) -> Result<Admitted, JobRefusal> {
+        self.admit_with_invitation(
+            (owner, turn_received_at),
+            anchor,
+            starter,
+            text,
+            threads,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admission binds one job and its originating invitation"
+    )]
+    pub(crate) fn admit_with_invitation(
+        self: &Arc<Self>,
+        (owner, turn_received_at): (JobOwner, Instant),
+        anchor: Anchor,
+        starter: Option<TraceParent>,
+        text: Arc<str>,
+        threads: &dekopon_process::ShellThreads,
+        invitation: Option<&(String, u64, CancelSignal)>,
+    ) -> Result<Admitted, JobRefusal> {
         let full = JobRefusal::Full {
             maximum: self.maximum,
         };
         let mut table = self.table.lock();
+        if invitation.is_some_and(|(_, _, signal)| signal.is_cancelled()) {
+            return Err(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
+        }
         if table.sealed {
             return Err(JobRefusal::Off);
         }
@@ -245,6 +274,8 @@ impl Jobs {
             state: RowState::Running,
             started: Instant::now(),
             turn_received_at,
+            invitation: invitation.cloned(),
+            ended_by_invitation: false,
             cancel: Some(handle),
             stop: None,
             waiters: 0,
@@ -270,6 +301,15 @@ impl Jobs {
         let id = run.id;
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
+            if row.stop.is_none()
+                && row
+                    .invitation
+                    .as_ref()
+                    .is_some_and(|(_, _, signal)| signal.is_cancelled())
+            {
+                row.stop = Some(Stop::Cancelled);
+                row.ended_by_invitation = true;
+            }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
                 (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
@@ -429,6 +469,25 @@ impl Jobs {
 
     pub(crate) fn cancel_owner(&self, request: &CancelRequest) -> bool {
         self.cancel_owner_through(request, None)
+    }
+
+    pub(crate) fn cancel_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stopper: &dekopon_core::Subject,
+    ) {
+        let mut table = self.table.lock();
+        for row in &mut table.rows {
+            if row
+                .invitation
+                .as_ref()
+                .is_some_and(|(current, id, _)| current == key && *id == invitation)
+                && (row.stop_running() || std::mem::take(&mut row.ended_by_invitation))
+            {
+                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+            }
+        }
     }
 
     pub(crate) fn cancel_owner_through(
@@ -597,6 +656,8 @@ pub(crate) struct JobContext {
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
+    invitation: Option<(String, u64, CancelSignal)>,
+    before_call: Option<dekopon_agent::CallGate>,
 }
 
 impl JobContext {
@@ -625,6 +686,8 @@ impl JobContext {
             participant: None,
             participant_delivery,
             thread_asset_import: None,
+            invitation: None,
+            before_call: None,
         }
     }
 
@@ -633,6 +696,19 @@ impl JobContext {
         import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     ) -> Self {
         self.thread_asset_import = import;
+        self
+    }
+
+    pub(crate) fn with_invitation(
+        mut self,
+        invitation: Option<(String, u64, CancelSignal)>,
+    ) -> Self {
+        self.invitation = invitation;
+        self
+    }
+
+    pub(crate) fn with_before_call(mut self, guard: Option<dekopon_agent::CallGate>) -> Self {
+        self.before_call = guard;
         self
     }
 
@@ -674,6 +750,8 @@ impl JobContext {
             participant: None,
             participant_delivery: None,
             thread_asset_import: None,
+            invitation: None,
+            before_call: None,
         }
     }
 
@@ -720,6 +798,7 @@ impl JobContext {
         };
         Some(
             leg.with_cancel_signal(signal)
+                .with_before_call(self.before_call.clone())
                 .with_thread_asset_import(self.thread_asset_import.clone())
                 .with_job_control(Arc::new(nested)),
         )
@@ -737,10 +816,16 @@ impl JobContext {
     }
 
     fn run(&self, seed: JobSeed, tree: &TreeContext, signal: CancelSignal) -> Ended {
-        let tree = tree
-            .clone()
-            .with_cancel(vec![signal.clone()])
-            .with_script_timer(None);
+        let mut signals = vec![signal.clone()];
+        signals.extend(self.invitation.iter().map(|(_, _, signal)| signal.clone()));
+        let tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        if tree.is_cancelled() {
+            return Ended {
+                exit: ExitCode::FAILURE,
+                output: String::new(),
+                ending: Ending::Ran { expired: false },
+            };
+        }
         let Some(leg) = self.connect(signal) else {
             return Ended {
                 exit: ExitCode::FAILURE,
@@ -821,12 +906,13 @@ impl JobControl for JobContext {
             run,
             signal,
             thread,
-        } = self.jobs.admit(
+        } = self.jobs.admit_with_invitation(
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             current_trace_parent(),
             Arc::clone(seed.text()),
             seed.tree().shell_threads(),
+            self.invitation.as_ref(),
         )?;
         let id = run.id;
         let tree = self.tree(&seed);

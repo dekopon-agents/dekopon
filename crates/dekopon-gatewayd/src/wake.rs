@@ -356,6 +356,7 @@ impl Anchor {
         }
         InboundMessage {
             control_text: None,
+            slack_private_follow: false,
             slack_room_text: None,
             pull_request_links: None,
             transport: self.transport.to_string(),
@@ -515,6 +516,8 @@ pub(crate) struct SessionWakes {
     started: SystemTime,
     space_access: bool,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
+    invitation: Option<(String, u64, dekopon_process::CancelSignal)>,
+    before_call: Option<dekopon_agent::CallGate>,
 }
 
 impl SessionWakes {
@@ -537,11 +540,26 @@ impl SessionWakes {
             shell,
             started: SystemTime::now(),
             space_access: false,
+            invitation: None,
+            before_call: None,
         }
     }
 
     pub(crate) fn with_space_access(mut self, allowed: bool) -> Self {
         self.space_access = allowed;
+        self
+    }
+
+    pub(crate) fn with_invitation(
+        mut self,
+        invitation: Option<(String, u64, dekopon_process::CancelSignal)>,
+    ) -> Self {
+        self.invitation = invitation;
+        self
+    }
+
+    pub(crate) fn with_before_call(mut self, guard: Option<dekopon_agent::CallGate>) -> Self {
+        self.before_call = guard;
         self
     }
 
@@ -635,15 +653,23 @@ impl WakeRegistrar for SessionWakes {
                     .anchor
                     .probe_leg(&self.broker, &self.runtime)
                     .ok_or(WakeRefusal::Unavailable)?;
+                if let Some((_, _, signal)) = &self.invitation {
+                    leg = leg.with_cancel_signal(signal.clone());
+                }
+                leg = leg.with_before_call(self.before_call.clone());
                 if let Some((jobs, limits)) = self.job_control.as_ref() {
-                    leg = leg.with_job_control(Arc::new(crate::jobs::JobContext::from_probe(
-                        Arc::clone(jobs),
-                        self.anchor.clone(),
-                        self.broker.clone(),
-                        self.runtime.clone(),
-                        *limits,
-                        self.turn_received_at,
-                    )));
+                    leg = leg.with_job_control(Arc::new(
+                        crate::jobs::JobContext::from_probe(
+                            Arc::clone(jobs),
+                            self.anchor.clone(),
+                            self.broker.clone(),
+                            self.runtime.clone(),
+                            *limits,
+                            self.turn_received_at,
+                        )
+                        .with_invitation(self.invitation.clone())
+                        .with_before_call(self.before_call.clone()),
+                    ));
                 }
                 let probe = Probe::baseline(script, &leg, &self.shell)?;
                 let probe = if digest { probe.into_digest() } else { probe };

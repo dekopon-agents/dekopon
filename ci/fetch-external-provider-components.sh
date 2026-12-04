@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 DESTINATION [jsonplaceholder|memory-chat|gh ...]" >&2
+  echo "usage: $0 DESTINATION [jsonplaceholder|memory-chat|gh|follow ...]" >&2
   exit 2
 fi
 
@@ -19,20 +19,21 @@ tracked=$(git -C "$root" ls-files -- \
   examples/providers/memory-chat examples/providers/memory-chat-provider.wasm \
   examples/providers/memory-chat-provider.wasm.sha256 \
   examples/providers/gh examples/providers/gh-provider.wasm \
-  examples/providers/gh-provider.wasm.sha256)
+  examples/providers/gh-provider.wasm.sha256 \
+  examples/providers/follow-provider.wasm examples/providers/follow-provider.wasm.sha256)
 [[ -z "$tracked" ]] || {
   echo 'error: standalone provider source or generated Wasm is tracked in core:' >&2
   printf '%s\n' "$tracked" >&2
   exit 1
 }
 if [[ ${#providers[@]} -eq 0 ]]; then
-  providers=(jsonplaceholder memory-chat gh)
+  providers=(jsonplaceholder memory-chat gh follow)
 fi
 
 seen=' '
 for provider in "${providers[@]}"; do
   case "$provider" in
-    jsonplaceholder|memory-chat|gh) ;;
+    jsonplaceholder|memory-chat|gh|follow) ;;
     *)
       echo "error: unknown external provider: $provider" >&2
       exit 2
@@ -86,6 +87,16 @@ fetch_provider() {
   local provider=$1
   local repository asset release expected_sha expected_size signer source_ref source_digest
   case "$provider" in
+    follow)
+      repository=dekopon-agents/dekopon-provider-follow
+      asset=follow-provider.wasm
+      release=v0.1.0
+      expected_sha=dac3327de5cc9701cb58c180bd6b5ccf0889337c6aba105cde550db77720e7a1
+      expected_size=522938
+      signer=dekopon-agents/provider-workflows/.github/workflows/release.yml
+      source_ref=refs/tags/v0.1.0
+      source_digest=c42d15c9b7779f5e86f83748842f5fff20bee76d
+      ;;
     jsonplaceholder)
       repository=dekopon-agents/dekopon-provider-jsonplaceholder
       asset=jsonplaceholder-provider.wasm
@@ -168,6 +179,7 @@ publish_provider() {
     jsonplaceholder) asset=jsonplaceholder-provider.wasm ;;
     memory-chat) asset=memory-chat-provider.wasm ;;
     gh) asset=gh-provider.wasm ;;
+    follow) asset=follow-provider.wasm ;;
   esac
 
   local component_temp sidecar_temp
