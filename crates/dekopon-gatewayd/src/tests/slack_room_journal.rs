@@ -303,7 +303,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() {
+async fn a_failed_slack_delivery_keeps_the_completed_exchange_and_omits_the_draft() {
     struct Offline;
     #[async_trait]
     impl ChatDriver for Offline {
@@ -320,7 +320,10 @@ async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() 
     let journal = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
-    let models = ModelScript::new([answer("undelivered draft")]);
+    let models = ModelScript::new([
+        script_call("printf %s%s kum quat"),
+        answer("undelivered draft"),
+    ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let route = room_route();
     let msg = room_message(
@@ -336,12 +339,150 @@ async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() 
     let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
     assert_eq!(records.len(), 1);
     let items = records[0].1.as_array().unwrap();
-    assert_eq!(items.len(), 1);
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[1]["exchange"]["result"]["text"]["text"],
+        "kumquat\n[exit code: 0]"
+    );
     assert!(
         items[0]["user"]["text"]
             .as_str()
             .unwrap()
             .ends_with("original question")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_room_turn_preserves_its_completed_exchange_across_restart() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+        ],
+    )
+    .await;
+    let model = InterruptibleModel::at_request([script_call("printf %s%s kum quat")], 2);
+    let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(&model)), journal.path());
+    let route = room_route();
+    let driver = Arc::new(RoomDriver::default());
+    let msg = room_message("u1", "1.000001", "1.000001", "first question");
+    let stop = crate::transport::CancelRequest {
+        transport: msg.transport.clone(),
+        conversation_id: msg.conversation.key(),
+        subject: msg.subject.name().canonical().to_owned(),
+        via: CancelVia::NativeStop,
+    };
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    let turn = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        msg,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    model.wait_until_entered().await;
+    assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+    turn.await.unwrap();
+    assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
+    drop(runner);
+    let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(records.len(), 1);
+    let items = records[0].1.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let exchange = &items[1]["exchange"];
+    assert!(
+        exchange["call"]["arguments"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("printf %s%s kum quat")
+    );
+    assert_eq!(
+        exchange["result"]["text"]["text"],
+        "kumquat\n[exit code: 0]"
+    );
+
+    let next = ModelScript::new([answer("recalled")]);
+    let restarted = journaled_runner(broker, Arc::new(Arc::clone(&next)), journal.path());
+    run_session(
+        restarted,
+        route,
+        room_message("u2", "2.000001", "2.000001", "what was the result?"),
+        driver,
+    )
+    .await;
+    assert_eq!(next.requests(), 1);
+    assert!(
+        next.prompt(0)
+            .iter()
+            .any(|(_, text)| text.contains("kumquat"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_turn_at_its_step_limit_keeps_the_completed_exchange() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let model = ModelScript::new([script_call("printf %s%s kum quat")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let mut route = room_route();
+    route.limits.max_steps = 1;
+    let msg = room_message("u1", "1.000001", "1.000001", "first question");
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    run_session(runner, route, msg, Arc::new(RoomDriver::default())).await;
+    let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(records.len(), 1);
+    let items = records[0].1.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[1]["exchange"]["result"]["text"]["text"],
+        "kumquat\n[exit code: 0]"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_room_identity_lookup_allows_a_later_authenticated_redelivery() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::error("unavailable", "fixture identity lookup unavailable"),
+            mapped("alice", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let model = ModelScript::new([answer("ok")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let route = room_route();
+    let msg = room_message("u1", "1.000001", "1.000001", "question");
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    let path = journal.path().join(stem).with_extension("jsonl");
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        msg.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(model.requests(), 0);
+    assert!(!path.exists());
+    run_session(runner, route, msg, driver).await;
+    assert_eq!(model.requests(), 1);
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].1[0]["user"]["text"],
+        "[gateway: authenticated participant: alice]\nquestion"
     );
 }
 

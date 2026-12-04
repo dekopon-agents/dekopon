@@ -5123,6 +5123,7 @@ fn runner_tracking(
 }
 
 struct InterruptibleModel {
+    interruptible_request: usize,
     turns: Mutex<VecDeque<AssistantTurn>>,
     prompts: Mutex<Vec<Vec<ModelMessage>>>,
     tools: Mutex<Vec<Vec<String>>>,
@@ -5134,8 +5135,16 @@ struct InterruptibleModel {
 
 impl InterruptibleModel {
     fn new(turns: impl IntoIterator<Item = AssistantTurn>) -> Arc<Self> {
+        Self::at_request(turns, 1)
+    }
+
+    fn at_request(
+        turns: impl IntoIterator<Item = AssistantTurn>,
+        interruptible_request: usize,
+    ) -> Arc<Self> {
         let (release, release_signal) = tokio::sync::oneshot::channel();
         Arc::new(Self {
+            interruptible_request,
             turns: Mutex::new(turns.into_iter().collect()),
             prompts: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
@@ -5206,13 +5215,22 @@ impl ChatModel for InterruptibleHandle {
         _options: &CompletionOptions,
         _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        self.model.prompts.lock().push(messages.to_vec());
+        let request = {
+            let mut prompts = self.model.prompts.lock();
+            prompts.push(messages.to_vec());
+            prompts.len()
+        };
         self.model
             .tools
             .lock()
             .push(tools.iter().map(|tool| tool.name.clone()).collect());
-        let release = self.model.release_signal.lock().take();
-        if let Some(release) = release {
+        if request == self.model.interruptible_request {
+            let release = self
+                .model
+                .release_signal
+                .lock()
+                .take()
+                .expect("one interruptible request");
             let mut cancel = self.cancel.clone();
             self.model.entered.notify_one();
             let interrupted = self.runtime.block_on(async {
