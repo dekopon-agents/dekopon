@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     collection::Collector,
-    follow::{FollowHome, FollowTable, follow_key},
+    follow::{FollowHome, FollowTable},
     gateway::{CurrentGeneration, Gateway},
 };
 use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
@@ -178,22 +178,21 @@ async fn replay(
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")}});
-    let mut config = resolved(directory, &doc).await;
-    config.routes[0].follow = true;
+    doc["routes"][0]["follow"] = json!(true);
+    let config = resolved(directory, &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let generation = CurrentGeneration::boot(routes, Arc::default());
     let follow = Arc::new(FollowTable::restored(
         Some(durable_store(directory)),
         Vec::new(),
         SystemTime::now(),
     ));
-    let route = &config.routes[0];
-    let key = follow_key(
-        TRANSPORT,
-        route.agent.as_str(),
-        &route.conversation,
-        &format!("{ROOM}:{ROOT}"),
-    );
+    let key = routes.routes()[0].follow_key(&Conversation {
+        kind: ConversationKind::GroupDirectMessage,
+        container: Some(TEAM.into()),
+        id: ROOM.into(),
+        thread: Some(ROOT.into()),
+    });
+    let generation = CurrentGeneration::boot(routes, Arc::default());
     follow
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
