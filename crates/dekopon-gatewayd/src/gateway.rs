@@ -649,7 +649,7 @@ impl Gateway {
                             for route in generation.routes.follow_routes(&transport, &conversation) {
                                 received.in_scope(|| {
                                     if conversation.kind == ConversationKind::GroupDirectMessage {
-                                        self.stop_group_follow(&mut group_stops, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction));
+                                        self.stop_group_follow(&mut group_stops, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, None));
                                     } else {
                                         self.leave_follow(&mut sessions, &mut follow_pending, route.follow_key(&conversation), route.route_index, follow::LeaveCause::Reaction);
                                     }
@@ -660,7 +660,7 @@ impl Gateway {
                             if collector.cancel(&request) {
                                 tracing::info!(event = "gateway_input_stop_requested", transport = %request.transport, via = via_label(request.via), "gateway.input.stop.requested");
                             }
-                            cancel_session(&self.runner, &request);
+                            cancel_session(&self.runner, &request, None);
                         },
                     }
                 }
@@ -997,7 +997,7 @@ impl Gateway {
                 route,
                 &message.conversation,
                 &message.subject,
-                (invitation, cause),
+                (invitation, cause, Some(message.received_at)),
             );
         }
         true
@@ -1009,7 +1009,7 @@ impl Gateway {
         route: &crate::routes::BoundRoute,
         conversation: &Conversation,
         subject: &dekopon_core::AttestedSubject,
-        (expected, cause): (u64, follow::LeaveCause),
+        (expected, cause, cutoff): (u64, follow::LeaveCause, Option<tokio::time::Instant>),
     ) {
         let Some(table) = self.runner.follow.as_ref().map(Arc::clone) else {
             return;
@@ -1083,10 +1083,10 @@ impl Gateway {
                         let invitation = stop.invitation;
                         if table.suspend_invitation(&key, invitation) {
                             if let Some(request) = request {
-                                cancel_session(&runner, &request);
+                                cancel_session(&runner, &request, cutoff);
                             }
-                            drop(stop);
                             persist_follow_leave(table, key, route, cause, Some(invitation)).await;
+                            drop(stop);
                         }
                         return;
                     }

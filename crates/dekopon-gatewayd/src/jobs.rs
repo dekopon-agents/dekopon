@@ -426,10 +426,19 @@ impl Jobs {
     }
 
     pub(crate) fn cancel_owner(&self, request: &CancelRequest) -> bool {
+        self.cancel_owner_through(request, None)
+    }
+
+    pub(crate) fn cancel_owner_through(
+        &self,
+        request: &CancelRequest,
+        cutoff: Option<Instant>,
+    ) -> bool {
         let mut table = self.table.lock();
         let mut stopped = false;
         for row in &mut table.rows {
-            if row.owner.transport == request.transport
+            if cutoff.is_none_or(|stop| row.started <= stop)
+                && row.owner.transport == request.transport
                 && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject
             {

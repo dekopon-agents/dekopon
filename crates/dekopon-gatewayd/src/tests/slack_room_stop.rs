@@ -536,3 +536,136 @@ async fn raw_group_invite_survives_restart_and_another_participants_reply_reacti
     ));
     assert_leave(&stop, BOB, SECOND);
 }
+
+async fn answer_stay(listener: &UnixListener) {
+    let stay = "dekopon-provider-follow.stay";
+    let list = Exchange::accept(listener).await;
+    assert!(matches!(
+        list.request.request,
+        BrokerRequest::Capabilities { .. }
+    ));
+    list.answer(ResponseEnvelope::chat_capabilities(
+        vec![capability(stay)],
+        vec!["follow".into()],
+        BTreeMap::new(),
+        None,
+        Some("alice".parse().unwrap()),
+    ))
+    .await;
+    let run = Exchange::accept(listener).await;
+    assert!(matches!(&run.request.request, BrokerRequest::Run { word, .. } if word == "follow"));
+    let mut responses = VecDeque::from([
+        (
+            ResponseEnvelope::command_run(
+                serde_json::from_value(json!({"outcome":"proposed","capability":stay,"input":{}}))
+                    .unwrap(),
+            ),
+            Vec::new(),
+        ),
+        (
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
+        ),
+    ]);
+    let (reply, _) = dekopon_test_support::next_broker_reply(&run.request, &mut responses).unwrap();
+    run.answer(reply).await;
+}
+
+#[tokio::test]
+async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorization_and_storage() {
+    for approved in [true, false] {
+        let dir = temporary();
+        let (config, routes) = room_config(dir.path()).await;
+        let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+        let store = store.unwrap();
+        let table = Arc::new(FollowTable::restored(
+            Some(Arc::clone(&store)),
+            restored.follows,
+            SystemTime::now(),
+        ));
+        let stop = native_message(ALICE, STOP, FIRST, "stop");
+        let key = routes.routes()[0].follow_key(&stop.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+            .unwrap();
+        let old = invitation(&table, &key);
+        let socket_path = dir.path().join("broker.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let broker = ResolvedBroker {
+            socket_path,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        };
+        let driver = Arc::new(RecordingDriver::default());
+        let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
+        let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 2)).unwrap();
+        running.follow = Some(Arc::clone(&table));
+        let (sender, task) = start_gateway(
+            Arc::new(running),
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()])),
+            None,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        );
+        send(&sender, followed(stop, old));
+        let leave = Exchange::accept(&listener).await;
+        assert_leave(&leave.request, ALICE, FIRST);
+        send(
+            &sender,
+            native_message(ALICE, NEXT, FIRST, "Please follow again."),
+        );
+        tokio::time::timeout(TIMEOUT, async {
+            while !table.waiting_for_group_stop_for_test(&key) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the later invite is waiting before model or broker access");
+
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let db = Arc::clone(&store);
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = db.hold_for_test();
+            locked.send(()).unwrap();
+            held.recv_timeout(TIMEOUT).unwrap();
+        });
+        ready.await.unwrap();
+        let outcome = if approved {
+            InvocationOutcome::Succeeded
+        } else {
+            InvocationOutcome::Denied
+        };
+        leave
+            .answer(ResponseEnvelope::invocation(
+                record_result(outcome, None),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await;
+        if approved {
+            tokio::time::timeout(TIMEOUT, async {
+                while !table.writing_for_test() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the old invitation is still being removed from storage");
+            assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
+            assert_eq!(models.requests(), 0);
+        }
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        answer_stay(&listener).await;
+        finish_gateway(sender, task).await;
+        assert_eq!(driver.replies(), ["Invited."]);
+        assert_eq!(invitation(&table, &key) != old, approved);
+        drop(table);
+        drop(store);
+        let (_, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+        assert!(
+            matches!(restored.follows.as_slice(), [(FollowHome::Retained, row)] if row.key == key)
+        );
+    }
+}

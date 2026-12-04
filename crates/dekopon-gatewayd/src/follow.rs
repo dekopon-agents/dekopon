@@ -428,18 +428,17 @@ impl FollowTable {
         })
     }
 
-    pub(crate) async fn admits_group_turn(&self, key: &str, invitation: u64) -> bool {
+    pub(crate) async fn wait_for_group_stop(&self, key: &str) {
         loop {
             let mut waiting = {
+                let leaving = self.leaving.lock();
                 let resident = self.resident.lock();
-                let Some(marked) = resident.get(key).filter(|marked| {
-                    marked.invitation.0 == invitation
-                        && millis(SystemTime::now()) < marked.marker.until_ms
-                }) else {
-                    return false;
-                };
-                let Some(pending) = marked.stopping.upgrade() else {
-                    return true;
+                let Some(pending) = leaving
+                    .get(key)
+                    .or_else(|| resident.get(key))
+                    .and_then(|marked| marked.stopping.upgrade())
+                else {
+                    return;
                 };
                 pending.subscribe()
             };
@@ -563,7 +562,11 @@ impl FollowTable {
                 .map_err(|StoreFailed| FollowError::Store)?;
         }
         self.written.lock().remove(key);
-        self.leaving.lock().remove(key);
+        if let Some(removed) = self.leaving.lock().remove(key)
+            && let Some(stopping) = removed.stopping.upgrade()
+        {
+            stopping.send_replace(());
+        }
         Ok(())
     }
 
