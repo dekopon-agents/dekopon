@@ -104,6 +104,7 @@ pub(crate) enum Keep {
     SlackRoom {
         message: RoomMessage,
         text: Kept,
+        steers: Vec<Kept>,
         delivered_reply: Option<Kept>,
     },
 }
@@ -147,10 +148,26 @@ impl Entry<'_> {
             Keep::SlackRoom {
                 message,
                 text,
+                steers,
                 delivered_reply,
             } => {
                 record.room_message = Some(message.clone());
                 record.original.push(Item::User(text.clone()));
+                let mut steers = steers.iter();
+                for item in &self.captured.original {
+                    match item {
+                        Item::Exchange(exchange) => {
+                            record.original.push(Item::Exchange(exchange.clone()))
+                        }
+                        Item::Steer(_) => record
+                            .original
+                            .extend(steers.next().cloned().map(Item::Steer)),
+                        Item::User(_)
+                        | Item::Assistant(_)
+                        | Item::Reasoning(_)
+                        | Item::Asset(_) => {}
+                    }
+                }
                 if let Some(reply) = delivered_reply {
                     record.original.push(Item::Assistant(reply.clone()));
                 }

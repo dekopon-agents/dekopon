@@ -74,7 +74,10 @@ Memory never grants authority ([memory](memory.md)). What it widens is time and 
   with the same agent.
 - **Audience.** Shared scope replays each participant's text and the agent's answers into prompts
   others start. The chat service decides how wide a conversation is: a Discord message outside a
-  thread shares the whole channel.
+  thread shares the whole channel. In shared-journal Slack group DMs and invited private threads,
+  registered speakers can recall tool arguments and results obtained with another speaker’s grants.
+  The speaker making a fresh call supplies its authority. After a group DM changes ID, the
+  destination inherits only messages shared there by Slack.
 - **Revocation.** A changed grant drops history before the next turn, but the check compares
   capability names only, so tightening a constraint set keeps what was read under the looser one.
   Dropping history removes it from future prompts, not from the chat transcript or the telemetry

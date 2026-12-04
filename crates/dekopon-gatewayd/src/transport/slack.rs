@@ -867,7 +867,7 @@ impl SlackTransport {
             text: projection.text,
             control_text: Some(projection.control),
             slack_private_follow,
-            slack_room_text: (kind == ConversationKind::GroupDirectMessage)
+            slack_room_text: (kind == ConversationKind::GroupDirectMessage || slack_private_follow)
                 .then(|| bound_inbound(&decode_slack_text(top_text))),
             assets: projection.assets,
             addressed: Some(explicitly_addressed),

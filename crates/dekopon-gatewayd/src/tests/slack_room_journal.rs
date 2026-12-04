@@ -72,12 +72,13 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             mapped("alice", "cli-probe.upper"),
             mapped("bob", "cli-probe.reverse"),
             ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
+            mapped("alice", "cli-probe.upper"),
             mapped("carol", "cli-probe.count"),
         ],
     )
     .await;
     let models = ModelScript::new([
-        script_call("printf PRIVATE-TOOL-OUTPUT"),
+        script_call("printf %s%s ROOM-TOOL- OUTPUT"),
         answer("Public answer naming a kumquat"),
         decline_reply(),
         answer("third reply"),
@@ -153,6 +154,18 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     run_session(
         Arc::clone(&restarted),
         route.clone(),
+        first.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(
+        models.requests(),
+        3,
+        "Slack redelivery after restart runs no new turn"
+    );
+    run_session(
+        Arc::clone(&restarted),
+        route.clone(),
         third.clone(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
@@ -182,7 +195,9 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         "{prompt}"
     );
     assert!(
-        !prompt.contains("PRIVATE-") && !prompt.contains("UNMAPPED-TEXT"),
+        prompt.contains("ROOM-TOOL-OUTPUT")
+            && !prompt.contains("PRIVATE-")
+            && !prompt.contains("UNMAPPED-TEXT"),
         "{prompt}"
     );
     assert!(
@@ -202,12 +217,15 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert!(!replies.iter().any(|(target, _)| *target == second.reply));
 
     let stem = ConversationKey::of(&route.agent, &route.transport, &first.conversation, None)
-        .slack_room()
+        .slack_room(None)
         .journal_stem();
     let path = journal.path().join(&stem).with_extension("jsonl");
     let records = journal_records(&path);
-    assert_eq!(records.len(), 3);
-    for (i, ((header, body), inbound)) in records.iter().zip([&first, &second, &third]).enumerate()
+    assert_eq!(records.len(), 4);
+    for (i, ((header, body), inbound)) in records
+        .iter()
+        .zip([&first, &second, &stranger, &third])
+        .enumerate()
     {
         assert_eq!(header["id"], json!(i + 1));
         assert_eq!(
@@ -225,12 +243,27 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         assert_eq!(header["assets"], json!([]));
         let items = body.as_array().unwrap();
         match i {
-            0 => assert_eq!(
-                items[1]["assistant"]["text"],
-                "Public answer naming a kumquat"
-            ),
+            0 => {
+                assert_eq!(
+                    items[1]["exchange"]["result"]["text"]["text"],
+                    "ROOM-TOOL-OUTPUT\n[exit code: 0]"
+                );
+                assert_eq!(
+                    items[2]["assistant"]["text"],
+                    "Public answer naming a kumquat"
+                );
+            }
             1 => assert_eq!(items.len(), 1, "silent turn contains only the question"),
-            2 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
+            2 => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(
+                    items[0]["user"]["text"],
+                    "[ message from unregistered user, ignore ]"
+                );
+                assert!(prompt.contains("[ message from unregistered user, ignore ]"));
+                continue;
+            }
+            3 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
             _ => unreachable!(),
         }
         assert!(
@@ -256,7 +289,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             .unwrap()
             .contains("first room message")
     );
-    for inbound in [&first, &second, &stranger, &third] {
+    for inbound in [&first, &second, &stranger, &first, &third] {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
         } = observed.try_recv().unwrap().request
@@ -297,7 +330,7 @@ async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() 
         "original question",
     );
     let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
-        .slack_room()
+        .slack_room(None)
         .journal_stem();
     run_session(runner, route, msg, Arc::new(Offline)).await;
     let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
@@ -309,6 +342,60 @@ async fn a_failed_slack_delivery_leaves_only_the_question_in_the_room_journal() 
             .as_str()
             .unwrap()
             .ends_with("original question")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invited_private_threads_share_tool_exchanges_only_within_the_native_root() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+            mapped("bob", "cli-probe.reverse"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("printf %s%s kum quat"),
+        answer("done"),
+        answer("neighbor"),
+        answer("recalled"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut route = room_route();
+    route.follow = true;
+    route.conversation.kind = ConversationKindMatch::Kinds(vec![ConversationKind::Thread]);
+    let driver = Arc::new(RoomDriver::default());
+    for (sender, id, root) in [
+        ("u1", "1700000000.000001", "1700000000.000001"),
+        ("u2", "1700000000.000002", "1700000000.000002"),
+        ("u2", "1700000000.000003", "1700000000.000001"),
+    ] {
+        let mut inbound = room_message(sender, id, root, "question");
+        inbound.conversation.kind = ConversationKind::Thread;
+        inbound.slack_private_follow = true;
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert!(
+        !models
+            .prompt(2)
+            .iter()
+            .any(|(_, text)| text.contains("kumquat"))
+    );
+    assert!(
+        models
+            .prompt(3)
+            .iter()
+            .any(|(_, text)| text.contains("kumquat"))
     );
 }
 

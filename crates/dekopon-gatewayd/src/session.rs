@@ -77,6 +77,7 @@ use crate::{
 };
 
 mod participants;
+mod slack_history;
 pub(crate) mod thread_assets;
 
 pub(crate) const DEFAULT_STRANGER_REPLY: &str =
@@ -760,6 +761,7 @@ impl SessionGate {
                 return Admit::Steered(receipts);
             }
             if message.subject.name() == &running.subject
+                && (!slack_history::enabled(route, &message) || running.follow_ups.is_empty())
                 && !independent_follow_thread(route, &message)
                 && match message.message_id {
                     MessageId::Native(_) => participants::steerable_chat(&message),
@@ -1809,18 +1811,6 @@ impl Delta {
     }
 }
 
-fn slack_room_journal(route: &BoundRoute, message: &InboundMessage) -> bool {
-    message.is_slack_group_dm()
-        && matches!(
-            route.memory,
-            MemoryPolicy::Persistent(MemoryWindow {
-                scope: MemoryScope::SharedConversation,
-                recall: RecallSource::Journal,
-                ..
-            })
-        )
-}
-
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
 image/jpeg; convert other images before `asset send`.]";
 
@@ -2272,6 +2262,7 @@ impl Turn {
 
 struct TakenSteer {
     text: String,
+    room_text: Option<String>,
     arrived: Vec<u64>,
 }
 
@@ -2391,6 +2382,10 @@ impl SessionSteers {
                         handle,
                     );
                     self.raw_texts.lock().push(TakenSteer {
+                        room_text: steer
+                            .slack_room_text
+                            .take()
+                            .map(|text| attributed_prompt(principal.as_ref(), &text)),
                         text: std::mem::take(&mut steer.text),
                         arrived: registered.arrived,
                     });
@@ -2470,7 +2465,7 @@ async fn session_turn(
             return MessageOutcome::Failed.into();
         }
     };
-    let room_journal = slack_room_journal(route, message);
+    let room_journal = slack_history::enabled(route, message);
     let shared_state = matches!(
         route.memory,
         MemoryPolicy::Persistent(MemoryWindow {
@@ -2567,6 +2562,10 @@ async fn session_turn(
                         admission.trigger = quiet.then_some("pull-request-link"),
                         "gateway.session.rejected"
                     );
+                    if room_journal {
+                        slack_history::record_refusal(runner, route, &key, message, None).await;
+                        return MessageOutcome::Unauthorized.into();
+                    }
                     if !quiet && !runner.gate.stranger_reply() {
                         return MessageOutcome::Unauthorized.into();
                     }
@@ -2578,7 +2577,17 @@ async fn session_turn(
                         None => DEFAULT_STRANGER_REPLY.to_owned(),
                     }
                 }
-                SessionRefusal::AgentDenied { .. } => {
+                SessionRefusal::AgentDenied { principal } => {
+                    if room_journal {
+                        slack_history::record_refusal(
+                            runner,
+                            route,
+                            &key,
+                            message,
+                            Some(&principal),
+                        )
+                        .await;
+                    }
                     tracing::info!(
                         event = "gateway_session_rejected",
                         transport = message.transport.as_str(),
@@ -2677,7 +2686,14 @@ async fn session_turn(
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
+    if room_journal && leg.principal().is_none() {
+        slack_history::record_refusal(runner, route, &key, message, None).await;
+        return MessageOutcome::Unauthorized.into();
+    }
     if granted.is_empty() {
+        if room_journal {
+            slack_history::record_refusal(runner, route, &key, message, leg.principal()).await;
+        }
         revoke_thread_ownership(runner, message).await;
         if space_grants.is_none() {
             runner
@@ -2705,8 +2721,8 @@ async fn session_turn(
         }
         return MessageOutcome::Unauthorized.into();
     }
-    let mapped_participants = participants::Mapping::for_turn(route, message)
-        == participants::Mapping::Pending
+    let mapped_participants = !room_journal
+        && participants::Mapping::for_turn(route, message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
     runner
@@ -2734,28 +2750,9 @@ async fn session_turn(
 
     let mut memory_facts = Vec::new();
     let principal = leg.principal().cloned();
-    let room_message = match (&message.message_id, message.slack_room_text.as_deref()) {
-        (MessageId::Native(id) | MessageId::Follow(id, _), Some(text))
-            if room_journal && principal.is_some() =>
-        {
-            Some((
-                RoomMessage {
-                    author: message.subject.name().clone(),
-                    message_id: id.clone(),
-                    native_root: message.conversation.thread.as_ref().unwrap_or(id).clone(),
-                },
-                text,
-            ))
-        }
-        (
-            MessageId::Native(_)
-            | MessageId::Follow(..)
-            | MessageId::Wake { .. }
-            | MessageId::Github(_)
-            | MessageId::Job { .. },
-            _,
-        ) => None,
-    };
+    let room_message = slack_history::source(message)
+        .zip(message.slack_room_text.as_deref())
+        .filter(|_| room_journal && principal.is_some());
     let window = if room_journal && room_message.is_none() {
         None
     } else {
@@ -2763,7 +2760,16 @@ async fn session_turn(
     };
     // The room owns its text history; live asset access stays with the sender and native root.
     let (journal_key, audience) = if room_message.is_some() {
-        (key.slack_room(), Audience::SlackRoom)
+        (
+            key.slack_room(
+                message
+                    .conversation
+                    .thread
+                    .as_deref()
+                    .filter(|_| !message.is_slack_group_dm()),
+            ),
+            Audience::SlackRoom,
+        )
     } else {
         (key.clone(), Audience::Grant(GrantDigest::of(&granted)))
     };
@@ -2841,6 +2847,19 @@ async fn session_turn(
                     newest_seen = newest_seen.or(recalled.newest);
                     let seed = match recalled.seed {
                         RecallSeed::Journal(journal) => {
+                            if let Some((incoming, _)) = &room_message
+                                && journal.snapshot.as_ref().is_some_and(|snapshot| {
+                                    snapshot.records.iter().any(|record| {
+                                        record.header.room_message.as_ref().is_some_and(|stored| {
+                                            stored.message_id == incoming.message_id
+                                                && stored.author == incoming.author
+                                        })
+                                    })
+                                })
+                            {
+                                tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
+                                return MessageOutcome::Declined.into();
+                            }
                             recalled_journal = journal.snapshot;
                             Seed::Journal
                         }
@@ -3591,7 +3610,7 @@ async fn session_turn(
             let (outcome, captured) = run_prompt_session(model.as_ref(), &runtime, inputs, &prior);
             let outcome = outcome.map_err(SessionError::from);
             let captured = match &outcome {
-                Err(SessionError::Prompt(PromptError::Cancelled)) => None,
+                Err(SessionError::Prompt(PromptError::Cancelled)) if !room_journal => None,
                 Ok(_) | Err(_) => captured,
             };
             let images = if outcome.is_ok() {
@@ -3677,30 +3696,17 @@ async fn session_turn(
     deferred.pins = pins;
     deferred.choice = choice;
 
-    if matches!(&outcome, Err(SessionError::Prompt(PromptError::Cancelled)))
+    let cancelled = matches!(&outcome, Err(SessionError::Prompt(PromptError::Cancelled)))
         || match steers.seal() {
             Seal::Stopped => true,
             Seal::Sealed { .. } => false,
-        }
-    {
-        return stopped(
-            runner,
-            route,
-            &key,
-            message,
-            &mut progress,
-            StoppedTurn {
-                cancellation: &cancellation,
-                deferred,
-            },
-        )
-        .await
-        .into();
+        };
+    if !cancelled {
+        progress.seal();
     }
 
-    progress.seal();
-
     if let Some(window) = window
+        && (!cancelled || room_journal)
         && let Some(captured) = captured
         && let Some(lease) = conversation_lease
     {
@@ -3730,6 +3736,18 @@ async fn session_turn(
                 || crate::memory::generation::keep(window.recall),
                 |(source, text)| journal::Keep::SlackRoom {
                     message: source,
+                    steers: steers
+                        .raw_texts
+                        .lock()
+                        .iter_mut()
+                        .filter_map(|steer| steer.room_text.take())
+                        .map(|text| {
+                            dekopon_agent::memory::Kept::new(
+                                &text,
+                                capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
+                            )
+                        })
+                        .collect(),
                     delivered_reply: None,
                     text: dekopon_agent::memory::Kept::new(
                         &attributed_prompt(principal.as_ref(), text),
@@ -3762,6 +3780,22 @@ async fn session_turn(
                 recalled,
             });
         }
+    }
+
+    if cancelled {
+        return stopped(
+            runner,
+            route,
+            &key,
+            message,
+            &mut progress,
+            StoppedTurn {
+                cancellation: &cancellation,
+                deferred,
+            },
+        )
+        .await
+        .into();
     }
 
     if matches!(

@@ -39,11 +39,11 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - The owner manages Cedar policy. Explain how new inputs can influence actions and credentials
   already granted to the authenticated sender. Leave grant changes to the owner. Effect and risk
   labels do not add a separate authorization class or confirmation step.
-- Give a conversation one ordered history of participant messages and Dekopon's delivered replies.
-  In a Slack group DM all roots share that history. In a private channel each invited native thread
-  has its own history. Changing speakers, membership or Cedar grants preserves continuity for
-  later participants. Earlier requests remain historical. Only the current speaker's request
-  initiates new work, under that speaker's Cedar authority.
+- Keep one ordered history per Slack group DM and per invited private thread. Registered speakers
+  share authored messages, delivered replies and captured tool calls and results across grants.
+  Journal an unregistered human as `[ message from unregistered user, ignore ]`. Only the current
+  speaker initiates work, using their own Cedar authority. When Slack changes the DM ID, use the
+  history Slack exposes at the destination. Keep internal tool exchanges in their original DM.
 - Identity comes from authenticated transport, never model, repository, or payload text.
   Instructions and skills are untrusted model text and grant no authority.
 - Keep `dekopon-gatewayd` and `dekopon-brokerd` separate processes with separate UIDs.

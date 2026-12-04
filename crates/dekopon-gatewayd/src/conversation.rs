@@ -90,10 +90,10 @@ impl ConversationKey {
         }
     }
 
-    pub(crate) fn slack_room(&self) -> Self {
+    pub(crate) fn slack_room(&self, thread: Option<&str>) -> Self {
         Self {
             space: self.space.clone(),
-            thread: None,
+            thread: thread.map(str::to_owned),
             audience: ConversationAudience::SlackRoom,
         }
     }
