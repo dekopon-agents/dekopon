@@ -18,6 +18,9 @@ use crate::{
     routes::BoundRoute,
 };
 
+// Older gateways remove unrecognized records from files named with a bare digest at startup.
+pub(crate) const ROOM_JOURNAL_PREFIX: &str = "room-";
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ConversationAudience {
     Private(Subject),
@@ -143,7 +146,11 @@ impl ConversationKey {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        format!("{}/{stem}", self.space.agent.as_str())
+        let prefix = match self.audience {
+            ConversationAudience::SlackRoom => ROOM_JOURNAL_PREFIX,
+            _ => "",
+        };
+        format!("{}/{prefix}{stem}", self.space.agent.as_str())
     }
 }
 

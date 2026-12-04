@@ -804,7 +804,11 @@ fn the_agent_cap_evicts_the_oldest_whole_record_across_conversations() {
     let now = SystemTime::now();
     let agent = "reviewer".parse().unwrap();
     let first = ConversationKey::shared(&agent, "slack", "first").journal_stem();
-    let second = ConversationKey::shared(&agent, "slack", "second").journal_stem();
+    let second = ConversationKey::shared(&agent, "slack", "second")
+        .slack_room(None)
+        .journal_stem();
+    assert!(second.starts_with("reviewer/room-"));
+    assert!(!first.starts_with("reviewer/room-"));
     let other =
         ConversationKey::shared(&"another".parse().unwrap(), "slack", "third").journal_stem();
     append_user(&journal, &first, now - Duration::from_secs(2), "middle");

@@ -29,7 +29,7 @@ use super::record::{
 use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
-    conversation::SealedConversation,
+    conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
 };
 
 const EXTENSION: &str = "jsonl";
@@ -934,7 +934,8 @@ fn is_journal_file(path: &Path) -> bool {
             .file_stem()
             .and_then(|name| name.to_str())
             .is_some_and(|stem| {
-                stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                let digest = stem.strip_prefix(ROOM_JOURNAL_PREFIX).unwrap_or(stem);
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
 }
 
