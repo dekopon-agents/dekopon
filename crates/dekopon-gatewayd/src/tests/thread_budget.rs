@@ -53,7 +53,7 @@ async fn a_job_at_the_shell_thread_cap_is_refused_without_a_row_or_permit() {
     let mut notices = runner.jobs.take_notices();
     let held = runner.shell_threads.reserve::<1>().unwrap();
     let refusal = runner.jobs.admit(
-        owner.clone(),
+        (owner.clone(), inbound.received_at.into_std()),
         anchor,
         None,
         Arc::from("true"),
@@ -154,7 +154,7 @@ async fn a_panicking_job_returns_its_thread_permit_and_its_owner_observes_panick
     let crate::jobs::Admitted { run, thread, .. } = runner
         .jobs
         .admit(
-            owner.clone(),
+            (owner.clone(), inbound.received_at.into_std()),
             anchor,
             None,
             Arc::from("panic fixture"),

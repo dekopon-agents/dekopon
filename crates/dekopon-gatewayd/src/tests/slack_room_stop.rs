@@ -583,6 +583,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
             restored.follows,
             SystemTime::now(),
         ));
+        let previous = native_message(ALICE, FIRST, FIRST, "Earlier work.");
         let stop = native_message(ALICE, STOP, FIRST, "stop");
         let key = routes.routes()[0].follow_key(&stop.conversation);
         table
@@ -600,6 +601,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
         let driver = Arc::new(RecordingDriver::default());
         let models = ModelScript::new([script_call("follow stay"), answer("Invited.")]);
         let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 2)).unwrap();
+        let jobs = Arc::clone(&running.jobs);
         running.follow = Some(Arc::clone(&table));
         let (sender, task) = start_gateway(
             Arc::new(running),
@@ -610,6 +612,19 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
         send(&sender, followed(stop, old));
         let leave = Exchange::accept(&listener).await;
         assert_leave(&leave.request, ALICE, FIRST);
+        // The earlier turn starts a job while the broker is deciding its stop.
+        let job = jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&previous),
+                    previous.received_at.into_std(),
+                ),
+                crate::wake::Anchor::for_job(&previous, &routes.routes()[0]).unwrap(),
+                None,
+                Arc::from("pending job"),
+                &dekopon_test_support::shell_threads(),
+            )
+            .unwrap();
         send(
             &sender,
             native_message(ALICE, NEXT, FIRST, "Please follow again."),
@@ -658,6 +673,8 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_stop_authorizatio
         release.send(()).unwrap();
         blocker.await.unwrap();
         answer_stay(&listener).await;
+        assert_eq!(job.signal.is_cancelled(), approved);
+        drop(job);
         finish_gateway(sender, task).await;
         assert_eq!(driver.replies(), ["Invited."]);
         assert_eq!(invitation(&table, &key) != old, approved);

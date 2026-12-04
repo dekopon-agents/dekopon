@@ -21125,12 +21125,13 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     );
     let first = gateway.route_for_test(&message("first")).unwrap();
     let job_capacity = runner.jobs.free_permits();
-    let owner = crate::jobs::JobOwner::of(&message("job"));
-    let anchor = crate::wake::Anchor::for_job(&message("job"), &first).unwrap();
+    let inbound_job = message("job");
+    let owner = crate::jobs::JobOwner::of(&inbound_job);
+    let anchor = crate::wake::Anchor::for_job(&inbound_job, &first).unwrap();
     let (running_job, _signal) = runner
         .jobs
         .admit(
-            owner.clone(),
+            (owner.clone(), inbound_job.received_at.into_std()),
             anchor,
             None,
             Arc::from("still running"),

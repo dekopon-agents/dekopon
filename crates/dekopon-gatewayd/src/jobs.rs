@@ -65,6 +65,7 @@ struct Row {
     text: Arc<str>,
     state: RowState,
     started: Instant,
+    turn_received_at: Instant,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
@@ -196,7 +197,7 @@ impl Jobs {
 
     pub(crate) fn admit(
         self: &Arc<Self>,
-        owner: JobOwner,
+        (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         starter: Option<TraceParent>,
         text: Arc<str>,
@@ -243,6 +244,7 @@ impl Jobs {
             text,
             state: RowState::Running,
             started: Instant::now(),
+            turn_received_at,
             cancel: Some(handle),
             stop: None,
             waiters: 0,
@@ -437,7 +439,7 @@ impl Jobs {
         let mut table = self.table.lock();
         let mut stopped = false;
         for row in &mut table.rows {
-            if cutoff.is_none_or(|stop| row.started <= stop)
+            if cutoff.is_none_or(|stop| row.turn_received_at <= stop)
                 && row.owner.transport == request.transport
                 && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject
@@ -584,6 +586,7 @@ enum Origin {
 
 #[derive(Clone)]
 pub(crate) struct JobContext {
+    turn_received_at: Instant,
     jobs: Arc<Jobs>,
     owner: JobOwner,
     anchor: Anchor,
@@ -613,6 +616,7 @@ impl JobContext {
         Self {
             jobs,
             owner: JobOwner::of(message),
+            turn_received_at: message.received_at.into_std(),
             anchor,
             broker,
             runtime: tokio::runtime::Handle::current(),
@@ -660,6 +664,7 @@ impl JobContext {
         Self {
             jobs,
             owner,
+            turn_received_at: Instant::now(),
             anchor,
             broker,
             runtime,
@@ -816,7 +821,7 @@ impl JobControl for JobContext {
             signal,
             thread,
         } = self.jobs.admit(
-            self.owner.clone(),
+            (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             current_trace_parent(),
             Arc::clone(seed.text()),

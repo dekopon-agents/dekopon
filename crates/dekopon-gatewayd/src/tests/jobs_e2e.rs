@@ -1265,7 +1265,7 @@ fn admitted(
         dekopon_core::AttestedSubject::one(subject_named(subject_text)).expect("one-form subject");
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).expect("an anchor");
     jobs.admit(
-        JobOwner::of(&inbound),
+        (JobOwner::of(&inbound), inbound.received_at.into_std()),
         anchor,
         None,
         Arc::from(text),
@@ -1290,7 +1290,7 @@ async fn a_stop_word_with_only_jobs_replies_stopped_and_cancels_only_its_owner()
     let (run, signal) = runner
         .jobs
         .admit(
-            JobOwner::of(&inbound),
+            (JobOwner::of(&inbound), inbound.received_at.into_std()),
             anchor,
             None,
             Arc::from("sleep 5"),
@@ -1473,7 +1473,7 @@ async fn a_stop_word_from_an_unrouted_conversation_still_cancels_its_persons_job
     let (run, signal) = runner
         .jobs
         .admit(
-            JobOwner::of(&inbound),
+            (JobOwner::of(&inbound), inbound.received_at.into_std()),
             anchor,
             None,
             Arc::from("sleep 5"),
@@ -2009,7 +2009,7 @@ async fn a_jobs_only_stop_reply_takes_a_refusal_permit_or_sends_nothing() {
     let (run, signal) = runner
         .jobs
         .admit(
-            JobOwner::of(&inbound),
+            (JobOwner::of(&inbound), inbound.received_at.into_std()),
             anchor,
             None,
             Arc::from("sleep 5"),
