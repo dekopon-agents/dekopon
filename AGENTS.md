@@ -36,6 +36,9 @@ The model proposes; a separate broker authorizes and executes provider effects.
 
 - Only the broker grants provider authority; capability declarations permit proposals.
   Read authority never grants writes. External writes require explicit narrow capabilities.
+- The owner manages Cedar policy. Explain how new inputs can influence actions and credentials
+  already granted to the authenticated sender. Leave grant changes to the owner. Effect and risk
+  labels do not add a separate authorization class or confirmation step.
 - Identity comes from authenticated transport, never model, repository, or payload text.
   Instructions and skills are untrusted model text and grant no authority.
 - Keep `dekopon-gatewayd` and `dekopon-brokerd` separate processes with separate UIDs.

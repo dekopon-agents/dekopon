@@ -10038,7 +10038,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let writing = Arc::clone(&table);
     let writing_key = key.clone();
     let refresh =
-        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now()));
+        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now(), None));
     tokio::time::timeout(Duration::from_secs(2), async {
         while !table.writing_for_test() {
             tokio::task::yield_now().await;

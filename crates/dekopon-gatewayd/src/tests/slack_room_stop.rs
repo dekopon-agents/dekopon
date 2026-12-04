@@ -288,6 +288,103 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
     }
 }
 
+#[tokio::test]
+async fn room_self_leave_holds_sends_during_farewell_and_releases_them_on_delivery_failure() {
+    struct Farewell {
+        table: Arc<FollowTable>,
+        key: String,
+        deliver: bool,
+        attempted: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl ChatDriver for Farewell {
+        fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+            RecordingDriver::default().attachments_per_reply()
+        }
+
+        async fn reply(&self, _: &ReplyTarget, reply: OutboundReply) -> Result<(), TransportError> {
+            assert_eq!(reply.text, "Farewell.");
+            assert!(matches!(
+                self.table.ticket(&self.key, SystemTime::now()),
+                FollowTicket::Active { .. }
+            ));
+            let wait = self.table.wait_for_group_stop(&self.key);
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(wait.as_mut()).is_pending());
+            self.attempted.notify_one();
+            if self.deliver {
+                Ok(())
+            } else {
+                Err(TransportError::Response)
+            }
+        }
+    }
+    for deliver in [true, false] {
+        let dir = temporary();
+        let (_, routes) = room_config(dir.path(), false).await;
+        let route = routes.routes()[0].clone();
+        let (broker, _requests) = stub_broker(
+            dir.path(),
+            vec![
+                ResponseEnvelope::chat_capabilities(
+                    vec![capability(LEAVE)],
+                    vec!["follow".into()],
+                    BTreeMap::new(),
+                    None,
+                    Some("bob".parse().unwrap()),
+                ),
+                ResponseEnvelope::command_run(
+                    serde_json::from_value(
+                        json!({"outcome":"proposed","capability":LEAVE,"input":{}}),
+                    )
+                    .unwrap(),
+                ),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([script_call("follow leave"), answer("Farewell.")]);
+        let mut runner = Arc::into_inner(runner(broker, models, 4)).unwrap();
+        let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+        let msg = native_message(BOB, FIRST, FIRST, "leave");
+        let key = route.follow_key(&msg.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+            .unwrap();
+        let id = invitation(&table, &key);
+        let signal = table.running_invitation(key.clone(), id).unwrap().signal;
+        runner.follow = Some(Arc::clone(&table));
+        let driver = Arc::new(Farewell {
+            table: Arc::clone(&table),
+            key: key.clone(),
+            deliver,
+            attempted: tokio::sync::Notify::new(),
+        });
+        tokio::time::timeout(
+            TIMEOUT,
+            run_session(
+                Arc::new(runner),
+                route,
+                followed(msg, id),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(TIMEOUT, driver.attempted.notified())
+            .await
+            .unwrap();
+        assert_eq!(signal.is_cancelled(), deliver);
+        assert_eq!(
+            table.ticket(&key, SystemTime::now()).invitation(),
+            (!deliver).then_some(id)
+        );
+        tokio::time::timeout(TIMEOUT, table.wait_for_group_stop(&key))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
     for (authorized, child) in [(false, false), (true, false), (false, true), (true, true)] {

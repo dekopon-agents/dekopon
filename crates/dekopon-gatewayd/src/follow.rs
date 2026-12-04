@@ -1,9 +1,8 @@
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -199,6 +198,10 @@ pub(crate) struct GroupStop {
 }
 
 impl GroupStop {
+    pub(crate) async fn drain_writes(&self) {
+        drop(self.writes.write().await);
+    }
+
     pub(crate) async fn suspend<'a>(
         &'a self,
         table: &FollowTable,
@@ -526,6 +529,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
         route: usize,
+        expected: Option<u64>,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
         let leaving = self.leaving.lock();
@@ -533,6 +537,13 @@ impl FollowTable {
             return Err(FollowError::Leaving);
         }
         let mut resident = self.resident.lock();
+        if let Some(expected) = expected
+            && !resident.get(key).is_some_and(|entry| {
+                entry.invitation.0 == expected && millis(now) < entry.marker.until_ms
+            })
+        {
+            return Err(FollowError::Absent);
+        }
         let lapsed: Vec<(String, FollowHome)> = resident
             .iter()
             .filter(|(_, marked)| marked.marker.until_ms <= millis(now))
@@ -571,11 +582,18 @@ impl FollowTable {
         })
     }
 
-    pub(crate) fn refresh(&self, key: &str, now: SystemTime) -> Result<(), FollowError> {
+    pub(crate) fn refresh(
+        &self,
+        key: &str,
+        now: SystemTime,
+        expected: Option<u64>,
+    ) -> Result<(), FollowError> {
         let _disk = self.disk.lock();
         let current = self.resident.lock().get(key).cloned();
         let Some(current) = current.filter(|current| {
-            !self.leaving.lock().contains_key(key) && millis(now) < current.marker.until_ms
+            expected.is_none_or(|id| current.invitation.0 == id)
+                && !self.leaving.lock().contains_key(key)
+                && millis(now) < current.marker.until_ms
         }) else {
             return Err(FollowError::Absent);
         };
@@ -742,10 +760,26 @@ pub(crate) fn follow_key(
 
 pub(crate) type PendingFollows = Arc<Mutex<Vec<PendingFollow>>>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum LeaveTarget {
+    Route,
+    Invitation(Option<u64>),
+}
+
+impl LeaveTarget {
+    fn invitation(self) -> Option<u64> {
+        match self {
+            Self::Route => None,
+            Self::Invitation(id) => id,
+        }
+    }
+}
+
 pub(crate) struct FollowInvoker<I> {
     inner: I,
     ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
-    leave: Arc<AtomicBool>,
+    admission: Option<u64>,
+    leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
     subscriptions: Option<crate::wake::ReviewSubscriptions>,
 }
@@ -758,7 +792,8 @@ impl<I> FollowInvoker<I> {
         Self {
             inner,
             ticket,
-            leave: Arc::new(AtomicBool::new(false)),
+            admission: None,
+            leave: Arc::default(),
             pending: PendingFollows::default(),
             subscriptions: None,
         }
@@ -772,7 +807,23 @@ impl<I> FollowInvoker<I> {
         self
     }
 
-    pub(crate) fn leave_request(&self) -> Arc<AtomicBool> {
+    pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
+        self.admission = invitation;
+        self
+    }
+
+    fn leave_target(&self) -> LeaveTarget {
+        if let Some((table, key, FollowHome::Retained, _)) = &self.ticket {
+            LeaveTarget::Invitation(
+                self.admission
+                    .or_else(|| table.ticket(key, SystemTime::now()).invitation()),
+            )
+        } else {
+            LeaveTarget::Route
+        }
+    }
+
+    pub(crate) fn leave_request(&self) -> Arc<Mutex<Option<LeaveTarget>>> {
         Arc::clone(&self.leave)
     }
 
@@ -818,6 +869,7 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 detail: None,
             });
         }
+        let target = self.leave_target();
         match self.inner.run(call, streams, tree) {
             RunResult::Invoked {
                 capability,
@@ -825,7 +877,7 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 secret_use,
                 result,
             } => {
-                let result = self.mark(&capability, &input, secret_use.as_ref(), result);
+                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
                 RunResult::Invoked {
                     capability,
                     input,
@@ -869,14 +921,16 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         let capability = proposal.capability.clone();
         let input = proposal.input.clone();
         let secret_use = proposal.secret_use.clone();
+        let target = self.leave_target();
         let result = self.inner.invoke(proposal, streams, tree);
-        self.mark(&capability, &input, secret_use.as_ref(), result)
+        self.mark(target, &capability, &input, secret_use.as_ref(), result)
     }
 }
 
 impl<I: CapabilityInvoker> FollowInvoker<I> {
     fn mark(
         &self,
+        target: LeaveTarget,
         capability: &str,
         input: &serde_json::Value,
         secret_use: Option<&dekopon_core::SecretUseProposal>,
@@ -899,7 +953,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             )
             && self.ticket.is_some()
         {
-            self.leave.store(true, Ordering::Release);
+            *self.leave.lock() = Some(target);
         }
         if stay
             && matches!(
@@ -908,7 +962,13 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             )
             && let Some((table, key, home, route)) = &self.ticket
         {
-            match table.stay(key, home.clone(), SystemTime::now(), *route) {
+            match table.stay(
+                key,
+                home.clone(),
+                SystemTime::now(),
+                *route,
+                target.invitation().or(self.admission),
+            ) {
                 Ok(pending) => {
                     self.pending.lock().push(pending);
                     tracing::info!(
@@ -949,7 +1009,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0)?.write();
+        self.stay(key, home, now, 0, None)?.write();
         Ok(())
     }
 
@@ -1501,8 +1561,9 @@ mod tests {
             .unwrap();
         let writing = Arc::clone(&table);
         let writing_key = key.clone();
-        let refresh =
-            tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now()));
+        let refresh = tokio::task::spawn_blocking(move || {
+            writing.refresh(&writing_key, SystemTime::now(), None)
+        });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !table.writing_for_test() {
                 tokio::task::yield_now().await;
@@ -1647,7 +1708,10 @@ mod tests {
         let now = SystemTime::now();
         table.stay_and_write(&key, home(), now).unwrap();
         store.deny_writes_for_test(true);
-        assert!(matches!(table.refresh(&key, now), Err(FollowError::Store)));
+        assert!(matches!(
+            table.refresh(&key, now, None),
+            Err(FollowError::Store)
+        ));
         assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
     }
 
@@ -1670,7 +1734,7 @@ mod tests {
             call(&success, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Succeeded
         ));
-        assert!(success.leave_request().load(Ordering::Acquire));
+        assert!(success.leave_request().lock().is_some());
         assert!(matches!(
             table.ticket(&key, SystemTime::now()),
             FollowTicket::Active { .. }
@@ -1691,7 +1755,7 @@ mod tests {
             call(&failed, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Denied { .. }
         ));
-        assert!(!failed.leave_request().load(Ordering::Acquire));
+        assert!(!failed.leave_request().lock().is_some());
         let invalid = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Succeeded),
             ticket(&table, &other),
@@ -1704,7 +1768,7 @@ mod tests {
             ),
             CapabilityCallResult::Succeeded
         ));
-        assert!(!invalid.leave_request().load(Ordering::Acquire));
+        assert!(!invalid.leave_request().lock().is_some());
         let unavailable = FollowInvoker::new(ResultLeg(CapabilityCallResult::Succeeded), None);
         assert!(matches!(
             call(&unavailable, "dekopon-provider-follow.stay", json!({})),
@@ -1750,7 +1814,7 @@ mod tests {
             MessageId::Follow("message".into(), invitation)
         };
         let original = invite(now);
-        table.refresh(&key, now).unwrap();
+        table.refresh(&key, now, None).unwrap();
         assert!(table.ticket(&key, now).admits(&original));
         assert_eq!(invite(now), original);
         table.leave(&key).unwrap();
@@ -1764,6 +1828,62 @@ mod tests {
     }
 
     #[test]
+    fn delayed_room_follow_results_cannot_change_the_replacement_invitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "c".repeat(64);
+        let now = SystemTime::now();
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let old = table.ticket(&key, now).invitation().unwrap();
+        let invoker = FollowInvoker::new(
+            ResultLeg(CapabilityCallResult::Succeeded),
+            Some((Arc::clone(&table), key.clone(), FollowHome::Retained, 0)),
+        );
+        // A reply from the provider for this explicit request is still in flight.
+        let target = invoker.leave_target();
+        table.leave(&key).unwrap();
+        assert!(matches!(
+            invoker.mark(
+                target,
+                "dekopon-provider-follow.stay",
+                &json!({}),
+                None,
+                CapabilityCallResult::Succeeded
+            ),
+            CapabilityCallResult::Failed { .. }
+        ));
+        assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let replacement = table.ticket(&key, now);
+        assert_ne!(replacement.invitation(), Some(old));
+        invoker.mark(
+            target,
+            LEAVE,
+            &json!({}),
+            None,
+            CapabilityCallResult::Succeeded,
+        );
+        let Some(LeaveTarget::Invitation(Some(id))) = *invoker.leave_request().lock() else {
+            panic!("leave should carry the invitation seen before the request was sent");
+        };
+        assert_eq!(id, old);
+        assert!(table.begin_group_stop(&key, id, now).is_none());
+        assert_eq!(
+            table.refresh(&key, now, Some(old)),
+            Err(FollowError::Absent)
+        );
+        let admitted = invoker.with_admission(Some(old));
+        assert!(matches!(
+            call(&admitted, "dekopon-provider-follow.stay", json!({})),
+            CapabilityCallResult::Failed { .. }
+        ));
+        assert_eq!(table.ticket(&key, now), replacement);
+    }
+
+    #[test]
     fn stop_signal_survives_renewal_but_not_reinvitation() {
         let (_dir, _store, table) = follow_table();
         let key = "c".repeat(64);
@@ -1771,7 +1891,7 @@ mod tests {
         table.stay_and_write(&key, home(), now).unwrap();
         let old = table.ticket(&key, now).invitation().unwrap();
         let signal = table.running_invitation(key.clone(), old).unwrap().signal;
-        table.refresh(&key, now).unwrap();
+        table.refresh(&key, now, None).unwrap();
         assert!(!signal.is_cancelled());
         assert!(table.suspend_invitation(&key, old));
         assert!(signal.is_cancelled());
@@ -1831,7 +1951,7 @@ mod tests {
             lapse(&table, key, now);
         }
         let fresh = "f".repeat(64);
-        let pending = table.stay(&fresh, home(), now, 0).unwrap();
+        let pending = table.stay(&fresh, home(), now, 0, None).unwrap();
         assert!(matches!(
             table.ticket(&fresh, now),
             FollowTicket::Active { .. }
@@ -1852,8 +1972,8 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table.stay(&"b".repeat(64), home(), now, 0).unwrap();
-        let second = table.stay(&key, home(), now, 1).unwrap();
+        let first = table.stay(&"b".repeat(64), home(), now, 0, None).unwrap();
+        let second = table.stay(&key, home(), now, 1, None).unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -1879,14 +1999,14 @@ mod tests {
                 unblock.recv_timeout(Duration::from_secs(8)).unwrap();
             });
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            let refresh = scope.spawn(|| table.refresh(&other, now));
+            let refresh = scope.spawn(|| table.refresh(&other, now, None));
             while !table.writing_for_test() {
                 std::thread::yield_now();
             }
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(staying_key, home(), now, 0))
+                sent.send(staying.stay(staying_key, home(), now, 0, None))
                     .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));

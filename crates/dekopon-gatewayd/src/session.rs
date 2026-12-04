@@ -3286,6 +3286,7 @@ async fn session_turn(
             None
         },
     )
+    .with_admission(invitation.as_ref().map(|invitation| invitation.id))
     .with_subscriptions(subscriptions);
     let leave_request = invoker.leave_request();
     let pending_follows = invoker.pending_follows();
@@ -3884,6 +3885,28 @@ async fn session_turn(
             (terminal, MessageOutcome::Failed, None)
         }
     };
+    let leave_request = *leave_request.lock();
+    let leave = if matches!(completed_outcome, MessageOutcome::Answered)
+        && let Some(table) = runner.follow.as_ref()
+        && let Some(target) = leave_request
+    {
+        let key = route.follow_key(&message.conversation);
+        match target {
+            crate::follow::LeaveTarget::Route => Some((Arc::clone(table), key, None)),
+            crate::follow::LeaveTarget::Invitation(Some(id)) => {
+                if let Some(stop) = table.begin_group_stop(&key, id, SystemTime::now()) {
+                    // Keep later writes pending while the transport delivers the farewell.
+                    stop.drain_writes().await;
+                    Some((Arc::clone(table), key, Some(stop)))
+                } else {
+                    None
+                }
+            }
+            crate::follow::LeaveTarget::Invitation(None) => None,
+        }
+    } else {
+        None
+    };
     let delivery = progress.terminal(terminal).await;
     let delivered = delivery.accepted();
     if delivered {
@@ -3917,16 +3940,34 @@ async fn session_turn(
             | MessageOutcome::Busy
             | MessageOutcome::RouteLost => false,
         };
-        if answered
-            && leave_request.load(std::sync::atomic::Ordering::Acquire)
-            && let Some(table) = runner.follow.as_ref()
-        {
-            release_thread_ownership(runner, message).await;
-            let table = Arc::clone(table);
-            let follow_key = route.follow_key(&message.conversation);
+        if let Some((table, key, stop)) = leave {
             let index = route.route_index;
-            let transitioned = table.suspend(&follow_key);
-            match offload(move || table.leave(&follow_key)).await {
+            let (transitioned, expected) = if let Some(stop) = &stop {
+                if let Some(_exclusive) = stop.suspend(&table, &key).await {
+                    let stopper = message.subject.name();
+                    runner
+                        .gate
+                        .cancel_invitation(&key, stop.invitation, stopper);
+                    runner
+                        .jobs
+                        .cancel_invitation(&key, stop.invitation, stopper);
+                    (true, Some(stop.invitation))
+                } else {
+                    (false, Some(stop.invitation))
+                }
+            } else {
+                (table.suspend(&key), None)
+            };
+            if transitioned || expected.is_none() {
+                release_thread_ownership(runner, message).await;
+            }
+            match offload(move || match expected {
+                Some(id) if transitioned => table.finish_group_stop(&key, id),
+                Some(_) => Ok(()),
+                None => table.leave(&key),
+            })
+            .await
+            {
                 Ok(Ok(())) if transitioned => tracing::info!(
                     audit.event = "gateway.follow",
                     operation = "self-left",
@@ -3944,15 +3985,18 @@ async fn session_turn(
                 ),
             }
         }
-        if is_follow
+        if let Some(invitation) = &invitation
             && answered
-            && !leave_request.load(std::sync::atomic::Ordering::Acquire)
+            && leave_request.is_none()
             && let Some(table) = runner.follow.as_ref()
         {
             let table = Arc::clone(table);
             let follow_key = route.follow_key(&message.conversation);
             let index = route.route_index;
-            match offload(move || table.refresh(&follow_key, SystemTime::now())).await {
+            let expected = invitation.id;
+            match offload(move || table.refresh(&follow_key, SystemTime::now(), Some(expected)))
+                .await
+            {
                 Ok(Ok(())) => tracing::info!(
                     audit.event = "gateway.follow",
                     operation = "refreshed",
