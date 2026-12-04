@@ -148,7 +148,9 @@ impl ConversationKey {
             .collect();
         let prefix = match self.audience {
             ConversationAudience::SlackRoom => ROOM_JOURNAL_PREFIX,
-            _ => "",
+            ConversationAudience::Private(_)
+            | ConversationAudience::Shared
+            | ConversationAudience::SlackRoomParticipant(_) => "",
         };
         format!("{}/{prefix}{stem}", self.space.agent.as_str())
     }
