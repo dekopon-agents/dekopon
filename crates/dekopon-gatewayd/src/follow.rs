@@ -150,6 +150,13 @@ pub(crate) enum FollowTicket {
 }
 
 impl FollowTicket {
+    pub(crate) fn invitation(self) -> Option<u64> {
+        match self {
+            Self::Active { invitation, .. } => Some(invitation),
+            Self::Absent | Self::Lapsed => None,
+        }
+    }
+
     pub(crate) fn admits(self, message: &MessageId) -> bool {
         matches!((self, message), (Self::Active { invitation, .. }, MessageId::Follow(_, accepted)) if invitation == *accepted)
     }

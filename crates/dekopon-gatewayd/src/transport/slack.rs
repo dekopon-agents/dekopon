@@ -79,6 +79,20 @@ fn slack_message_identity<'a>(
     ))
 }
 
+fn group_message_id(
+    ts: &str,
+    addressed: bool,
+    stop: bool,
+    observed: Option<u64>,
+    current: crate::follow::FollowTicket,
+) -> Option<MessageId> {
+    if addressed && (!stop || observed.is_none()) {
+        return Some(MessageId::Native(ts.to_owned()));
+    }
+    let invitation = observed.filter(|id| Some(*id) == current.invitation())?;
+    Some(MessageId::Follow(ts.to_owned(), invitation))
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) fn group_scope(team: &str, room: &str) -> String {
@@ -223,6 +237,9 @@ impl SlackTransport {
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
+        let payload = &frame["payload"];
+        let observed =
+            self.group_invitation_at_receipt(payload["team_id"].as_str(), &payload["event"]);
         let received = match frame["envelope_id"].as_str() {
             Some(envelope) => {
                 let received = receive_span(ChatTransportKind::Slack);
@@ -243,7 +260,9 @@ impl SlackTransport {
                     }
                 }
                 let ack = json!({ "envelope_id": envelope }).to_string();
-                socket
+                self.socket
+                    .as_mut()
+                    .ok_or(TransportError::Closed)?
                     .send(Message::text(ack))
                     .instrument(received.clone())
                     .await
@@ -259,7 +278,7 @@ impl SlackTransport {
                 .instrument(received.clone())
                 .await;
         }
-        self.accept(&frame, &received)
+        self.accept_observed(&frame, &received, observed)
             .instrument(received.clone())
             .await
     }
@@ -346,7 +365,60 @@ impl SlackTransport {
         )))
     }
 
+    fn group_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
+        let generation = self.generation.as_ref()?;
+        let table = generation.follow_table()?;
+        if matches!(
+            event["channel_type"].as_str(),
+            Some("im" | "channel" | "group")
+        ) {
+            return None;
+        }
+        let channel = match event["type"].as_str()? {
+            "reaction_added" => event["item"]["channel"].as_str()?,
+            "message" | "app_mention" => event["channel"].as_str()?,
+            _ => return None,
+        };
+        // This candidate only identifies an existing invitation. Slack must still verify the room kind.
+        let room = Conversation {
+            kind: ConversationKind::GroupDirectMessage,
+            container: Some(team.or(self.team_id.as_deref())?.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread: None,
+        };
+        let active = generation.load();
+        let route = active.routes.follow_routes(&self.name, &room).next()?;
+        table
+            .ticket(&route.follow_key(&room), SystemTime::now())
+            .invitation()
+    }
+
+    #[cfg(test)]
     async fn accept(&mut self, frame: &Value, received: &Span) -> Result<(), TransportError> {
+        let payload = &frame["payload"];
+        let observed =
+            self.group_invitation_at_receipt(payload["team_id"].as_str(), &payload["event"]);
+        self.accept_observed(frame, received, observed).await
+    }
+
+    #[cfg(test)]
+    async fn routable(
+        &mut self,
+        team: &str,
+        event: &Value,
+        received: &Span,
+    ) -> Result<Option<InboundMessage>, TransportError> {
+        let observed = self.group_invitation_at_receipt(Some(team), event);
+        self.routable_observed(team, event, received, observed)
+            .await
+    }
+
+    async fn accept_observed(
+        &mut self,
+        frame: &Value,
+        received: &Span,
+        observed: Option<u64>,
+    ) -> Result<(), TransportError> {
         match frame["type"].as_str() {
             Some("disconnect") => {
                 self.socket = None;
@@ -367,7 +439,8 @@ impl SlackTransport {
             record_attachment_shape(event, received);
         }
         if event["type"].as_str() == Some("reaction_added") {
-            self.reaction_added(&team, event, received).await?;
+            self.reaction_added(&team, event, received, observed)
+                .await?;
         } else if self.experience == SlackExperience::Agent
             && event["type"].as_str() == Some("agent_session_stopped")
         {
@@ -380,7 +453,10 @@ impl SlackTransport {
                 LateEvent::Forward(late) => self.deliver_late_forward(*late),
                 LateEvent::Held => {}
                 LateEvent::Unrelated => {
-                    if let Some(message) = self.routable(&team, event, received).await? {
+                    if let Some(message) = self
+                        .routable_observed(&team, event, received, observed)
+                        .await?
+                    {
                         received.record("message.id", message.message_id.to_string().as_str());
                         self.remember_for_late_forward(&team, event, &message);
                         self.pending
@@ -397,6 +473,7 @@ impl SlackTransport {
         team: &str,
         event: &Value,
         received: &Span,
+        observed: Option<u64>,
     ) -> Result<(), TransportError> {
         if !matches!(event["reaction"].as_str(), Some("-1" | "thumbsdown"))
             || event["item"]["type"].as_str() != Some("message")
@@ -464,13 +541,13 @@ impl SlackTransport {
         let Some(invitation) = active
             .routes
             .follow_routes(&self.name, &conversation)
-            .find_map(|route| match self.follow_ticket(route, &conversation) {
-                crate::follow::FollowTicket::Active { invitation, .. } => Some(invitation),
-                crate::follow::FollowTicket::Lapsed | crate::follow::FollowTicket::Absent => None,
-            })
+            .find_map(|route| self.follow_ticket(route, &conversation).invitation())
         else {
             return Ok(());
         };
+        if posted_in == SlackChannelKind::Mpim && Some(invitation) != observed {
+            return Ok(());
+        }
         let reactor = match self
             .replier
             .liveness_call("users.info", &json!({"user": user}))
@@ -514,11 +591,12 @@ impl SlackTransport {
             })
     }
 
-    async fn routable(
+    async fn routable_observed(
         &mut self,
         team: &str,
         event: &Value,
         received: &Span,
+        observed: Option<u64>,
     ) -> Result<Option<InboundMessage>, TransportError> {
         let (Some(user), Some(channel), Some(ts)) = (
             event["user"].as_str(),
@@ -598,13 +676,11 @@ impl SlackTransport {
                         .stop_cause(Some(&self.identity), &projection.control, true)
                         .is_some()
                 });
-                if let crate::follow::FollowTicket::Active { invitation, .. } = ticket
-                    && (!explicitly_addressed || stop)
-                {
-                    message_id = MessageId::Follow(ts.to_owned(), invitation);
-                } else if !explicitly_addressed {
+                let Some(id) = group_message_id(ts, explicitly_addressed, stop, observed, ticket)
+                else {
                     return Ok(None);
-                }
+                };
+                message_id = id;
                 None
             }
             (true, SlackExperience::Agent) => {

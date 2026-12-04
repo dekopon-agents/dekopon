@@ -467,3 +467,72 @@ async fn followed_slack_group_messages_use_each_senders_own_credential_in_arriva
         assert_eq!(authorization, [format!("Bearer {}", sender.token())]);
     }
 }
+
+#[tokio::test]
+async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitation() {
+    for reaction in [false, true] {
+        let directory = temporary();
+        let (generation, table, key) = invited_group(directory.path()).await;
+        let (event, lookup) = if reaction {
+            (
+                json!({
+                    "type": "reaction_added", "user": BOB.user, "item_user": BOT_USER, "reaction": "-1",
+                    "item": {"type": "message", "channel": ROOM, "ts": ROOT}
+                }),
+                "/api/reactions.get",
+            )
+        } else {
+            let mut event = group_message(ALICE, ROOT, None);
+            event.as_object_mut().unwrap().remove("channel_type");
+            (event, "/api/conversations.info")
+        };
+        let socket = spawn_socket_mock(vec![
+            events_envelope("before-reinvite", event),
+            events_envelope("after-reinvite", group_message(BOB, REPLY, None)),
+        ]);
+        let standard = slack_handler(vec![socket.url]);
+        let renewed = Arc::new(std::sync::OnceLock::new());
+        let changed = Arc::clone(&renewed);
+        let http = spawn_http_mock(move |path, body| {
+            if path.starts_with(lookup) {
+                table.leave(&key).unwrap();
+                table
+                    .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
+                    .unwrap();
+                let crate::follow::FollowTicket::Active { invitation, .. } =
+                    table.ticket(&key, SystemTime::now())
+                else {
+                    panic!("the replacement invitation is active");
+                };
+                changed.set(invitation).unwrap();
+            }
+            match path {
+                "/api/reactions.get" => json!({"ok":true,"type":"message","channel":ROOM,
+                    "message":{"user":BOT_USER,"ts":ROOT}}),
+                "/api/users.info" => json!({"ok":true,"user":{"id":BOB.user,"is_bot":false}}),
+                _ => standard(path, body),
+            }
+        });
+        let mut transport = crate::transport::slack::SlackTransport::new(
+            TRANSPORT.into(),
+            http.base,
+            "app-fixture".into(),
+            "bot-fixture".into(),
+            SlackExperience::Agent,
+        )
+        .unwrap()
+        .with_generation(generation);
+        transport.connect().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), transport.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let TransportEvent::Message(first) = first else {
+            panic!("stale reaction reached the gateway");
+        };
+        assert!(
+            matches!(&first.message_id, MessageId::Follow(id, invitation)
+            if id == REPLY && Some(invitation) == renewed.get())
+        );
+    }
+}
