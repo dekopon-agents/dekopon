@@ -93,6 +93,11 @@ fn group_message_id(
     Some(MessageId::Follow(ts.to_owned(), invitation))
 }
 
+struct Receipt {
+    trace: Option<dekopon_telemetry::TraceContextParts>,
+    invitation: Option<u64>,
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) fn group_scope(team: &str, room: &str) -> String {
@@ -109,7 +114,7 @@ pub(crate) struct SlackTransport {
     identity: TransportIdentity,
     team_id: Option<String>,
     seen: SeenIds,
-    receipt_traces: Tracked<dekopon_telemetry::TraceContextParts>,
+    receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
     late_forwards: Tracked<LateForward>,
@@ -153,7 +158,7 @@ impl SlackTransport {
             identity: TransportIdentity::default(),
             team_id: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
-            receipt_traces: Tracked::new(DEDUP_CAPACITY),
+            receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
@@ -237,41 +242,19 @@ impl SlackTransport {
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
-        let payload = &frame["payload"];
-        let observed =
-            self.group_invitation_at_receipt(payload["team_id"].as_str(), &payload["event"]);
-        let received = match frame["envelope_id"].as_str() {
-            Some(envelope) => {
-                let received = receive_span(ChatTransportKind::Slack);
-                if let Some((team, channel, ts, user)) =
-                    slack_message_identity(&frame, self.team_id.as_deref())
-                {
-                    let key = format!("{team}:{channel}:{ts}:{user}");
-                    if let Some(parent) = self.receipt_traces.get(&key) {
-                        if let Err(error) = dekopon_telemetry::parent_remote(&received, *parent) {
-                            tracing::debug!(%error, "failed to join Slack receipt trace");
-                        }
-                    } else if let Some(context) = dekopon_telemetry::span_trace_context(&received) {
-                        self.receipt_traces.insert(key, context);
-                    }
-                    received.record("message.id", ts);
-                    if let Ok(subject) = Subject::slack_user(team, user) {
-                        received.record("subject", tracing::field::display(subject));
-                    }
-                }
-                let ack = json!({ "envelope_id": envelope }).to_string();
-                self.socket
-                    .as_mut()
-                    .ok_or(TransportError::Closed)?
-                    .send(Message::text(ack))
-                    .instrument(received.clone())
-                    .await
-                    .map_err(|source| TransportError::Request(Box::new(source)))?;
-                received
-            }
-            None => Span::none(),
-        };
-
+        let envelope = frame["envelope_id"].as_str();
+        let received = envelope.map_or_else(Span::none, |_| receive_span(ChatTransportKind::Slack));
+        let observed = self.observe_receipt(&frame, &received);
+        if let Some(envelope) = envelope {
+            let ack = json!({ "envelope_id": envelope }).to_string();
+            self.socket
+                .as_mut()
+                .ok_or(TransportError::Closed)?
+                .send(Message::text(ack))
+                .instrument(received.clone())
+                .await
+                .map_err(|source| TransportError::Request(Box::new(source)))?;
+        }
         if frame["type"].as_str() == Some("interactive") {
             return self
                 .cancel_pressed(&frame)
@@ -363,6 +346,52 @@ impl SlackTransport {
                 via: CancelVia::Button,
             },
         )))
+    }
+
+    fn observe_receipt(&mut self, frame: &Value, received: &Span) -> Option<u64> {
+        let payload = &frame["payload"];
+        let event = &payload["event"];
+        let team = payload["team_id"].as_str().or(self.team_id.as_deref());
+        let key = if let Some((team, channel, ts, user)) = slack_message_identity(frame, team) {
+            received.record("message.id", ts);
+            if let Ok(subject) = Subject::slack_user(team, user) {
+                received.record("subject", tracing::field::display(subject));
+            }
+            format!("message:{team}:{channel}:{ts}:{user}")
+        } else if event["type"].as_str() == Some("reaction_added") {
+            let team = team?;
+            if let Some(id) = payload["event_id"].as_str() {
+                format!("reaction:{team}:{id}")
+            } else {
+                format!(
+                    "reaction:{team}:{}:{}:{}:{}:{}",
+                    event["item"]["channel"].as_str()?,
+                    event["item"]["ts"].as_str()?,
+                    event["user"].as_str()?,
+                    event["reaction"].as_str()?,
+                    event["event_ts"].as_str().unwrap_or_default()
+                )
+            }
+        } else {
+            return None;
+        };
+        if let Some(first) = self.receipts.get(&key) {
+            if let Some(parent) = first.trace
+                && let Err(error) = dekopon_telemetry::parent_remote(received, parent)
+            {
+                tracing::debug!(%error, "failed to join Slack receipt trace");
+            }
+            return first.invitation;
+        }
+        let invitation = self.group_invitation_at_receipt(team, event);
+        self.receipts.insert(
+            key,
+            Receipt {
+                trace: dekopon_telemetry::span_trace_context(received),
+                invitation,
+            },
+        );
+        invitation
     }
 
     fn group_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {

@@ -486,15 +486,20 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
             event.as_object_mut().unwrap().remove("channel_type");
             (event, "/api/conversations.info")
         };
+        let mut original = events_envelope("before-reinvite", event);
+        original["payload"]["event_id"] = json!("EvOriginal");
+        let mut duplicate = original.clone();
+        duplicate["envelope_id"] = json!("redelivered-after-reinvite");
         let socket = spawn_socket_mock(vec![
-            events_envelope("before-reinvite", event),
+            original,
+            duplicate,
             events_envelope("after-reinvite", group_message(BOB, REPLY, None)),
         ]);
         let standard = slack_handler(vec![socket.url]);
         let renewed = Arc::new(std::sync::OnceLock::new());
         let changed = Arc::clone(&renewed);
         let http = spawn_http_mock(move |path, body| {
-            if path.starts_with(lookup) {
+            if path.starts_with(lookup) && changed.get().is_none() {
                 table.leave(&key).unwrap();
                 table
                     .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
