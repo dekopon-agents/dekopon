@@ -7,6 +7,26 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.106.0] - 2026-12-05
+
+### Added
+
+- Invited Slack group DMs and private threads can share participant messages, delivered answers and captured tool exchanges across speakers.
+
+### Changed
+
+- Ending a Slack invitation stops later tool requests from its turns and jobs while preserving sender cancellation of explicitly addressed work.
+
+### Security
+
+- Both the stock runtime and memory-optimized images use Wasmtime 50.0.4 to address fourteen runtime advisories.
+
+## [dekopon-chart-0.93.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.93.0 targets core v0.106.0 and renders the `v0.106.0` image tag.
+
 ## [0.105.0] - 2026-12-01
 
 ### Added
