@@ -181,10 +181,8 @@ fn is_descendant(spans: &[Span], child: &Span, ancestor: &Span) -> bool {
     reason = "the existing end-to-end witness keeps setup, operation and assertions together"
 )]
 async fn console_turn_exports_one_causal_trace_through_model_script_broker_and_provider() {
-    if std::env::var_os("DEKOPON_TEST_BROKERD").is_none()
-        || std::env::var_os("DEKOPON_TEST_PROBE_WASM").is_none()
-    {
-        eprintln!("broker fixture env absent; trace integration not exercised");
+    if std::env::var_os("DEKOPON_TEST_PROBE_WASM").is_none() {
+        eprintln!("probe component fixture env absent; trace integration not exercised");
         return;
     }
     let collector = Loopback::start();
