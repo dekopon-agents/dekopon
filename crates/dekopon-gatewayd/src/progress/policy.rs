@@ -66,6 +66,20 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
+    fn defers_activity(self) -> bool {
+        match self {
+            Self::FollowActivity => true,
+            Self::Normal | Self::Quiet => false,
+        }
+    }
+
+    fn keeps_partial_on_silent(self) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Quiet | Self::FollowActivity => false,
+        }
+    }
+
     fn final_delivery(self, terminal: Terminal) -> Terminal {
         match (self, terminal) {
             (Self::Quiet, Terminal::Failed(_) | Terminal::Stopped(_)) => Terminal::Silent,
@@ -428,14 +442,21 @@ impl Pending {
     async fn open(self, now: Instant) -> Live {
         let mut live = Live::new(self.inputs, self.coordination, self.counters, now);
         live.schedule_keep_alive(now);
-        if live.visibility != Visibility::FollowActivity {
+        if !live.visibility.defers_activity() {
             live.open_indicators().await;
         }
         live
     }
 
     async fn terminal(self, terminal: Terminal) -> Delivery {
-        let terminal = self.inputs.visibility.final_delivery(terminal);
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.inputs.visibility.defers_activity() =>
+            {
+                Terminal::Silent
+            }
+            terminal => self.inputs.visibility.final_delivery(terminal),
+        };
         record_terminal(&terminal, &self.counters, 0, 0);
         let reply = match terminal {
             Terminal::Answered(reply) => Some(reply),
@@ -521,7 +542,10 @@ impl Live {
             visibility: inputs.visibility,
             activity: Deadline::new(
                 now,
-                (inputs.visibility == Visibility::FollowActivity).then_some(FOLLOW_ACTIVITY_DELAY),
+                inputs
+                    .visibility
+                    .defers_activity()
+                    .then_some(FOLLOW_ACTIVITY_DELAY),
             ),
             latest_text: None,
             posted_on_text: false,
@@ -640,7 +664,7 @@ impl Live {
     }
 
     async fn open_indicators(&mut self) {
-        if !self.native() {
+        if !self.native() || !self.coordination.running() {
             return;
         }
         let Some(target) = self.target.clone() else {
@@ -686,7 +710,7 @@ impl Live {
     }
 
     async fn on_text(&mut self, text: StreamedText) {
-        if self.visibility == Visibility::FollowActivity {
+        if self.visibility.defers_activity() {
             return;
         }
         if text.text.as_str().is_empty() {
@@ -1015,7 +1039,17 @@ impl Live {
     }
 
     async fn terminal(mut self, terminal: Terminal, text: StreamedText) -> Delivery {
-        let terminal = self.visibility.final_delivery(terminal);
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.visibility.defers_activity()
+                    && self.message.is_none()
+                    && !self.indicator_active
+                    && self.status_text == StatusTextState::Waiting =>
+            {
+                Terminal::Silent
+            }
+            terminal => self.visibility.final_delivery(terminal),
+        };
         self.state.note = None;
         let generation = text.generation;
         self.latest_text = (!text.text.as_str().is_empty()).then_some(text);
@@ -1026,7 +1060,7 @@ impl Live {
         let streamed = self.streamed_text();
         let delivered = match terminal {
             Terminal::Answered(reply) => self.finalize(reply, generation).await,
-            Terminal::Failed(line) if self.visibility == Visibility::FollowActivity => {
+            Terminal::Failed(line) if self.visibility.defers_activity() => {
                 self.finalize(OutboundReply::text(line), generation).await
             }
             Terminal::Failed(line) => match streamed {
@@ -1073,7 +1107,7 @@ impl Live {
                     }
                 }
             }
-            Terminal::Silent if self.visibility != Visibility::Normal => {
+            Terminal::Silent if !self.visibility.keeps_partial_on_silent() => {
                 self.discard().await;
                 Delivery::NotDelivered
             }
@@ -1355,14 +1389,14 @@ async fn run(
                 return;
             }
             () = coordination.finished() => break,
-            () = surface.activity.fired() => {
-                surface.open_indicators().await;
-                surface.render(Line::Status, true).await;
-            }
             () = surface.deadline.fired() => {
                 if cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
                     tracing::info!(event = "gateway_session_stop_requested", transport = %surface.transport, via = "wall-clock", "gateway.session.stop.requested");
                 }
+            }
+            () = surface.activity.fired() => {
+                surface.open_indicators().await;
+                surface.render(Line::Status, true).await;
             }
             event = events.recv(), if events_open => match event {
                 Some(event) => surface.on_event(event).await,

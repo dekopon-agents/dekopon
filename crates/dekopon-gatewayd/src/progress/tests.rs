@@ -2624,7 +2624,8 @@ async fn a_follow_activity_surface_stays_quiet_until_a_tool_or_three_seconds() {
             settle().await;
             assert_eq!(recorder.texts(), ["Running probe…"]);
         } else {
-            advance(Duration::from_secs(1)).await;
+            // Tokio's timer wheel rounds a non-aligned start up to the next millisecond.
+            advance(Duration::from_millis(1_001)).await;
             assert_eq!(recorder.texts(), ["Working on it…"]);
         }
         policy.seal();
@@ -2639,5 +2640,74 @@ async fn a_follow_activity_surface_stays_quiet_until_a_tool_or_three_seconds() {
             Some(&Call::Finalize("Couldn't finish.".into()))
         );
         assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_activity_timer_does_not_post_after_an_earlier_terminal_event() {
+    for budget in [None, Some(Duration::from_secs(3))] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            budget,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let cancellation = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        if budget.is_some() {
+            advance(Duration::from_millis(3_001)).await;
+            assert_eq!(
+                cancellation.source(),
+                Some(CancelSource::Budget {
+                    limit: BudgetLimit::WallClock
+                })
+            );
+            assert!(
+                recorder.calls().is_empty(),
+                "a timeout before activity is silent"
+            );
+        }
+        assert!(!policy.terminal(Terminal::Silent).await.accepted());
+        assert_eq!(recorder.posts.load(Ordering::Relaxed), 0);
+        assert!(recorder.calls().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_follow_declines_clear_activity_and_visible_stops_end_it() {
+    for stop in [false, true] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        advance(Duration::from_millis(3_001)).await;
+        assert_eq!(recorder.texts(), ["Working on it…"]);
+        let terminal = if stop {
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::User {
+                via: CancelVia::NativeStop,
+            }))
+        } else {
+            Terminal::Silent
+        };
+        assert_eq!(policy.terminal(terminal).await.accepted(), stop);
+        let expected = if stop {
+            Call::Finalize(STOPPED_REPLY.into())
+        } else {
+            Call::Delete
+        };
+        assert_eq!(recorder.writes().last(), Some(&expected));
     }
 }

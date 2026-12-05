@@ -721,8 +721,11 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         Ok(script_call(
             "probe upper --text after-objection; printf %s LATER-TOOL-RESULT",
         )),
-        Err(InferenceError::Protocol(
-            dekopon_model::error::ProtocolFailure::NoChoices,
+        Err(InferenceError::Provider(
+            dekopon_model::error::ProviderFailure::new(
+                502,
+                "reading the synthetic response body failed",
+            ),
         )),
         Ok(answer("Only the latest ambient message gets an answer.")),
         Ok(answer("The explicit request gets its own answer.")),
@@ -821,7 +824,11 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
     let replies = driver.0.lock();
     assert_eq!(replies.len(), 3, "{replies:?}");
     assert_eq!(replies[0].0, first.reply);
-    assert!(replies[0].1.contains("I may already have run tools."));
+    assert!(
+        replies[0]
+            .1
+            .contains("Anything I already did was not undone.")
+    );
     assert_eq!(
         replies[1],
         (
@@ -853,7 +860,10 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         prompt.contains("Messages can arrive during an earlier turn."),
         "{prompt}"
     );
-    assert!(prompt.contains("I may already have run tools."), "{prompt}");
+    assert!(
+        prompt.contains("Anything I already did was not undone."),
+        "{prompt}"
+    );
     assert_eq!(
         prompt
             .matches("was kept as context; it did not start a turn")
@@ -869,6 +879,7 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
     );
 
     let mut claims = Vec::new();
+    let mut runs = 0;
     while let Ok(observed) = observed.try_recv() {
         match observed.request {
             BrokerRequest::Capabilities {
@@ -877,10 +888,24 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
             BrokerRequest::Run {
                 attestation: Some(claim),
                 ..
-            } => assert_eq!(claim.subjects, first.subject),
-            _ => panic!("unexpected broker request {observed:?}"),
+            } => {
+                runs += 1;
+                assert_eq!(claim.subjects, first.subject);
+            }
+            BrokerRequest::Capabilities { attestation: None }
+            | BrokerRequest::Run {
+                attestation: None, ..
+            }
+            | BrokerRequest::Invoke { .. }
+            | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::PrepareGeneration { .. }
+            | BrokerRequest::CommitGeneration { .. }
+            | BrokerRequest::AbortGeneration { .. }
+            | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),
         }
     }
+    assert_eq!(runs, 2, "both provider commands used the active speaker");
     assert_eq!(
         claims,
         [
