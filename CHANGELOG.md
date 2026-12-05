@@ -7,6 +7,18 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.107.0] - 2026-12-05
+
+### Added
+
+- `dekopon-brokerd check --materialized` and boot warn when a fine-grained PAT is bound to `gh.pull-request.status` or `gh.run.read`, which need Checks: Read (GitHub App only).
+
+## [dekopon-chart-0.94.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.94.0 targets core v0.107.0 and renders the `v0.107.0` image tag.
+
 ## [0.106.0] - 2026-12-05
 
 ### Added
