@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod bash;
 mod broker;
 mod capture;
 mod driver;
@@ -21,6 +22,7 @@ mod model;
 mod runtime;
 mod transcripts;
 
+pub use bash::bash_52;
 pub use broker::{BrokerFixture, Reply, next_broker_reply};
 pub use capture::{CaptureLayer, Fields, Record};
 pub use driver::{

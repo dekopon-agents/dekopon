@@ -3,7 +3,7 @@
 // - ANSI-C quoting, indirect expansion, sparse/associative arrays and unsupported parameter operators: outside the accepted language.
 // - printf -v, mapfile, unsupported read flags and unrelated OS commands: absent builtins/options; fixtures use the supported subset.
 // - Input NUL and non-UTF-8 bytes: shell values are UTF-8 text; malformed Bash output remains covered by explicit refusal assertions.
-// - Locales other than C.UTF-8: the oracle fixes this locale to compare UTF-8 delimiter behavior deterministically.
+// - Locales other than the fixed UTF-8 locale used by the oracle.
 // - Filesystem pathname expansion: this interpreter has no filesystem globbing.
 
 use super::*;
@@ -14,6 +14,11 @@ use std::{
 };
 
 const IFS_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("sh-ifs-test");
+const ORACLE_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
 
 fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
     let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.2 ]] || exit 98
@@ -21,13 +26,14 @@ shopt -s lastpipe
 set +m
 probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "$@"; do printf '%s\0' "$arg"; done; }
 "#;
-    let mut child = Command::new("bash")
+    let mut child = Command::new(dekopon_test_support::bash_52())
         .args(["--noprofile", "--norc", "-c", &format!("{prefix}{script}")])
-        .env("LC_ALL", "C.UTF-8")
+        .env_remove("BASH_ENV")
+        .env("LC_ALL", ORACLE_LOCALE)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("real Bash 5.2 must be available on PATH");
+        .expect("start the Bash 5.2 oracle");
     let deadline = Instant::now() + Duration::from_secs(10);
     let stdout = child.stdout.take().expect("Bash stdout");
     let stderr = child.stderr.take().expect("Bash stderr");
@@ -356,13 +362,15 @@ fn adjacent_empty_ifs_fields_spend_the_step_budget() {
 fn continued_reads_obey_the_shared_value_budget() {
     use std::io::Write as _;
 
-    for (lines, expected) in [(3, ExitCode::SUCCESS), (1000, ExitCode::SYNTAX)] {
+    // The writer must fit its payload into macOS's 8,192-byte socket buffer before reading starts.
+    for (lines, expected) in [(3, ExitCode::SUCCESS), (160, ExitCode::SYNTAX)] {
         let limits = Limits {
             max_value_bytes: 1024,
             ..Limits::default()
         };
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("script stdin");
         let stdin = dekopon_shell::ChildStdin::adopt(reader).expect("adopt script stdin");
+        writer.set_nonblocking(true).expect("bound stdin write");
         writer
             .write_all(b"12345678\\\n".repeat(lines).as_slice())
             .expect("continued input lines");
