@@ -23,6 +23,7 @@ mod private_read_witness;
 mod provider_manager;
 mod reaper;
 mod refresh_scheduler;
+mod secret_lints;
 mod secrets;
 mod self_reload;
 mod server;
@@ -973,9 +974,19 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     );
     let mut scratch = None;
     let runtime = match residents {
-        Residents::Open => boot_runtime(&mut config, uid, &mut report.problems).await,
+        Residents::Open => {
+            boot_runtime(&mut config, uid, &mut report.problems, &mut report.warnings).await
+        }
         Residents::Borrow(active) => {
-            reload_runtime(&mut config, uid, active, &mut scratch, &mut report.problems).await
+            reload_runtime(
+                &mut config,
+                uid,
+                active,
+                &mut scratch,
+                &mut report.problems,
+                &mut report.warnings,
+            )
+            .await
         }
         Residents::Check(storage) => {
             let secrets = check_secrets(&mut config, uid, &mut report, storage).await;
@@ -1195,12 +1206,17 @@ async fn check_secrets(
         return Some(Secrets::Shapes(dekopon_broker::SecretCatalog::empty()));
     };
     let mut material_problems = Vec::new();
+    let mut lints = Vec::new();
     let shapes = secrets::load_shapes(
         path,
         uid,
         report.materialized.then_some(&mut material_problems),
+        &mut lints,
     )
     .await;
+    report
+        .warnings
+        .extend(lints.into_iter().map(StartupWarning::SecretLint));
     report
         .problems
         .extend(material_problems.into_iter().map(BrokerdError::from));
@@ -1233,8 +1249,9 @@ async fn boot_runtime(
     config: &mut ResolvedConfig,
     uid: u32,
     problems: &mut Vec<BrokerdError>,
+    warnings: &mut Vec<StartupWarning>,
 ) -> Option<Runtime> {
-    let private = private_inputs(config, uid, problems).await;
+    let private = private_inputs(config, uid, problems, warnings).await;
     if let Some(private) = &private {
         private.scheduled.inspect_records(None).await;
     }
@@ -1293,8 +1310,9 @@ async fn reload_runtime(
     active: &Candidate,
     scratch: &mut Option<tempfile::TempDir>,
     problems: &mut Vec<BrokerdError>,
+    warnings: &mut Vec<StartupWarning>,
 ) -> Option<Runtime> {
-    let private = private_inputs(config, uid, problems).await;
+    let private = private_inputs(config, uid, problems, warnings).await;
     let storage = if active.snapshot.keeps(&config.snapshot, Resident::Storage) {
         active.storage.clone()
     } else {
@@ -1326,6 +1344,7 @@ async fn private_inputs(
     config: &mut ResolvedConfig,
     uid: u32,
     problems: &mut Vec<BrokerdError>,
+    warnings: &mut Vec<StartupWarning>,
 ) -> Option<PrivateInputs> {
     match socket::validate_socket_parent(&config.socket_path, uid) {
         // An owner-only socket under a private parent means other configured UIDs could never
@@ -1367,7 +1386,14 @@ async fn private_inputs(
     };
     #[cfg(test)]
     let _hook_ran = AFTER_PRIVATE_READ.try_with(|hook| hook()).is_ok();
-    let secrets = secrets?;
+    let mut secrets = secrets?;
+    if let Some(loaded) = &mut secrets {
+        warnings.extend(
+            std::mem::take(&mut loaded.lints)
+                .into_iter()
+                .map(StartupWarning::SecretLint),
+        );
+    }
     if let Err(error) = config
         .snapshot
         .record_authority_references(secrets.as_ref().map(|loaded| loaded.bytes.as_slice()))
@@ -1983,6 +2009,8 @@ pub enum StartupWarning {
     DefaultSecretsUnchecked,
     #[error("policy {policy} names secret {secret}; boot requires it in secretMapPath")]
     SecretRequired { policy: String, secret: String },
+    #[error("{0}")]
+    SecretLint(String),
     #[error("no identities; boot requires them, from a fragment or the chart's peers.yaml")]
     IdentitiesRequired,
     #[error("{stage} not checked: a stage it needs failed")]
@@ -2024,6 +2052,11 @@ impl StartupWarning {
                 target: "dekopon_brokerd::audit",
                 { audit.event = "config.startup.warning", reason = "skipped-stage" },
                 "{self}"
+            ),
+            Self::SecretLint(warning) => tracing::warn!(
+                target: "dekopon_brokerd::audit",
+                { audit.event = "config.startup.warning", reason = "secret-lint" },
+                "{warning}"
             ),
             Self::ScopeKinds { .. } => tracing::warn!(
                 target: "dekopon_brokerd::audit",
