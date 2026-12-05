@@ -66,7 +66,9 @@ use crate::{
         record::{GrantDigest, RoomMessage},
     },
     metering::ChatProviderGovernor,
-    progress::{Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal},
+    progress::{
+        Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+    },
     routes::BoundRoute,
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
@@ -530,6 +532,34 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
     }
 }
 
+// Keep fresh exchanges independent. Only old ambient text with a waiting successor in the same
+// native Slack thread can become context rather than buying a separate model turn.
+const STALE_FOLLOW_WAIT: Duration = Duration::from_secs(30);
+
+fn superseded_follow(route: &BoundRoute, message: &InboundMessage, successor: &FollowUp) -> bool {
+    let ambient_text = |item: &InboundMessage| {
+        item.is_slack_group_dm()
+            && item.addressed == Some(false)
+            && item.slack_room_text.as_deref() == Some(item.text.as_str())
+            && item.assets.is_empty()
+            && !item.asset_overflow
+            && item.input_refusal.is_none()
+    };
+    route.follow
+        && slack_history::enabled(route, message)
+        && ambient_text(message)
+        && ambient_text(&successor.message)
+        && message.received_at.elapsed() >= STALE_FOLLOW_WAIT
+        && message.conversation.thread == successor.message.conversation.thread
+        && message.conversation.thread.is_some()
+        && route.route_index == successor.route.route_index
+        && route.agent == successor.route.agent
+        && matches!(
+            (&message.message_id, &successor.message.message_id),
+            (MessageId::Follow(_, first), MessageId::Follow(_, next)) if first == next
+        )
+}
+
 fn independent_follow_thread(route: &BoundRoute, message: &InboundMessage) -> bool {
     route.follow && message.slack_private_follow
 }
@@ -610,6 +640,7 @@ pub(crate) enum MessageOutcome {
     Sealed,
     Unauthorized,
     FollowInactive,
+    ContextOnly,
     Steered,
     Queued,
     Busy,
@@ -628,6 +659,7 @@ impl MessageOutcome {
             Self::Sealed => "sealed",
             Self::Unauthorized => "unauthorized",
             Self::FollowInactive => "follow-inactive",
+            Self::ContextOnly => "context-only",
             Self::Steered => "steered",
             Self::Queued => "queued",
             Self::Busy => "busy",
@@ -645,6 +677,7 @@ impl MessageOutcome {
             | Self::Sealed
             | Self::Unauthorized
             | Self::FollowInactive
+            | Self::ContextOnly
             | Self::Steered
             | Self::Queued
             | Self::Busy
@@ -819,6 +852,7 @@ impl SessionGate {
         Admit::Admitted(
             SessionAdmission {
                 kind: TurnAdmission::New,
+                context_only: false,
                 _permit: permit,
                 key,
                 in_flight: Arc::clone(&self.in_flight),
@@ -1106,6 +1140,7 @@ impl SessionGate {
 
 pub(crate) struct SessionAdmission {
     kind: TurnAdmission,
+    context_only: bool,
     _permit: OwnedSemaphorePermit,
     key: AdmissionKey,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
@@ -1226,6 +1261,9 @@ impl SessionAdmission {
                 running.received_at = next.message.received_at;
                 running.turn = turn_ids(&next.message);
                 self.kind = TurnAdmission::FollowUp;
+                self.context_only = running.follow_ups.front().is_some_and(|successor| {
+                    superseded_follow(&next.route, &next.message, successor)
+                });
                 self.cancellation = running.cancellation.clone();
                 *self.route = next.route.clone();
                 found = Some((next, evidence));
@@ -2207,7 +2245,7 @@ async fn run_admitted(
         &message,
         driver,
         cancellation.clone(),
-        admission.kind,
+        (admission.kind, admission.context_only),
     )
     .instrument(tracing::info_span!(
         "gateway.session",
@@ -2441,7 +2479,7 @@ async fn session(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     cancellation: SessionCancellation,
-    admission: TurnAdmission,
+    (admission, context_only): (TurnAdmission, bool),
 ) -> Ended {
     runner.assets.finish_publications().await;
     let mut publication = None;
@@ -2450,7 +2488,7 @@ async fn session(
         route,
         message,
         driver,
-        (cancellation.clone(), admission),
+        (cancellation.clone(), admission, context_only),
         &mut publication,
     )
     .await;
@@ -2472,7 +2510,7 @@ async fn session_turn(
     route: &BoundRoute,
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
-    (cancellation, admission): (SessionCancellation, TurnAdmission),
+    (cancellation, admission, context_only): (SessionCancellation, TurnAdmission, bool),
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
     let time_reference = match task_time_reference(runner.metering.now()) {
@@ -2500,6 +2538,7 @@ async fn session_turn(
         key = key.slack_room_participant(message.subject.name());
     }
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
+    let room_follow = is_follow && message.is_slack_group_dm();
     let is_space_wake = crate::wake::space_wake(message);
     let is_digest = message
         .message_id
@@ -2737,6 +2776,10 @@ async fn session_turn(
             reply_delivered(MessageOutcome::Unauthorized);
         }
         return MessageOutcome::Unauthorized.into();
+    }
+    if context_only && runner.journal.is_some() {
+        slack_history::record_context(runner, route, &key, message, leg.principal()).await;
+        return MessageOutcome::ContextOnly.into();
     }
     let mapped_participants = !room_journal
         && participants::Mapping::for_turn(route, message) == participants::Mapping::Pending
@@ -3054,7 +3097,15 @@ async fn session_turn(
     } else {
         ""
     };
-    let text = format!("{current}{text}\n\n{time_reference}");
+    let chronology = if room_message.is_some() {
+        "\n\n[gateway: Slack journal entries are in processing order. Messages can arrive \
+         during an earlier turn. When recounting work, use the recorded tool outcomes and \
+         delivered replies. Do not infer when a tool ran relative to another person's message \
+         from journal order alone, or claim that work stopped without evidence.]"
+    } else {
+        ""
+    };
+    let text = format!("{current}{text}{chronology}\n\n{time_reference}");
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.pull_request_links.is_none(),
         &cancellation,
@@ -3144,9 +3195,16 @@ async fn session_turn(
         ));
     let detail = personal_progress_detail(runner, route, message, principal.as_ref()).await;
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
-    if is_follow || is_space_wake {
+    let visibility = if room_follow {
+        // Optional ambient replies must never expose speculative model deltas.
+        settings.stream = false;
+        Visibility::FollowActivity
+    } else if is_follow || is_space_wake {
         settings.mode = crate::config::LivenessMode::Off;
-    }
+        Visibility::Quiet
+    } else {
+        Visibility::Normal
+    };
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3161,7 +3219,7 @@ async fn session_turn(
         keep_alive,
         cancellation: cancellation.clone(),
         max_duration: route.max_duration,
-        silent_until_success: is_follow || is_space_wake,
+        visibility,
     });
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
@@ -3711,7 +3769,9 @@ async fn session_turn(
                 error = %failure,
                 "gateway.session.failed"
             );
-            let terminal = if is_follow {
+            let terminal = if room_follow {
+                Terminal::Failed(follow_failure(StopCause::SessionTask, &liveness))
+            } else if is_follow {
                 Terminal::Silent
             } else {
                 remember_stop(runner, &key, StopCause::SessionTask)
@@ -3899,7 +3959,7 @@ async fn session_turn(
                 "gateway.session.failed"
             );
             (
-                if is_follow || is_space_wake {
+                if (is_follow && !room_follow) || is_space_wake {
                     Terminal::Answered(OutboundReply::text(UNREPORTED_WORK_REPLY.to_owned()))
                 } else {
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
@@ -3920,21 +3980,27 @@ async fn session_turn(
                     Terminal::Failed(bound_outbound(liveness.templates.failed()))
                 }
                 SessionError::Model(error) | SessionError::Prompt(PromptError::Model(error)) => {
-                    if is_follow {
+                    if room_follow {
+                        Terminal::Failed(follow_failure(StopCause::Model(error.kind()), &liveness))
+                    } else if is_follow {
                         Terminal::Silent
                     } else {
                         remember_stop(runner, &key, StopCause::Model(error.kind()))
                     }
                 }
                 SessionError::Prompt(PromptError::EmptyAnswer) => {
-                    if is_follow {
+                    if room_follow {
+                        Terminal::Failed(follow_failure(StopCause::EmptyAnswer, &liveness))
+                    } else if is_follow {
                         Terminal::Silent
                     } else {
                         remember_stop(runner, &key, StopCause::EmptyAnswer)
                     }
                 }
                 SessionError::Prompt(PromptError::MaxSteps { .. }) => {
-                    if is_follow {
+                    if room_follow {
+                        Terminal::Failed(follow_failure(StopCause::MaxSteps, &liveness))
+                    } else if is_follow {
                         Terminal::Silent
                     } else {
                         remember_stop(runner, &key, StopCause::MaxSteps)
@@ -3991,10 +4057,16 @@ async fn session_turn(
     } else {
         None
     };
+    let delivered_failure = match &terminal {
+        Terminal::Failed(line) if room_follow => Some(line.clone()),
+        Terminal::Answered(_) | Terminal::Failed(_) | Terminal::Stopped(_) | Terminal::Silent => {
+            None
+        }
+    };
     let delivery = progress.terminal(terminal).await;
     let delivered = delivery.accepted();
     if delivered {
-        if let Some(answer) = delivered_answer.as_deref()
+        if let Some(answer) = delivered_answer.as_deref().or(delivered_failure.as_deref())
             && let Some(PostReply {
                 keep:
                     journal::Keep::SlackRoom {
@@ -4033,6 +4105,7 @@ async fn session_turn(
             | MessageOutcome::Sealed
             | MessageOutcome::Unauthorized
             | MessageOutcome::FollowInactive
+            | MessageOutcome::ContextOnly
             | MessageOutcome::Steered
             | MessageOutcome::Queued
             | MessageOutcome::Busy
@@ -4251,6 +4324,13 @@ pub(crate) async fn seal_conversation(
         "gateway.journal.seal.failed"
     );
     false
+}
+
+fn follow_failure(cause: StopCause, liveness: &crate::config::ResolvedLiveness) -> String {
+    bound_outbound(&format!(
+        "{}\nI may already have run tools. Mention me if you still need a reply.",
+        cause.line(&liveness.templates)
+    ))
 }
 
 fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause) -> Terminal {

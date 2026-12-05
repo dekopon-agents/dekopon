@@ -12308,7 +12308,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             liveness,
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
-            silent_until_success: false,
+            visibility: crate::progress::Visibility::Normal,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),

@@ -3776,7 +3776,7 @@ mod driver_tests {
             liveness,
             cancellation: SessionCancellation::new(),
             max_duration: None,
-            silent_until_success: false,
+            visibility: crate::progress::Visibility::Normal,
         }
     }
 
