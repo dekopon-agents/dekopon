@@ -6,24 +6,40 @@ const PR: &str = "https://github.com/acme/widget/pull/17";
 #[tokio::test(start_paused = true)]
 async fn an_unmapped_posters_ambient_pr_link_is_traced_silently_and_leaves_the_mention_reply_slot()
 {
-    refused_ambient_link_then_mention(
+    with_frozen_clock(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
         "unmapped-subject",
         crate::session::DEFAULT_STRANGER_REPLY,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_agent_denied_posters_ambient_pr_link_is_traced_silently_but_its_mention_is_answered() {
-    refused_ambient_link_then_mention(
+    with_frozen_clock(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::AgentDenied {
             principal: "simon".parse().unwrap(),
         },
         "agent-denied",
         "You don't have access to this agent. Rules are rules, and I don't write them.",
-    )
+    ))
     .await;
+}
+
+async fn with_frozen_clock(check: impl std::future::Future<Output = ()>) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let (done, finished) = channel::<()>();
+    // Tokio suspends auto-advance while a blocking task is outstanding.
+    let mut watchdog =
+        tokio::task::spawn_blocking(move || finished.recv_timeout(Duration::from_secs(10)));
+    tokio::select! {
+        biased;
+        () = check => {}
+        result = &mut watchdog => panic!("Slack refusal test stalled with the clock frozen: {result:?}"),
+    }
+    drop(done);
+    assert_eq!(watchdog.await.unwrap(), Err(RecvTimeoutError::Disconnected));
 }
 
 async fn refused_ambient_link_then_mention(

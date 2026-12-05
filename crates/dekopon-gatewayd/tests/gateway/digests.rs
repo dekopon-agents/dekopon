@@ -299,7 +299,15 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             .post(container, "<@udekopon> remind this conversation")
             .await
             .unwrap();
-        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+        assert_eq!(
+            root.thread().next_from("udekopon", WAIT).await.text,
+            "Set.",
+            "{action} in {container} after {} model requests, session errors: {:?}",
+            fixture.model_requests.load(Ordering::SeqCst),
+            audit
+                .capture
+                .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")],),
+        );
         let personal = (container != "cteam").then(|| fixture.tool_result("personal-list"));
         let directory = fixture.shutdown().await;
         let mut rows = stored(directory.path());

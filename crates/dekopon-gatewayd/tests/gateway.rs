@@ -314,6 +314,10 @@ fn spawn_model(
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<(Value, Option<String>)> {
+    // Darwin inherits the listener's nonblocking mode on accept.
+    stream
+        .set_nonblocking(false)
+        .expect("mock request stream uses blocking reads");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("mock read timeout configures");
@@ -355,6 +359,24 @@ fn read_request(stream: &mut TcpStream) -> Option<(Value, Option<String>)> {
         serde_json::from_slice(&bytes[header_end..]).ok()?,
         authorization,
     ))
+}
+
+#[test]
+fn the_model_fixture_reads_inherited_nonblocking_connections_in_blocking_mode() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    client
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+
+    assert_eq!(read_request(&mut stream), Some((json!({}), None)));
+    assert!(
+        !rustix::fs::fcntl_getfl(&stream)
+            .unwrap()
+            .contains(rustix::fs::OFlags::NONBLOCK)
+    );
 }
 
 fn respond(
