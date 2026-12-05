@@ -35,20 +35,49 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) {
+    record_message(runner, route, key, message, principal, "").await;
+}
+
+pub(super) async fn record_context(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> bool {
+    record_message(
+        runner,
+        route,
+        key,
+        message,
+        principal,
+        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
+    )
+    .await
+}
+
+async fn record_message(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+    prefix: &str,
+) -> bool {
     use dekopon_model::model::{Backend, ModelKey};
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
         route.memory.window(),
         source(message),
     ) else {
-        return;
+        return false;
     };
     let text = match principal {
         Some(principal) => {
             let Some(authored) = &message.slack_room_text else {
-                return;
+                return false;
             };
-            attributed_prompt(Some(principal), authored)
+            format!("{prefix}{}", attributed_prompt(Some(principal), authored))
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
@@ -56,7 +85,7 @@ pub(super) async fn record_refusal(
         ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
         ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
         ModelConfig::Openrouter { .. } => Backend::OpenRouter,
-        ModelConfig::Anthropic { .. } => return, // proxy-only models cannot serve a chat route
+        ModelConfig::Anthropic { .. } => return false, // proxy-only models cannot serve a chat route
     };
     let model = ModelKey::new(backend, route.model.vendor_model());
     let stem = key
@@ -116,12 +145,15 @@ pub(super) async fn record_refusal(
         Ok::<_, &'static str>(())
     })
     .await;
-    if !matches!(result, Ok(Ok(()))) {
+    if matches!(result, Ok(Ok(()))) {
+        true
+    } else {
         tracing::warn!(
             event = "gateway_room_message_write_failed",
             ?result,
             "gateway.room.message.write.failed"
         );
+        false
     }
 }
 
