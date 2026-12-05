@@ -138,7 +138,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                     inbound.conversation.thread = Some("repository".into());
                 }
                 MessageId::Native(_)
-                | MessageId::Follow(_)
+                | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => {}
             }
@@ -220,7 +220,7 @@ async fn wake_reason_distinguishes_fresh_follow_messages_from_dequeued_admission
     let mut route = route(model_config());
     route.follow = true;
     let inbound = InboundMessage {
-        message_id: MessageId::Follow("follow-id".into()),
+        message_id: MessageId::Follow("follow-id".into(), 0),
         ..message("follow")
     };
     let key = crate::follow::follow_key(

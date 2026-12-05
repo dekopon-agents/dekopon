@@ -51,6 +51,8 @@ pub(crate) struct InboundMessage {
     pub message_id: MessageId,
     pub text: String,
     pub control_text: Option<String>,
+    pub slack_private_follow: bool,
+    pub slack_room_text: Option<String>,
     pub pull_request_links: Option<crate::pull_request_links::PullRequestLinkContext>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
@@ -67,6 +69,12 @@ pub(crate) struct InboundMessage {
 }
 
 impl InboundMessage {
+    pub(crate) fn is_slack_group_dm(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && self.conversation.kind
+                == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
+    }
+
     pub(crate) fn control_text(&self) -> &str {
         self.control_text.as_deref().unwrap_or(&self.text)
     }
@@ -108,7 +116,7 @@ impl InputRefusal {
 pub(crate) enum MessageId {
     Native(String),
     Github(Box<dekopon_core::github::GithubBatch>),
-    Follow(String),
+    Follow(String, u64),
     Wake {
         id: WakeId,
         notice: String,
@@ -121,16 +129,23 @@ pub(crate) enum MessageId {
 }
 
 impl MessageId {
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        match self {
+            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(_) | Self::Job { .. } => None,
+            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(_) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
@@ -147,7 +162,7 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id) => formatter.write_str(id),
+            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -159,6 +174,7 @@ pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
     tracing::info_span!(
         "transport.receive",
         transport.kind = %kind,
+        subject = tracing::field::Empty,
         message.id = tracing::field::Empty,
         drop.reason = tracing::field::Empty,
         mention.roles = tracing::field::Empty,
@@ -199,10 +215,28 @@ pub(crate) enum TransportEvent {
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
     FollowLeave {
+        subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,
+        invitation: u64,
+        private_thread: bool,
         received: tracing::Span,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OwnerStop {
+    All,
+    ExplicitThrough(std::time::Instant),
+}
+
+impl OwnerStop {
+    pub(crate) fn includes(self, received: std::time::Instant, followed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExplicitThrough(cutoff) => !followed && received <= cutoff,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -711,6 +745,16 @@ pub(crate) trait ChatHistory: Send + Sync {
         before: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PastMessage>, TransportError>;
+
+    async fn shared_at_group_move(
+        &self,
+        _conversation: &Conversation,
+        _before: &str,
+        _known_roots: &HashSet<String>,
+        _limit: usize,
+    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+        Ok(None)
+    }
 
     async fn attachment(
         &self,

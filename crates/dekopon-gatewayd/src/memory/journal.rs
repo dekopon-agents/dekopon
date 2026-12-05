@@ -15,20 +15,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::memory::{CapturedTurn, Item};
+use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 use dekopon_core::{AgentId, AssetNumber, asset::AssetKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use self::records::{Boot, Snapshot, admits, walk};
+use self::records::{Audience, Boot, Snapshot, walk};
 use super::record::{
-    ArrivedAsset, AssetRow, GrantDigest, RecordId, Slot, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, GrantDigest, RecordId, RoomMessage, Slot, SummaryPlan, TurnId,
+    TurnRecord,
 };
 use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
-    conversation::SealedConversation,
+    conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
 };
 
 const EXTENSION: &str = "jsonl";
@@ -97,10 +98,15 @@ pub(crate) struct Recalled {
     pub grant_boundary: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Keep {
     Everything,
     ExchangesOnly,
+    SlackRoom {
+        message: RoomMessage,
+        text: Kept,
+        steers: Vec<Kept>,
+        delivered_reply: Option<Kept>,
+    },
 }
 
 pub(crate) struct Entry<'a> {
@@ -117,6 +123,57 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
+        let plan = match &self.keep {
+            Keep::Everything | Keep::SlackRoom { .. } => self.plan.clone(),
+            Keep::ExchangesOnly => None,
+        };
+        let mut record = TurnRecord {
+            id,
+            turn: TurnId(mint_turn_id()),
+            at_ms: millis(self.at),
+            grant: self.grant.clone(),
+            room_message: None,
+            model: self.captured.model.clone(),
+            original: Vec::new(),
+            summaries: plan
+                .as_ref()
+                .map_or_else(Vec::new, |plan| vec![Slot::Queued; plan.parts.len()]),
+            plan,
+            assets: Vec::new(),
+            next_asset_id: 1,
+        };
+        let exchanges_only = match &self.keep {
+            Keep::Everything => false,
+            Keep::ExchangesOnly => true,
+            Keep::SlackRoom {
+                message,
+                text,
+                steers,
+                delivered_reply,
+            } => {
+                record.room_message = Some(message.clone());
+                record.original.push(Item::User(text.clone()));
+                let mut steers = steers.iter();
+                for item in &self.captured.original {
+                    match item {
+                        Item::Exchange(exchange) => {
+                            record.original.push(Item::Exchange(exchange.clone()))
+                        }
+                        Item::Steer(_) => record
+                            .original
+                            .extend(steers.next().cloned().map(Item::Steer)),
+                        Item::User(_)
+                        | Item::Assistant(_)
+                        | Item::Reasoning(_)
+                        | Item::Asset(_) => {}
+                    }
+                }
+                if let Some(reply) = delivered_reply {
+                    record.original.push(Item::Assistant(reply.clone()));
+                }
+                return Ok((record, Vec::new()));
+            }
+        };
         let inbound: HashMap<_, _> = self
             .inventory
             .iter()
@@ -124,7 +181,6 @@ impl Entry<'_> {
             .map(|asset| (asset.id, asset))
             .collect();
         let mut registrations = self.arrivals.iter();
-        let mut original = Vec::new();
         for item in &self.captured.original {
             let arrivals = match item {
                 Item::User(_) | Item::Steer(_) => registrations.next(),
@@ -132,21 +188,19 @@ impl Entry<'_> {
                     None
                 }
             };
-            let kept = match self.keep {
-                Keep::Everything => true,
-                Keep::ExchangesOnly => match item {
+            let kept = !exchanges_only
+                || match item {
                     Item::Exchange(_) => true,
                     Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
                     | Item::Asset(_) => false,
-                },
-            };
+                };
             if !kept {
                 continue;
             }
-            original.push(item.clone());
+            record.original.push(item.clone());
             for id in arrivals
                 .into_iter()
                 .flatten()
@@ -154,39 +208,23 @@ impl Entry<'_> {
             {
                 let number =
                     AssetNumber::try_from(*id).map_err(|_invalid| JournalError::Corrupt)?;
-                original.push(Item::Asset(number));
+                record.original.push(Item::Asset(number));
             }
         }
-        let plan = match self.keep {
-            Keep::Everything => self.plan.clone(),
-            Keep::ExchangesOnly => None,
-        };
-        let record = TurnRecord {
-            id,
-            turn: TurnId(mint_turn_id()),
-            at_ms: millis(self.at),
-            grant: self.grant.clone(),
-            model: self.captured.model.clone(),
-            original,
-            summaries: plan
-                .as_ref()
-                .map_or_else(Vec::new, |plan| vec![Slot::Queued; plan.parts.len()]),
-            plan,
-            assets: self
-                .inventory
-                .iter()
-                .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
-                .map(|asset| AssetRow {
-                    id: asset.id,
-                    at_ms: millis(asset.arrived),
-                    name: asset.name.clone(),
-                    mime: asset.mime.clone(),
-                    size: asset.size,
-                    source: asset.source.clone(),
-                })
-                .collect(),
-            next_asset_id: self.next_asset_id,
-        };
+        record.assets = self
+            .inventory
+            .iter()
+            .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
+            .map(|asset| AssetRow {
+                id: asset.id,
+                at_ms: millis(asset.arrived),
+                name: asset.name.clone(),
+                mime: asset.mime.clone(),
+                size: asset.size,
+                source: asset.source.clone(),
+            })
+            .collect();
+        record.next_asset_id = self.next_asset_id;
         let mut arrived = Vec::new();
         for (item, original) in record.original.iter().enumerate() {
             let number = match original {
@@ -421,7 +459,7 @@ impl Journal {
     pub fn recall(
         &self,
         stem: &str,
-        grant: &GrantDigest,
+        audience: &Audience,
         window: MemoryWindow,
         now: SystemTime,
     ) -> Result<Recalled, RecallFailure> {
@@ -456,13 +494,15 @@ impl Journal {
             .records
             .iter()
             .rev()
-            .take_while(|head| admits(&head.header, grant, horizon_ms.max(age_horizon_ms), seal_ms))
+            .take_while(|head| {
+                audience.admits(&head.header, horizon_ms.max(age_horizon_ms), seal_ms)
+            })
             .count();
         let grant_boundary = snapshot
             .records
             .len()
             .checked_sub(admitted + 1)
-            .is_some_and(|index| snapshot.records[index].header.grant != *grant);
+            .is_some_and(|index| !audience.matches(&snapshot.records[index].header));
         snapshot.records.drain(..snapshot.records.len() - admitted);
         let (assets, next_asset_id) = snapshot.records.last().map_or((Vec::new(), 1), |newest| {
             let assets = newest
@@ -894,7 +934,8 @@ fn is_journal_file(path: &Path) -> bool {
             .file_stem()
             .and_then(|name| name.to_str())
             .is_some_and(|stem| {
-                stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                let digest = stem.strip_prefix(ROOM_JOURNAL_PREFIX).unwrap_or(stem);
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
 }
 

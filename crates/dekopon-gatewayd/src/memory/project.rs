@@ -55,6 +55,7 @@ pub(crate) struct RungCounts {
 }
 
 pub(crate) struct Projected {
+    pub room_offsets: Vec<(String, usize)>,
     pub messages: Vec<ModelMessage>,
     pub prior: Vec<PriorRecord>,
     pub omitted: Vec<RecordId>,
@@ -596,6 +597,7 @@ fn assemble(
     let mut messages = Vec::new();
     let mut earlier = Vec::new();
     let mut earlier_messages = Vec::new();
+    let mut room_offsets = Vec::new();
     let mut omitted = Vec::new();
     let mut prior = Vec::with_capacity(input.records.len());
     let mut counts = RungCounts::default();
@@ -627,6 +629,9 @@ fn assemble(
             None => omitted.push(head.header.id),
             Some(Rung::Native) => {
                 counts.native += 1;
+                if let Some(room) = &head.header.room_message {
+                    room_offsets.push((room.message_id.clone(), messages.len()));
+                }
                 opaque_dropped += native.opaque_dropped;
                 for (index, message) in native.messages.into_iter().enumerate() {
                     messages.push(ModelMessage::Journal { message });
@@ -679,8 +684,12 @@ fn assemble(
         }
     }
     flush_earlier(&mut earlier, &mut earlier_messages);
+    for (_, offset) in &mut room_offsets {
+        *offset += earlier_messages.len();
+    }
     earlier_messages.extend(messages);
     Ok(Projected {
+        room_offsets,
         messages: earlier_messages,
         prior,
         omitted,

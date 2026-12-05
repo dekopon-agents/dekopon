@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Journal, JournalError};
 use crate::memory::record::{
-    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, Slot,
-    SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
+    Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
 };
 
 const BUFFER: usize = 64 * 1024;
@@ -28,6 +28,8 @@ pub(crate) struct Header {
     pub turn: TurnId,
     pub at_ms: u64,
     pub grant: GrantDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_message: Option<RoomMessage>,
     pub model: ModelKey,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,
@@ -465,6 +467,7 @@ pub(super) fn encode_record(
         turn: record.turn,
         at_ms: record.at_ms,
         grant: record.grant.clone(),
+        room_message: record.room_message.clone(),
         model: record.model.clone(),
         summaries: record.summaries.clone(),
         plan: record.plan.clone(),
@@ -886,15 +889,30 @@ pub(crate) fn first_header(path: &std::path::Path) -> Result<Option<Header>, Jou
     Ok(Some(decode_line::<HeaderLine>(&line)?.h))
 }
 
-pub(crate) fn admits(
-    header: &Header,
-    grant: &GrantDigest,
-    horizon_ms: u64,
-    sealed_at_ms: Option<u64>,
-) -> bool {
-    header.grant == *grant
-        && header.at_ms >= horizon_ms
-        && sealed_at_ms.is_none_or(|seal| header.at_ms > seal)
+#[derive(Clone, Debug)]
+pub(crate) enum Audience {
+    Grant(GrantDigest),
+    SlackRoom,
+}
+
+impl Audience {
+    pub(crate) fn matches(&self, header: &Header) -> bool {
+        match self {
+            Self::Grant(grant) => header.room_message.is_none() && header.grant == *grant,
+            Self::SlackRoom => header.room_message.is_some(),
+        }
+    }
+
+    pub(crate) fn admits(
+        &self,
+        header: &Header,
+        horizon_ms: u64,
+        sealed_at_ms: Option<u64>,
+    ) -> bool {
+        self.matches(header)
+            && header.at_ms >= horizon_ms
+            && sealed_at_ms.is_none_or(|seal| header.at_ms > seal)
+    }
 }
 
 pub(crate) struct RecordText {

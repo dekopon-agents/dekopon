@@ -4867,6 +4867,8 @@ fn model_config() -> ModelConfig {
 fn message(text: &str) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_private_follow: false,
+        slack_room_text: None,
         pull_request_links: None,
         transport: "dev".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Local,
@@ -4954,6 +4956,8 @@ fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
         control_text: None,
+        slack_private_follow: false,
+        slack_room_text: None,
         pull_request_links: None,
         transport: "scientist-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
@@ -5119,6 +5123,7 @@ fn runner_tracking(
 }
 
 struct InterruptibleModel {
+    interruptible_request: usize,
     turns: Mutex<VecDeque<AssistantTurn>>,
     prompts: Mutex<Vec<Vec<ModelMessage>>>,
     tools: Mutex<Vec<Vec<String>>>,
@@ -5130,8 +5135,16 @@ struct InterruptibleModel {
 
 impl InterruptibleModel {
     fn new(turns: impl IntoIterator<Item = AssistantTurn>) -> Arc<Self> {
+        Self::at_request(turns, 1)
+    }
+
+    fn at_request(
+        turns: impl IntoIterator<Item = AssistantTurn>,
+        interruptible_request: usize,
+    ) -> Arc<Self> {
         let (release, release_signal) = tokio::sync::oneshot::channel();
         Arc::new(Self {
+            interruptible_request,
             turns: Mutex::new(turns.into_iter().collect()),
             prompts: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
@@ -5202,13 +5215,22 @@ impl ChatModel for InterruptibleHandle {
         _options: &CompletionOptions,
         _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        self.model.prompts.lock().push(messages.to_vec());
+        let request = {
+            let mut prompts = self.model.prompts.lock();
+            prompts.push(messages.to_vec());
+            prompts.len()
+        };
         self.model
             .tools
             .lock()
             .push(tools.iter().map(|tool| tool.name.clone()).collect());
-        let release = self.model.release_signal.lock().take();
-        if let Some(release) = release {
+        if request == self.model.interruptible_request {
+            let release = self
+                .model
+                .release_signal
+                .lock()
+                .take()
+                .expect("one interruptible request");
             let mut cancel = self.cancel.clone();
             self.model.entered.notify_one();
             let interrupted = self.runtime.block_on(async {
@@ -7587,7 +7609,7 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
         .expect("the first session is admitted");
     let driver = Arc::new(RecordingDriver::default());
     let mut followed = message("ambient");
-    followed.message_id = MessageId::Follow("native-id".into());
+    followed.message_id = MessageId::Follow("native-id".into(), 0);
 
     run_session(
         Arc::clone(&runner),
@@ -7604,6 +7626,217 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
     assert_eq!(models.requests(), 0);
 }
 
+fn group_turn(user: &str, ts: &str) -> InboundMessage {
+    let mut msg = message(ts);
+    msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+    msg.conversation.kind = ConversationKind::GroupDirectMessage;
+    msg.conversation.container = Some(TEAM.to_ascii_lowercase());
+    msg.conversation.thread = Some(format!("root-{ts}"));
+    msg.reply = ReplyTarget::Slack {
+        channel: msg.conversation.id.to_uppercase(),
+        thread_ts: msg.conversation.thread.clone(),
+    };
+    msg.assets = vec![pending(ts, "text/plain", 8)];
+    msg.subject =
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+    msg.message_id = MessageId::Native(ts.into());
+    msg
+}
+
+#[test]
+fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
+    let gate = SessionGate::new(2);
+    let mut route = route(model_config());
+    route.job_timeout = Some(Duration::from_secs(60));
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(first, _, _) = admit(group_turn("u1", "b")) else {
+        panic!("running group turn");
+    };
+    let mut job = group_turn("u1", "a");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    let original = job.conversation.clone();
+    assert!(matches!(admit(job), crate::session::Admit::Queued));
+    assert_eq!(
+        first.next_or_release().unwrap().1.message.conversation,
+        original
+    );
+}
+
+#[test]
+fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
+    let gate = SessionGate::new(1);
+    let mut owner = route(model_config());
+    owner.job_timeout = Some(Duration::from_secs(60));
+    let mut other = owner.clone();
+    other.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(holder, _, _) = admit(&other, group_turn("u1", "same"))
+    else {
+        panic!("replacement is running");
+    };
+    let mut job = group_turn("u1", "same");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: owner.agent.clone(),
+    };
+    assert!(matches!(admit(&owner, job), crate::session::Admit::Queued));
+    assert!(
+        holder
+            .next_or_release_resolving(|_, _| Some(owner.clone()))
+            .is_some()
+    );
+}
+
+#[test]
+fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
+    let mut original = route(model_config());
+    original.wakes = true;
+    original.job_timeout = Some(Duration::from_secs(60));
+    let mut changed = original.clone();
+    changed.agent = "replacement".parse().unwrap();
+    let mut disabled = original.clone();
+    disabled.wakes = false;
+    disabled.job_timeout = None;
+    for resolved in [changed, disabled] {
+        let gate = SessionGate::new(1);
+        let admit = |message| {
+            gate.admit(
+                &original,
+                message,
+                crate::collection::Dispositions::new(Vec::new()),
+            )
+        };
+        let crate::session::Admit::Admitted(holder, _, _) = admit(group_turn("u1", "first")) else {
+            panic!("first turn admitted");
+        };
+        let mut job = group_turn("u2", "later");
+        job.message_id = MessageId::Job {
+            id: dekopon_process::JobId::new(1),
+            agent: original.agent.clone(),
+        };
+        assert!(matches!(admit(job), crate::session::Admit::Queued));
+        let mut wake = group_turn("u2", "another");
+        wake.message_id = MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(1),
+            notice: String::new(),
+            origin: crate::wake::WakeOrigin::Scheduled,
+        };
+        assert!(matches!(admit(wake), crate::session::Admit::Queued));
+        assert!(
+            holder
+                .next_or_release_resolving(|_, _| Some(resolved.clone()))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() {
+    let gate = SessionGate::new(2);
+    let old = route(model_config());
+    let mut new = route(model_config());
+    new.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(first, _, _) = admit(&old, group_turn("u1", "a")) else {
+        panic!("old agent running");
+    };
+    assert!(matches!(
+        admit(&new, group_turn("u2", "b")),
+        crate::session::Admit::Queued
+    ));
+    let target = group_turn("u1", "a");
+    let stop = crate::transport::CancelRequest {
+        transport: target.transport.clone(),
+        conversation_id: target.conversation.key(),
+        subject: target.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
+    let outcome = gate.cancel(&stop);
+    assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
+    assert!(outcome.dropped);
+    let (second, queued) = first.next_or_release().unwrap();
+    assert_eq!(queued.route.agent, new.agent);
+    assert_eq!(
+        queued.message.conversation,
+        group_turn("u2", "b").conversation
+    );
+    assert!(second.next_or_release().is_none());
+}
+
+#[test]
+fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(mut admission, _, _) = admit(group_turn("u1", "1")) else {
+        panic!("first turn admitted");
+    };
+    let arrivals = [("u1", "2"), ("u2", "3"), ("u2", "4"), ("u1", "5")];
+    for (user, ts) in arrivals {
+        assert!(matches!(
+            admit(group_turn(user, ts)),
+            crate::session::Admit::Queued
+        ));
+    }
+    let mut other_room = group_turn("u1", "1");
+    other_room.conversation.id = "other-room".into();
+    assert!(matches!(
+        admit(other_room),
+        crate::session::Admit::Admitted(..)
+    ));
+    let stopped = group_turn("u1", "cancelled");
+    let request = crate::transport::CancelRequest {
+        transport: stopped.transport.clone(),
+        conversation_id: stopped.conversation.key(),
+        subject: stopped.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(stopped), crate::session::Admit::Queued));
+    assert!(gate.cancel(&request).dropped);
+    let mut late = group_turn("u2", "3");
+    late.assets = vec![pending("late", "image/png", 16)];
+    late.text = "late attachment".into();
+    gate.enrich(Box::new(late)).unwrap();
+    for (user, ts) in arrivals {
+        let (next, queued) = admission.next_or_release().unwrap();
+        let expected = group_turn(user, ts);
+        assert_eq!(queued.message.subject, expected.subject);
+        assert_eq!(queued.message.message_id, expected.message_id);
+        if ts == "3" {
+            assert_eq!(queued.message.text, "3\nlate attachment");
+            assert_eq!(
+                queued.message.assets,
+                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            );
+        } else {
+            assert_eq!(queued.message.text, expected.text);
+            assert_eq!(queued.message.assets, expected.assets);
+        }
+        assert_eq!(queued.message.reply, expected.reply);
+        assert_eq!(queued.message.conversation, expected.conversation);
+        admission = next;
+    }
+    assert!(admission.next_or_release().is_none());
+}
+
 #[test]
 fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let gate = SessionGate::new(2);
@@ -7617,7 +7850,7 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
         panic!("first turn admitted")
     };
     let mut follow = message("ambient");
-    follow.message_id = MessageId::Follow("next".into());
+    follow.message_id = MessageId::Follow("next".into(), 0);
     assert!(matches!(
         gate.admit(&route, follow, crate::collection::Dispositions::new(vec![])),
         crate::session::Admit::Queued
@@ -7638,8 +7871,13 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
             .expect("one-form subject");
     let later = message("newest");
-    assert!(pending.offer("key".into(), earlier, first));
-    assert!(pending.offer("key".into(), later.clone(), first + Duration::from_secs(20)));
+    assert!(pending.offer("key".into(), 0, earlier, first));
+    assert!(pending.offer(
+        "key".into(),
+        0,
+        later.clone(),
+        first + Duration::from_secs(20)
+    ));
     assert!(pending.due(first + Duration::from_secs(49)).is_empty());
     let [fired] = pending
         .due(first + Duration::from_secs(50))
@@ -7650,23 +7888,24 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         fired.text,
         "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
     );
-    assert!(pending.offer("key".into(), later.clone(), first));
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
     for second in [29, 58, 87, 116] {
         assert!(pending.offer(
             "key".into(),
+            0,
             later.clone(),
             first + Duration::from_secs(second)
         ));
     }
     assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
     assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
-    assert!(pending.offer("key".into(), later.clone(), first));
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
     pending.cancel("key", later.subject.name());
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
-        assert!(pending.offer(index.to_string(), later.clone(), first));
+        assert!(pending.offer(index.to_string(), 0, later.clone(), first));
     }
-    assert!(!pending.offer("overflow".into(), later, first));
+    assert!(!pending.offer("overflow".into(), 0, later, first));
 }
 
 #[tokio::test]
@@ -9711,7 +9950,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let fired = dispatcher
         .pending
         .due(tokio::time::Instant::now() + Duration::from_secs(30));
-    assert!(matches!(fired[0].message_id, MessageId::Follow(_)));
+    assert!(matches!(fired[0].message_id, MessageId::Follow(..)));
     assert!(
         dispatcher.sessions.is_empty(),
         "follow waits for the debounce deadline"
@@ -9817,7 +10056,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let writing = Arc::clone(&table);
     let writing_key = key.clone();
     let refresh =
-        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now()));
+        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now(), None));
     tokio::time::timeout(Duration::from_secs(2), async {
         while !table.writing_for_test() {
             tokio::task::yield_now().await;
@@ -10656,29 +10895,67 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_redelivered_slack_envelope_is_routed_once() {
-    let event = direct_message("u9xyz", "1700000000.000001", "hello");
+#[tokio::test]
+async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("slack-ingress-test")))
+        .set_default();
+    let ts = "1700000000.000001";
+    let mut event = channel_message("u9xyz", ts, None, "<@u0botbot> hello");
+    event["channel_type"] = json!("mpim");
     let socket = spawn_socket_mock(vec![
-        events_envelope("envelope-1", event.clone()),
-        events_envelope("envelope-2", event),
+        events_envelope("envelope-1", event),
+        events_envelope(
+            "envelope-2",
+            app_mention("u9xyz", ts, None, "<@u0botbot> hello"),
+        ),
+        events_envelope(
+            "envelope-3",
+            direct_message("u9xyz", "1700000000.000002", "next"),
+        ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
     let mut transport = slack(&http.base);
     transport.connect().await.expect("slack transport connects");
-
-    let first = expect_message(transport.next().await.expect("the first delivery routes"));
-    assert_eq!(first.text, "hello");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), transport.next())
-            .await
-            .is_err(),
-        "a redelivery of the same message must not route a second session"
+    let first = next_message(&mut transport).await;
+    assert_eq!(
+        first.conversation.kind,
+        ConversationKind::GroupDirectMessage
     );
+    let subject = first.subject.name().canonical();
+    drop(first);
+    let next = next_message(&mut transport).await;
+    assert_eq!(next.text, "next");
+    drop(next);
+    provider.force_flush().unwrap();
+    {
+        let spans = exported.0.lock();
+        let receipts: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "transport.receive")
+            .collect();
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(
+            receipts[0].span_context.trace_id(),
+            receipts[1].span_context.trace_id()
+        );
+        assert_ne!(
+            receipts[0].span_context.trace_id(),
+            receipts[2].span_context.trace_id()
+        );
+        for receipt in receipts {
+            assert!(receipt.attributes.iter().any(|attr| attr.key.as_str() == "subject" && attr.value.to_string() == subject));
+        }
+    }
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
+async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lacks_scope() {
     use dekopon_test_support::Record;
 
     const FIRST: &str = "1700000000.000001";
@@ -10724,12 +11001,8 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =
-        stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([
-        answer("First answer."),
-        answer("Second answer."),
-        answer("Direct answer."),
-    ]);
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Direct answer.")]);
     let runner = runner(broker, models, 1);
     let mut dispatcher = Dispatcher::new(&runner, &routes)
         .with_identities(BTreeMap::from([("scientist-slack".to_owned(), identity)]))
@@ -10739,25 +11012,12 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         )]));
     let (capture, _guard) = capture_spans();
 
-    for ts in [FIRST, SECOND] {
-        let mention = next_message(&mut transport).await;
-        assert_eq!(mention.message_id, MessageId::Native(ts.to_owned()));
-        assert_eq!(mention.conversation.kind, ConversationKind::Channel);
-        dispatcher.dispatch(NO_STOP_WORDS, mention);
-        dispatcher
-            .sessions
-            .join_next()
-            .await
-            .expect("the mention starts a gateway session")
-            .expect("the session completes");
-    }
     let lookups = || {
         http.calls()
             .into_iter()
             .filter_map(|(path, _)| path.starts_with(LOOKUP).then_some(path))
             .collect::<Vec<_>>()
     };
-    assert_eq!(lookups(), ["/api/conversations.info?channel=c0123abc"]);
 
     let dm = next_message(&mut transport).await;
     assert_eq!(dm.conversation.kind, ConversationKind::DirectMessage);
@@ -10772,6 +11032,7 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         lookups(),
         [
             "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0123abc",
             "/api/conversations.info?channel=c0456def"
         ],
     );
@@ -10780,11 +11041,12 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         "dekopon_gatewayd::transport::slack",
         &[("event", "gateway_conversation_unresolved")],
     );
+    assert_eq!(unresolved.len(), 3);
     assert!(
-        matches!(&unresolved[..], [Record::Event { level: "DEBUG", .. }]),
-        "{unresolved:?}"
+        unresolved
+            .iter()
+            .all(|entry| entry.field("cause") == Some("response"))
     );
-    assert_eq!(unresolved[0].field("cause"), Some("response"));
     assert_eq!(
         capture
             .records()
@@ -10799,7 +11061,7 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
                 ) && record.field("drop.reason") == Some("conversation-unresolved")
             })
             .count(),
-        1,
+        3,
     );
 
     let replies = http
@@ -10808,16 +11070,9 @@ async fn slack_mentions_are_answered_when_conversation_lookup_lacks_scope() {
         .filter(|(path, _)| path == "/api/chat.postMessage")
         .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
         .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 3);
-    for (reply, (channel, thread, text)) in replies.iter().zip([
-        ("c0123abc", json!(FIRST), "First answer."),
-        ("c0123abc", json!(SECOND), "Second answer."),
-        ("d0123abc", Value::Null, "Direct answer."),
-    ]) {
-        assert_eq!(reply["channel"], channel);
-        assert_eq!(reply["thread_ts"], thread);
-        assert_eq!(reply["text"], text);
-    }
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["channel"], "d0123abc");
+    assert_eq!(replies[0]["text"], "Direct answer.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16185,7 +16440,7 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("ambient");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     inbound.liveness = Some(LivenessTarget::Discord {
         channel_id: "200000000000000001".into(),
         message_id: "300000000000000002".into(),
@@ -18345,6 +18600,10 @@ mod reload_watch;
 mod reply_attachments;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;
+#[path = "tests/slack_room_journal.rs"]
+mod slack_room_journal;
+mod slack_room_stop;
+mod slack_sender;
 #[path = "tests/steering.rs"]
 mod steering;
 #[path = "tests/steering_e2e.rs"]
@@ -18598,7 +18857,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message_from("drn:tel:number::16034700183", "check hello");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
@@ -18615,7 +18874,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
         "drn:tel:number::16034700182",
         "owner invites another speaker",
     );
-    owner.message_id = MessageId::Follow("owner-id".into());
+    owner.message_id = MessageId::Follow("owner-id".into(), 0);
     for speaker in [owner.clone(), inbound.clone()] {
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -18742,7 +19001,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         let mut route = route(model_config());
         route.follow = true;
         let mut inbound = message_from("drn:tel:number::16034700183", "ambient sentinel");
-        inbound.message_id = MessageId::Follow("native-id".into());
+        inbound.message_id = MessageId::Follow("native-id".into(), 0);
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
@@ -18801,7 +19060,7 @@ async fn an_inactive_follow_turn_records_only_category_metadata() {
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message_from("drn:tel:number::16034700183", "private payload sentinel");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(runner),
@@ -18876,7 +19135,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
     route.follow = true;
     route.limits.max_steps = 2;
     let mut inbound = message("work and leave");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
@@ -19021,7 +19280,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("leaving");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
@@ -20886,12 +21145,13 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     );
     let first = gateway.route_for_test(&message("first")).unwrap();
     let job_capacity = runner.jobs.free_permits();
-    let owner = crate::jobs::JobOwner::of(&message("job"));
-    let anchor = crate::wake::Anchor::for_job(&message("job"), &first).unwrap();
+    let inbound_job = message("job");
+    let owner = crate::jobs::JobOwner::of(&inbound_job);
+    let anchor = crate::wake::Anchor::for_job(&inbound_job, &first).unwrap();
     let (running_job, _signal) = runner
         .jobs
         .admit(
-            owner.clone(),
+            (owner.clone(), inbound_job.received_at.into_std()),
             anchor,
             None,
             Arc::from("still running"),
@@ -22552,7 +22812,9 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
             .unwrap()
             .recall(
                 &key.journal_stem(),
-                &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                &crate::memory::journal::records::Audience::Grant(
+                    crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                ),
                 recall_window(RecallSource::Journal),
                 SystemTime::now()
             )
@@ -22717,7 +22979,9 @@ async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_c
         runner.journal.as_ref().unwrap(),
         key.journal_stem(),
         crate::memory::journal::tools::Admission {
-            grant: crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            audience: crate::memory::journal::records::Audience::Grant(
+                crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            ),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

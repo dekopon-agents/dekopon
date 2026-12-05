@@ -599,6 +599,8 @@ fn parse_delivery(
                 receipt.record("whatsapp.message.disposition_reason", reason);
                 accepted.push(InboundMessage {
                     control_text: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
                     pull_request_links: None,
                     transport: state.name.clone(),
                     transport_kind: ChatTransportKind::Whatsapp,

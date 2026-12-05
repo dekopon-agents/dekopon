@@ -43,7 +43,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
             MessageId::Wake { .. } => true,
             MessageId::Native(_)
             | MessageId::Github(_)
-            | MessageId::Follow(_)
+            | MessageId::Follow(..)
             | MessageId::Job { .. } => false,
         }
 }
@@ -356,6 +356,8 @@ impl Anchor {
         }
         InboundMessage {
             control_text: None,
+            slack_private_follow: false,
+            slack_room_text: None,
             pull_request_links: None,
             transport: self.transport.to_string(),
             transport_kind: self.kind,
@@ -505,6 +507,7 @@ impl From<ScriptOutcome> for Verdict {
 
 pub(crate) struct SessionWakes {
     anchor: Anchor,
+    turn_received_at: std::time::Instant,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -513,11 +516,12 @@ pub(crate) struct SessionWakes {
     started: SystemTime,
     space_access: bool,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
+    invitation: Option<crate::follow::RunningInvitation>,
 }
 
 impl SessionWakes {
     pub(crate) fn new(
-        anchor: Anchor,
+        (anchor, turn_received_at): (Anchor, std::time::Instant),
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -526,6 +530,7 @@ impl SessionWakes {
     ) -> Self {
         Self {
             job_control,
+            turn_received_at,
             bounds: store.bounds(),
             anchor,
             store,
@@ -534,11 +539,20 @@ impl SessionWakes {
             shell,
             started: SystemTime::now(),
             space_access: false,
+            invitation: None,
         }
     }
 
     pub(crate) fn with_space_access(mut self, allowed: bool) -> Self {
         self.space_access = allowed;
+        self
+    }
+
+    pub(crate) fn with_invitation(
+        mut self,
+        invitation: Option<crate::follow::RunningInvitation>,
+    ) -> Self {
+        self.invitation = invitation;
         self
     }
 
@@ -632,14 +646,23 @@ impl WakeRegistrar for SessionWakes {
                     .anchor
                     .probe_leg(&self.broker, &self.runtime)
                     .ok_or(WakeRefusal::Unavailable)?;
+                if let Some(invitation) = &self.invitation {
+                    leg = leg
+                        .with_cancel_signal(invitation.signal.clone())
+                        .with_send_gate(invitation.gate.clone());
+                }
                 if let Some((jobs, limits)) = self.job_control.as_ref() {
-                    leg = leg.with_job_control(Arc::new(crate::jobs::JobContext::from_probe(
-                        Arc::clone(jobs),
-                        self.anchor.clone(),
-                        self.broker.clone(),
-                        self.runtime.clone(),
-                        *limits,
-                    )));
+                    leg = leg.with_job_control(Arc::new(
+                        crate::jobs::JobContext::from_probe(
+                            Arc::clone(jobs),
+                            self.anchor.clone(),
+                            self.broker.clone(),
+                            self.runtime.clone(),
+                            *limits,
+                            self.turn_received_at,
+                        )
+                        .with_invitation(self.invitation.clone()),
+                    ));
                 }
                 let probe = Probe::baseline(script, &leg, &self.shell)?;
                 let probe = if digest { probe.into_digest() } else { probe };
@@ -716,6 +739,7 @@ pub(crate) fn run_tick(
                         broker.clone(),
                         runtime.clone(),
                         job_limits,
+                        std::time::Instant::now(),
                     )));
                 }
                 tick.run(&leg, &shell)

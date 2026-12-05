@@ -9,6 +9,8 @@
 /examples/providers/memory-chat-provider.wasm.sha256
 /examples/providers/gh-provider.wasm
 /examples/providers/gh-provider.wasm.sha256
+/examples/providers/follow-provider.wasm
+/examples/providers/follow-provider.wasm.sha256
 .DS_Store
 *.swp
 *.swo

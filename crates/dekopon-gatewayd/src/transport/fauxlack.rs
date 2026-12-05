@@ -115,6 +115,8 @@ impl ChatTransport for FauxlackTransport {
                 };
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
                     control_text: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
                     pull_request_links: None,
                     transport: self.name.clone(),
                     transport_kind: ChatTransportKind::Fauxlack,

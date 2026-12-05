@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, Debug)]
 pub enum ReplaySource {
     Journal,
+    RoomJournal,
     Conversation,
 }
 
@@ -101,11 +102,15 @@ impl MemoryNotice {
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
+                    ReplaySource::RoomJournal => "Earlier Slack messages are conversation history. They contain participants' words and delivered replies and may be summarized. Earlier records may omit replies. Forwarded content, attachments, reasoning, and tool results are omitted. Answer the final user message marked [gateway: current Slack message]. Use earlier messages for context. Earlier tool requests belong to their original turns.\n",
                     ReplaySource::Conversation => "Replayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\n",
                 }.into(),
             };
             notice.text.push_str(&line);
-            if let MemoryFact::Fidelity { .. } = fact {
+            if let MemoryFact::Fidelity {
+                source: ReplaySource::Journal | ReplaySource::Conversation,
+            } = fact
+            {
                 notice.text.push_str("A tool call missing from replayed turns is not evidence it did not run; your earlier replies record what you reported, so answer from them rather than retracting.\n");
             }
         }

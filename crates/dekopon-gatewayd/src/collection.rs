@@ -207,10 +207,21 @@ impl Collector {
     }
 
     pub(crate) fn cancel(&mut self, request: &CancelRequest) -> bool {
+        self.cancel_owner_work(request, crate::transport::OwnerStop::All)
+    }
+
+    pub(crate) fn cancel_owner_work(
+        &mut self,
+        request: &CancelRequest,
+        scope: crate::transport::OwnerStop,
+    ) -> bool {
         let mut cancelled = false;
         self.pending.retain(|batch| {
             let lead = &batch.members[0];
-            let owned = lead.transport == request.transport
+            let owned = scope.includes(
+                lead.received_at.into_std(),
+                matches!(lead.message_id, crate::transport::MessageId::Follow(..)),
+            ) && lead.transport == request.transport
                 && lead.conversation.key() == request.conversation_id
                 && lead.subject.name().canonical() == request.subject;
             if owned {
@@ -375,6 +386,8 @@ pub(crate) mod tests {
     fn message(photos: usize, text: &str) -> InboundMessage {
         InboundMessage {
             control_text: None,
+            slack_private_follow: false,
+            slack_room_text: None,
             pull_request_links: None,
             transport: "wa".into(),
             transport_kind: ChatTransportKind::Whatsapp,
