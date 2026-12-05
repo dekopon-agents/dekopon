@@ -32,6 +32,7 @@ use crate::{
 
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
+const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
 
@@ -57,24 +58,40 @@ pub(crate) enum Terminal {
     Silent,
 }
 
-fn final_delivery(terminal: Terminal, silent_until_success: bool) -> Terminal {
-    match terminal {
-        Terminal::Answered(reply) => Terminal::Answered(reply),
-        Terminal::Failed(line) => {
-            if silent_until_success {
-                Terminal::Silent
-            } else {
-                Terminal::Failed(line)
-            }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Visibility {
+    Normal,
+    Quiet,
+    FollowActivity,
+}
+
+impl Visibility {
+    fn defers_activity(self) -> bool {
+        match self {
+            Self::FollowActivity => true,
+            Self::Normal | Self::Quiet => false,
         }
-        Terminal::Stopped(cause) => {
-            if silent_until_success {
-                Terminal::Silent
-            } else {
-                Terminal::Stopped(cause)
-            }
+    }
+
+    fn keeps_partial_on_silent(self) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Quiet | Self::FollowActivity => false,
         }
-        Terminal::Silent => Terminal::Silent,
+    }
+
+    fn final_delivery(self, terminal: Terminal) -> Terminal {
+        match (self, terminal) {
+            (Self::Quiet, Terminal::Failed(_) | Terminal::Stopped(_)) => Terminal::Silent,
+            (
+                Self::Quiet | Self::Normal | Self::FollowActivity,
+                terminal @ (Terminal::Answered(_) | Terminal::Silent),
+            )
+            | (
+                Self::Normal | Self::FollowActivity,
+                terminal @ (Terminal::Failed(_) | Terminal::Stopped(_)),
+            ) => terminal,
+        }
     }
 }
 
@@ -133,7 +150,7 @@ pub(crate) struct ProgressInputs {
     pub keep_alive: KeepAlive,
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
-    pub silent_until_success: bool,
+    pub visibility: Visibility,
 }
 
 pub(crate) struct ProgressPolicy {
@@ -425,12 +442,24 @@ impl Pending {
     async fn open(self, now: Instant) -> Live {
         let mut live = Live::new(self.inputs, self.coordination, self.counters, now);
         live.schedule_keep_alive(now);
-        live.open_indicators().await;
+        if !live.visibility.defers_activity() {
+            live.open_indicators().await;
+        }
         live
     }
 
     async fn terminal(self, terminal: Terminal) -> Delivery {
-        let terminal = final_delivery(terminal, self.inputs.silent_until_success);
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.inputs.visibility.defers_activity() =>
+            {
+                Terminal::Silent
+            }
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.inputs.visibility.final_delivery(terminal),
+        };
         record_terminal(&terminal, &self.counters, 0, 0);
         let reply = match terminal {
             Terminal::Answered(reply) => Some(reply),
@@ -470,7 +499,8 @@ struct Live {
     message: Option<MessageRef>,
     steers_at_post: u32,
     streaming: bool,
-    silent_until_success: bool,
+    visibility: Visibility,
+    activity: Deadline,
     latest_text: Option<StreamedText>,
     posted_on_text: bool,
     typing: Schedule<()>,
@@ -512,7 +542,14 @@ impl Live {
             message: None,
             steers_at_post: 0,
             streaming: false,
-            silent_until_success: inputs.silent_until_success,
+            visibility: inputs.visibility,
+            activity: Deadline::new(
+                now,
+                inputs
+                    .visibility
+                    .defers_activity()
+                    .then_some(FOLLOW_ACTIVITY_DELAY),
+            ),
             latest_text: None,
             posted_on_text: false,
             typing: Schedule::new(now),
@@ -595,6 +632,9 @@ impl Live {
                 self.state.set_word(word.as_str());
                 self.state.calls = calls_used;
                 self.state.calls_max = calls_max;
+                if self.activity.0.take().is_some() {
+                    self.open_indicators().await;
+                }
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::ToolFinished { .. } => {
@@ -627,7 +667,7 @@ impl Live {
     }
 
     async fn open_indicators(&mut self) {
-        if !self.native() {
+        if !self.native() || !self.coordination.running() {
             return;
         }
         let Some(target) = self.target.clone() else {
@@ -673,6 +713,9 @@ impl Live {
     }
 
     async fn on_text(&mut self, text: StreamedText) {
+        if self.visibility.defers_activity() {
+            return;
+        }
         if text.text.as_str().is_empty() {
             self.latest_text = None;
             self.stream.clear();
@@ -767,7 +810,7 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
-        if !self.coordination.running() {
+        if !self.coordination.running() || self.activity.0.is_some() {
             return;
         }
         let driver = Arc::clone(&self.driver);
@@ -999,7 +1042,20 @@ impl Live {
     }
 
     async fn terminal(mut self, terminal: Terminal, text: StreamedText) -> Delivery {
-        let terminal = final_delivery(terminal, self.silent_until_success);
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.visibility.defers_activity()
+                    && self.message.is_none()
+                    && !self.indicator_active
+                    && self.status_text == StatusTextState::Waiting =>
+            {
+                Terminal::Silent
+            }
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.visibility.final_delivery(terminal),
+        };
         self.state.note = None;
         let generation = text.generation;
         self.latest_text = (!text.text.as_str().is_empty()).then_some(text);
@@ -1010,6 +1066,9 @@ impl Live {
         let streamed = self.streamed_text();
         let delivered = match terminal {
             Terminal::Answered(reply) => self.finalize(reply, generation).await,
+            Terminal::Failed(line) if self.visibility.defers_activity() => {
+                self.finalize(OutboundReply::text(line), generation).await
+            }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
                     self.finalize(OutboundReply::text(ended(&partial, &line)), generation)
@@ -1054,7 +1113,7 @@ impl Live {
                     }
                 }
             }
-            Terminal::Silent if self.silent_until_success => {
+            Terminal::Silent if !self.visibility.keeps_partial_on_silent() => {
                 self.discard().await;
                 Delivery::NotDelivered
             }
@@ -1340,6 +1399,10 @@ async fn run(
                 if cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
                     tracing::info!(event = "gateway_session_stop_requested", transport = %surface.transport, via = "wall-clock", "gateway.session.stop.requested");
                 }
+            }
+            () = surface.activity.fired() => {
+                surface.open_indicators().await;
+                surface.render(Line::Status, true).await;
             }
             event = events.recv(), if events_open => match event {
                 Some(event) => surface.on_event(event).await,

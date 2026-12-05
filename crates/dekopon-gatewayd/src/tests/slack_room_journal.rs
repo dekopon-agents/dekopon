@@ -649,3 +649,293 @@ async fn room_journals_are_isolated_from_other_rooms_and_direct_messages() {
         }
     }
 }
+
+struct PauseAfterFirstExchange {
+    script: ScriptedModel,
+    parked: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ModelFactory for Arc<PauseAfterFirstExchange> {
+    fn build_bound(
+        &self,
+        _model: &Arc<ModelConfig>,
+        _runtime: tokio::runtime::Handle,
+        _cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        Ok(Arc::clone(self) as SharedModel)
+    }
+}
+
+impl ChatModel for PauseAfterFirstExchange {
+    fn complete(
+        &self,
+        messages: &[ModelMessage],
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        if self.script.0.requests() == 1 {
+            self.parked.notify_one();
+            self.release
+                .lock()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("queue supplied while the model was parked");
+        }
+        self.script.complete(messages, tools, options, on_event)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one replay observes the broker, Slack targets and journal"
+)]
+async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_burst() {
+    let directory = temporary();
+    let journal = temporary();
+    let owner_grant = ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        vec!["probe".into()],
+        BTreeMap::new(),
+        None,
+        Some("alice".parse().unwrap()),
+    );
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            owner_grant,
+            upper_proposal("first"),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            upper_proposal("after-objection"),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            mapped("bob", "cli-probe.reverse"),
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+            mapped("alice", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models = ModelScript::results([
+        Ok(script_call("probe upper --text first")),
+        Ok(script_call(
+            "probe upper --text after-objection; printf %s LATER-TOOL-RESULT",
+        )),
+        Err(InferenceError::Provider(
+            dekopon_model::error::ProviderFailure::new(
+                502,
+                "reading the synthetic response body failed",
+            ),
+        )),
+        Ok(answer("Only the latest ambient message gets an answer.")),
+        Ok(answer("The explicit request gets its own answer.")),
+        Ok(answer("An unwanted stale reply.")),
+        Ok(answer("Another unwanted stale reply.")),
+    ]);
+    let (unblock, release) = std::sync::mpsc::channel();
+    let parked = Arc::new(PauseAfterFirstExchange {
+        script: ScriptedModel(Arc::clone(&models)),
+        parked: tokio::sync::Notify::new(),
+        release: Mutex::new(release),
+    });
+    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&parked)), journal.path());
+    let follow = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&follow));
+    let mut route = room_route();
+    route.follow = true;
+
+    let root = "1700000000.000001";
+    let mut first = room_message("u1", root, root, "Run the synthetic lookup.");
+    first.addressed = Some(false);
+    first.assets.clear();
+    let follow_key = route.follow_key(&first.conversation);
+    follow
+        .stay_and_write(
+            &follow_key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let invitation = follow
+        .ticket(&follow_key, SystemTime::now())
+        .invitation()
+        .unwrap();
+    first.message_id = MessageId::Follow(root.into(), invitation);
+
+    let ambient = |user, id: &str, text, old| {
+        let mut msg = room_message(user, id, root, text);
+        msg.addressed = Some(false);
+        msg.assets.clear();
+        msg.message_id = MessageId::Follow(id.into(), invitation);
+        if old {
+            msg.received_at -= Duration::from_secs(45);
+        }
+        msg
+    };
+    let objection = ambient("u2", "1700000000.000002", "I object to that search.", true);
+    let stale = ambient(
+        "u1",
+        "1700000000.000003",
+        "Disregard my earlier suggestion.",
+        true,
+    );
+    let newest = ambient("u2", "1700000000.000004", "What actually ran?", false);
+    let other_root = "1700000000.000005";
+    let mut addressed = room_message("u1", other_root, other_root, "A separate explicit request");
+    addressed.addressed = Some(true);
+    addressed.assets.clear();
+    addressed.received_at -= Duration::from_secs(45);
+
+    let driver = Arc::new(RoomDriver::default());
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+    };
+    let active = tokio::spawn(run(first.clone()));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("turn reached second model call");
+    tokio::join!(
+        run(objection.clone()),
+        run(stale.clone()),
+        run(newest.clone()),
+        run(addressed.clone())
+    );
+    assert_eq!(
+        models.requests(),
+        1,
+        "queued speakers do not borrow the active leg"
+    );
+    assert!(driver.0.lock().is_empty());
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let replies = driver.0.lock();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0].0, first.reply);
+    assert!(
+        replies[0]
+            .1
+            .contains("Anything I already did was not undone.")
+    );
+    assert_eq!(
+        replies[1],
+        (
+            newest.reply.clone(),
+            "Only the latest ambient message gets an answer.".into()
+        )
+    );
+    assert_eq!(
+        replies[2],
+        (
+            addressed.reply.clone(),
+            "The explicit request gets its own answer.".into()
+        )
+    );
+    assert_eq!(models.requests(), 5);
+    assert_eq!(
+        follow.ticket(&follow_key, SystemTime::now()).invitation(),
+        Some(invitation)
+    );
+
+    let prompt = models
+        .prompt(3)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt.contains("LATER-TOOL-RESULT"), "{prompt}");
+    assert!(
+        prompt.contains("Messages can arrive during an earlier turn."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Anything I already did was not undone."),
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt
+            .matches("was kept as context; it did not start a turn")
+            .count(),
+        2,
+        "{prompt}"
+    );
+    assert!(prompt.contains("[gateway: authenticated participant: bob]\nI object to that search."));
+    assert!(
+        prompt.contains(
+            "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion."
+        )
+    );
+
+    let mut claims = Vec::new();
+    let mut runs = 0;
+    while let Ok(observed) = observed.try_recv() {
+        match observed.request {
+            BrokerRequest::Capabilities {
+                attestation: Some(claim),
+            } => claims.push(claim.subjects),
+            BrokerRequest::Run {
+                attestation: Some(claim),
+                ..
+            } => {
+                runs += 1;
+                assert_eq!(claim.subjects, first.subject);
+            }
+            BrokerRequest::Capabilities { attestation: None }
+            | BrokerRequest::Run {
+                attestation: None, ..
+            }
+            | BrokerRequest::Invoke { .. }
+            | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::PrepareGeneration { .. }
+            | BrokerRequest::CommitGeneration { .. }
+            | BrokerRequest::AbortGeneration { .. }
+            | BrokerRequest::ObserveGeneration => panic!("unexpected broker request {observed:?}"),
+        }
+    }
+    assert_eq!(runs, 2, "both provider commands used the active speaker");
+    assert_eq!(
+        claims,
+        [
+            first.subject.clone(),
+            objection.subject.clone(),
+            stale.subject.clone(),
+            newest.subject.clone(),
+            addressed.subject.clone()
+        ]
+    );
+    let stem = ConversationKey::of(&route.agent, &route.transport, &first.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(rows.len(), 5);
+    for ((header, _), inbound) in rows
+        .iter()
+        .zip([&first, &objection, &stale, &newest, &addressed])
+    {
+        assert_eq!(
+            header["roomMessage"]["messageId"],
+            json!(inbound.message_id.to_string())
+        );
+    }
+    let failed = rows[0].1.as_array().unwrap();
+    assert_eq!(
+        failed[2]["exchange"]["result"]["outcome"],
+        json!({"Exit": 0})
+    );
+    assert_eq!(failed[3]["assistant"]["text"], replies[0].1);
+    assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
+    assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
+}
