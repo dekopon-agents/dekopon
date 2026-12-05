@@ -369,7 +369,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let wakes = crate::wake::SessionWakes::new(
-        anchor(),
+        (anchor(), std::time::Instant::now()),
         Arc::clone(&store),
         ResolvedBroker {
             socket_path: directory.path().join("absent.sock"),

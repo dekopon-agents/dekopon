@@ -119,7 +119,7 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
         journal,
         STEM.to_owned(),
         Admission {
-            grant,
+            audience: Audience::Grant(grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -134,7 +134,7 @@ fn persist_pins(journal: &Journal, tools: JournalMemoryTools<'_>) {
 
 fn recalled_pins(journal: &Journal) -> Vec<Option<Rung>> {
     journal
-        .recall(STEM, &grant(), window(), SystemTime::now())
+        .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
         .unwrap()
         .snapshot
         .unwrap()
@@ -179,7 +179,7 @@ fn an_unlocked_reader_never_resets_a_journal() {
                 let lookup = journal.record_lookup(STEM, first).unwrap().unwrap();
                 assert_eq!(lookup.records[0].header.id, first);
                 let recalled = journal
-                    .recall(STEM, &grant(), window(), SystemTime::now())
+                    .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
                     .unwrap();
                 assert_eq!(recalled.snapshot.unwrap().records[0].header.id, first);
                 reads.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +213,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let path = journal.path(STEM);
     let inode = fs::metadata(&path).unwrap().ino();
     let snapshot = journal
-        .recall(STEM, &grant(), window(), now)
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -236,7 +236,9 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let reader = &journal;
         let worker = scope.spawn(move || {
-            let recalled = reader.recall(STEM, &grant(), window(), now).is_ok();
+            let recalled = reader
+                .recall(STEM, &Audience::Grant(grant()), window(), now)
+                .is_ok();
             let sealed = reader.sealed(STEM, RETENTION).is_ok();
             let read = tools_for(reader, grant()).read(
                 dekopon_agent::memory_tools::Target::Record(kept.0.get()),
@@ -259,7 +261,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let after: Vec<_> = projected.messages.iter().map(message_text).collect();
     assert_eq!(after, before);
     let fresh = journal
-        .recall(STEM, &grant(), window(), now)
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -414,7 +416,7 @@ fn no_reader_decodes_a_body() {
     drop(journal);
     let journal = open(dir.path());
     let recalled = journal
-        .recall(STEM, &grant(), window(), now)
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -752,7 +754,9 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
                 .unwrap();
             drop(journal);
             let journal = open(dir.path());
-            let recalled = journal.recall(&stem, &grant(), window, at).unwrap();
+            let recalled = journal
+                .recall(&stem, &Audience::Grant(grant()), window, at)
+                .unwrap();
             assert_eq!(recalled.next_asset_id, 3);
             assert_eq!(recalled.assets.len(), 1);
             let row = &recalled.assets[0];
@@ -800,7 +804,11 @@ fn the_agent_cap_evicts_the_oldest_whole_record_across_conversations() {
     let now = SystemTime::now();
     let agent = "reviewer".parse().unwrap();
     let first = ConversationKey::shared(&agent, "slack", "first").journal_stem();
-    let second = ConversationKey::shared(&agent, "slack", "second").journal_stem();
+    let second = ConversationKey::shared(&agent, "slack", "second")
+        .slack_room(None)
+        .journal_stem();
+    assert!(second.starts_with("reviewer/room-"));
+    assert!(!first.starts_with("reviewer/room-"));
     let other =
         ConversationKey::shared(&"another".parse().unwrap(), "slack", "third").journal_stem();
     append_user(&journal, &first, now - Duration::from_secs(2), "middle");
@@ -962,7 +970,7 @@ fn a_v2_file_resets_at_boot() {
     assert!(!path.exists());
     assert!(
         journal
-            .recall(STEM, &grant(), window(), SystemTime::now())
+            .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
             .unwrap()
             .snapshot
             .is_none()
@@ -1080,7 +1088,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
     for turn in 0..12 {
         append_user(&journal, STEM, now, &format!("turn {turn}"));
         let snapshot = journal
-            .recall(STEM, &grant(), limits, now)
+            .recall(STEM, &Audience::Grant(grant()), limits, now)
             .unwrap()
             .snapshot
             .unwrap();
@@ -1112,7 +1120,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
 
 fn project_native(journal: &Journal) -> Vec<ModelMessage> {
     let snapshot = journal
-        .recall(STEM, &grant(), window(), SystemTime::now())
+        .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
         .unwrap()
         .snapshot
         .unwrap();

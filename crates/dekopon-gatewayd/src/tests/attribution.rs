@@ -64,7 +64,7 @@ async fn dm_message_steer_and_follow_keep_authenticated_attribution_in_prompt_an
             .unwrap()
             .unwrap();
         let mut follow = message("one more");
-        follow.message_id = MessageId::Follow("follow-id".into());
+        follow.message_id = MessageId::Follow("follow-id".into(), 0);
         run_session(
             Arc::clone(&runner),
             route,

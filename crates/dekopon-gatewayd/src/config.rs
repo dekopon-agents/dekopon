@@ -2658,11 +2658,15 @@ fn resolve_with_service(
                 problems.push(ConfigProblem::FollowWithoutJournal { route: index });
             }
             let supported = transports.iter().any(|transport| {
-                matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } | TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
+                let slack = matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport);
+                let discord = matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport);
+                (slack || discord) && matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| match kind {
+                    ConversationKind::Channel | ConversationKind::Thread => true,
+                    ConversationKind::GroupDirectMessage => slack,
+                    ConversationKind::DirectMessage => false,
+                }))
             });
-            if !supported
-                || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
-            {
+            if !supported {
                 problems.push(ConfigProblem::UnsupportedFollowRoute { route: index });
             }
         }
@@ -3557,7 +3561,7 @@ pub enum ConfigProblem {
     #[error("routes[{route}]: follow needs sessions.journal")]
     FollowWithoutJournal { route: usize },
     #[error(
-        "routes[{route}]: follow requires a Slack channel/thread route or a Discord channel/thread route with messageContent enabled"
+        "routes[{route}]: follow requires a Slack channel, thread, or group DM route or a Discord channel/thread route with messageContent enabled"
     )]
     UnsupportedFollowRoute { route: usize },
     #[error("routes[{route}]: ambient.pullRequestLinks requires a Slack channel/thread route")]
@@ -4503,7 +4507,7 @@ routes:
     }
 
     #[test]
-    fn slack_follow_loads_only_for_durable_channel_and_thread_routes() {
+    fn slack_follow_accepts_channels_threads_and_group_dms() {
         let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
         let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    follow: true\n";
@@ -4511,6 +4515,15 @@ routes:
             resolved(&format!("{journal}{slack}{route}"))
                 .unwrap()
                 .routes[0]
+                .follow
+        );
+        assert!(
+            resolved(&format!(
+                "{journal}{slack}{}",
+                route.replace("channel, thread", "groupDirectMessage")
+            ))
+            .unwrap()
+            .routes[0]
                 .follow
         );
         let error = resolved(&format!(

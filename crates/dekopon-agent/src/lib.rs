@@ -407,6 +407,11 @@ impl BrokerLeg {
         self
     }
 
+    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
+        self.client.set_send_gate(gate);
+        self
+    }
+
     #[must_use]
     pub fn with_job_control(mut self, jobs: Arc<dyn JobControl>) -> Self {
         self.jobs = Some(jobs);
@@ -738,6 +743,27 @@ impl CapabilityInvoker for BrokerLeg {
 }
 
 #[cfg(unix)]
+fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
+    use dekopon_shell::RunResult;
+    if matches!(error, ClientError::AdmissionEnded) {
+        RunResult::Returned(CapabilityCallResult::Denied {
+            reason: "session-cancelled".to_owned(),
+        })
+    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+        RunResult::Uncertain(CapabilityCallResult::Denied {
+            reason: format!(
+                "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
+            ),
+        })
+    } else {
+        RunResult::Returned(CapabilityCallResult::Failed {
+            error: error.to_string(),
+            detail: None,
+        })
+    }
+}
+
+#[cfg(unix)]
 impl BrokerLeg {
     const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
 
@@ -869,19 +895,7 @@ impl BrokerLeg {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             }),
-            Some(Err(error))
-                if !matches!(&error, ClientError::Remote { .. }) && !error.may_have_executed() =>
-            {
-                RunResult::Returned(CapabilityCallResult::Failed {
-                    error: error.to_string(),
-                    detail: None,
-                })
-            }
-            Some(Err(error)) => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: format!(
-                    "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
-                ),
-            }),
+            Some(Err(error)) => run_failure(error),
             Some(Ok(response)) => {
                 let streams = dekopon_shell::Streams {
                     stdin: None,
@@ -1110,6 +1124,9 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, receipt)
             }
+            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
+                reason: "session-cancelled".to_owned(),
+            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {

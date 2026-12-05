@@ -44,12 +44,21 @@ pub(crate) struct TurnRecord {
     pub turn: TurnId,
     pub at_ms: u64,
     pub grant: GrantDigest,
+    pub room_message: Option<RoomMessage>,
     pub model: ModelKey,
     pub original: Vec<Item>,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,
     pub assets: Vec<AssetRow>,
     pub next_asset_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RoomMessage {
+    pub author: dekopon_core::Subject,
+    pub message_id: String,
+    pub native_root: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

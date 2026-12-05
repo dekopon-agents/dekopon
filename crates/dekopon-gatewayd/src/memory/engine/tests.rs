@@ -745,13 +745,12 @@ impl ModelFactory for FaultingFactory {
                 .open(&temporary)
                 .unwrap();
             out.write_all(&original).unwrap();
-            std::fs::OpenOptions::new()
+            let displaced = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&self.path)
-                .unwrap()
-                .set_len(0)
                 .unwrap();
             std::fs::rename(temporary, &self.path).unwrap();
+            displaced.set_len(0).unwrap();
         }
         Ok(Arc::<Script>::clone(&self.script))
     }

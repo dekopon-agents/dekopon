@@ -6,23 +6,23 @@ const PR: &str = "https://github.com/acme/widget/pull/17";
 #[tokio::test(start_paused = true)]
 async fn an_unmapped_posters_ambient_pr_link_is_traced_silently_and_leaves_the_mention_reply_slot()
 {
-    refused_ambient_link_then_mention(
+    native_join(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
         "unmapped-subject",
         crate::session::DEFAULT_STRANGER_REPLY,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_agent_denied_posters_ambient_pr_link_is_traced_silently_but_its_mention_is_answered() {
-    refused_ambient_link_then_mention(
+    native_join(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::AgentDenied {
             principal: "simon".parse().unwrap(),
         },
         "agent-denied",
         "You don't have access to this agent. Rules are rules, and I don't write them.",
-    )
+    ))
     .await;
 }
 

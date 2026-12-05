@@ -148,8 +148,12 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 recalled,
             } = reply;
             let stem = key.journal_stem();
-            let next_asset_id = access.next_asset_id();
-            let inventory = store.inventory(&access);
+            let (next_asset_id, inventory) = match &keep {
+                Keep::SlackRoom { .. } => (1, Vec::new()),
+                Keep::Everything | Keep::ExchangesOnly => {
+                    (access.next_asset_id(), store.inventory(&access))
+                }
+            };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
             let appended = journal.append(

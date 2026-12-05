@@ -66,21 +66,20 @@ probe can only read.
 
 ## Conversation memory as a trust surface
 
-Memory never grants authority ([memory](memory.md)). What it widens is time and audience.
+[Memory](memory.md) extends how long inputs persist and who can recall them.
 
-- **Time.** On a one-shot route an injected instruction dies with its session. History keeps it in
-  prompts until the window, idle timeout or retention drops it. Agent storage carries it across
-  people and sessions. Instance storage carries it across one person's transports and sessions
-  with the same agent.
-- **Audience.** Shared scope replays each participant's text and the agent's answers into prompts
-  others start. The chat service decides how wide a conversation is: a Discord message outside a
-  thread shares the whole channel.
-- **Revocation.** A changed grant drops history before the next turn, but the check compares
-  capability names only, so tightening a constraint set keeps what was read under the looser one.
-  Dropping history removes it from future prompts, not from the chat transcript or the telemetry
-  store.
-- **Residence.** History lives under the gateway UID, in memory and, with a journal, in 0600 files.
-  The UID boundary separates it from the broker, not from other processes running as the gateway.
+- **Time.** One-shot inputs expire with the session. History survives until a window, idle timeout
+  or retention limit drops it. Agent storage spans people and sessions. Instance storage spans
+  one person's transports and sessions with that agent.
+- **Audience.** Shared scope replays dialogue across speakers. A Discord conversation outside a
+  thread spans its channel. In shared-journal Slack group DMs and invited private threads,
+  registered speakers also recall tool arguments and results obtained under others’ grants.
+  Fresh calls use the current speaker’s authority. Across group DM IDs, Slack supplies visible history.
+- **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
+  capability names, so tighter constraints alone preserve earlier results. Chat transcripts and
+  telemetry retain their own copies.
+- **Residence.** The gateway UID owns resident history and 0600 journal files. Processes running
+  under that UID can read them.
 
 ## Signed downloads
 
