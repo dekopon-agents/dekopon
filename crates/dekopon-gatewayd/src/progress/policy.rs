@@ -455,7 +455,10 @@ impl Pending {
             {
                 Terminal::Silent
             }
-            terminal => self.inputs.visibility.final_delivery(terminal),
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.inputs.visibility.final_delivery(terminal),
         };
         record_terminal(&terminal, &self.counters, 0, 0);
         let reply = match terminal {
@@ -1048,7 +1051,10 @@ impl Live {
             {
                 Terminal::Silent
             }
-            terminal => self.visibility.final_delivery(terminal),
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.state.note = None;
         let generation = text.generation;
