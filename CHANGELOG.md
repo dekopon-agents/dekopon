@@ -7,6 +7,18 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.108.0] - 2026-12-07
+
+### Added
+
+- Support a native-only journal projection that preserves original history and explicit memory read-back.
+
+## [dekopon-chart-0.95.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.95.0 targets core v0.108.0 and renders the `v0.108.0` image tag.
+
 ## [0.107.0] - 2026-12-05
 
 ### Added
