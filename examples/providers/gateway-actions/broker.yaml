@@ -14,7 +14,7 @@ capabilities:
       gateway-actions.watch: {} # recheck a read-only script
       gateway-actions.schedule-digest: {} # recurring mapped-space digest
       gateway-actions.check-watch: {} # authorize a saved probe as its owner
-      gateway-actions.deliver-wake: {} # deliver a saved wake or subscription
+      gateway-actions.deliver-wake: {} # read a saved wake into its original conversation
       gateway-actions.list-wakes: {} # list pending wakes in scope
       gateway-actions.cancel-wake: {} # cancel a pending wake in scope
       gateway-actions.list-subscriptions: {} # list existing subscriptions in scope

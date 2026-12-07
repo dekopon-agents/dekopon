@@ -884,21 +884,9 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.progress", resourc
         json!({"constraints": {"timeoutMs": 2_000}, "capabilities": capabilities});
 }
 
-async fn boot_with(
-    directory: tempfile::TempDir,
-    responses: Vec<Value>,
-    conversation_scope: Option<&str>,
-    progress_detail: &str,
-    stream: bool,
-    timing: &Timing,
-) -> Fixture {
-    let _already_set =
-        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
-    let uid = dekopon_brokerd::current_uid();
-
-    let broker_path = directory.path().join("broker.json");
+fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String) {
     let mut policies = broker_policies();
-    let mut broker_document = broker_config(directory.path(), uid);
+    let mut broker_document = broker_config(directory, uid);
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_broker(
@@ -930,6 +918,23 @@ async fn boot_with(
         wakes,
         timing.grant_progress,
     );
+    (broker_document, policies)
+}
+
+async fn boot_with(
+    directory: tempfile::TempDir,
+    responses: Vec<Value>,
+    conversation_scope: Option<&str>,
+    progress_detail: &str,
+    stream: bool,
+    timing: &Timing,
+) -> Fixture {
+    let _already_set =
+        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
+    let uid = dekopon_brokerd::current_uid();
+
+    let broker_path = directory.path().join("broker.json");
+    let (broker_document, policies) = fixture_broker(directory.path(), uid, timing);
     write_owner_only(
         &directory.path().join("policies.cedar"),
         policies.as_bytes(),

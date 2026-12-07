@@ -169,8 +169,8 @@ host_action!(
 host_action!(
     DeliverWake,
     "deliver-wake",
-    "Deliver a scheduled or subscribed wake to its original conversation",
-    LocalWrite
+    "Read a saved wake into a turn for its original conversation",
+    ReadOnly
 );
 
 impl Provider for GatewayActions {
