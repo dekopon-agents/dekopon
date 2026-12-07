@@ -1,0 +1,14 @@
+[package]
+name = "fs-core-poc"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+description = "Proof of concept for dekopon:storage/workspace (deko-fs core storage). Not part of the dekopon workspace."
+
+# Its own workspace, so the dekopon workspace and lockfile stay untouched.
+[workspace]
+
+[dependencies]
+parking_lot = "0.12"
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
