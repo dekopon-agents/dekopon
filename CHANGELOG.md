@@ -7,6 +7,34 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.109.0] - 2026-12-07
+
+### Added
+
+- Slack channel routes can start a turn using an explicit regex and optional instructions.
+
+### Changed
+
+- Use minWatchIntervalMs for recurring wake probes and meteredModels for budget filters.
+- Authorize gateway progress, inspection, wakes and background job actions through the broker, and separate job and wake probe runtime limits.
+- Replace built-in Slack pull-request link handling with operator-configured message regex triggers.
+
+### Removed
+
+- The built-in ambient.pullRequestLinks setting and implicit PR subscription creation.
+- Route follow toggle. Authorize the provider stay and leave actions explicitly in Cedar.
+- Route progressNotes. Register gateway-actions and authorize gateway-actions.progress in Cedar.
+
+### Fixed
+
+- Keep Slack room history and private-thread isolation independent of agent-selected follow.
+
+## [dekopon-chart-0.96.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.0 targets core v0.109.0 and renders the `v0.109.0` image tag.
+
 ## [0.108.0] - 2026-12-07
 
 ### Added
