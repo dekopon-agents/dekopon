@@ -513,7 +513,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
             "clientCaFile": tls.join("ca.crt")
         },
         "jailIdentity": JAIL,
-        "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "meteredModels": ["claude"]}}
+        "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "models": ["claude"]}}
     });
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
@@ -637,7 +637,7 @@ async fn boot_never_echoes_auth_file_content() {
                 "clientCaFile": tls.join("ca.crt")
             },
             "jailIdentity": JAIL,
-            "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "meteredModels": ["codex"]}}
+            "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "models": ["codex"]}}
         });
         let path = write_config(root.path(), &config);
         let (capture, guard) = capture_spans();
