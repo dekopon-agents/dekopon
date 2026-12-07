@@ -13,7 +13,7 @@ The model proposes; a separate broker authorizes and executes provider effects.
   capabilities, credentials, providers, audit, or external effects.
 - The code is the reference for keys, fields, defaults, events and errors: read the types,
   `dekopon-gatewayd check`, `dekopon-brokerd check` and `--help`, not a doc.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation and review conventions.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation conventions.
 - Write documentation only under the [Documentation](#documentation) rules, then make what survives
   clear with the [`succinct-docs` skill](.claude/skills/succinct-docs/SKILL.md).
 - This file and the documents it links are the whole contract. A cloud agent in a bare checkout has
@@ -253,7 +253,8 @@ Typed variants are what callers match on to refuse; a string can only be printed
       Io { kind: io::ErrorKind },
   }
   ```
-- No: `Err(format!("asset too large: {bytes}"))`, `anyhow!("read failed")`, `Io(io::Error)` across the broker boundary, `assert!(msg.contains("too large"))` in a test.
+- No: `Err(format!("asset too large: {bytes}"))`, `Io(io::Error)` across the broker boundary, `assert!(msg.contains("too large"))` in a test.
+- No: `anyhow`, binaries included; a `main` prints a typed error with `dekopon_core::error_chain`.
 - Yes: an exhaustive `category()` on an error enum; callers match variants, never formatted strings.
 
 ### Dispatch
@@ -262,11 +263,22 @@ A closed enum makes the compiler find every match arm when the next kind arrives
 
 - Yes: `enum Source { File { fd: OwnedFd, cursor: u64, len: u64 } }` … `match source { Source::File { .. } => … }`
 - No: `Box<dyn AssetSource>` with one implementer, or `trait Source { fn read(&mut self, …) }` plus generics threaded through every caller.
+- Yes: a trait with two implementers today, or one for a backend family the owner named.
 - Yes: an implementation declares its capabilities once and callers consult that declaration; content counting passes `TextUnit::Chars` or `TextUnit::Bytes` to the implementation, not a transport-name branch.
-- Yes: a produced outcome is an enum with its label derived by exhaustive match, not a string used for dispatch.
 - Yes: `match state { State::Open => true, State::Draining | State::Closed => false }` on an enum this crate defines.
 - No: `matches!(state, State::Open)`, a wildcard arm or a `let … else` refusal on an enum this crate defines; each hides the next variant instead of making the match exhaustive.
 - Yes: an exhaustive `match (kind, shape)` with explicit `false` arms for permissions on enums this crate owns.
+
+### Tables
+
+Adding a case should add a row, and a string another system reads is a contract.
+
+- Yes: parallel cases in scope as rows and one runner, like brokerd's `const LINTS: &[Lint]` and `run`, when that cuts net lines and adds no crate.
+- No: repeated match arms, copied check functions or a block per case.
+- Yes: a string that leaves the process (wire, Cedar context, dashboards, names) as a hand-written exhaustive `match`: it is the literal table, and a missing arm fails to compile.
+- No: a label derived from a variant's name; strum, a derive or a label crate.
+- Yes: a documented knob, even when no deployment sets it.
+- No: an undocumented seam with one plug: a hook no production code calls, a generic with one instantiation.
 
 ### Newtypes
 
@@ -298,22 +310,21 @@ change exists to remove.
 
 Own only what you store; a clone that satisfies the borrow checker is a design smell.
 
-- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<Mutex<Table>>`; lock, copy the field out, unlock, then `.await`.
-- No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`; `let g = m.lock(); client.send(&*g).await`.
+- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<parking_lot::Mutex<Table>>`.
+- No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`.
 - Yes: fixed lifecycle steps encoded as types or consumed tickets, not a `finished: bool` checked at run time.
 
 ### Async
 
 tokio is the runtime; the `bindgen!` host traits are already `async fn` in traits, so ours are too.
 
-- Yes: `trait Sink { fn write(&mut self, chunk: &[u8]) -> impl Future<Output = io::Result<()>> + Send; }` where a spawn needs it; `dekopon_core::offload(move || blob.read()).await`.
+- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_core::offload(move || blob.read()).await`.
 - No: `#[async_trait]`, `Pin<Box<dyn Future<Output = …>>>` in a signature, `std::fs::read` inside an `async fn`.
 
 ### Concurrency
 
 Every task, thread, queue and lock has an owner, a bound and a shutdown path. Before adding one,
-name what already bounds the work (a session gate, `&mut self`, a lock that already serializes
-it); if something does, add nothing, and prefer deleting a redundant primitive to adding a new one.
+apply [Delete before adding](#proportionate-remedies).
 [`clippy.toml`](clippy.toml) bans the raw forms below through `disallowed-methods` and
 `disallowed-types`, beside the workspace `await_holding_*` lints. A production use needs a site
 `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
@@ -321,7 +332,8 @@ and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are 
 `dekopon_core::offload`. Tests are exempt at each crate root.
 
 - Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_core::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
-- No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `tokio::sync::Mutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation); a CI script, registry file or grep gate to enforce any of this.
+- No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `tokio::sync::Mutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation).
+- Yes: a peer-claimed length enforced, never preallocated from; state kept across turns deduplicated or evicted; deadlines and exit observers on spawned threads, connections and network reads.
 - Yes: one owner of a terminal race's compare-and-swap, returning a `#[must_use]` result.
 
 ### Dependencies
@@ -399,13 +411,19 @@ config keys and values, chart values and mounts, a deletion, a proof-gate invari
 must-holds, a P1 under [Proportionate remedies](#proportionate-remedies) (a process-killing input,
 whatever the path), the repository's own boundaries section, and three sections of this file:
 [Errors](#errors), [Panics](#panics) and [Boundaries that must survive](#boundaries-that-must-survive).
-`guideline` is any other rule in this section, quoted by heading. `taste` is advisory. Only an
-`introduced` or `exposed` `contract` finding makes the verdict `FIX REQUIRED`; it carries
-`file:line`, the concrete failure and the exact fix. Every other finding goes under `Follow-ups` in the report and never blocks.
+`guideline` is any other rule in this section, quoted by heading. `taste` is advisory. The verdict
+is the report's last line, `ACCEPT` or `FIX REQUIRED`, and only an `introduced` or `exposed`
+`contract` finding makes it `FIX REQUIRED`; that finding carries `file:line`, the concrete failure
+and the exact fix. Every other finding goes under `Follow-ups` in the report and never blocks.
 
 **Evidence standard.** A finding names what it saw, not what it suspects; "this could leak" is not
 a finding until the line that leaks is named. A claim in the editor's report ("mirrors
-`DiskBlob::reclaim`") is checked, not trusted.
+`DiskBlob::reclaim`") is checked, not trusted. A claim about a dependency's behaviour is checked
+against its source at the locked version and cites the line.
+
+**Test findings.** For each new test, name the change that would make it fail; a test that cannot
+fail is a finding, even when the brief named it. Check each new test against [Tests](#tests) and
+the brief, one required assertion at a time.
 
 **The lane report** ends with one fixed heading, `Choices I made`: every place the editor read
 the brief's intent over its text and did something the text did not say, one line each with the
@@ -418,7 +436,33 @@ rewording.
 **Concurrency findings** name the owner and bound the change is missing, or the existing owner that
 makes a new primitive redundant; "this could race" is not a finding until the interleaving is named.
 
+**Recurring failures.**
+
+- A discarded error (`map_err(|_| …)`, `let _ = fallible()`, a bool or `Option` from a multi-cause
+  check) keeps its cause in a returned error naming the failed check, or in a tracing event at the
+  discard site with the cause kind or errno. Each refusal or failure cause is emitted once.
+- Errors are classified on the axis callers act on, retryable or permanent and executed or not:
+  never permanent exhaustion as transient, completed work as timed out, or a clean exit with daemon
+  work dead.
+- Validation reports every conflict together, then fails; never only the first, never last-wins
+  duplicate keys.
+- HTTP and model clients, Wasmtime engines, linkers, compiled components and workers are built once
+  per process or session, not per request.
+- Every new public item, dependency, config field and error variant has a non-test consumer in the
+  same PR: code that reads it, not a deployment that sets it ([Tables](#tables)). Otherwise it is
+  private or deleted; parsed-but-unread config and unreachable variants are not scaffolding.
+- One definition per fact: a validator or constant mirroring an authority shares its definition or
+  carries an equality-pinning test, and never accepts what the authority rejects.
+- The lints in [`Cargo.toml`](Cargo.toml) and [`clippy.toml`](clippy.toml) stay, including the bans on
+  `dbg!`, `todo!` and `unimplemented!`; an allowance is a site `#[expect(…, reason)]`, never module-
+  or crate-wide (tests lift the concurrency bans, per [Concurrency](#concurrency)).
+
 **The PR reviewer** reads the assembled change for what only the whole shows: one definition per
 fact across lanes, seams matching on both sides, deletions complete, docs describing only the new
 behaviour, `Changelog:` commit lines present (`Fixed` only for bugs in released code), work that grows with
 a stream, wire parsers that refuse the unknown. It does not re-run the per-lane rubric.
+
+**Not a finding.** Proposals to add checks, gates, approvals or re-verification are not findings.
+Neither is what [Tables](#tables) or [Proportionate remedies](#proportionate-remedies) keeps, a size
+or line count on its own, or a file that necessarily changes with an allowed one (a lockfile entry
+for an allowed dependency, a regenerated artifact).
