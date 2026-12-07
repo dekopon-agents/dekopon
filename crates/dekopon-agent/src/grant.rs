@@ -14,33 +14,7 @@ pub struct SessionGrants {
     metering: Arc<Metering>,
     agent: AgentId,
     open: Mutex<Vec<(VmSession, Admission)>>,
-    ledger: Option<Arc<dyn GrantLedger>>,
 }
-
-pub trait GrantLedger: Send + Sync {
-    fn carved(
-        &self,
-        agent: &AgentId,
-        session: &VmSession,
-        model: &str,
-        estimate: Tokens,
-    ) -> Result<(), GrantLedgerFailed>;
-
-    fn tallied(&self, session: &VmSession, spent: Tokens) -> Result<(), GrantLedgerFailed>;
-
-    fn released(&self, session: &VmSession, release: GrantRelease)
-    -> Result<(), GrantLedgerFailed>;
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GrantRelease {
-    Tallied,
-    Unreturned,
-}
-
-#[derive(Clone, Copy, Debug, Error)]
-#[error("the gateway could not record this grant")]
-pub struct GrantLedgerFailed;
 
 #[derive(Debug, Error)]
 pub enum GrantRefusal {
@@ -48,8 +22,6 @@ pub enum GrantRefusal {
     Budget(Refusal),
     #[error("this turn already holds its maximum of open grants")]
     Full,
-    #[error(transparent)]
-    Ledger(#[from] GrantLedgerFailed),
 }
 
 impl SessionGrants {
@@ -59,14 +31,7 @@ impl SessionGrants {
             metering,
             agent,
             open: Mutex::new(Vec::with_capacity(MAX_OPEN_GRANTS)),
-            ledger: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_ledger(mut self, ledger: Arc<dyn GrantLedger>) -> Self {
-        self.ledger = Some(ledger);
-        self
     }
 
     pub fn carve(
@@ -75,8 +40,6 @@ impl SessionGrants {
         model: &str,
         estimate: Tokens,
     ) -> Result<(), GrantRefusal> {
-        // The lock is held through the ledger write so a same-session carve cannot reuse a hold
-        // that a failed write is about to refund.
         let mut open = self.open.lock();
         if open.iter().any(|(open, _)| *open == session) {
             return Ok(());
@@ -98,13 +61,6 @@ impl SessionGrants {
                 estimate,
             )
             .map_err(GrantRefusal::Budget)?;
-        if let Some(ledger) = &self.ledger
-            && let Err(failed) =
-                ledger.carved(&self.agent, &session, model, admission.estimate().input)
-        {
-            admission.settle(Outcome::NotSent);
-            return Err(GrantRefusal::Ledger(failed));
-        }
         open.push((session, admission));
         Ok(())
     }
@@ -119,22 +75,18 @@ impl SessionGrants {
             ..ModelUsage::default()
         });
         admission.settle(Outcome::Succeeded);
-        if let Some(ledger) = &self.ledger {
-            report(session, ledger.tallied(session, spent));
-            report(session, ledger.released(session, GrantRelease::Tallied));
-        }
     }
 
     pub fn release(&self, session: &VmSession) {
         if let Some(admission) = self.take(session) {
-            self.unreturned(session, admission);
+            Self::unreturned(admission);
         }
     }
 
     pub fn release_all(&self) {
         let open = std::mem::take(&mut *self.open.lock());
-        for (session, admission) in open {
-            self.unreturned(&session, admission);
+        for (_, admission) in open {
+            Self::unreturned(admission);
         }
     }
 
@@ -144,26 +96,13 @@ impl SessionGrants {
         Some(open.swap_remove(index).1)
     }
 
-    fn unreturned(&self, session: &VmSession, admission: Admission) {
+    fn unreturned(admission: Admission) {
         admission.settle_with_kind(Outcome::Failed, "grant_unreturned");
-        if let Some(ledger) = &self.ledger {
-            report(session, ledger.released(session, GrantRelease::Unreturned));
-        }
     }
 }
 
 impl Drop for SessionGrants {
     fn drop(&mut self) {
         self.release_all();
-    }
-}
-
-fn report(session: &VmSession, recorded: Result<(), GrantLedgerFailed>) {
-    if recorded.is_err() {
-        tracing::warn!(
-            event = "agent_grant_ledger_failed",
-            vm.session = session.as_str(),
-            "agent.grant.ledger.failed"
-        );
     }
 }
