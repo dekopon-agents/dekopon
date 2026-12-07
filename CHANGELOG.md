@@ -7,6 +7,18 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.109.1] - 2026-12-07
+
+### Fixed
+
+- A successful follow leave ends sender-only continuation in a private Slack thread without an active invitation.
+
+## [dekopon-chart-0.96.1] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.1 targets core v0.109.1 and renders the `v0.109.1` image tag.
+
 ## [0.109.0] - 2026-12-07
 
 ### Added
