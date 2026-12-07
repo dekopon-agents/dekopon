@@ -671,7 +671,7 @@ impl DiscordTransport {
             control_text: None,
             slack_private_follow: false,
             slack_room_text: None,
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Discord,
             subject: Subject::discord_user(user_id)

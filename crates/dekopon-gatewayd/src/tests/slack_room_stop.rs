@@ -24,15 +24,13 @@ async fn room_config(
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["follow"] = json!(true);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
         "durable": {"path": directory.join("state").join("state.sqlite")}});
     if watch_jobs {
-        doc["routes"][0]["wakes"] = json!(true);
-        doc["routes"][0]["limits"] = json!({"jobTimeoutMs": 10000});
+        doc["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 10000});
         doc["sessions"]["wakes"] = json!({});
     }
     let config = resolved(directory, &doc).await;
@@ -399,7 +397,7 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
             frame: FrameLimits::default(),
         };
         let script = if child {
-            "{ probe upper --text first; probe upper --text second; } & wait"
+            "{ probe upper --text first; probe upper --text second; } & sleep 1"
         } else {
             "probe upper --text first; probe upper --text second"
         };
@@ -423,7 +421,10 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
         Exchange::accept(&listener)
             .await
             .answer(ResponseEnvelope::chat_capabilities(
-                vec![capability("cli-probe.upper")],
+                vec![
+                    capability("cli-probe.upper"),
+                    capability("gateway-actions.start-job"),
+                ],
                 vec!["probe".into()],
                 BTreeMap::new(),
                 None,
@@ -431,6 +432,18 @@ async fn pending_stop_holds_the_next_call_until_the_broker_decides() {
             ))
             .await;
         if child {
+            let start = Exchange::accept(&listener).await;
+            assert!(
+                matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-job")
+            );
+            start
+                .answer(ResponseEnvelope::invocation(
+                    record_success(),
+                    vec![],
+                    vec![],
+                    vec![],
+                ))
+                .await;
             Exchange::accept(&listener)
                 .await
                 .answer(ResponseEnvelope::chat_capabilities(
@@ -1099,7 +1112,6 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["thread"]});
-    doc["routes"][0]["follow"] = json!(true);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
@@ -1507,10 +1519,46 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     );
     send(&sender, message);
     let lead = Exchange::accept(&listener).await;
-    lead.answer(listing("alice", vec![capability("cli-probe.upper")]))
+    lead.answer(listing(
+        "alice",
+        vec![
+            capability("cli-probe.upper"),
+            capability(dekopon_agent::wake::WATCH_CAPABILITY),
+        ],
+    ))
+    .await;
+    let watch = Exchange::accept(&listener).await;
+    assert!(
+        matches!(&watch.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == dekopon_agent::wake::WATCH_CAPABILITY)
+    );
+    watch
+        .answer(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        ))
         .await;
     let baseline = Exchange::accept(&listener).await;
-    baseline.answer(probe_listing()).await;
+    let mut configured = probe_listing();
+    if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
+        &mut configured.response
+    {
+        capabilities.push(capability("gateway-actions.start-read-only-probe-job"));
+    }
+    baseline.answer(configured).await;
+    let start = Exchange::accept(&listener).await;
+    assert!(
+        matches!(&start.request.request, BrokerRequest::Invoke { invocation, .. } if invocation.capability.as_str() == "gateway-actions.start-read-only-probe-job")
+    );
+    start
+        .answer(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        ))
+        .await;
     let child = Exchange::accept(&listener).await;
     assert!(
         matches!(&child.request.request, BrokerRequest::Capabilities {attestation: Some(claim), ..}

@@ -2105,10 +2105,12 @@ async fn a_follow_left_mid_turn_is_not_revived() {
     let (runner, table) = followed(broker, Arc::new(factory), journal_dir.path());
     assert!(table_slot.set(Arc::clone(&table)).is_ok());
     let driver = Arc::new(RecordingDriver::default());
+    let mut inbound = message("please stay");
+    inbound.conversation.kind = ConversationKind::Channel;
     run_session(
         runner,
         route,
-        message("please stay"),
+        inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;

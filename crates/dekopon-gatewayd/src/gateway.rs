@@ -564,7 +564,7 @@ impl Gateway {
                     for message in follow_pending.due(tokio::time::Instant::now()) {
                         let generation = self.active.load();
                         if let Some(route) = generation.routes.route(&message)
-                            && route.follow
+                            && route.supports_follow(&message.conversation)
                             && let Some(table) = self.runner.follow.as_ref()
                         {
                             let key = route.follow_key(&message.conversation);
@@ -603,7 +603,7 @@ impl Gateway {
                     };
                     let generation = self.active.load();
                     let answering = generation.routes.route(&message).is_some_and(|route| {
-                        route.job_timeout.is_some() && &route.agent == agent
+                        &route.agent == agent
                     });
                     if answering && self.drivers.contains_key(&message.transport) {
                         self.start_session(&mut sessions, &generation, message);
@@ -737,7 +737,9 @@ impl Gateway {
             && (message.slack_private_follow
                 || (message.is_slack_group_dm()
                     && (matches!(message.message_id, MessageId::Follow(..))
-                        || route.is_some_and(|(_, route)| route.follow))));
+                        || route.is_some_and(|(_, route)| {
+                            route.supports_follow(&message.conversation)
+                        }))));
         if !room_stop
             && matches!(message.message_id, MessageId::Follow(..))
             && !route.is_some_and(|(_, route)| {
@@ -765,7 +767,7 @@ impl Gateway {
             if !message.is_slack_group_dm()
                 && !message.slack_private_follow
                 && let Some(route) = generation.routes.route(&message)
-                && route.follow
+                && route.supports_follow(&message.conversation)
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
@@ -880,26 +882,31 @@ impl Gateway {
             }
             return;
         };
+        if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
+            session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
+            return;
+        }
         let inherited_thread = message
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        if addressed && route.follow && !message.is_slack_group_dm() {
+        if addressed && route.supports_follow(&message.conversation) && !message.is_slack_group_dm()
+        {
             let key = route.follow_key(&message.conversation);
             follow_pending.cancel(&key, message.subject.name());
         }
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
-            && !(route.ambient.pull_request_links && message.pull_request_links.is_some())
-            && ((route.follow
+            && message.trigger_instructions.is_none()
+            && ((route.supports_follow(&message.conversation)
                 && message.transport_kind == dekopon_broker_protocol::ChatTransportKind::Slack)
                 || (!inherited_thread
                     && !collector
                         .is_native_continuation(&RouteIdentity::of(route, &message), &message)))
         {
             if !message.is_slack_group_dm()
-                && route.follow
+                && route.supports_follow(&message.conversation)
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
@@ -983,7 +990,7 @@ impl Gateway {
                 && generation
                     .routes
                     .route(message)
-                    .is_some_and(|route| route.follow),
+                    .is_some_and(|route| route.supports_follow(&message.conversation)),
         )
     }
 
@@ -1001,7 +1008,7 @@ impl Gateway {
         if let Some(route) = generation
             .routes
             .route(message)
-            .filter(|route| route.follow)
+            .filter(|route| route.supports_follow(&message.conversation))
         {
             self.stop_group_follow(
                 stops,
@@ -1257,7 +1264,7 @@ impl Gateway {
                         let wake = fired.into_inbound();
                         dekopon_telemetry::link_span(&wake.receive_span, receipt);
                         let generation = active.load_full();
-                        if !generation.routes.route(&wake).is_some_and(|route| route.wakes && route.agent == agent) {
+                        if !generation.routes.route(&wake).is_some_and(|route| route.agent == agent) {
                             session::record_admission(&wake, "ignored", 0, Some("subscription-route-lost"));
                             ticket.answer(transport::github::Acked::Ignored);
                             return;
@@ -1335,7 +1342,6 @@ impl Gateway {
 
     fn start_wake(&self, sessions: &mut JoinSet<()>, delivery: wake::Delivery) {
         let wake::Delivery { fired, ticket } = delivery;
-        let space = fired.is_space();
         let agent = fired.agent().clone();
         let id = fired.id();
         let message = fired.into_inbound();
@@ -1343,7 +1349,7 @@ impl Gateway {
         let answering = generation
             .routes
             .route(&message)
-            .is_some_and(|route| route.wakes && route.agent == agent);
+            .is_some_and(|route| route.agent == agent);
         let receipt = message.receive_span.clone();
         receipt.in_scope(
             || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),
@@ -1358,18 +1364,8 @@ impl Gateway {
             wake.id = %id,
             "gateway.wake.orphaned")
         });
-        let driver = if space {
-            None
-        } else {
-            self.drivers.get(&message.transport).cloned()
-        };
         sessions.spawn(
             async move {
-                if let Some(driver) = driver
-                    && let MessageId::Wake { notice, .. } = &message.message_id
-                {
-                    session::answer(&driver, &message, notice).await;
-                }
                 drop(offload(move || ticket.settle(wake::DeliveryDisposition::Orphaned)).await);
             }
             .instrument(receipt),
@@ -1399,7 +1395,7 @@ impl Gateway {
         let answering = generation
             .routes
             .route(&message)
-            .is_some_and(|route| route.job_timeout.is_some() && &route.agent == anchor.agent());
+            .is_some_and(|route| &route.agent == anchor.agent());
         if answering && self.drivers.contains_key(&message.transport) {
             self.start_session_with_ticket(sessions, &generation, message, None, Some(ticket));
         } else {
@@ -1481,7 +1477,7 @@ async fn run_routed_delivery(
         move |message, queued| {
             let generation = active.load();
             let route = generation.routes.route(message)?;
-            (!wake::space_wake(message) || route.wakes && route.agent == agent).then_some(())?;
+            (!wake::space_wake(message) || route.agent == agent).then_some(())?;
             (message.constituents.is_empty()
                 || RouteIdentity::of(route, message) == RouteIdentity::of(queued, message))
             .then(|| (route.clone(), generation._digest.clone()))

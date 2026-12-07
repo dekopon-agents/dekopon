@@ -893,6 +893,10 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.inner.describe(capability)
     }
+    fn has_local_progress(&self) -> bool {
+        self.inner.has_local_progress()
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
         self.inner.note(text, eta);
     }

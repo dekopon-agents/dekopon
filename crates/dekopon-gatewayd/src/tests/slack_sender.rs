@@ -190,7 +190,6 @@ async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")}});
-    doc["routes"][0]["follow"] = json!(true);
     let config = resolved(directory, &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let follow = Arc::new(FollowTable::restored(

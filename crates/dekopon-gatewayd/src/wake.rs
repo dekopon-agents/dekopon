@@ -31,6 +31,8 @@ pub(crate) use delivery::{
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
+pub(crate) const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
+
 pub(crate) const DIGEST_HEADER: &str = "# dekopon: daily-digest\n";
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
@@ -51,7 +53,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
-    Subscription(crate::pull_request_links::PullRequestLinkTarget),
+    Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest,
 }
 
@@ -106,13 +108,8 @@ pub(crate) fn record_digest(id: WakeId, operation: WakeOperation, cause: Option<
 }
 
 pub(crate) enum ReviewSubscriptions {
-    Subscribe {
-        anchor: Box<Anchor>,
-        store: Arc<WakeStore>,
-        links: crate::pull_request_links::PullRequestLinkContext,
-    },
     Refresh {
-        target: crate::pull_request_links::PullRequestLinkTarget,
+        target: crate::pr_subscription::PullRequestLinkTarget,
         progress: Arc<ReviewProgress>,
     },
 }
@@ -125,76 +122,26 @@ impl ReviewSubscriptions {
         result: dekopon_shell::CapabilityCallResult,
     ) -> dekopon_shell::CapabilityCallResult {
         use dekopon_shell::CapabilityCallResult;
-        if capability != "gh.pull-request.comment"
-            || !match result {
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
-                    true
-                }
-                CapabilityCallResult::Failed { .. }
-                | CapabilityCallResult::Denied { .. }
-                | CapabilityCallResult::Exited { .. }
-                | CapabilityCallResult::NotFound => false,
-            }
-        {
-            if let Self::Refresh { progress, .. } = self {
-                progress.record_other_invocation();
-            }
-            return result;
-        }
-        let targets = match self {
-            Self::Subscribe { links, .. } => links.targets.as_slice(),
-            Self::Refresh { target, .. } => std::slice::from_ref(target),
-        };
-        for target in targets {
-            let (owner, repo) = target.coordinates();
-            if input
+        let Self::Refresh { target, progress } = self;
+        let (owner, repo) = target.coordinates();
+        if capability == "gh.pull-request.comment"
+            && matches!(
+                result,
+                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+            )
+            && input
                 .get("owner")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(owner))
-                && input
-                    .get("repo")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
-                && input.get("number").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(target.number))
-            {
-                let (anchor, store) = match self {
-                    Self::Refresh { progress, .. } => {
-                        progress.record_refresh();
-                        return result;
-                    }
-                    Self::Subscribe { anchor, store, .. } => (anchor, store),
-                };
-                let Err(error) =
-                    store.subscribe(anchor.as_ref().clone(), target.clone(), SystemTime::now())
-                else {
-                    continue;
-                };
-                tracing::info!(
-                    audit.event = "gateway.admission",
-                    admission.trigger = "pr-subscription",
-                    subscription.operation = "ignored",
-                    reason = error.telemetry_kind(),
-                    "gateway.admission"
-                );
-                let note = format!(
-                    "The GitHub review succeeded, but its PR subscription was not saved: {error}"
-                );
-                return match result {
-                    CapabilityCallResult::Succeeded => {
-                        CapabilityCallResult::SucceededWithStderr(note)
-                    }
-                    CapabilityCallResult::SucceededWithStderr(stderr) => {
-                        CapabilityCallResult::SucceededWithStderr(format!("{stderr}\n{note}"))
-                    }
-                    CapabilityCallResult::Failed { .. }
-                    | CapabilityCallResult::Denied { .. }
-                    | CapabilityCallResult::Exited { .. }
-                    | CapabilityCallResult::NotFound => result,
-                };
-            }
-        }
-        if let Self::Refresh { progress, .. } = self {
+            && input
+                .get("repo")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
+            && input.get("number").and_then(serde_json::Value::as_u64)
+                == Some(u64::from(target.number))
+        {
+            progress.record_refresh();
+        } else {
             progress.record_other_invocation();
         }
         result
@@ -248,6 +195,7 @@ impl Anchor {
             && self.conversation.id == other.conversation.id
     }
 
+    #[cfg(test)]
     pub(crate) fn same_thread(&self, other: &Self) -> bool {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
@@ -358,7 +306,7 @@ impl Anchor {
             control_text: None,
             slack_private_follow: false,
             slack_room_text: None,
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: self.transport.to_string(),
             transport_kind: self.kind,
             subject: self.subject.clone(),
@@ -728,7 +676,7 @@ pub(crate) fn run_tick(
     let verdict = match shell {
         None => Verdict::Failed {
             exit: ExitCode::DENIED,
-            output: "[gateway: no route answers this chat as this agent with wakes on]".to_owned(),
+            output: "[gateway: no route answers this chat as its scheduled agent]".to_owned(),
         },
         Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
             Some(mut leg) => {
@@ -742,7 +690,15 @@ pub(crate) fn run_tick(
                         std::time::Instant::now(),
                     )));
                 }
-                tick.run(&leg, &shell)
+                let authorization = "gateway-actions.check-watch";
+                if shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
+                    tick.run(&leg, &shell)
+                } else {
+                    Verdict::Failed {
+                        exit: ExitCode::DENIED,
+                        output: "[gateway: this watch is no longer authorized]".to_owned(),
+                    }
+                }
             }
             None => Verdict::Failed {
                 exit: ExitCode::DENIED,

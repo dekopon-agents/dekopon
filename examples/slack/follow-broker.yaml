@@ -1,0 +1,7 @@
+# Register after installing the digest-pinned follow provider. This grants no authority.
+capabilities:
+  dekopon-provider-follow:
+    constraints: { timeoutMs: 2000 }
+    capabilities:
+      dekopon-provider-follow.stay: {}
+      dekopon-provider-follow.leave: {}
