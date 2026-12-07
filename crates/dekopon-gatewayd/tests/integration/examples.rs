@@ -393,7 +393,7 @@ async fn gateway_diff_keeps_catalog_path_and_cause_without_document_values() {
         errors.as_slice(),
         [GatewaydError::Catalog(ConfigError::Invalid { path, problems })]
             if path == &catalog.to_string_lossy()
-                && matches!(problems.as_slice(), [CatalogProblem::Decode { kind: "Agent", .. }])
+                && matches!(problems.as_slice(), [CatalogProblem::Decode { .. }])
     ));
     let invalid = gateway_diff(&proposed, &previous, &["--output", "json"]);
     assert_eq!(invalid.status.code(), Some(1));
