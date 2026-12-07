@@ -1589,6 +1589,69 @@ impl opentelemetry_sdk::logs::LogExporter for MeterLogSink {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_only_restart_preserves_the_openrouter_history_prefix() {
+    use crate::config::memory::JournalProjection::NativeOnly;
+
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let vendor = vendor(vec![
+        router_answer("first answer"),
+        router_answer("second answer"),
+    ])
+    .await;
+    let router = Arc::new(Router::new(&vendor));
+    let mut route = router_route(recall_window(RecallSource::Journal));
+    let knobs = route.memory_knobs.as_mut().unwrap();
+    knobs.journal_projection = NativeOnly;
+    knobs.hot_turns = std::num::NonZeroUsize::MIN;
+    let driver = Arc::new(RecordingDriver::default());
+
+    for (index, text) in ["first question", "second question"]
+        .into_iter()
+        .enumerate()
+    {
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::<Router>::clone(&router),
+            journal_dir.path(),
+        );
+        if index == 0 {
+            let journal = runner.journal.as_ref().unwrap();
+            for original in ["older original", "newer original"] {
+                append_captured(
+                    journal,
+                    &dev_stem(),
+                    &["cli-probe.upper"],
+                    &captured(original, Some("saved answer")),
+                );
+            }
+        }
+        let mut inbound = message(text);
+        inbound.message_id = MessageId::Native(format!("native-restart-{index}"));
+        run_session(
+            runner,
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let bodies = vendor.bodies.lock();
+    let [first, second] = bodies.as_slice() else {
+        panic!("expected two OpenRouter requests");
+    };
+    let old = first["messages"].as_array().unwrap();
+    let new = second["messages"].as_array().unwrap();
+    assert_eq!(&old[..old.len() - 1], &new[..old.len() - 1]);
+    for text in ["older original", "newer original", "first answer"] {
+        assert!(new.iter().any(|message| message.to_string().contains(text)));
+    }
+    assert_eq!(driver.replies(), ["first answer", "second answer"]);
+}
+
 #[tokio::test]
 async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
     if std::env::var_os("DEKOPON_TEST_COMPLETION_SUBSCRIBER").is_none() {
@@ -2411,6 +2474,7 @@ async fn a_degrade_never_orphans_a_call() {
     let mut sent = 0;
     loop {
         let projected = crate::memory::project::project(&crate::memory::project::ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior: &[],
@@ -2798,6 +2862,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     let snapshot = world.snapshot();
     let make_projection = |prior| {
         project(&ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior,
