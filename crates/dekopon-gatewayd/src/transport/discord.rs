@@ -669,7 +669,9 @@ impl DiscordTransport {
 
         Ok(Some(InboundMessage {
             control_text: None,
-            pull_request_links: None,
+            slack_private_follow: false,
+            slack_room_text: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Discord,
             subject: Subject::discord_user(user_id)

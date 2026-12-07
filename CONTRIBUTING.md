@@ -53,22 +53,12 @@ The fixtures under `examples/providers/` are separate Cargo workspaces that root
 - Treat model tool arguments and provider responses as untrusted; providers validate their capability-specific input.
 - Name tests for the behavior they pin and keep them beside the owning crate. Failure-path tests assert the surfaced error or log carries the cause; validation tests construct at least two simultaneous conflicts and assert both are reported. Mock network peers on loopback; never read another application's credential store. Cover stable CLI output where relevant.
 - Don't edit [`CHANGELOG.md`](CHANGELOG.md) in a pull request. Put each user-visible change on its own line in a commit message as `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`; release prep collects those lines from Git history ([details](docs/development.md#releases)).
-- Avoid `unsafe`, panics on user input, unnecessary async dependencies, and public APIs based on `anyhow`.
+- Avoid `unsafe`, panics on user input and unnecessary async dependencies.
 - Use conventional commit subjects when practical, for example `feat(config): detect duplicate agents`. Preserve `Co-Authored-By:` and `Claude-Session:` trailers added by the agent harness; model and session identifiers belong nowhere else in source or documentation.
 
 ## Review checklist
 
-These recurring failure patterns are review requirements, not just lint suggestions:
-
-- Preserve error causes in a returned error naming the failed check or a tracing event at the discard site carrying the cause kind or errno. This includes `map_err(|_| …)`, `let _ = fallible()`, and bool/Option results from multi-cause checks. Emit every refusal or failure cause once.
-- Classify errors on the axis callers act on: retryable versus permanent and executed versus not-executed. Never report permanent exhaustion as transient, completed work as timed out, or exit successfully with daemon work dead.
-- Report every validation conflict together, then fail; never stop at the first conflict or use last-wins duplicate keys.
-- Never hold `Entered`/`EnteredSpan` guards across `.await`; use `.instrument(span)` or `in_scope`.
-- Bound everything that grows or blocks and give it an owner, following [AGENTS.md § Concurrency](AGENTS.md#concurrency). Admit before spawning; a blocking job that can outlive its caller carries its permit. Enforce peer-claimed lengths rather than preallocating from them; deduplicate or evict state retained across turns; give spawned threads, connections, and network reads deadlines and exit observers.
-- Construct expensive HTTP/model clients, Wasmtime engines, linkers, compiled components, and workers once at process or session scope, not per request or invocation.
-- Every new public item, dependency, config field, and error variant needs a non-test consumer in the same PR; otherwise make it private or delete it. Parsed-but-unread config and unreachable variants are not scaffolding to retain.
-- Keep one definition per fact. A validator or constant mirroring an authority must share the definition or carry an equality-pinning test; a mirror must not accept what the authority rejects.
-- Preserve the lints defined in [`Cargo.toml`](Cargo.toml) and [`clippy.toml`](clippy.toml), including the bans on `dbg!`, `todo!`, and `unimplemented!`. Any justified allowance is site-scoped with a reason explaining why it is safe, never widened to a module or crate. The one exception is the concurrency bans in `clippy.toml`, which tests lift at each crate root and integration-test file.
+Reviews follow [AGENTS.md § Review checklist](AGENTS.md#review-checklist).
 
 ## Pull requests
 

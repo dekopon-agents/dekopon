@@ -5,16 +5,16 @@ use parking_lot::Mutex;
 
 use super::{
     Journal, JournalError, millis,
-    records::{Head, admits, record_text},
+    records::{Audience, Head, record_text},
 };
 use crate::asset::MemoryAssets;
-use crate::memory::record::{GrantDigest, PinLine, RecordId, Slot, Subject};
+use crate::memory::record::{PinLine, RecordId, Slot, Subject};
 
 const MAX_READ_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
-    pub grant: GrantDigest,
+    pub audience: Audience,
     pub horizon_ms: u64,
     pub sealed_at_ms: Option<u64>,
 }
@@ -114,9 +114,8 @@ impl<'a> JournalMemoryTools<'a> {
     }
 
     fn admitted(&self, head: &Head) -> bool {
-        admits(
+        self.admission.audience.admits(
             &head.header,
-            &self.admission.grant,
             self.admission.horizon_ms,
             self.admission.sealed_at_ms,
         )

@@ -1,13 +1,29 @@
 use std::{fmt, time::Duration};
 
 use dekopon_model::model::{ModelMessage, ModelTool, ModelToolCall};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Deserializer, de};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::prompt::{PromptError, reject_tool_call};
+use crate::prompt::{PromptError, feed_back_rejection, reject_tool_call};
 
 pub const WAKE_TOOL_NAME: &str = "wake";
+pub const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
+pub const WATCH_CAPABILITY: &str = "gateway-actions.watch";
+pub const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
+pub const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
+pub const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
+pub const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
+pub const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
+pub const WAKE_CAPABILITIES: [&str; 7] = [
+    SCHEDULE_CAPABILITY,
+    WATCH_CAPABILITY,
+    DIGEST_CAPABILITY,
+    LIST_CAPABILITY,
+    CANCEL_CAPABILITY,
+    LIST_SUBSCRIPTIONS_CAPABILITY,
+    CANCEL_SUBSCRIPTION_CAPABILITY,
+];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WakeId(pub u32);
@@ -146,6 +162,114 @@ enum WakeCall {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum WakeAction {
+    Schedule,
+    Watch,
+    Digest,
+    List,
+    Cancel,
+    ListSubscriptions,
+    CancelSubscription,
+}
+
+impl WakeAction {
+    fn required_fields(&self) -> &'static [&'static str] {
+        match self {
+            Self::Schedule => &["action", "note", "afterSeconds"],
+            Self::Watch | Self::Digest => {
+                &["action", "note", "script", "everySeconds", "forSeconds"]
+            }
+            Self::List | Self::ListSubscriptions => &["action"],
+            Self::Cancel | Self::CancelSubscription => &["action", "id"],
+        }
+    }
+
+    fn accepts_placeholders(&self) -> bool {
+        match self {
+            Self::Schedule | Self::List | Self::Cancel => true,
+            Self::Watch | Self::Digest | Self::ListSubscriptions | Self::CancelSubscription => {
+                false
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WakeActionArgument {
+    action: WakeAction,
+}
+
+struct WakeFields(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for WakeFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = WakeFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a wake arguments object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Map::new();
+                while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                    if fields.contains_key(&name) {
+                        return Err(de::Error::custom(format_args!("duplicate field `{name}`")));
+                    }
+                    fields.insert(name, value);
+                }
+                Ok(WakeFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn decode_wake_call(arguments: &str) -> Result<WakeCall, (Option<WakeAction>, serde_json::Error)> {
+    let source = match serde_json::from_str(arguments) {
+        Ok(request) => return Ok(request),
+        Err(source) => source,
+    };
+    let action = serde_json::from_str::<WakeActionArgument>(arguments)
+        .ok()
+        .map(|arguments| arguments.action);
+    let result = match &action {
+        Some(action) if action.accepts_placeholders() => {
+            decode_padded_wake_call(arguments, action.required_fields(), source)
+        }
+        Some(_) | None => Err(source),
+    };
+    result.map_err(|source| (action, source))
+}
+
+fn decode_padded_wake_call(
+    arguments: &str,
+    required: &[&str],
+    source: serde_json::Error,
+) -> Result<WakeCall, serde_json::Error> {
+    let WakeFields(mut fields) = serde_json::from_str(arguments)?;
+    let original_len = fields.len();
+    fields.retain(|name, value| {
+        let placeholder = match name.as_str() {
+            "note" | "script" => value.as_str() == Some(""),
+            "afterSeconds" | "everySeconds" | "forSeconds" => matches!(value.as_u64(), Some(0 | 1)),
+            "id" => value.as_u64() == Some(0),
+            _ => false,
+        };
+        !placeholder || required.contains(&name.as_str())
+    });
+    if fields.len() == original_len {
+        return Err(source);
+    }
+
+    serde_json::from_value(Value::Object(fields))
+}
+
 pub(crate) fn wake_tool() -> ModelTool {
     ModelTool {
         name: WAKE_TOOL_NAME.to_owned(),
@@ -189,18 +313,59 @@ pub(crate) fn wake_into(
     registrar: &dyn WakeRegistrar,
     call: &ModelToolCall,
     model_turn: u32,
+    first_rejected_turn: &mut Option<u32>,
+    authorize: impl FnOnce(&str) -> bool,
 ) -> Result<crate::memory::Outcome, PromptError> {
-    let request = match serde_json::from_str::<WakeCall>(&call.function.arguments) {
+    let request = match decode_wake_call(&call.function.arguments) {
         Ok(request) => request,
-        Err(source) => {
+        Err((action, source)) => {
+            let feedback = match action {
+                Some(action) => format!(
+                    "dekopon: wake requires {} for this action. {source}",
+                    action.required_fields().join(", ")
+                ),
+                None => format!("dekopon: wake requires a valid action. {source}"),
+            };
+            let answered =
+                feed_back_rejection(messages, first_rejected_turn, model_turn, call, feedback);
             let error = PromptError::InvalidWake {
                 tool: call.function.name.clone(),
                 source,
             };
-            reject_tool_call(model_turn, call.id.as_str(), error.telemetry_kind(), false);
-            return Err(error);
+            reject_tool_call(
+                model_turn,
+                call.id.as_str(),
+                error.telemetry_kind(),
+                answered,
+            );
+            return if answered {
+                Ok(crate::memory::Outcome::Refused)
+            } else {
+                Err(error)
+            };
         }
     };
+    let capability = match request {
+        WakeCall::Schedule { .. } => SCHEDULE_CAPABILITY,
+        WakeCall::Watch { .. } => WATCH_CAPABILITY,
+        WakeCall::Digest { .. } => DIGEST_CAPABILITY,
+        WakeCall::List {} => LIST_CAPABILITY,
+        WakeCall::Cancel { .. } => CANCEL_CAPABILITY,
+        WakeCall::ListSubscriptions {} => LIST_SUBSCRIPTIONS_CAPABILITY,
+        WakeCall::CancelSubscription { .. } => CANCEL_SUBSCRIPTION_CAPABILITY,
+    };
+    if !authorize(capability) {
+        tracing::info!(
+            target: "dekopon_agent::audit",
+            { audit.event = "agent.wake.refused", reason = "not-authorized", capability },
+            "agent.wake.refused"
+        );
+        messages.push(ModelMessage::tool(
+            call.id.clone(),
+            "That wake action is not authorized.".to_owned(),
+        ));
+        return Ok(crate::memory::Outcome::Refused);
+    }
     let result = match request {
         WakeCall::Digest { note, script, every_seconds, for_seconds } => registrar
             .schedule(WakeRequest::Digest {

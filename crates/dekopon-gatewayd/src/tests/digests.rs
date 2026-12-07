@@ -1,3 +1,18 @@
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await
+}
+
 use super::*;
 use crate::wake::{Anchor, Probe, Resolved, Verdict, WakeStore, store::Schedule};
 use dekopon_agent::wake::{WakeId, WakeRefusal};
@@ -209,12 +224,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
         )
         .unwrap();
     let space = space_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(space.clone(), target, now).unwrap();
     store
         .register(
@@ -264,7 +274,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
 #[tokio::test]
 async fn a_digest_decline_sends_no_slack_http_requests() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -291,7 +301,6 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
     assert!(http.calls().is_empty());
@@ -300,7 +309,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
 #[tokio::test]
 async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -332,7 +341,6 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     let calls = http.calls();
     assert_eq!(calls.len(), 1);
@@ -349,7 +357,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
 async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let (broker, _observed) = stub_broker_assets(
+    let (broker, _observed) = stub_with_host_actions(
         directory.path(),
         vec![
             plain_response(probe_listing()),
@@ -358,6 +366,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
             plain_response(upper_proposal("send")),
             queued_response(1),
         ],
+        FIXTURE_WAKE_ACTIONS,
     )
     .await;
     let models = ModelScript::new([
@@ -379,7 +388,6 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(
         runner(broker, Arc::clone(&models), 4),
         bound,

@@ -1881,6 +1881,17 @@ impl<'a> Evaluator<'a> {
             self.write_line(JOBS_OFF);
             return ExitCode::FAILURE;
         };
+        if control.requires_authorization()
+            && !crate::authorize_host_action(
+                self.invoker,
+                control.start_capability(),
+                serde_json::json!({}),
+                self.budget.tree(),
+            )
+        {
+            self.write_line("Starting background jobs is not authorized.");
+            return ExitCode::FAILURE;
+        }
         let seed = JobSeed {
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),
@@ -2073,6 +2084,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Executed, FatalError> {
         self.budget.charge_step()?;
 
+        self.last_substitution_status = ExitCode::SUCCESS;
         let argv = match self.expand_command_argv(&command.words) {
             Ok(argv) => argv,
             Err(failure) => {
@@ -2089,8 +2101,7 @@ impl<'a> Evaluator<'a> {
 
         let transient = !argv.is_empty();
         let mut restore = None;
-        let mut assignment_status = ExitCode::SUCCESS;
-        self.last_substitution_status = ExitCode::SUCCESS;
+        let mut substitution_status = self.last_substitution_status;
         for assignment in &command.assignments {
             let value = match self.assignment_value(&assignment.value) {
                 Ok(value) => value,
@@ -2099,7 +2110,7 @@ impl<'a> Evaluator<'a> {
                     return self.failed(failure);
                 }
             };
-            assignment_status = self.last_substitution_status;
+            substitution_status = self.last_substitution_status;
             let assigned = if transient {
                 self.assign_prefix(&assignment.name, value, &mut restore)
             } else {
@@ -2150,12 +2161,7 @@ impl<'a> Evaluator<'a> {
 
         self.open_buffers(&[&stdout, &stderr])?;
         if argv.is_empty() {
-            let status = if command.assignments.is_empty() {
-                ExitCode::SUCCESS
-            } else {
-                assignment_status
-            };
-            return Ok(Executed::Result(CommandResult::status(status)));
+            return Ok(Executed::Result(CommandResult::status(substitution_status)));
         }
 
         let capturing = stderr != Sink::Diagnostics;

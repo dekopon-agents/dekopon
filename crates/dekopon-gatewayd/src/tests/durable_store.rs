@@ -44,6 +44,7 @@ fn bounds() -> WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
+        watch_probe_max_runtime: Duration::from_secs(1),
         max_horizon: Duration::from_secs(40 * 24 * 60 * 60),
     }
 }
@@ -905,16 +906,19 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while driver.replies().is_empty() {
+        while durable.snapshot_for_test(&anchor().key()).is_some() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the orphan notice is sent");
+    .expect("the orphan wake settles");
     durable.deny_writes_for_test(true);
     assert!(
         durable
-            .commit(vec![(anchor().key(), Change::JobEnded(JobId::new(9)))])
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 9, 1))
+            )])
             .is_err()
     );
     let outcome = tokio::time::timeout(Duration::from_secs(5), serving)
@@ -922,7 +926,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         .expect("serving ends within the grace")
         .expect("serving joins");
     assert!(matches!(outcome, crate::ServeOutcome::StoreFailed(_)));
-    assert_eq!(driver.replies(), ["orphaned"]);
+    assert!(driver.replies().is_empty());
 }
 
 #[test]
@@ -1088,7 +1092,6 @@ async fn a_durable_off_gateway_keeps_waits_in_memory_and_warns_they_are_lost_on_
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"wakes": {}});
-    input["routes"][0]["wakes"] = json!(true);
     let config = resolved(directory.path(), &input).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     let (capture, _guard) = capture_spans();
@@ -1239,7 +1242,7 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restored_delivery_is_admitted_when_serving_starts() {
+async fn a_restored_delivery_without_a_route_is_settled_silently() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
@@ -1295,7 +1298,10 @@ async fn a_restored_delivery_is_admitted_when_serving_starts() {
     .expect("the replayed delivery settles");
     shutdown_tx.send(()).unwrap();
     serving.await.unwrap();
-    assert_eq!(driver.replies(), ["replayed"]);
+    assert!(
+        driver.replies().is_empty(),
+        "replayed wakes without a route are settled silently"
+    );
 }
 
 #[test]
@@ -1305,12 +1311,7 @@ fn a_subscription_synchronize_while_pending_keeps_the_pending_delivery() {
     let acquired = acquire(&directory.path().join("state.sqlite"));
     let (store, _replay) = restored(&acquired, now);
     let anchor = subscriptions::subscription_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(anchor.clone(), target, now).unwrap();
     let event = subscriptions::synchronize_event("acme/widget", 17);
     let first = store
@@ -1763,7 +1764,6 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
         input["routes"][0]["memory"] =
             json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
-        input["routes"][0]["follow"] = json!(true);
         input["sessions"] = json!({
             "durable": {"path": path},
             "journal": {"path": directory.path().join("journal")},
@@ -1796,7 +1796,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
                 .unwrap();
         }
         if !follow {
-            input["routes"][0]["follow"] = json!(false);
+            input["transports"][0]["messageContent"] = json!(false);
         }
         let config = resolved(directory.path(), &input).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
