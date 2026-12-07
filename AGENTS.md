@@ -263,7 +263,7 @@ A closed enum makes the compiler find every match arm when the next kind arrives
 
 - Yes: `enum Source { File { fd: OwnedFd, cursor: u64, len: u64 } }` … `match source { Source::File { .. } => … }`
 - No: `Box<dyn AssetSource>` with one implementer, or `trait Source { fn read(&mut self, …) }` plus generics threaded through every caller.
-- Yes: a trait with two implementers today, or one for a backend family the owner named, built only for the backends in use.
+- Yes: a trait with two implementers today, or one for a backend family the owner named.
 - Yes: an implementation declares its capabilities once and callers consult that declaration; content counting passes `TextUnit::Chars` or `TextUnit::Bytes` to the implementation, not a transport-name branch.
 - Yes: `match state { State::Open => true, State::Draining | State::Closed => false }` on an enum this crate defines.
 - No: `matches!(state, State::Open)`, a wildcard arm or a `let … else` refusal on an enum this crate defines; each hides the next variant instead of making the match exhaustive.
@@ -453,7 +453,9 @@ makes a new primitive redundant; "this could race" is not a finding until the in
   private or deleted; parsed-but-unread config and unreachable variants are not scaffolding.
 - One definition per fact: a validator or constant mirroring an authority shares its definition or
   carries an equality-pinning test, and never accepts what the authority rejects.
-- A lint allowance is a site `#[expect(…, reason)]`, never module- or crate-wide.
+- The lints in [`Cargo.toml`](Cargo.toml) and [`clippy.toml`](clippy.toml) stay, including the bans on
+  `dbg!`, `todo!` and `unimplemented!`; an allowance is a site `#[expect(…, reason)]`, never module-
+  or crate-wide (tests lift the concurrency bans, per [Concurrency](#concurrency)).
 
 **The PR reviewer** reads the assembled change for what only the whole shows: one definition per
 fact across lanes, seams matching on both sides, deletions complete, docs describing only the new
@@ -461,13 +463,6 @@ behaviour, `Changelog:` commit lines present (`Fixed` only for bugs in released 
 a stream, wire parsers that refuse the unknown. It does not re-run the per-lane rubric.
 
 **Not a finding.** Proposals to add checks, gates, approvals or re-verification are not findings.
-Neither are:
-
-- a documented knob no deployment sets, or a hand-written exhaustive `match` on an outgoing string
-  ([Tables](#tables));
-- a size or line count on its own;
-- a report-only workflow that never fails a PR;
-- a defence the [non-goals](docs/design.md#non-goals) reject, or a shim where the owner set no
-  compatibility;
-- a file that necessarily changes with an allowed one: a lockfile entry for an allowed dependency,
-  a regenerated artifact.
+Neither is what [Tables](#tables) or [Proportionate remedies](#proportionate-remedies) keeps, a size
+or line count on its own, or a file that necessarily changes with an allowed one (a lockfile entry
+for an allowed dependency, a regenerated artifact).
