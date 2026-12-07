@@ -4605,12 +4605,8 @@ pub(super) async fn stub_with_host_actions(
             else {
                 return;
             };
-            let authorization = match &request.request {
-                BrokerRequest::Invoke { invocation, .. } => actions
-                    .iter()
-                    .any(|action| action == invocation.capability.as_str()),
-                _ => false,
-            };
+            let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
+                if actions.iter().any(|action| action == invocation.capability.as_str()));
             let (mut response, descriptors) = if authorization {
                 (
                     ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
@@ -4618,7 +4614,7 @@ pub(super) async fn stub_with_host_actions(
                 )
             } else {
                 let reply = dekopon_test_support::next_broker_reply(&request, &mut responses);
-                let _ = observed.send(request);
+                drop(observed.send(request));
                 let Some(reply) = reply else {
                     return;
                 };
@@ -4631,9 +4627,11 @@ pub(super) async fn stub_with_host_actions(
             }
             use std::os::fd::AsFd;
             let passed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
-            let _ = stream
-                .write_frame(&response, &passed, FrameLimits::default())
-                .await;
+            drop(
+                stream
+                    .write_frame(&response, &passed, FrameLimits::default())
+                    .await,
+            );
         }
     });
     (

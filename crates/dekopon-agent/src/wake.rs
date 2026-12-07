@@ -355,6 +355,11 @@ pub(crate) fn wake_into(
         WakeCall::CancelSubscription { .. } => CANCEL_SUBSCRIPTION_CAPABILITY,
     };
     if !authorize(capability) {
+        tracing::info!(
+            target: "dekopon_agent::audit",
+            { audit.event = "agent.wake.refused", reason = "not-authorized", capability },
+            "agent.wake.refused"
+        );
         messages.push(ModelMessage::tool(
             call.id.clone(),
             "That wake action is not authorized.".to_owned(),

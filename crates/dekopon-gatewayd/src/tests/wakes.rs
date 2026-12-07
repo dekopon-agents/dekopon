@@ -120,8 +120,7 @@ fn anchor() -> Anchor {
 }
 
 fn wake_route() -> crate::routes::BoundRoute {
-    let route = route(model_config());
-    route
+    route(model_config())
 }
 
 fn runner_with_wakes(

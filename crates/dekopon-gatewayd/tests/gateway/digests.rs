@@ -91,6 +91,19 @@ fn due(row: &mut Value) {
     }
 }
 
+fn wake_diagnostics(audit: &Audit) -> Vec<String> {
+    audit
+        .records()
+        .into_iter()
+        .filter(|event| {
+            event.contains("gateway.session.failed")
+                || event.contains("gateway.session.rejected")
+                || event.contains("gateway.wake.tick.failed")
+                || (event.contains("broker.decision") && event.contains("gateway-actions"))
+        })
+        .collect()
+}
+
 fn assert_space_read(audit: &Audit, capability: &str, trigger: &str, root: &str) {
     let decisions = audit.capture.events_where(
         "dekopon_broker",
@@ -231,7 +244,13 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
     )
     .await;
     assert_eq!(
-        root.thread().next_from("udekopon", WAIT).await.text,
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            root.thread().next_from("udekopon", WAIT)
+        )
+        .await
+        .unwrap_or_else(|_| panic!("missing digest delivery: {:?}", wake_diagnostics(&audit)))
+        .text,
         "Unowned issue #17 waits for an owner; octocat can help."
     );
     assert_space_read(&audit, "gh.issue.list", "probe", root.id());
@@ -303,15 +322,7 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             root.thread().next_from("udekopon", WAIT).await.text,
             "Set.",
             "{action} in {container}: {:?}",
-            audit
-                .records()
-                .into_iter()
-                .filter(|event| {
-                    event.contains("failed")
-                        || event.contains("refused")
-                        || event.contains("gateway-actions")
-                })
-                .collect::<Vec<_>>()
+            wake_diagnostics(&audit)
         );
         let personal = (container != "cteam").then(|| fixture.tool_result("personal-list"));
         let directory = fixture.shutdown().await;
@@ -337,7 +348,16 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
         )
         .await;
         assert_eq!(
-            root.thread().next_from("udekopon", WAIT).await.text,
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                root.thread().next_from("udekopon", WAIT)
+            )
+            .await
+            .unwrap_or_else(|_| panic!(
+                "missing {action} delivery in {container}: {:?}",
+                wake_diagnostics(&audit)
+            ))
+            .text,
             "Fresh."
         );
         if container == "cteam" {
@@ -632,18 +652,25 @@ async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon()
         root.thread().next_from("udekopon", WAIT).await.text,
         "The horizon remains fixed."
     );
-    for reason in ["not-found", "mapped-channel-required"] {
+    for call in ["cancel-self", "renew-self"] {
         assert_eq!(
-            audit
-                .capture
-                .events_where(
-                    "dekopon_agent",
-                    &[("audit.event", "agent.wake.refused"), ("reason", reason)]
-                )
-                .len(),
-            1
+            fixture.tool_result(call),
+            "That wake action is not authorized."
         );
     }
+    assert_eq!(
+        audit
+            .capture
+            .events_where(
+                "dekopon_agent",
+                &[
+                    ("audit.event", "agent.wake.refused"),
+                    ("reason", "not-authorized")
+                ]
+            )
+            .len(),
+        2
+    );
     let directory = fixture.shutdown().await;
     let rows = stored(directory.path());
     assert_eq!(rows.len(), 1);

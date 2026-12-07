@@ -261,23 +261,26 @@ fn spawn_model(
     let authorized = Arc::clone(&authorizations);
     let worker = thread::spawn(move || {
         for (index, response) in responses.into_iter().enumerate() {
-            let (stream, request, authorization) = loop {
+            let mut stream = loop {
                 if stopped.load(Ordering::SeqCst) {
                     return;
                 }
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if let Some((request, authorization)) = read_request(&mut stream) {
-                            break (stream, request, authorization);
-                        }
-                    }
+                    Ok((stream, _)) => break stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(5))
                     }
                     Err(error) => panic!("model accept: {error}"),
                 }
             };
+            // Some kernels inherit the listener's nonblocking flag across accept.
+            stream
+                .set_nonblocking(false)
+                .expect("model request reads block");
             counted.fetch_add(1, Ordering::SeqCst);
+            let Some((request, authorization)) = read_request(&mut stream) else {
+                return;
+            };
             recorded.lock().push(request);
             authorized.lock().push(authorization);
             if index == 0 {
@@ -353,7 +356,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(Value, Option<String>)> {
         bytes.extend_from_slice(&buffer[..count]);
     }
     Some((
-        serde_json::from_slice(bytes.get(header_end..header_end + content_length)?).ok()?,
+        serde_json::from_slice(&bytes[header_end..]).ok()?,
         authorization,
     ))
 }
