@@ -1,0 +1,21 @@
+# Mount the component separately, then keep only the capabilities your Cedar policies need.
+capabilities:
+  gateway-actions:
+    constraints: { timeoutMs: 2000 } # broker authorization component, not the job runtime
+    capabilities:
+      gateway-actions.progress: {} # chat-progress TEXT [--eta SECONDS]
+      gateway-actions.inspect-agent-config: {} # bounded effective settings for this turn
+      gateway-actions.start-job: {} # start a job with Bash &
+      gateway-actions.list-jobs: {} # list the caller's jobs
+      gateway-actions.wait-jobs: {} # wait for owned jobs
+      gateway-actions.cancel-job: {} # kill an owned job
+      gateway-actions.start-read-only-probe-job: {} # start an inherited read-only child
+      gateway-actions.schedule-wake: {} # one-time wake
+      gateway-actions.watch: {} # recheck a read-only script
+      gateway-actions.schedule-digest: {} # recurring mapped-space digest
+      gateway-actions.check-watch: {} # authorize a saved probe as its owner
+      gateway-actions.deliver-wake: {} # read a saved wake into its original conversation
+      gateway-actions.list-wakes: {} # list pending wakes in scope
+      gateway-actions.cancel-wake: {} # cancel a pending wake in scope
+      gateway-actions.list-subscriptions: {} # list existing subscriptions in scope
+      gateway-actions.cancel-subscription: {} # cancel an existing subscription in scope

@@ -11,9 +11,6 @@ Use the [policy example](authorization.md#example) and its request `forbid`.
 | [Two accounts](#two-accounts) | a shared host | separation; every edit needs `sudo` |
 | [Kubernetes](#kubernetes) | teams | separation |
 
-Nothing listens on a network port unless you configure a `githubWebhook` or `whatsappCloudApi`
-transport or the model proxy.
-
 ## Route and model limits
 
 A route defaults to 100 model steps and 256 capability calls per turn. The script timeout is
@@ -22,8 +19,19 @@ OpenAI-compatible models default `generation.maxOutputTokens` to 32,768.
 For each limit, raise for wiggle room, lower to tighten the leash.
 
 For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`. The default
-`maxTokens` uses the field Ollama accepts. For wake checks to fit between polls, set a shorter
-explicit script timeout.
+`maxTokens` uses the field Ollama accepts.
+
+`limits.backgroundJobMaxRuntimeMs` sets each detached job's maximum runtime (300,000 ms if
+omitted). It grants no permission. Nested jobs inherit their root deadline and share its budgets.
+`sessions.wakes.watchProbeMaxRuntimeMs` sets the per-check limit independently of script and job
+deadlines. It defaults to 330,000 ms and is capped at `minWatchIntervalMs`.
+
+## Configure chat actions
+
+Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
+and [Slack trigger](../examples/slack/message-trigger.md) examples when replacing route switches.
+Cedar owns actions. Automatic transport indicators only change presentation. Slack conversation IDs
+select the parent channel, and matching its threads also requires the thread kind.
 
 ## Files
 
@@ -56,24 +64,19 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
-  pre-install and pre-upgrade Job runs `dekopon-brokerd provider sync` onto the state claim, and a
-  `precompile` init container compiles before the broker starts. The claim must already exist
-  (`state.existingClaim`). Argo CD runs Helm hooks before every wave, so make it a `Sync` hook after
-  its ConfigMap through `broker.providerSync.annotations`. A failed sync leaves the old pod serving.
-- **The ChatGPT credential is seeded once.** Login is a browser device flow, so log in on a
-  workstation and export a Secret:
+  sync Job attaches components to an existing state claim before startup.
+  In Argo CD use a `Sync` hook after its ConfigMap through `broker.providerSync.annotations`.
+  A failed sync leaves the old pod serving.
+- **Seed the ChatGPT credential once.** Log in on a workstation, then export a Secret:
 
   ```console
   dekopon-gatewayd auth chatgpt login
   dekopon-gatewayd auth chatgpt export --expose-credential --namespace dekopon | kubectl apply -f -
   ```
 
-  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`, the Secret `export` emits. Init copies the file onto the state claim
-  only when none is there. The gateway rotates the refresh token and writes it back, so after the
-  first refresh the Secret is a retired token; never copy it back. That rotation is why the
-  Deployment is one replica with `Recreate`. After a deliberate re-login, set
-  `gateway.chatgpt.reseed: true` for one roll. A broker credential of this kind (`broker.chatgpt`)
-  needs a second login with `--auth-file`: two holders of one token family eventually revoke it.
+  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. The gateway rotates its
+  token on the state claim. Never restore the old Secret after rotation. For a deliberate re-login,
+  set `gateway.chatgpt.reseed: true` for one roll. The broker needs a separate login.
 
 ## Mac
 

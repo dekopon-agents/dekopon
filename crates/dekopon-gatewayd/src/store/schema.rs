@@ -12,16 +12,22 @@ impl SchemaVersion {
     pub(crate) const fn new(version: u32) -> Self {
         Self(version)
     }
+
+    pub(crate) const fn number(self) -> u32 {
+        self.0
+    }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Step {
     pub(crate) to: SchemaVersion,
     pub(crate) sql: &'static str,
 }
 
-pub(crate) const STEPS: &[Step] = &[Step {
-    to: SchemaVersion(1),
-    sql: "CREATE TABLE conversations (
+pub(crate) const STEPS: &[Step] = &[
+    Step {
+        to: SchemaVersion(1),
+        sql: "CREATE TABLE conversations (
             key TEXT PRIMARY KEY NOT NULL,
             version INTEGER NOT NULL,
             snapshot TEXT NOT NULL,
@@ -35,10 +41,20 @@ pub(crate) const STEPS: &[Step] = &[Step {
             name TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
         ) STRICT;",
-}];
+    },
+    Step {
+        to: SchemaVersion(2),
+        sql: "CREATE TABLE personal_settings (
+        principal TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        overrides TEXT NOT NULL CHECK (json_type(overrides) = 'object'),
+        PRIMARY KEY (principal, agent)
+    ) STRICT;",
+    },
+];
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(1);
+    pub(crate) const CURRENT: Self = Self(2);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

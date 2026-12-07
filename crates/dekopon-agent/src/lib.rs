@@ -73,6 +73,12 @@ pub struct ShellRuntime<I> {
 }
 
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
+    fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
+        let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
+            .with_cancel(self.invoker.cancel_signals());
+        dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree)
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
         if participant.is_some() {
             return ScriptOutcome {
@@ -407,6 +413,11 @@ impl BrokerLeg {
         self
     }
 
+    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
+        self.client.set_send_gate(gate);
+        self
+    }
+
     #[must_use]
     pub fn with_job_control(mut self, jobs: Arc<dyn JobControl>) -> Self {
         self.jobs = Some(jobs);
@@ -627,6 +638,16 @@ impl CapabilityInvoker for BrokerLeg {
             (word, Instant::now())
         });
         let outcome = self.run_call(call, streams, tree);
+        if let dekopon_shell::RunResult::Invoked {
+            capability,
+            input,
+            secret_use: None,
+            result,
+        } = &outcome
+            && capability == "gateway-actions.progress"
+        {
+            self.emit_authorized_note(input, result);
+        }
         let result = match &outcome {
             dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
@@ -685,7 +706,12 @@ impl CapabilityInvoker for BrokerLeg {
                 ToolOutcome::Cancelled,
             )
         } else {
+            let note = (capability == "gateway-actions.progress" && secret_use.is_none())
+                .then(|| input.clone());
             let result = self.submit(capability, input, secret_use, streams, tree);
+            if let Some(input) = note {
+                self.emit_authorized_note(&input, &result);
+            }
             let outcome = call_outcome(&result);
             (result, outcome)
         };
@@ -702,9 +728,43 @@ impl CapabilityInvoker for BrokerLeg {
         result
     }
 
+    fn has_local_progress(&self) -> bool {
+        self.notes_enabled
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
+        if self.notes_enabled {
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        self.jobs.as_deref()
+    }
+}
+
+#[cfg(unix)]
+impl BrokerLeg {
+    fn emit_authorized_note(&self, input: &serde_json::Value, result: &CapabilityCallResult) {
+        if !matches!(
+            result,
+            CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+        ) {
+            return;
+        }
+        if let Some(text) = input.get("text").and_then(serde_json::Value::as_str) {
+            let eta = input
+                .get("eta")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|seconds| (1..=3600).contains(seconds))
+                .map(Duration::from_secs);
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn emit_note(&self, text: &str, eta: Option<Duration>) {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        if !self.notes_enabled || self.progress.is_none() {
+        if self.progress.is_none() {
             return;
         }
         let Some(text) = ProgressNote::new(text) else {
@@ -731,9 +791,26 @@ impl CapabilityInvoker for BrokerLeg {
         }
         self.emit(ProgressEvent::Note { text, eta });
     }
+}
 
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        self.jobs.as_deref()
+#[cfg(unix)]
+fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
+    use dekopon_shell::RunResult;
+    if matches!(error, ClientError::AdmissionEnded) {
+        RunResult::Returned(CapabilityCallResult::Denied {
+            reason: "session-cancelled".to_owned(),
+        })
+    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+        RunResult::Uncertain(CapabilityCallResult::Denied {
+            reason: format!(
+                "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
+            ),
+        })
+    } else {
+        RunResult::Returned(CapabilityCallResult::Failed {
+            error: error.to_string(),
+            detail: None,
+        })
     }
 }
 
@@ -875,19 +952,7 @@ impl BrokerLeg {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             }),
-            Some(Err(error))
-                if !matches!(&error, ClientError::Remote { .. }) && !error.may_have_executed() =>
-            {
-                RunResult::Returned(CapabilityCallResult::Failed {
-                    error: error.to_string(),
-                    detail: None,
-                })
-            }
-            Some(Err(error)) => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: format!(
-                    "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
-                ),
-            }),
+            Some(Err(error)) => run_failure(error),
             Some(Ok(response)) => {
                 let streams = dekopon_shell::Streams {
                     stdin: None,
@@ -1116,6 +1181,9 @@ impl BrokerLeg {
                 };
                 self.receive_outcome(outcome, capability, &invocation, receipt)
             }
+            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
+                reason: "session-cancelled".to_owned(),
+            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {

@@ -1,5 +1,8 @@
+mod trailer;
+
 use parking_lot::Mutex;
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     sync::{
         Arc, OnceLock,
@@ -55,7 +58,61 @@ const MAX_TRACKED_CHANNEL_KINDS: usize = 512;
 const HISTORY_PAGE_LIMIT: usize = 200;
 const LATE_FORWARD_CAPACITY: usize = 256;
 
+fn slack_message_identity<'a>(
+    frame: &'a Value,
+    installed_team: Option<&'a str>,
+) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
+    let event = &frame["payload"]["event"];
+    if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
+        return None;
+    }
+    let message = if event["subtype"] == "message_changed" {
+        &event["message"]
+    } else {
+        event
+    };
+    Some((
+        frame["payload"]["team_id"].as_str().or(installed_team)?,
+        event["channel"].as_str()?,
+        message["ts"].as_str()?,
+        message["user"].as_str()?,
+    ))
+}
+
+fn group_message_id(
+    ts: &str,
+    addressed: bool,
+    stop: bool,
+    observed: Option<u64>,
+    current: crate::follow::FollowTicket,
+) -> Option<MessageId> {
+    if let Some(id) = observed.filter(|id| Some(*id) == current.invitation())
+        && (!addressed || stop)
+    {
+        return Some(MessageId::Follow(ts.to_owned(), id));
+    }
+    // A stop can still cancel the speaker's own explicitly addressed work.
+    (addressed || stop).then(|| MessageId::Native(ts.to_owned()))
+}
+
+struct Receipt {
+    trace: Option<dekopon_telemetry::TraceContextParts>,
+    observation: Observation,
+}
+
+#[derive(Clone)]
+struct Observation {
+    received_at: tokio::time::Instant,
+    invitation: Option<u64>,
+    thread_invitation: Option<u64>,
+    invitations: Arc<[u64]>,
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) fn group_scope(team: &str, room: &str) -> String {
+    format!("group/{team}/{room}")
+}
 
 pub(crate) struct SlackTransport {
     name: String,
@@ -67,6 +124,7 @@ pub(crate) struct SlackTransport {
     identity: TransportIdentity,
     team_id: Option<String>,
     seen: SeenIds,
+    receipts: Tracked<Receipt>,
     channel_kinds: Tracked<SlackChannelKind>,
     pending: VecDeque<TransportEvent>,
     late_forwards: Tracked<LateForward>,
@@ -110,6 +168,7 @@ impl SlackTransport {
             identity: TransportIdentity::default(),
             team_id: None,
             seen: SeenIds::new(DEDUP_CAPACITY),
+            receipts: Tracked::new(DEDUP_CAPACITY),
             channel_kinds: Tracked::new(MAX_TRACKED_CHANNEL_KINDS),
             pending: VecDeque::new(),
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
@@ -193,27 +252,26 @@ impl SlackTransport {
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
-        let received = match frame["envelope_id"].as_str() {
-            Some(envelope) => {
-                let received = receive_span(ChatTransportKind::Slack);
-                let ack = json!({ "envelope_id": envelope }).to_string();
-                socket
-                    .send(Message::text(ack))
-                    .instrument(received.clone())
-                    .await
-                    .map_err(|source| TransportError::Request(Box::new(source)))?;
-                received
-            }
-            None => Span::none(),
-        };
-
+        let envelope = frame["envelope_id"].as_str();
+        let received = envelope.map_or_else(Span::none, |_| receive_span(ChatTransportKind::Slack));
+        let observed = self.observe_receipt(&frame, &received);
+        if let Some(envelope) = envelope {
+            let ack = json!({ "envelope_id": envelope }).to_string();
+            self.socket
+                .as_mut()
+                .ok_or(TransportError::Closed)?
+                .send(Message::text(ack))
+                .instrument(received.clone())
+                .await
+                .map_err(|source| TransportError::Request(Box::new(source)))?;
+        }
         if frame["type"].as_str() == Some("interactive") {
             return self
                 .cancel_pressed(&frame)
                 .instrument(received.clone())
                 .await;
         }
-        self.accept(&frame, &received)
+        self.accept_observed(&frame, &received, observed)
             .instrument(received.clone())
             .await
     }
@@ -300,7 +358,174 @@ impl SlackTransport {
         )))
     }
 
+    fn observe_receipt(&mut self, frame: &Value, received: &Span) -> Option<Observation> {
+        let payload = &frame["payload"];
+        let event = &payload["event"];
+        let team = payload["team_id"].as_str().or(self.team_id.as_deref());
+        let key = if let Some((team, channel, ts, user)) = slack_message_identity(frame, team) {
+            received.record("message.id", ts);
+            if let Ok(subject) = Subject::slack_user(team, user) {
+                received.record("subject", tracing::field::display(subject));
+            }
+            format!("message:{team}:{channel}:{ts}:{user}")
+        } else if event["type"].as_str() == Some("reaction_added") {
+            let team = team?;
+            if let Some(id) = payload["event_id"].as_str() {
+                format!("reaction:{team}:{id}")
+            } else {
+                format!(
+                    "reaction:{team}:{}:{}:{}:{}:{}",
+                    event["item"]["channel"].as_str()?,
+                    event["item"]["ts"].as_str()?,
+                    event["user"].as_str()?,
+                    event["reaction"].as_str()?,
+                    event["event_ts"].as_str().unwrap_or_default()
+                )
+            }
+        } else {
+            return None;
+        };
+        if let Some(first) = self.receipts.get(&key) {
+            if let Some(parent) = first.trace
+                && let Err(error) = dekopon_telemetry::parent_remote(received, parent)
+            {
+                tracing::debug!(%error, "failed to join Slack receipt trace");
+            }
+            return Some(first.observation.clone());
+        }
+        let invitation = self.group_invitation_at_receipt(team, event);
+        let thread_invitation = self.thread_invitation_at_receipt(team, event);
+        let invitations = if event["type"].as_str() == Some("reaction_added") {
+            self.generation
+                .as_ref()
+                .and_then(crate::gateway::CurrentGeneration::follow_table)
+                .map_or_else(Arc::default, |table| {
+                    table.active_invitations(SystemTime::now())
+                })
+        } else {
+            Arc::default()
+        };
+        let observation = Observation {
+            received_at: tokio::time::Instant::now(),
+            invitation,
+            thread_invitation,
+            invitations,
+        };
+        self.receipts.insert(
+            key,
+            Receipt {
+                trace: dekopon_telemetry::span_trace_context(received),
+                observation: observation.clone(),
+            },
+        );
+        Some(observation)
+    }
+
+    fn thread_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
+        if matches!(
+            event["channel_type"].as_str(),
+            Some("im" | "mpim" | "channel")
+        ) {
+            return None;
+        }
+        let team = team.or(self.team_id.as_deref())?;
+        let channel = event["channel"].as_str()?;
+        let thread = event["thread_ts"].as_str()?;
+        let room = Conversation {
+            kind: ConversationKind::Thread,
+            container: Some(team.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread: Some(thread.to_owned()),
+        };
+        let generation = self.generation.as_ref()?;
+        let table = generation.follow_table()?;
+        let active = generation.load();
+        let route = active.routes.follow_routes(&self.name, &room).next()?;
+        table
+            .ticket(&route.follow_key(&room), SystemTime::now())
+            .invitation()
+    }
+
+    fn group_invitation_at_receipt(&self, team: Option<&str>, event: &Value) -> Option<u64> {
+        let generation = self.generation.as_ref()?;
+        let table = generation.follow_table()?;
+        if matches!(event["channel_type"].as_str(), Some("im" | "channel")) {
+            return None;
+        }
+        let channel = match event["type"].as_str()? {
+            "reaction_added" => event["item"]["channel"].as_str()?,
+            "message" | "app_mention" => event["channel"].as_str()?,
+            _ => return None,
+        };
+        // This candidate only identifies an existing invitation. Slack must still verify the room kind.
+        let private_thread = event["channel_type"].as_str() == Some("group")
+            || self.channel_kinds.get(&format!("{}:{channel}", team?))
+                == Some(&SlackChannelKind::PrivateChannel);
+        let thread = if private_thread {
+            Some(event["thread_ts"].as_str()?.to_owned())
+        } else {
+            None
+        };
+        let room = Conversation {
+            kind: if private_thread {
+                ConversationKind::Thread
+            } else {
+                ConversationKind::GroupDirectMessage
+            },
+            container: Some(team.or(self.team_id.as_deref())?.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread,
+        };
+        let active = generation.load();
+        let route = active.routes.follow_routes(&self.name, &room).next()?;
+        table
+            .ticket(&route.follow_key(&room), SystemTime::now())
+            .invitation()
+    }
+
+    #[cfg(test)]
     async fn accept(&mut self, frame: &Value, received: &Span) -> Result<(), TransportError> {
+        let payload = &frame["payload"];
+        let event = &payload["event"];
+        let team = payload["team_id"].as_str().or(self.team_id.as_deref());
+        let observed = Some(Observation {
+            received_at: tokio::time::Instant::now(),
+            invitation: self.group_invitation_at_receipt(team, event),
+            thread_invitation: self.thread_invitation_at_receipt(team, event),
+            invitations: self
+                .generation
+                .as_ref()
+                .and_then(crate::gateway::CurrentGeneration::follow_table)
+                .map_or_else(Arc::default, |table| {
+                    table.active_invitations(SystemTime::now())
+                }),
+        });
+        self.accept_observed(frame, received, observed).await
+    }
+
+    #[cfg(test)]
+    async fn routable(
+        &mut self,
+        team: &str,
+        event: &Value,
+        received: &Span,
+    ) -> Result<Option<InboundMessage>, TransportError> {
+        let observed = Some(Observation {
+            received_at: tokio::time::Instant::now(),
+            invitation: self.group_invitation_at_receipt(Some(team), event),
+            thread_invitation: self.thread_invitation_at_receipt(Some(team), event),
+            invitations: Arc::default(),
+        });
+        self.routable_observed(team, event, received, observed)
+            .await
+    }
+
+    async fn accept_observed(
+        &mut self,
+        frame: &Value,
+        received: &Span,
+        observed: Option<Observation>,
+    ) -> Result<(), TransportError> {
         match frame["type"].as_str() {
             Some("disconnect") => {
                 self.socket = None;
@@ -321,7 +546,8 @@ impl SlackTransport {
             record_attachment_shape(event, received);
         }
         if event["type"].as_str() == Some("reaction_added") {
-            self.reaction_added(&team, event, received).await?;
+            self.reaction_added(&team, event, received, observed)
+                .await?;
         } else if self.experience == SlackExperience::Agent
             && event["type"].as_str() == Some("agent_session_stopped")
         {
@@ -330,13 +556,16 @@ impl SlackTransport {
                     .push_back(TransportEvent::CancelRequested(stopped));
             }
         } else {
-            match self.late_forward(event, received) {
+            match self.late_forward(&team, event, received) {
                 LateEvent::Forward(late) => self.deliver_late_forward(*late),
                 LateEvent::Held => {}
                 LateEvent::Unrelated => {
-                    if let Some(message) = self.routable(&team, event, received).await? {
+                    if let Some(message) = self
+                        .routable_observed(&team, event, received, observed)
+                        .await?
+                    {
                         received.record("message.id", message.message_id.to_string().as_str());
-                        self.remember_for_late_forward(event, &message);
+                        self.remember_for_late_forward(&team, event, &message);
                         self.pending
                             .push_back(TransportEvent::Message(Box::new(message)));
                     }
@@ -351,6 +580,7 @@ impl SlackTransport {
         team: &str,
         event: &Value,
         received: &Span,
+        observed: Option<Observation>,
     ) -> Result<(), TransportError> {
         if !matches!(event["reaction"].as_str(), Some("-1" | "thumbsdown"))
             || event["item"]["type"].as_str() != Some("message")
@@ -371,7 +601,7 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let Some(generation) = &self.generation else {
+        let Some(generation) = self.generation.clone() else {
             return Ok(());
         };
         if generation.follow_table().is_none() {
@@ -399,36 +629,38 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let Some(root) = target["thread_ts"]
+        let root = target["thread_ts"]
             .as_str()
-            .filter(|root| canonical_timestamp(root))
+            .filter(|root| canonical_timestamp(root));
+        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
+            return Ok(());
+        };
+        if root.is_none() && posted_in != SlackChannelKind::Mpim {
+            return Ok(());
+        }
+        let conversation = Conversation {
+            kind: posted_in.conversation_kind(root.is_some()),
+            container: Some(team.to_ascii_lowercase()),
+            id: channel.to_ascii_lowercase(),
+            thread: Some(root.unwrap_or(ts).to_owned()),
+        };
+        let active = generation.load();
+        let Some(invitation) = active
+            .routes
+            .follow_routes(&self.name, &conversation)
+            .find_map(|route| self.follow_ticket(route, &conversation).invitation())
         else {
             return Ok(());
         };
-        let conversation = Conversation {
-            kind: ConversationKind::Thread,
-            container: Some(team.to_ascii_lowercase()),
-            id: channel.to_ascii_lowercase(),
-            thread: Some(root.to_owned()),
-        };
-        let active = generation.load();
-        if !active
-            .routes
-            .follow_routes(&self.name, &conversation)
-            .any(|route| {
-                let key = crate::follow::follow_key(
-                    &route.transport,
-                    route.agent.as_str(),
-                    &route.conversation,
-                    &conversation.key(),
-                );
-                generation.follow_table().is_some_and(|table| {
-                    matches!(
-                        table.ticket(&key, SystemTime::now()),
-                        crate::follow::FollowTicket::Active { .. }
-                    )
-                })
-            })
+        if posted_in == SlackChannelKind::Mpim
+            && Some(invitation) != observed.as_ref().and_then(|o| o.invitation)
+        {
+            return Ok(());
+        }
+        if posted_in == SlackChannelKind::PrivateChannel
+            && !observed
+                .as_ref()
+                .is_some_and(|o| o.invitations.contains(&invitation))
         {
             return Ok(());
         }
@@ -449,44 +681,62 @@ impl SlackTransport {
         {
             return Ok(());
         }
+        let subject = Subject::slack_user(team, user)
+            .and_then(AttestedSubject::one)
+            .map_err(TransportError::Subject)?;
         self.pending.push_back(TransportEvent::FollowLeave {
+            subject: Box::new(subject),
             transport: self.name.clone(),
             conversation,
+            invitation,
+            private_thread: posted_in == SlackChannelKind::PrivateChannel,
             received: received.clone(),
         });
         Ok(())
     }
 
-    async fn routable(
+    fn follow_ticket(
+        &self,
+        route: &crate::routes::BoundRoute,
+        conversation: &Conversation,
+    ) -> crate::follow::FollowTicket {
+        self.generation
+            .as_ref()
+            .and_then(crate::gateway::CurrentGeneration::follow_table)
+            .map_or(crate::follow::FollowTicket::Absent, |table| {
+                table.ticket(&route.follow_key(conversation), SystemTime::now())
+            })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ingress path resolves Slack identity, admission, and native reply placement"
+    )]
+    async fn routable_observed(
         &mut self,
         team: &str,
         event: &Value,
         received: &Span,
+        observed: Option<Observation>,
     ) -> Result<Option<InboundMessage>, TransportError> {
-        if !matches!(event["type"].as_str(), Some("message" | "app_mention")) {
-            return Ok(None);
-        }
-        if !event["bot_id"].is_null() {
-            return Ok(None);
-        }
-        let Some(user) = event["user"].as_str() else {
+        let (Some(user), Some(channel), Some(ts)) = (
+            event["user"].as_str(),
+            event["channel"].as_str(),
+            event["ts"].as_str(),
+        ) else {
             return Ok(None);
         };
-        if self.identity.user_id.as_deref() == Some(user) {
-            return Ok(None);
-        }
-        if let Some(subtype) = event["subtype"].as_str()
-            && !REQUEST_SUBTYPES.contains(&subtype)
+        if !matches!(event["type"].as_str(), Some("message" | "app_mention"))
+            || !event["bot_id"].is_null()
+            || self.identity.user_id.as_deref() == Some(user)
+            || event["subtype"]
+                .as_str()
+                .is_some_and(|kind| !REQUEST_SUBTYPES.contains(&kind))
+            || !has_request_content(event)
         {
             return Ok(None);
         }
-        let (Some(channel), Some(ts)) = (event["channel"].as_str(), event["ts"].as_str()) else {
-            return Ok(None);
-        };
         let top_text = event["text"].as_str().unwrap_or_default();
-        if !has_request_content(event) {
-            return Ok(None);
-        }
         // Slack sets thread_ts equal to the message's own ts on a post threaded later; treating
         // that as a reply would self-parent it.
         let thread_ts = event["thread_ts"]
@@ -498,14 +748,11 @@ impl SlackTransport {
         // the authoritative app_mention event arrives.
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
-        let delivery_key = format!("{channel}:{ts}");
+        let delivery_key = format!("{team}:{channel}:{ts}");
         if self.seen.contains(&delivery_key) {
             return Ok(None);
         }
-        let Some(posted_in) = self
-            .channel_kind(channel, event, received, explicitly_addressed)
-            .await
-        else {
+        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
             return Ok(None);
         };
         let kind = posted_in.conversation_kind(thread_ts.is_some());
@@ -520,38 +767,65 @@ impl SlackTransport {
             .as_ref()
             .map(crate::gateway::CurrentGeneration::load);
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
-        let pull_request_links = (!explicitly_addressed && kind == ConversationKind::Channel)
+        let trigger_instructions = (!explicitly_addressed && kind == ConversationKind::Channel)
             .then(|| {
-                generation
-                    .as_ref()?
-                    .routes
-                    .find(&self.name, &conversation, &subject)
-                    .filter(|(_, route)| route.ambient.pull_request_links)?;
-                crate::pull_request_links::PullRequestLinkContext::parse(top_text)
+                let (_, route) = generation.as_ref()?.routes.find(&self.name, &conversation, &subject)?;
+                let trigger = route.trigger.as_ref()?;
+                trigger.pattern.is_match(&bound_inbound(top_text)).then(|| {
+                    let frame = "[gateway: message matched a route trigger. Use only the poster's authority.]";
+                    trigger.instructions.as_ref().map_or_else(|| frame.to_owned(), |instructions| {
+                        format!("{frame}\n\n{instructions}")
+                    })
+                })
             })
             .flatten();
-        let ambient = pull_request_links.is_some();
+        let ambient = trigger_instructions.is_some();
         let follow_route = generation.as_ref().and_then(|active| {
             active
                 .routes
                 .follow_routes(&self.name, &conversation)
                 .next()
         });
-        let followed = follow_route.is_some_and(|route| {
-            let key = crate::follow::follow_key(
-                &route.transport,
-                route.agent.as_str(),
-                &route.conversation,
-                &conversation.key(),
-            );
-            self.generation
-                .as_ref()
-                .and_then(crate::gateway::CurrentGeneration::follow_table)
-                .is_some_and(|table| {
-                    table.ticket(&key, SystemTime::now()) != crate::follow::FollowTicket::Absent
-                })
+        let ticket = follow_route.map_or(crate::follow::FollowTicket::Absent, |route| {
+            self.follow_ticket(route, &conversation)
         });
+        let followed = ticket != crate::follow::FollowTicket::Absent;
+        let private_thread =
+            posted_in == SlackChannelKind::PrivateChannel && kind == ConversationKind::Thread;
+        let previous_private_invitation = private_thread
+            && observed
+                .as_ref()
+                .is_some_and(|receipt| receipt.thread_invitation.is_some());
+        let projection = project_message(event, top_text);
+        let mut message_id = MessageId::Native(ts.to_owned());
+        let mut room_received_at = None;
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
+            (true, _)
+                if (kind == ConversationKind::GroupDirectMessage
+                    || (private_thread && (followed || previous_private_invitation)))
+                    && follow_route.is_some() =>
+            {
+                // Use the original receipt so a redelivered stop cannot cancel newer explicit work.
+                room_received_at = observed.as_ref().map(|first| first.received_at);
+                let stop = generation.as_ref().is_some_and(|active| {
+                    active
+                        .stop_cause(Some(&self.identity), &projection.control, true)
+                        .is_some()
+                });
+                let observed = observed.as_ref().and_then(|o| {
+                    if posted_in == SlackChannelKind::PrivateChannel {
+                        o.thread_invitation
+                    } else {
+                        o.invitation
+                    }
+                });
+                let Some(id) = group_message_id(ts, explicitly_addressed, stop, observed, ticket)
+                else {
+                    return Ok(None);
+                };
+                message_id = id;
+                None
+            }
             (true, SlackExperience::Agent) => {
                 let claim = ThreadClaim::Slack {
                     team_id: team.to_owned(),
@@ -578,6 +852,19 @@ impl SlackTransport {
             (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
             _ => Some(root_ts.clone()),
         };
+        let slack_private_follow = private_thread
+            && (followed
+                || previous_private_invitation
+                || generation.as_ref().is_some_and(|active| {
+                    active
+                        .routes
+                        .find(&self.name, &conversation, &subject)
+                        .is_some_and(|(_, route)| {
+                            matches!(route.memory, crate::config::MemoryPolicy::Persistent(window)
+                        if window.scope == crate::config::MemoryScope::SharedConversation
+                            && window.recall == crate::config::RecallSource::Journal)
+                        })
+                }));
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);
@@ -587,16 +874,18 @@ impl SlackTransport {
         // The conversation key is minted once and carried rather than re-derived, since a Stop
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
-        let projection = project_message(event, event["text"].as_str().unwrap_or_default());
         Ok(Some(InboundMessage {
-            pull_request_links,
+            trigger_instructions,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject,
             conversation,
-            message_id: MessageId::Native(ts.to_owned()),
+            message_id,
             text: projection.text,
             control_text: Some(projection.control),
+            slack_private_follow,
+            slack_room_text: (kind == ConversationKind::GroupDirectMessage || slack_private_follow)
+                .then(|| bound_inbound(&decode_slack_text(top_text))),
             assets: projection.assets,
             addressed: Some(explicitly_addressed),
             thread_continuation,
@@ -612,7 +901,7 @@ impl SlackTransport {
                 conversation_id,
             }),
             receive_span: received.clone(),
-            received_at: tokio::time::Instant::now(),
+            received_at: room_received_at.unwrap_or_else(tokio::time::Instant::now),
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
@@ -621,8 +910,9 @@ impl SlackTransport {
         }))
     }
 
-    fn remember_for_late_forward(&mut self, event: &Value, message: &InboundMessage) {
-        let requested = message.addressed == Some(true)
+    fn remember_for_late_forward(&mut self, team: &str, event: &Value, message: &InboundMessage) {
+        let requested = matches!(message.message_id, MessageId::Follow(..))
+            || message.addressed == Some(true)
             || message.conversation.kind == ConversationKind::DirectMessage
             || message
                 .thread_continuation
@@ -635,14 +925,18 @@ impl SlackTransport {
         ) else {
             return;
         };
-        if requested && message.pull_request_links.is_none() && forward_attachment(event).is_none()
+        if requested
+            && message.trigger_instructions.is_none()
+            && forward_attachment(event).is_none()
         {
-            self.late_forwards
-                .insert(format!("{channel}:{ts}"), LateForward::of(user, message));
+            self.late_forwards.insert(
+                format!("{team}:{channel}:{ts}"),
+                LateForward::of(user, message),
+            );
         }
     }
 
-    fn late_forward(&mut self, event: &Value, received: &Span) -> LateEvent {
+    fn late_forward(&mut self, team: &str, event: &Value, received: &Span) -> LateEvent {
         let message = match event["subtype"].as_str() {
             Some("message_changed") => &event["message"],
             _ => event,
@@ -654,7 +948,7 @@ impl SlackTransport {
         ) else {
             return LateEvent::Unrelated;
         };
-        let key = format!("{channel}:{ts}");
+        let key = format!("{team}:{channel}:{ts}");
         let Some(record) = self.late_forwards.get(&key) else {
             return LateEvent::Unrelated;
         };
@@ -680,7 +974,7 @@ impl SlackTransport {
         record_conversation(received, &late.conversation);
         received.record("message.id", ts);
         LateEvent::Forward(Box::new(InboundMessage {
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject: late.subject,
@@ -688,6 +982,8 @@ impl SlackTransport {
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
+            slack_private_follow: false,
+            slack_room_text: None,
             assets,
             addressed: late.addressed,
             thread_continuation: late.thread_continuation,
@@ -706,7 +1002,8 @@ impl SlackTransport {
     fn deliver_late_forward(&mut self, late: InboundMessage) {
         let queued = self.pending.iter_mut().find_map(|event| {
             if let TransportEvent::Message(message) = event
-                && message.message_id == late.message_id
+                && message.message_id.native_id() == late.message_id.native_id()
+                && message.subject == late.subject
                 && message.conversation == late.conversation
             {
                 Some(message)
@@ -724,29 +1021,29 @@ impl SlackTransport {
 
     async fn channel_kind(
         &mut self,
+        team: &str,
         channel: &str,
         event: &Value,
         received: &Span,
-        explicitly_addressed: bool,
     ) -> Option<SlackChannelKind> {
-        if let Some(channel_type) = event["channel_type"].as_str() {
-            return Some(SlackChannelKind::of_channel_type(channel_type));
-        }
-        if let Some(kind) = self.channel_kinds.get(channel).copied() {
-            return Some(kind);
-        }
-        let kind = match self.lookup_channel_kind(channel).await {
-            Ok(kind) => kind,
-            Err(error) => match error.fallback().filter(|_| explicitly_addressed) {
-                Some(ChannelKindFallback::Cache) => SlackChannelKind::Channel,
-                Some(ChannelKindFallback::UseOnce) => return Some(SlackChannelKind::Channel),
-                None => {
+        let key = format!("{team}:{channel}");
+        let kind = if let Some(kind) = event["channel_type"]
+            .as_str()
+            .and_then(SlackChannelKind::of_channel_type)
+        {
+            kind
+        } else if let Some(kind) = self.channel_kinds.get(&key) {
+            return Some(*kind);
+        } else {
+            match self.lookup_channel_kind(channel).await {
+                Ok(kind) => kind,
+                Err(error) => {
                     error.record_drop(received);
                     return None;
                 }
-            },
+            }
         };
-        self.channel_kinds.insert(channel.to_owned(), kind);
+        self.channel_kinds.insert(key, kind);
         Some(kind)
     }
 
@@ -781,6 +1078,9 @@ impl SlackTransport {
         let body = check_ok(response)
             .await
             .map_err(ChannelKindLookupError::Response)?;
+        if body["channel"]["id"].as_str() != Some(channel) {
+            return Err(ChannelKindLookupError::Flags);
+        }
         SlackChannelKind::of_info(&body["channel"]).ok_or(ChannelKindLookupError::Flags)
     }
 
@@ -823,63 +1123,7 @@ enum ChannelKindLookupError {
     Flags,
 }
 
-enum ChannelKindFallback {
-    Cache,
-    UseOnce,
-}
-
 impl ChannelKindLookupError {
-    fn fallback(&self) -> Option<ChannelKindFallback> {
-        match self {
-            Self::InvalidChannelId => None,
-            Self::Response(TransportError::Service { code }) => {
-                let fallback = if matches!(
-                    code.as_str(),
-                    "missing_scope"
-                        | "access_denied"
-                        | "channel_is_limited_access"
-                        | "channel_not_found"
-                        | "no_permission"
-                        | "not_allowed_token_type"
-                        | "team_access_not_granted"
-                ) {
-                    ChannelKindFallback::Cache
-                } else {
-                    ChannelKindFallback::UseOnce
-                };
-                Some(fallback)
-            }
-            Self::RateLimited
-            | Self::Request(_)
-            | Self::Flags
-            | Self::Response(
-                TransportError::AssetType { .. }
-                | TransportError::MediaSend(_)
-                | TransportError::Attachment(_)
-                | TransportError::AttachmentTask { .. }
-                | TransportError::MissingCredential { .. }
-                | TransportError::EmptyCredential { .. }
-                | TransportError::NonUtf8Credential { .. }
-                | TransportError::Request(_)
-                | TransportError::AssetTooLarge { .. }
-                | TransportError::AssetRefused { .. }
-                | TransportError::DisallowedIntents
-                | TransportError::Response
-                | TransportError::MalformedResponse(_)
-                | TransportError::PartialDelivery { .. }
-                | TransportError::AttachmentsMissing { .. }
-                | TransportError::ConnectTimeout
-                | TransportError::RecoveryExhausted { .. }
-                | TransportError::IdentityChanged
-                | TransportError::Closed
-                | TransportError::Io(_)
-                | TransportError::InsecureSocket { .. }
-                | TransportError::Subject(_)
-                | TransportError::Entropy(_),
-            ) => Some(ChannelKindFallback::UseOnce),
-        }
-    }
-
     fn record_drop(&self, received: &Span) {
         let (cause, cause_type) = match self {
             Self::InvalidChannelId => ("channel-id", None),
@@ -906,14 +1150,17 @@ enum SlackChannelKind {
     Im,
     Mpim,
     Channel,
+    PrivateChannel,
 }
 
 impl SlackChannelKind {
-    fn of_channel_type(value: &str) -> Self {
+    fn of_channel_type(value: &str) -> Option<Self> {
         match value {
-            "im" => Self::Im,
-            "mpim" => Self::Mpim,
-            _ => Self::Channel,
+            "im" => Some(Self::Im),
+            "mpim" => Some(Self::Mpim),
+            "channel" => Some(Self::Channel),
+            "group" => Some(Self::PrivateChannel),
+            _ => None,
         }
     }
 
@@ -924,17 +1171,21 @@ impl SlackChannelKind {
         if channel["is_mpim"].as_bool() == Some(true) {
             return Some(Self::Mpim);
         }
-        (channel["is_channel"].as_bool() == Some(true)
-            || channel["is_group"].as_bool() == Some(true))
-        .then_some(Self::Channel)
+        if channel["is_group"].as_bool() == Some(true)
+            || channel["is_private"].as_bool() == Some(true)
+        {
+            Some(Self::PrivateChannel)
+        } else {
+            (channel["is_channel"].as_bool() == Some(true)).then_some(Self::Channel)
+        }
     }
 
     const fn conversation_kind(self, threaded: bool) -> ConversationKind {
         match (self, threaded) {
             (Self::Im, _) => ConversationKind::DirectMessage,
-            (Self::Mpim, false) => ConversationKind::GroupDirectMessage,
-            (Self::Channel, false) => ConversationKind::Channel,
-            (Self::Mpim | Self::Channel, true) => ConversationKind::Thread,
+            (Self::Mpim, _) => ConversationKind::GroupDirectMessage,
+            (Self::Channel | Self::PrivateChannel, false) => ConversationKind::Channel,
+            (Self::Channel | Self::PrivateChannel, true) => ConversationKind::Thread,
         }
     }
 }
@@ -1112,6 +1363,93 @@ impl ChatDriver for SlackReplier {
 
 #[async_trait]
 impl ChatHistory for SlackReplier {
+    async fn shared_at_group_move(
+        &self,
+        conversation: &Conversation,
+        before: &str,
+        known_roots: &HashSet<String>,
+        limit: usize,
+    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+        if conversation.kind != ConversationKind::GroupDirectMessage || limit == 0 {
+            return Ok(None);
+        }
+        let team = conversation
+            .container
+            .as_deref()
+            .ok_or(TransportError::Response)?;
+        let bot = self.bot_user.get().ok_or(TransportError::Closed)?;
+        let channel = conversation.id.to_ascii_uppercase();
+        let count = limit.min(HISTORY_PAGE_LIMIT).to_string();
+        let page = self
+            .history_page(
+                "conversations.history",
+                &[
+                    ("channel", &channel),
+                    ("latest", before),
+                    ("inclusive", "false"),
+                    ("limit", &count),
+                ],
+            )
+            .await?;
+        let rows = page["messages"]
+            .as_array()
+            .ok_or(TransportError::Response)?;
+        let Some(moved) = rows
+            .iter()
+            .filter(|row| row["subtype"] == "mpdm_move")
+            .filter_map(|row| row["ts"].as_str())
+            .filter(|ts| canonical_timestamp(ts))
+            .max()
+        else {
+            return Ok(None);
+        };
+        let mut visible = Vec::new();
+        for row in rows {
+            let Some(root) = row["ts"]
+                .as_str()
+                .filter(|ts| canonical_timestamp(ts) && *ts < moved)
+            else {
+                continue;
+            };
+            if known_roots.contains(root) {
+                continue;
+            }
+            if let Some(message) = visible_room_message(row, team, bot) {
+                visible.push(message);
+            }
+            if row["reply_count"].as_u64().unwrap_or(0) > 0 {
+                let replies = self
+                    .history_page(
+                        "conversations.replies",
+                        &[
+                            ("channel", &channel),
+                            ("ts", root),
+                            ("latest", moved),
+                            ("inclusive", "false"),
+                            ("limit", &count),
+                        ],
+                    )
+                    .await?;
+                let thread = replies["messages"]
+                    .as_array()
+                    .ok_or(TransportError::Response)?;
+                visible.extend(
+                    thread
+                        .iter()
+                        .filter_map(|row| visible_room_message(row, team, bot))
+                        .filter(|m| m.id != root && m.id.as_str() < moved),
+                );
+            }
+            if visible.len() >= limit {
+                break;
+            }
+        }
+        visible.sort_by(|left, right| left.id.cmp(&right.id));
+        visible.dedup_by(|left, right| left.id == right.id);
+        visible.drain(..visible.len().saturating_sub(limit));
+        Ok(Some((moved.to_owned(), visible)))
+    }
+
     async fn attachment(
         &self,
         conversation: &Conversation,
@@ -2009,13 +2347,17 @@ fn recalled_text<'a>(message: &'a Value, bot: &str) -> &'a str {
     {
         return text;
     }
-    let Some(footer) = marked_footer(&message["blocks"]) else {
+    let blocks = &message["blocks"];
+    let footer = marked_footer(blocks)
+        .map(Cow::Borrowed)
+        .or_else(|| trailer::flattened_tail(blocks.as_array()?).map(Cow::Owned));
+    let Some(footer) = footer else {
         return text;
     };
     if text == footer {
         return "";
     }
-    text.strip_suffix(footer)
+    text.strip_suffix(footer.as_ref())
         .and_then(|answer| answer.strip_suffix(' '))
         .unwrap_or(text)
 }
@@ -2782,6 +3124,32 @@ fn past_messages(
             message.at < range.before && range.after.is_none_or(|after| message.at > after)
         })
         .collect())
+}
+
+fn visible_room_message(row: &Value, team: &str, bot: &str) -> Option<PastMessage> {
+    let user = row["user"].as_str()?;
+    if user != bot && !row["bot_id"].is_null() {
+        return None;
+    }
+    if row["subtype"].as_str().is_some_and(|tag| {
+        !REQUEST_SUBTYPES.contains(&tag) && !(user == bot && tag == "bot_message")
+    }) {
+        return None;
+    }
+    let id = row["ts"].as_str()?;
+    let text = recalled_text(row, bot);
+    if text.is_empty() {
+        return None;
+    }
+    Some(PastMessage {
+        id: id.to_owned(),
+        from_bot: user == bot,
+        author: user.to_owned(),
+        subject: Subject::slack_user(team, user).ok()?,
+        text: bound_inbound(&decode_slack_text(text)),
+        assets: Vec::new(),
+        at: slack_instant(id)?,
+    })
 }
 
 fn past_message(message: &Value, team: &str, bot: &str) -> Option<PastMessage> {
@@ -3989,34 +4357,59 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_mention_caches_the_channel_kind_when_team_access_is_not_granted() {
+    async fn an_addressed_message_requires_a_verified_conversation() {
         let mock = spawn_slack_mock(|_, _| {
             (
                 200,
                 json!({"ok": false, "error": "team_access_not_granted"}),
             )
         });
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
-
-        for ts in [INBOUND_TS, POSTED_TS] {
-            let mention = json!({
-                "type": "app_mention",
-                "channel": CHANNEL,
-                "user": USER,
-                "ts": ts,
-                "text": "how are things?",
-            });
-            let routed = transport
-                .routable(TEAM, &mention, &Span::none())
-                .await
-                .expect("readable")
-                .expect("the mention routes through a definitive rejection");
-            assert_eq!(routed.conversation.kind, ConversationKind::Channel);
+        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut event = json!({"type":"app_mention","channel":CHANNEL,"ts":POSTED_TS,
+            "thread_ts":INBOUND_TS,"user":USER,"text":"hello"});
+        for channel_type in [Value::Null, json!("unknown")] {
+            event["channel_type"] = channel_type;
+            assert!(
+                transport
+                    .routable(TEAM, &event, &Span::none())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                transport
+                    .channel_kinds
+                    .get(&format!("{TEAM}:{CHANNEL}"))
+                    .is_none()
+            );
         }
+        event["channel_type"] = json!("mpim");
+        let reply = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            mock.body(&format!("/api/conversations.info?channel={CHANNEL}")),
-            Value::Null
+            reply.conversation.kind,
+            ConversationKind::GroupDirectMessage
         );
+        assert_eq!(reply.conversation.thread.as_deref(), Some(INBOUND_TS));
+        event["channel_type"] = Value::Null;
+        assert!(
+            transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        event["ts"] = json!(STREAM_TS);
+        let next = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.conversation.kind, ConversationKind::GroupDirectMessage);
+        assert_eq!(mock.calls().len(), 2);
     }
 
     #[tokio::test]
@@ -4056,7 +4449,7 @@ mod driver_tests {
                     .unwrap_or_else(|| accepting(path, body))
             });
             let mut transport = transport(&mock.base, SlackExperience::Classic);
-            let mut mention = json!({
+            let mention = json!({
                 "type": "app_mention",
                 "channel": CHANNEL,
                 "user": USER,
@@ -4067,16 +4460,13 @@ mod driver_tests {
             let first = transport
                 .routable(TEAM, &mention, &Span::none())
                 .await
-                .expect("readable")
-                .expect("the mention routes through a transient failure");
-            assert_eq!(
-                first.conversation.kind,
-                ConversationKind::Channel,
-                "{status} {code}"
-            );
+                .expect("readable");
+            assert!(first.is_none(), "{status} {code}");
             assert!(
-                transport.channel_kinds.get(CHANNEL).is_none(),
-                "{status} {code}"
+                transport
+                    .channel_kinds
+                    .get(&format!("{TEAM}:{CHANNEL}"))
+                    .is_none()
             );
             assert_eq!(
                 transport.replier.progress_cooldown().is_some(),
@@ -4090,20 +4480,15 @@ mod driver_tests {
                 transport
                     .routable(TEAM, &mention, &Span::none())
                     .await
-                    .expect("readable")
-                    .is_none(),
-                "a routed mention is deduplicated"
+                    .unwrap()
+                    .is_some()
             );
-            assert_eq!(mock.calls().len(), 1, "a duplicate makes no lookup");
-
-            mention["ts"] = json!(POSTED_TS);
             assert!(
                 transport
                     .routable(TEAM, &mention, &Span::none())
                     .await
-                    .expect("readable")
-                    .is_some(),
-                "a subsequent mention routes after retrying the lookup"
+                    .unwrap()
+                    .is_none()
             );
             assert_eq!(
                 mock.calls(),
@@ -4117,6 +4502,22 @@ mod driver_tests {
                 "{status} {code}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn redelivered_room_stops_keep_the_first_receipt_cutoff() {
+        let mut transport = transport("http://127.0.0.1", SlackExperience::Classic);
+        let mut frame = json!({"payload": {"team_id": TEAM, "event": {
+            "type": "message", "channel": CHANNEL, "user": USER, "ts": INBOUND_TS, "text": "stop"
+        }}});
+        let first = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        frame["payload"]["event"]["ts"] = json!(POSTED_TS);
+        let newer = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        frame["payload"]["event"]["ts"] = json!(INBOUND_TS);
+        let retry = transport.observe_receipt(&frame, &Span::none()).unwrap();
+        assert_eq!(first.received_at, retry.received_at);
+        assert!(newer.received_at > retry.received_at);
     }
 
     #[tokio::test]
@@ -4291,6 +4692,25 @@ mod driver_tests {
             message["files"] = photo();
         }
         message
+    }
+
+    #[test]
+    fn cold_slack_recall_preserves_answers_and_attachments_across_trailer_versions() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/slack-trailers.json")).unwrap();
+        let bot = fixture["bot"].as_str().unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let message = &case["message"];
+            let answer = case["answer"].as_str().unwrap();
+            let past = super::past_message(message, TEAM, bot).unwrap();
+            assert_eq!(past.text, answer, "{}", case["case"]);
+            if let Some(files) = message["files"].as_array() {
+                assert_eq!(past.assets.len(), files.len(), "{}", case["case"]);
+                assert_eq!(past.assets[0].name, files[0]["name"].as_str().unwrap());
+            } else {
+                assert!(past.assets.is_empty(), "{}", case["case"]);
+            }
+        }
     }
 
     #[test]
@@ -4491,6 +4911,28 @@ mod driver_tests {
                 "text": "what is this?", "attachments": [attachment],
             },
         })
+    }
+
+    #[tokio::test]
+    async fn room_journal_text_excludes_slack_forward_contents() {
+        let mut event = bare_forward();
+        event["type"] = json!("app_mention");
+        event["channel"] = json!(GROUP_CHANNEL);
+        event["channel_type"] = json!("mpim");
+        event["text"] = json!("Look &amp; compare");
+        event["attachments"] = json!([message_unfurl(
+            json!("quoted from another conversation"),
+            photo()
+        )]);
+        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let message = transport
+            .routable(TEAM, &event, &Span::none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(message.text.contains("quoted from another conversation"));
+        assert_eq!(message.slack_room_text.as_deref(), Some("Look & compare"));
+        assert_eq!(message.assets.len(), 1);
     }
 
     const RECEIVE_FIELDS: [&str; 13] = [
@@ -5220,6 +5662,42 @@ mod driver_tests {
             1
         );
         assert!(ingress.text.len() > 16 * 1024);
+    }
+
+    #[tokio::test]
+    async fn group_move_reads_the_destination_root_and_its_native_bot_reply() {
+        let mock = spawn_slack_mock(|path, _| {
+            if path.starts_with("/api/conversations.history?") {
+                let mut root = said(USER, INBOUND_TS, "choose a detail");
+                root["reply_count"] = json!(1);
+                return (
+                    200,
+                    json!({"ok":true,"messages":[
+                        {"subtype":"mpdm_move","ts":"1700000000.000010","mpdm_move":{"dest_channel_is_new":false}},
+                        root
+                    ]}),
+                );
+            }
+            assert!(path.starts_with("/api/conversations.replies?"));
+            assert!(path.contains(&format!("channel={DIRECT_CHANNEL}&ts={INBOUND_TS}")));
+            (
+                200,
+                json!({"ok":true,"messages":[said(USER, INBOUND_TS,"choose a detail"),
+                said(BOT_USER,"1700000000.000003","red plum")]}),
+            )
+        });
+        let replier = replier(&mock.base, SlackExperience::Classic);
+        let mut group = direct_conversation();
+        group.kind = ConversationKind::GroupDirectMessage;
+        let (at, messages) = replier
+            .shared_at_group_move(&group, POSTED_TS, &Default::default(), 20)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(at, "1700000000.000010");
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].from_bot);
+        assert_eq!(messages[1].text, "red plum");
     }
 
     #[tokio::test]

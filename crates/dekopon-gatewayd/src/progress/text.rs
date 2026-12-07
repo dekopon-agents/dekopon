@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use dekopon_agent::ProgressNote;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::TemplateOverrides;
@@ -33,7 +34,7 @@ impl ProgressText {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ProgressDetail {
     Off,

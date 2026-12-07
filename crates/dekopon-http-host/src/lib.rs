@@ -26,7 +26,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -40,6 +40,7 @@ use reqwest::{
     redirect,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::time::{Instant, timeout};
 use tracing::Instrument as _;
@@ -437,12 +438,24 @@ pub enum ConfigurationError {
 #[derive(Clone)]
 pub struct BoundCredential {
     header_value: Redacted<String>,
+    assertion: Option<HttpAssertion>,
     companion_header: Option<(HeaderName, Redacted<String>)>,
     destinations: Vec<String>,
     secret_binding: Option<SecretBindingIdentity>,
     vm_exec_stdin: Option<VmExecStdin>,
     egress_push: Option<EgressPushHeaders>,
     echo_values: Vec<SecretBytes>,
+}
+
+pub type AssertionIssuer =
+    Arc<dyn Fn(u64, u64, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync>;
+
+#[derive(Clone)]
+struct HttpAssertion {
+    method: Method,
+    audience: String,
+    path: String,
+    issue: AssertionIssuer,
 }
 
 #[derive(Clone)]
@@ -515,6 +528,7 @@ impl BoundCredential {
         let header_value = Redacted::new(format!("{scheme} {}", secret.expose()));
         Ok(Self {
             header_value,
+            assertion: None,
             companion_header: None,
             destinations,
             secret_binding: None,
@@ -522,6 +536,91 @@ impl BoundCredential {
             egress_push: None,
             echo_values: vec![echo_value],
         })
+    }
+
+    pub fn attested_bearer(
+        grant: &SecretUseGrant,
+        audience: String,
+        issue: AssertionIssuer,
+    ) -> Result<Self, ConfigurationError> {
+        let [dekopon_capability::HttpPathRule::Exact { path }] = grant.allowed_paths.as_slice()
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact path",
+            });
+        };
+        let method = match grant.allowed_methods.as_slice() {
+            [method] if method == "GET" => Method::GET,
+            [method] if method == "PATCH" => Method::PATCH,
+            _ => {
+                return Err(ConfigurationError::InvalidCredential {
+                    reason: "an attested bearer requires one GET or PATCH method",
+                });
+            }
+        };
+        if grant.sink != SecretSinkKind::HttpBearer
+            || grant.max_injections != 1
+            || grant.allow_query
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one injection without a query",
+            });
+        }
+        Ok(Self {
+            header_value: Redacted::new(String::new()),
+            assertion: Some(HttpAssertion {
+                method,
+                audience,
+                path: path.clone(),
+                issue,
+            }),
+            companion_header: None,
+            destinations: grant.allowed_hosts.clone(),
+            secret_binding: Some(SecretBindingIdentity {
+                grant: grant.clone(),
+            }),
+            vm_exec_stdin: None,
+            egress_push: None,
+            echo_values: Vec::new(),
+        })
+    }
+
+    fn authorize_assertion(
+        &mut self,
+        request: &PreparedRequest,
+        streamed: bool,
+        remaining: Duration,
+    ) -> Result<(), HttpError> {
+        let Some(assertion) = &self.assertion else {
+            return Ok(());
+        };
+        if request.method != assertion.method
+            || request.url.origin().ascii_serialization() != assertion.audience
+            || request.url.path() != assertion.path
+            || request.url.query().is_some()
+            || streamed
+            || (assertion.method == Method::GET && !request.body.is_empty())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside the assertion scope",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
+        let body_sha256 =
+            (assertion.method == Method::PATCH).then(|| Sha256::digest(&request.body).into());
+        let token = (assertion.issue)(
+            now.as_secs(),
+            now.saturating_add(remaining).as_secs(),
+            body_sha256,
+        )
+        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
+        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
+        self.echo_values
+            .push(SecretBytes::new(token.into_inner().into_bytes()));
+        Ok(())
     }
 
     pub fn with_chatgpt_account(mut self, account_id: &str) -> Result<Self, ConfigurationError> {
@@ -602,6 +701,7 @@ impl BoundCredential {
         let rendered = format!("{scheme} {token}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             vm_exec_stdin: None,
@@ -647,6 +747,7 @@ impl BoundCredential {
         let rendered = format!("Basic {encoded}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             vm_exec_stdin: None,
@@ -1258,6 +1359,14 @@ impl BufferedHttpClient {
             stdin.authorize(&mut prepared, streamed.is_some(), grant.max_request_bytes)?;
         }
 
+        if let Some(credential) = self.credential.as_mut() {
+            credential.authorize_assertion(
+                &prepared,
+                streamed.is_some(),
+                self.deadline.saturating_duration_since(Instant::now()),
+            )?;
+        }
+
         let credential_header = self.credential.as_ref().map(|credential| {
             let port = prepared
                 .url
@@ -1543,16 +1652,26 @@ impl BufferedHttpClient {
             ));
         }
 
+        let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+        let content_type = types.next().and_then(|value| {
+            types
+                .next()
+                .is_none()
+                .then(|| value.to_str().ok())
+                .flatten()
+        });
+        if self.attested_patch()
+            && (streamed.is_some()
+                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
+                || dekopon_core::strict_json::object(&request.body).is_err())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "an attested PATCH requires a strict JSON object",
+            ));
+        }
+
         if let Some(authorize) = &self.request_authorizer {
-            let content_types = headers.get_all(reqwest::header::CONTENT_TYPE);
-            let mut types = content_types.iter();
-            let content_type = types.next().and_then(|value| {
-                types
-                    .next()
-                    .is_none()
-                    .then(|| value.to_str().ok())
-                    .flatten()
-            });
             let facts = HttpRequestFacts {
                 method: method.as_str().to_owned(),
                 host: host.clone(),
@@ -1777,6 +1896,13 @@ impl BufferedHttpClient {
         })
     }
 
+    fn attested_patch(&self) -> bool {
+        self.credential
+            .as_ref()
+            .and_then(|credential| credential.assertion.as_ref())
+            .is_some_and(|assertion| assertion.method == Method::PATCH)
+    }
+
     fn pinned_client(
         &mut self,
         host: &str,
@@ -1798,6 +1924,9 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(host, addresses);
+        if self.attested_patch() {
+            builder = builder.retry(reqwest::retry::never());
+        }
         let pinned_ca = self
             .ceilings
             .loopback_https_pin
@@ -3902,6 +4031,66 @@ mod tests {
         assert!(!error.to_string().contains('x'), "{error}");
         BoundCredential::secret_basic(SecretBytes::new(vec![b'x'; MIN_CREDENTIAL_BYTES]), &grant)
             .expect("a minimum-length resolved password is a valid credential");
+    }
+
+    #[tokio::test]
+    async fn an_attested_patch_rejects_bad_json_before_request_authorization() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let authority = "settings.example.test";
+        let evaluated = Arc::new(AtomicUsize::new(0));
+        let signed = Arc::new(AtomicUsize::new(0));
+        let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/v1/settings");
+        secret.allowed_methods = vec!["PATCH".to_owned()];
+        let minted = Arc::clone(&signed);
+        let credential = BoundCredential::attested_bearer(
+            &secret,
+            format!("https://{authority}"),
+            Arc::new(move |_, _, _| {
+                minted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        )
+        .unwrap();
+        let bodies = [
+            br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
+            br#"{"set":{"progressDetail":"off"}}"#,
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let evaluated_by_policy = Arc::clone(&evaluated);
+            let mut client = BufferedHttpClient::authorized_with_secret_credential(
+                grant(authority.to_owned(), "PATCH"),
+                secret.clone(),
+                credential.clone(),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_request_authorizer(Arc::new(move |facts| {
+                assert_eq!(facts.body.as_deref(), Some(body));
+                assert_eq!(facts.content_type.as_deref(), Some("application/json"));
+                evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { false })
+            }));
+            let error = client
+                .send(Request {
+                    method: "PATCH".to_owned(),
+                    uri: format!("https://{authority}/v1/settings"),
+                    headers: vec![Header {
+                        name: "content-type".to_owned(),
+                        value: b"application/json".to_vec(),
+                    }],
+                    body: body.to_vec(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert_eq!(evaluated.load(Ordering::Relaxed), index);
+            assert_eq!(signed.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

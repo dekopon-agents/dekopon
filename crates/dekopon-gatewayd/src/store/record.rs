@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     memory::journal::FollowMarker,
-    pull_request_links::PullRequestLinkTarget,
+    pr_subscription::PullRequestLinkTarget,
     transport::{ReplyTarget, ThreadClaim},
 };
 

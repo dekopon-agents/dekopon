@@ -58,6 +58,10 @@ pub(super) struct Runtime<I> {
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime for Runtime<I> {
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.asker.authorize_host_action(capability, input)
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self.asker.run_script(script, None);
@@ -156,14 +160,15 @@ fn chat_transport(message: &InboundMessage) -> bool {
     }
 }
 
-pub(super) fn native_chat(message: &InboundMessage) -> bool {
+pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
     chat_transport(message)
+        && !message.is_slack_group_dm()
         && match message.message_id {
             MessageId::Native(_) => true,
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Follow(_) => false,
+            | MessageId::Follow(..) => false,
         }
 }
 
@@ -525,7 +530,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         span.record("error", tracing::field::display(error));
     }
     let leg = result?;
-    let mut leg = leg
+    let leg = leg
         .with_identifiers(inputs.identifiers.clone())
         .with_cancel_signal(inputs.cancellation.signal())
         .with_provider_attachments(Arc::clone(&inputs.attachments))
@@ -534,9 +539,6 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
         .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
-    if inputs.route.progress_notes {
-        leg = leg.with_progress_notes();
-    }
 
     Ok(leg)
 }
@@ -547,11 +549,7 @@ fn with_jobs(
     mut leg: BrokerLeg,
     handle: Handle,
 ) -> BrokerLeg {
-    if let Some((timeout, anchor)) = inputs
-        .route
-        .job_timeout
-        .zip(Anchor::for_job(message, &inputs.route))
-    {
+    if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&inputs.jobs),
@@ -560,7 +558,7 @@ fn with_jobs(
                 inputs.broker.clone(),
                 ShellLimits {
                     max_capability_calls: inputs.shell.max_capability_calls,
-                    timeout,
+                    timeout: inputs.route.background_job_max_runtime,
                     ..ShellLimits::default()
                 },
             )

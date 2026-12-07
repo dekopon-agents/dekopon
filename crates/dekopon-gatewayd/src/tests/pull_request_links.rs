@@ -1,28 +1,28 @@
 use super::*;
-use crate::{collection::Dispositions, pull_request_links::PullRequestLinkContext, session::Admit};
+use crate::{collection::Dispositions, session::Admit};
 
 const PR: &str = "https://github.com/acme/widget/pull/17";
 
 #[tokio::test(start_paused = true)]
 async fn an_unmapped_posters_ambient_pr_link_is_traced_silently_and_leaves_the_mention_reply_slot()
 {
-    refused_ambient_link_then_mention(
+    native_join(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
         "unmapped-subject",
         crate::session::DEFAULT_STRANGER_REPLY,
-    )
+    ))
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_agent_denied_posters_ambient_pr_link_is_traced_silently_but_its_mention_is_answered() {
-    refused_ambient_link_then_mention(
+    native_join(refused_ambient_link_then_mention(
         dekopon_broker_protocol::SessionRefusal::AgentDenied {
             principal: "simon".parse().unwrap(),
         },
         "agent-denied",
         "You don't have access to this agent. Rules are rules, and I don't write them.",
-    )
+    ))
     .await;
 }
 
@@ -55,8 +55,8 @@ async fn refused_ambient_link_then_mention(
         transport.connect().await.unwrap();
         let ambient = next_message(&mut transport).await;
         let mentioned = next_message(&mut transport).await;
-        assert!(ambient.pull_request_links.is_some());
-        assert!(mentioned.pull_request_links.is_none());
+        assert!(ambient.trigger_instructions.is_some());
+        assert!(mentioned.trigger_instructions.is_none());
         assert_eq!(ambient.subject, mentioned.subject);
         let (broker, mut observed) = stub_broker(
             fixture.directory.path(),
@@ -89,7 +89,7 @@ async fn refused_ambient_link_then_mention(
         assert_eq!(rejections[0].field("reason"), Some(reason));
         assert_eq!(
             rejections[0].field("admission.trigger"),
-            Some("pull-request-link")
+            Some("message-trigger")
         );
         assert_eq!(
             rejections[0].field("audit.event"),
@@ -127,108 +127,8 @@ async fn refused_ambient_link_then_mention(
     }
 }
 
-#[test]
-fn pull_request_targets_are_parsed_deduplicated_and_rendered_as_structured_data() {
-    let links = PullRequestLinkContext::parse(&format!(
-        "<{PR}|review> HTTPS://GITHUB.COM/ACME/WIDGET/pull/17/files?x=1#diff \
-         https://github.com/other/repo-name/pull/18/checks/"
-    ))
-    .unwrap();
-    assert_eq!(links.targets.len(), 2);
-    assert_eq!(links.targets[0].coordinates().0, "acme");
-    assert_eq!(links.targets[0].coordinates().1, "widget");
-    assert_eq!(
-        links.targets[0].number,
-        dekopon_core::github::GithubNumber::new(17).unwrap()
-    );
-    let prompt = links.prompt();
-    let (_, targets) = prompt.split_once("Targets: ").unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(targets).unwrap(),
-        json!([
-            {"owner": "acme", "repo": "widget", "number": 17},
-            {"owner": "other", "repo": "repo-name", "number": 18}
-        ])
-    );
-    for url in [
-        "https://github.com/acme/widget",
-        "https://github.com/acme/widget/issues/17",
-        "https://github.com.evil/acme/widget/pull/17",
-        "https://github.com@evil/acme/widget/pull/17",
-        "http://github.com/acme/widget/pull/17",
-        "https://github.com:444/acme/widget/pull/17",
-        "https://user@github.com/acme/widget/pull/17",
-        "https://github.com/acme/widget/pull/0",
-        "https://github.com/acme/widget/pull/01",
-        "https://github.com/acme/widget/pull/9223372036854775808",
-        "https://github.com/acme/widget/pull/17/unknown",
-        "https://github.com/acme/widget/pull/17x",
-        "https://github.com/acme%2felse/widget/pull/17",
-    ] {
-        assert!(PullRequestLinkContext::parse(url).is_none(), "{url}");
-    }
-}
-
-#[test]
-fn a_non_pr_slack_hyperlink_does_not_start_a_review_from_its_display_label() {
-    assert!(
-        PullRequestLinkContext::parse(
-            "<https://github.com/acme/widget/issues/17|https://github.com/other/repo/pull/18>"
-        )
-        .is_none()
-    );
-}
-
-#[test]
-fn a_pr_slack_hyperlink_reviews_only_its_url_and_bare_links_outside_it() {
-    let links = PullRequestLinkContext::parse(&format!(
-        "{PR} <{PR}|https://github.com/other/repo/pull/18> \
-         https://github.com/third/project/pull/19"
-    ))
-    .unwrap();
-    assert_eq!(links.targets.len(), 2);
-    assert_eq!(links.targets[0].coordinates().0, "acme");
-    assert_eq!(links.targets[0].coordinates().1, "widget");
-    assert_eq!(
-        links.targets[0].number,
-        dekopon_core::github::GithubNumber::new(17).unwrap()
-    );
-    assert_eq!(links.targets[1].coordinates().0, "third");
-    assert_eq!(links.targets[1].coordinates().1, "project");
-    assert_eq!(
-        links.targets[1].number,
-        dekopon_core::github::GithubNumber::new(19).unwrap()
-    );
-}
-
-#[test]
-fn a_truncated_pr_link_is_never_reinterpreted_as_a_shorter_number() {
-    let url = "https://github.com/acme/widget/pull/123";
-    let text = format!(
-        "{}{url}",
-        " ".repeat(MAX_INBOUND_TEXT_BYTES - url.len() + 1)
-    );
-    assert!(PullRequestLinkContext::parse(&text).is_none());
-}
-
-#[test]
-fn truncation_keeps_complete_slack_hyperlinks_and_drops_incomplete_ones() {
-    let complete = format!("<{PR}|review>{}", "x".repeat(MAX_INBOUND_TEXT_BYTES));
-    let links = PullRequestLinkContext::parse(&complete).unwrap();
-    assert_eq!(links.targets.len(), 1);
-    assert_eq!(
-        links.targets[0].number,
-        dekopon_core::github::GithubNumber::new(17).unwrap()
-    );
-    let incomplete = format!(
-        "<https://github.com/acme/widget/issues/17|{PR} {}>",
-        "x".repeat(MAX_INBOUND_TEXT_BYTES)
-    );
-    assert!(PullRequestLinkContext::parse(&incomplete).is_none());
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn only_a_keyed_unaddressed_human_channel_pr_link_is_admitted() {
+async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
     for keyed in [false, true] {
         for experience in [SlackExperience::Classic, SlackExperience::Agent] {
             let fixture = SlackFollowFixture::with_pull_request_links(keyed).await;
@@ -253,7 +153,7 @@ async fn only_a_keyed_unaddressed_human_channel_pr_link_is_admitted() {
                     "u9xyz",
                     "1700000000.000009",
                     None,
-                    "<https://github.com/acme/widget/issues/17|https://github.com/other/repo/pull/18>",
+                    "<https://github.com/acme/widget/issues/17|ordinary label>",
                 ),
                 dm,
             ];
@@ -283,14 +183,14 @@ async fn only_a_keyed_unaddressed_human_channel_pr_link_is_admitted() {
                 MessageId::Native("1700000000.000006".into())
             );
             assert_eq!(direct.conversation.kind, ConversationKind::DirectMessage);
-            assert!(direct.pull_request_links.is_none());
+            assert!(direct.trigger_instructions.is_none());
             let mentioned = next_message(&mut transport).await;
             assert_eq!(
                 mentioned.message_id,
                 MessageId::Native("1700000000.000008".into())
             );
             assert_eq!(mentioned.addressed, Some(true));
-            assert!(mentioned.pull_request_links.is_none());
+            assert!(mentioned.trigger_instructions.is_none());
         }
     }
 }
@@ -335,7 +235,7 @@ async fn an_ambient_pr_link_gains_no_forward_from_a_late_unfurl() {
     .with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
     let ambient = next_message(&mut transport).await;
-    assert!(ambient.pull_request_links.is_some());
+    assert!(ambient.trigger_instructions.is_some());
     let next = next_message(&mut transport).await;
     assert_eq!(
         next.message_id,
@@ -344,7 +244,7 @@ async fn an_ambient_pr_link_gains_no_forward_from_a_late_unfurl() {
 }
 
 #[tokio::test]
-async fn a_pr_link_starts_one_poster_authorized_threaded_turn_and_opens_the_follow_ticket() {
+async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
     for mapped in [false, true] {
         for experience in [SlackExperience::Classic, SlackExperience::Agent] {
             let (capture, _guard) = capture_spans();
@@ -377,9 +277,12 @@ async fn a_pr_link_starts_one_poster_authorized_threaded_turn_and_opens_the_foll
                 dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u9xyz").unwrap())
                     .expect("one-form subject")
             );
-            assert_eq!(
-                inbound.pull_request_links.as_ref().unwrap().targets.len(),
-                1
+            assert!(
+                inbound
+                    .trigger_instructions
+                    .as_deref()
+                    .unwrap()
+                    .contains("Review the linked PR.")
             );
             assert!(
                 matches!(&inbound.reply, ReplyTarget::Slack { thread_ts: Some(root), .. } if root == "1700000000.000001")
@@ -430,8 +333,8 @@ async fn a_pr_link_starts_one_poster_authorized_threaded_turn_and_opens_the_foll
             .unwrap();
             assert_eq!(models.requests(), 2);
             assert!(models.prompt(0).iter().any(|(role, text)| role == "system"
-                && text.contains("pull-request-link trigger")
-                && text.contains(r#"{"owner":"acme","repo":"widget","number":17}"#)));
+                && text.contains("message matched a route trigger")
+                && text.contains("Review the linked PR.")));
             assert!(matches!(
                 fixture.table.ticket(&fixture.key, SystemTime::now()),
                 crate::follow::FollowTicket::Active { .. }
@@ -452,7 +355,7 @@ async fn a_pr_link_starts_one_poster_authorized_threaded_turn_and_opens_the_foll
                         "dekopon_gatewayd::audit",
                         &[
                             ("audit.event", "gateway.admission"),
-                            ("admission.trigger", "pull-request-link"),
+                            ("admission.trigger", "message-trigger"),
                             ("outcome", "started")
                         ]
                     )
@@ -495,7 +398,7 @@ fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
         let gate = SessionGate::new(1);
         let route = persistent_route(model_config(), shared_window());
         let mut first = owned_slack_message(PR, false);
-        first.pull_request_links = PullRequestLinkContext::parse(PR);
+        first.trigger_instructions = Some("trigger".to_owned());
         let key = (first.transport.clone(), first.conversation.key());
         let Admit::Admitted(admission, _, _) = gate.admit(&route, first, Dispositions::new(vec![]))
         else {
@@ -518,6 +421,6 @@ fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
         assert!(gate.take_steers(&key).is_empty());
         let (_, next) = admission.next_or_release().unwrap();
         assert_eq!(next.message.subject, other.subject);
-        assert!(next.message.pull_request_links.is_none());
+        assert!(next.message.trigger_instructions.is_none());
     }
 }

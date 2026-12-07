@@ -228,6 +228,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -613,24 +615,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -638,8 +640,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "serde",
  "serde_derive",
@@ -648,8 +650,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -678,8 +680,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -690,21 +692,21 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 
 [[package]]
 name = "cranelift-control"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -714,8 +716,8 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
@@ -726,23 +728,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-isle"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 
 [[package]]
 name = "cranelift-native"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-codegen",
  "libc",
+ "mach2",
  "target-lexicon",
 ]
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.136.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "0.137.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 
 [[package]]
 name = "crc32fast"
@@ -907,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-agent"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "base64 0.23.1",
  "dekopon-broker-protocol",
@@ -939,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -972,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-host"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-broker-protocol",
  "dekopon-capability",
@@ -1003,12 +1006,15 @@ dependencies = [
 
 [[package]]
 name = "dekopon-broker-protocol"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
+ "base64 0.23.1",
  "dekopon-capability",
  "dekopon-core",
  "dekopon-provider-sdk",
+ "ring",
  "rustix",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tempfile",
@@ -1019,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-brokerd"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1071,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-capability"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -1081,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-config"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-core",
  "dekopon-protocol",
@@ -1095,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-console"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "clap",
  "dekopon-config",
@@ -1117,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-core"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -1135,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-gatewayd"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1143,10 +1149,14 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "dekopon-agent",
+ "dekopon-broker",
+ "dekopon-broker-host",
  "dekopon-broker-protocol",
  "dekopon-brokerd",
+ "dekopon-capability",
  "dekopon-config",
  "dekopon-core",
+ "dekopon-http-host",
  "dekopon-model",
  "dekopon-model-proxy",
  "dekopon-model-token-governor",
@@ -1169,7 +1179,9 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "rcgen",
+ "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",
@@ -1184,6 +1196,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "tower-service",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -1191,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-http-host"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -1225,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1255,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model-proxy"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1288,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-model-token-governor"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-core",
  "dekopon-test-support",
@@ -1300,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-policy"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "cedar-policy",
  "dekopon-capability",
@@ -1314,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-process"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-core",
  "tokio",
@@ -1322,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-protocol"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -1332,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "clap",
  "dekopon-capability",
@@ -1346,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk-testkit"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "axum",
  "clap",
@@ -1374,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-shell"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "arbitrary",
  "base64 0.23.1",
@@ -1396,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-storage-host"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-capability",
  "dekopon-core",
@@ -1415,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-telemetry"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -1441,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-test-support"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "dekopon-agent",
  "dekopon-broker-protocol",
@@ -1457,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-tui"
-version = "0.104.0"
+version = "0.109.0"
 dependencies = [
  "crossterm",
  "dekopon-agent",
@@ -3018,9 +3031,9 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3150,8 +3163,8 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -3161,12 +3174,12 @@ dependencies = [
 
 [[package]]
 name = "pulley-macros"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -4676,12 +4689,12 @@ dependencies = [
 
 [[package]]
 name = "wasm-encoder"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f64765e43c000fae008a48db8b288e175e237fc9ce20a26586836878c1bee89f"
+checksum = "2608e8bb6d67fd68f5a8d0eb1363d6e7bcbc1f8ded5a0bd3a1e382462b876b22"
 dependencies = [
  "leb128fmt",
- "wasmparser 0.258.3",
+ "wasmparser 0.261.0",
 ]
 
 [[package]]
@@ -4696,14 +4709,14 @@ dependencies = [
 
 [[package]]
 name = "wasm-metadata"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47e10808eb27efde692f1b1706089fe19296728bf872291f5b4e0d50fba88f2f"
+checksum = "b88de21560ecd49deb8d8f1616b9b695f66fc312c5eca503f43accdc5795339e"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
- "wasm-encoder 0.258.3",
- "wasmparser 0.258.3",
+ "wasm-encoder 0.261.0",
+ "wasmparser 0.261.0",
 ]
 
 [[package]]
@@ -4733,9 +4746,9 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe9269dd817e0e7021bf534ccd9761bc2d64778b6708e41228b8439d75eaa0b1"
+checksum = "4f20f20e44f7e8aeb6744823ea9d869ede51e51be4fdaedede2852282e54d2d8"
 dependencies = [
  "bitflags 2.13.1",
  "hashbrown 0.17.1",
@@ -4758,19 +4771,19 @@ dependencies = [
 
 [[package]]
 name = "wasmprinter"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a457ba8670a3db3d357c1aeac3ed4fe378a76054a221789f0df0ea507e292b"
+checksum = "86a21c9e3325655ba02de3e645bc8357a8b3651a2e3ada25b6dbc37560deb9b7"
 dependencies = [
  "anyhow",
  "termcolor",
- "wasmparser 0.258.3",
+ "wasmparser 0.261.0",
 ]
 
 [[package]]
 name = "wasmtime"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -4794,7 +4807,7 @@ dependencies = [
  "serde_derive",
  "smallvec",
  "target-lexicon",
- "wasmparser 0.258.3",
+ "wasmparser 0.261.0",
  "wasmtime-environ",
  "wasmtime-internal-component-macro",
  "wasmtime-internal-component-util",
@@ -4811,8 +4824,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-environ"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -4829,11 +4842,10 @@ dependencies = [
  "semver",
  "serde",
  "serde_derive",
- "sha2 0.10.9",
  "smallvec",
  "target-lexicon",
- "wasm-encoder 0.258.3",
- "wasmparser 0.258.3",
+ "wasm-encoder 0.261.0",
+ "wasmparser 0.261.0",
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
@@ -4841,27 +4853,27 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-macro"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "anyhow",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.5",
  "wasmtime-internal-component-util",
  "wasmtime-internal-wit-bindgen",
- "wit-parser 0.258.3",
+ "wit-parser 0.261.0",
 ]
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "hashbrown 0.17.1",
  "libm",
@@ -4870,8 +4882,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cranelift"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -4886,7 +4898,7 @@ dependencies = [
  "smallvec",
  "target-lexicon",
  "thiserror",
- "wasmparser 0.258.3",
+ "wasmparser 0.261.0",
  "wasmtime-environ",
  "wasmtime-internal-core",
  "wasmtime-internal-unwinder",
@@ -4895,8 +4907,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-fiber"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cc",
  "libc",
@@ -4908,8 +4920,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-debug"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cc",
  "wasmtime-internal-versioned-export-macros",
@@ -4917,8 +4929,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -4927,8 +4939,8 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-unwinder"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -4938,25 +4950,25 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.5",
 ]
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "49.0.5"
-source = "git+https://github.com/dekopon-agents/wasmtime?rev=1d165f99768bd679497cf3dd1de6c89f6861a1c3#1d165f99768bd679497cf3dd1de6c89f6861a1c3"
+version = "50.0.4"
+source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65a2bdc6be4279da8c0510e#5c6c4e61bacf8467b65a2bdc6be4279da8c0510e"
 dependencies = [
  "anyhow",
  "bitflags 2.13.1",
  "heck",
  "indexmap 2.14.0",
- "wit-component 0.258.3",
- "wit-parser 0.258.3",
+ "wit-component 0.261.0",
+ "wit-parser 0.261.0",
 ]
 
 [[package]]
@@ -5251,9 +5263,9 @@ dependencies = [
 
 [[package]]
 name = "wit-component"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fca88950af0c1f42bc77e17315e48798b8d68340171b6d204f62bc19a878a6"
+checksum = "2818766842bd2321074c348fb5c15d8fdb105a9eb78374e6d77c7d4127e1f2f9"
 dependencies = [
  "anyhow",
  "bitflags 2.13.1",
@@ -5262,10 +5274,10 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "wasm-encoder 0.258.3",
- "wasm-metadata 0.258.3",
- "wasmparser 0.258.3",
- "wit-parser 0.258.3",
+ "wasm-encoder 0.261.0",
+ "wasm-metadata 0.261.0",
+ "wasmparser 0.261.0",
+ "wit-parser 0.261.0",
 ]
 
 [[package]]
@@ -5289,9 +5301,9 @@ dependencies = [
 
 [[package]]
 name = "wit-parser"
-version = "0.258.3"
+version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72a2127663dcf3ee16614fb0e3c33d5c6c66fec9dad317a8b0fdd3869487a533"
+checksum = "962e43c4db2da607b50839a531e5b63473268b40efdf8028d5c54b572ca4f6f6"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
@@ -5303,7 +5315,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "unicode-ident",
- "wasmparser 0.258.3",
+ "wasmparser 0.261.0",
 ]
 
 [[package]]

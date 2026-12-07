@@ -23,6 +23,11 @@ pub use dekopon_core::ProviderFailureDetail;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
+#[cfg(unix)]
+mod send_gate;
+#[cfg(unix)]
+pub use send_gate::{SendDecision, SendGate};
+pub mod gateway_control;
 mod grant;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
@@ -1753,6 +1758,7 @@ pub struct BrokerClient {
     expected_server_uid: u32,
     limits: FrameLimits,
     connect_window: Duration,
+    send_gate: Option<SendGate>,
 }
 
 #[cfg(unix)]
@@ -1827,7 +1833,12 @@ impl BrokerClient {
             expected_server_uid,
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
+            send_gate: None,
         })
+    }
+
+    pub fn set_send_gate(&mut self, gate: SendGate) {
+        self.send_gate = Some(gate);
     }
 
     #[must_use]
@@ -1927,6 +1938,7 @@ impl BrokerClient {
                     },
                 },
                 &descriptors,
+                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = loop {
@@ -2011,6 +2023,7 @@ impl BrokerClient {
                     shape,
                 ),
                 &descriptors,
+                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = loop {
@@ -2172,7 +2185,7 @@ impl BrokerClient {
     }
 
     async fn exchange(&self, request: RequestEnvelope) -> Result<BrokerResponse, ClientError> {
-        let mut stream = self.open(request, &[]).await?;
+        let mut stream = self.open(request, &[], None).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
             .await
@@ -2186,6 +2199,7 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
         descriptors: &[BorrowedFd<'_>],
+        gate: Option<&SendGate>,
     ) -> Result<DescriptorStream, ClientError> {
         request
             .request
@@ -2209,7 +2223,14 @@ impl BrokerClient {
             });
         }
         let mut stream = DescriptorStream::new(stream);
-        if let Err(source) = stream.write_frame(&request, descriptors, self.limits).await {
+        let write = {
+            let _permit = match gate {
+                Some(gate) => Some(gate.acquire().await?),
+                None => None,
+            };
+            stream.write_frame(&request, descriptors, self.limits).await
+        };
+        if let Err(source) = write {
             return Err(refusal_after_write_failure(&mut stream, source, self.limits).await);
         }
         Ok(stream)
@@ -2379,6 +2400,8 @@ async fn validate_socket_path(path: &Path, expected_uid: u32) -> Result<(), Clie
 #[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error("the request is no longer admitted")]
+    AdmissionEnded,
     #[error("could not inspect broker socket")]
     SocketMetadata {
         #[source]
@@ -2463,7 +2486,10 @@ impl ClientError {
     )]
     pub fn may_have_executed(&self) -> bool {
         match self {
-            Self::Protocol { phase, .. } => *phase == ExchangePhase::Response,
+            Self::Protocol { phase, source } => {
+                *phase == ExchangePhase::Response
+                    || matches!(source, ProtocolError::Timeout | ProtocolError::Io { .. })
+            }
             Self::Remote { code, .. } => code == ERROR_OUTCOME_UNAUDITED,
             Self::UnexpectedResponse => true,
             _ => false,

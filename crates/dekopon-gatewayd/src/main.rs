@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     if cli.log.log_file.is_some() {
         match &cli.command {
             None => {}
-            Some(cli::Command::Auth(_) | cli::Command::Check(_)) => {
+            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
                 eprintln!("dekopon-gatewayd: --log-file is accepted only when serving");
                 return ExitCode::from(2);
             }
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
     if let Some(env_file) = &cli.env_file {
         match &cli.command {
             None => {}
-            Some(cli::Command::Auth(_) | cli::Command::Check(_)) => {
+            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
                 eprintln!("dekopon-gatewayd: --env-file is accepted only when serving");
                 return ExitCode::from(2);
             }
@@ -77,6 +77,17 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
+        Some(cli::Command::ControlOpenapi) => {
+            use std::io::Write as _;
+            let mut stdout = io::stdout().lock();
+            if serde_json::to_writer_pretty(&mut stdout, &dekopon_gatewayd::control_openapi())
+                .is_err()
+                || writeln!(stdout).is_err()
+            {
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
         Some(cli::Command::Auth(options)) => {
             return match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, auth_output::run(options))
             {
@@ -330,6 +341,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::CacheKeySecret(_)
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
+        | GatewaydError::ControlApi(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. }
         | GatewaydError::ReloadTask(_) => error_chain(problem),

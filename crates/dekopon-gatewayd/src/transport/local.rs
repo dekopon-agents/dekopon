@@ -234,7 +234,9 @@ impl LocalTransport {
                 record_conversation(&received, &request.conversation);
                 let message = InboundMessage {
                     control_text: None,
-                    pull_request_links: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
+                    trigger_instructions: None,
                     transport: name.clone(),
                     transport_kind: ChatTransportKind::Local,
                     subject: request.subject,

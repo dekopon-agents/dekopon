@@ -16,8 +16,8 @@ use super::{
     record::{AnchorRow, ConversationKey, RecordVersion, Snapshot, WakeRow, WakeRowKind, WatchRow},
 };
 use crate::{
-    memory::journal::FollowMarker, pull_request_links::PullRequestLinkTarget,
-    transport::ReplyTarget, wake::DIGEST_HEADER,
+    memory::journal::FollowMarker, pr_subscription::PullRequestLinkTarget, transport::ReplyTarget,
+    wake::DIGEST_HEADER,
 };
 
 const CONVERTED: &str = "converted";

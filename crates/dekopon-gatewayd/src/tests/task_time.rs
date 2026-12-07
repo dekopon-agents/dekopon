@@ -228,8 +228,7 @@ async fn gateway_task_time_reaches_each_real_adapter_after_the_stable_prefix() {
             runner_with(broker, Arc::new(WireModels(Arc::new(client))), 1),
             &clock,
         );
-        let mut route = persistent_route(model_config(), window());
-        route.inspect_agent_config = false;
+        let route = persistent_route(model_config(), window());
         let driver = Arc::new(RecordingDriver::default());
         run_session(
             Arc::clone(&runner),

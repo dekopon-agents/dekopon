@@ -7,6 +7,98 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.109.0] - 2026-12-07
+
+### Added
+
+- Slack channel routes can start a turn using an explicit regex and optional instructions.
+
+### Changed
+
+- Use minWatchIntervalMs for recurring wake probes and meteredModels for budget filters.
+- Authorize gateway progress, inspection, wakes and background job actions through the broker, and separate job and wake probe runtime limits.
+- Replace built-in Slack pull-request link handling with operator-configured message regex triggers.
+
+### Removed
+
+- The built-in ambient.pullRequestLinks setting and implicit PR subscription creation.
+- Route follow toggle. Authorize the provider stay and leave actions explicitly in Cedar.
+- Route progressNotes. Register gateway-actions and authorize gateway-actions.progress in Cedar.
+
+### Fixed
+
+- Keep Slack room history and private-thread isolation independent of agent-selected follow.
+
+## [dekopon-chart-0.96.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.0 targets core v0.109.0 and renders the `v0.109.0` image tag.
+
+## [0.108.0] - 2026-12-07
+
+### Added
+
+- Support a native-only journal projection that preserves original history and explicit memory read-back.
+
+## [dekopon-chart-0.95.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.95.0 targets core v0.108.0 and renders the `v0.108.0` image tag.
+
+## [0.107.0] - 2026-12-05
+
+### Added
+
+- `dekopon-brokerd check --materialized` and boot warn when a fine-grained PAT is bound to `gh.pull-request.status` or `gh.run.read`, which need Checks: Read (GitHub App only).
+
+## [dekopon-chart-0.94.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.94.0 targets core v0.107.0 and renders the `v0.107.0` image tag.
+
+## [0.106.0] - 2026-12-05
+
+### Added
+
+- Invited Slack group DMs and private threads can share participant messages, delivered answers and captured tool exchanges across speakers.
+
+### Changed
+
+- Ending a Slack invitation stops later tool requests from its turns and jobs while preserving sender cancellation of explicitly addressed work.
+
+### Security
+
+- Both the stock runtime and memory-optimized images use Wasmtime 50.0.4 to address fourteen runtime advisories.
+
+## [dekopon-chart-0.93.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.93.0 targets core v0.106.0 and renders the `v0.106.0` image tag.
+
+## [0.105.0] - 2026-12-01
+
+### Added
+
+- Slack cold recall recognizes versioned reply trailers.
+- Personal Slack progress settings through mounted gateway control commands.
+- Optional broker-authorized HTTPS agent inspection and a mountable gateway-control provider.
+- Maintainers can generate the core release prep diff with scripts/release-prep.sh.
+- Release prep generates chart notes and requires a new chart version.
+
+### Fixed
+
+- Wake calls accept strict-mode placeholders for schedule, list, and cancel and return argument rejection details to the model.
+
+## [dekopon-chart-0.92.0] - 2026-12-01
+
+### Changed
+
+- Chart 0.92.0 targets core v0.105.0 and renders the `v0.105.0` image tag.
+
 ## [0.104.0] - 2026-11-29
 
 ### Added

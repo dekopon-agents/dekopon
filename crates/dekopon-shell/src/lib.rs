@@ -83,7 +83,7 @@ mod ast;
 mod builtins;
 mod interp;
 mod job;
-pub use job::{JobControl, JobRefusal, JobSeed};
+pub use job::{JobControl, JobRefusal, JobSeed, START_JOB_CAPABILITY};
 mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
@@ -240,6 +240,40 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
     }
 }
 
+/// Invoke an explicitly registered authorization capability before a host-owned action.
+pub fn authorize_host_action(
+    invoker: &dyn CapabilityInvoker,
+    capability: &str,
+    input: Value,
+    tree: &TreeContext,
+) -> bool {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    if tree.is_cancelled() || tree.expired() || !invoker.is_granted(capability) {
+        return false;
+    }
+    let Ok((sink, stdout)) = UnixStream::pair() else {
+        return false;
+    };
+    // These capabilities do not return data. Do not let an unexpected writer block.
+    if sink.shutdown(Shutdown::Read).is_err() || tree.calls().charge().is_err() {
+        return false;
+    }
+    matches!(
+        invoker.invoke(
+            CommandProposal::new(capability, input, None),
+            Streams {
+                stdin: None,
+                stdout: stdout.into()
+            },
+            tree,
+        ),
+        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+    ) && !tree.is_cancelled()
+        && !tree.expired()
+}
+
 pub trait CapabilityInvoker: Send + Sync {
     fn participant_handle(&self) -> Option<&str> {
         None
@@ -276,6 +310,10 @@ pub trait CapabilityInvoker: Send + Sync {
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let _ = capability;
         None
+    }
+
+    fn has_local_progress(&self) -> bool {
+        true
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {
@@ -340,6 +378,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.as_ref().describe(capability)
+    }
+
+    fn has_local_progress(&self) -> bool {
+        self.as_ref().has_local_progress()
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {
@@ -429,6 +471,17 @@ impl Interpreter {
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    pub fn authorize_host_action(
+        &self,
+        invoker: &dyn CapabilityInvoker,
+        capability: &str,
+        input: Value,
+    ) -> bool {
+        let tree = TreeContext::new(self.limits, CallBudget::new(1), self.threads.clone())
+            .with_cancel(invoker.cancel_signals());
+        authorize_host_action(invoker, capability, input, &tree)
     }
 
     pub fn run(&self, script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {

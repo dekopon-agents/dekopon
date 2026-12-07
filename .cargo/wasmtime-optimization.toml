@@ -1,2 +1,2 @@
 [patch.crates-io]
-wasmtime = { git = "https://github.com/dekopon-agents/wasmtime", rev = "1d165f99768bd679497cf3dd1de6c89f6861a1c3" }
+wasmtime = { git = "https://github.com/dekopon-agents/wasmtime", rev = "5c6c4e61bacf8467b65a2bdc6be4279da8c0510e" }

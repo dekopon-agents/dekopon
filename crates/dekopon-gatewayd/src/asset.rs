@@ -3065,7 +3065,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3197,7 +3197,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3339,7 +3339,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &first.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3365,7 +3365,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &second.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3582,7 +3582,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3715,7 +3715,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3865,7 +3865,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &test_grant(),
+                &crate::memory::journal::records::Audience::Grant(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )

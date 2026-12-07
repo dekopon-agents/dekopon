@@ -12,6 +12,7 @@ pub(crate) fn fixture() -> TurnRecord {
         turn: TurnId(1),
         at_ms: 1,
         grant: GrantDigest([0; 8]),
+        room_message: None,
         model: ModelKey::new(Backend::Codex, "fixture"),
         original: vec![Item::User(Kept::new("a\n🦀\\\"z", 1024))],
         summaries: vec![Slot::Queued; 3],

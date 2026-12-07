@@ -44,6 +44,7 @@ fn bounds() -> WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
+        watch_probe_max_runtime: Duration::from_secs(1),
         max_horizon: Duration::from_secs(40 * 24 * 60 * 60),
     }
 }
@@ -459,6 +460,36 @@ fn later_step(to: u32, sql: &'static str) -> MigrationStep {
 }
 
 #[test]
+fn upgrading_a_v1_store_for_settings_preserves_pending_wakes_and_jobs() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    let deadline_ms = crate::store::millis(now) + 60_000;
+    {
+        let prior = acquire_with(&settings(&path), &LegacyInputs::default(), &STEPS[..1]).unwrap();
+        assert_eq!(prior.report.schema, SchemaVersion::new(1));
+        let (store, _replay) = restored(&prior, now);
+        once(&store, anchor(), "pending", now);
+        prior
+            .store
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 1, deadline_ms)),
+            )])
+            .unwrap();
+    }
+    let upgraded = acquire(&path);
+    assert_eq!(
+        upgraded.report.migration.unwrap().from,
+        SchemaVersion::new(1)
+    );
+    let recovered = upgraded.store.restore(now).unwrap();
+    assert_eq!(recovered.wakes.len(), 1);
+    assert_eq!(recovered.interrupted_jobs.len(), 1);
+    assert_eq!(recovered.interrupted_jobs[0].1.deadline_ms, deadline_ms);
+}
+
+#[test]
 fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
@@ -468,16 +499,23 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
         let (store, _replay) = restored(&acquired, now);
         once(&store, anchor(), "before", now);
     }
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE conversations (key TEXT);"),
-    ];
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE conversations (key TEXT);",
+    ));
     let result = acquire_with(&settings(&path), &LegacyInputs::default(), &steps);
     let Err(StoreError::MigrationFailed { from, backup, .. }) = result else {
         panic!("the migration must fail");
     };
     assert_eq!(from, SchemaVersion::CURRENT);
-    assert_eq!(backup, directory.path().join("state.sqlite.schema-1.bak"));
+    assert_eq!(
+        backup,
+        directory.path().join(format!(
+            "state.sqlite.schema-{}.bak",
+            SchemaVersion::CURRENT
+        ))
+    );
     fs::rename(&backup, &path).unwrap();
     let acquired = acquire(&path);
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
@@ -493,7 +531,9 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
         DurableStore::acquire(&settings(&path), &LegacyInputs::default()),
         Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(7) && known == SchemaVersion::CURRENT
     ));
-    raw(&path).pragma_update(None, "user_version", 1).unwrap();
+    raw(&path)
+        .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
+        .unwrap();
     let connection = raw(&path);
     for key in ["dev:[\"first\"]", "dev:[\"second\"]"] {
         connection
@@ -518,11 +558,13 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    let second = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-    ];
-    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &second).unwrap();
+    let mut steps = STEPS.to_vec();
+    let first = SchemaVersion::CURRENT.number();
+    steps.push(later_step(
+        first + 1,
+        "CREATE TABLE second (id INTEGER) STRICT;",
+    ));
+    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
     assert_eq!(
         migrated
             .report
@@ -532,13 +574,12 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         Some(SchemaVersion::CURRENT)
     );
     drop(migrated);
-    let third = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-        later_step(3, "CREATE TABLE third (id INTEGER) STRICT;"),
-    ];
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &third).unwrap());
-    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &third).unwrap());
+    steps.push(later_step(
+        first + 2,
+        "CREATE TABLE third (id INTEGER) STRICT;",
+    ));
+    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
+    drop(acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap());
     let mut backups: Vec<String> = fs::read_dir(directory.path())
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
@@ -547,7 +588,10 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
     backups.sort();
     assert_eq!(
         backups,
-        ["state.sqlite.schema-1.bak", "state.sqlite.schema-2.bak"]
+        [
+            format!("state.sqlite.schema-{first}.bak"),
+            format!("state.sqlite.schema-{}.bak", first + 1),
+        ]
     );
 }
 
@@ -562,12 +606,14 @@ fn every_record_is_migrated_forward_at_boot() {
         once(&store, anchor_in("d0123abc"), "first", now);
         once(&store, anchor_in("d0456def"), "second", now);
     }
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "ALTER TABLE conversations ADD COLUMN note TEXT;"),
-    ];
+    let mut steps = STEPS.to_vec();
+    let next = SchemaVersion::CURRENT.number() + 1;
+    steps.push(later_step(
+        next,
+        "ALTER TABLE conversations ADD COLUMN note TEXT;",
+    ));
     let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
-    assert_eq!(acquired.report.schema, SchemaVersion::new(2));
+    assert_eq!(acquired.report.schema, SchemaVersion::new(next));
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 2);
 }
 
@@ -860,16 +906,19 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while driver.replies().is_empty() {
+        while durable.snapshot_for_test(&anchor().key()).is_some() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the orphan notice is sent");
+    .expect("the orphan wake settles");
     durable.deny_writes_for_test(true);
     assert!(
         durable
-            .commit(vec![(anchor().key(), Change::JobEnded(JobId::new(9)))])
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 9, 1))
+            )])
             .is_err()
     );
     let outcome = tokio::time::timeout(Duration::from_secs(5), serving)
@@ -877,7 +926,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         .expect("serving ends within the grace")
         .expect("serving joins");
     assert!(matches!(outcome, crate::ServeOutcome::StoreFailed(_)));
-    assert_eq!(driver.replies(), ["orphaned"]);
+    assert!(driver.replies().is_empty());
 }
 
 #[test]
@@ -1043,7 +1092,6 @@ async fn a_durable_off_gateway_keeps_waits_in_memory_and_warns_they_are_lost_on_
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"wakes": {}});
-    input["routes"][0]["wakes"] = json!(true);
     let config = resolved(directory.path(), &input).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     let (capture, _guard) = capture_spans();
@@ -1079,10 +1127,11 @@ fn first_served_is_recorded_once_after_a_migration() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    let steps = [
-        later_step(1, STEPS[0].sql),
-        later_step(2, "CREATE TABLE second (id INTEGER) STRICT;"),
-    ];
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE second (id INTEGER) STRICT;",
+    ));
     let acquired = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
     let first = SystemTime::now();
     acquired.store.first_served(first).unwrap();
@@ -1193,7 +1242,7 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restored_delivery_is_admitted_when_serving_starts() {
+async fn a_restored_delivery_without_a_route_is_settled_silently() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
@@ -1249,7 +1298,10 @@ async fn a_restored_delivery_is_admitted_when_serving_starts() {
     .expect("the replayed delivery settles");
     shutdown_tx.send(()).unwrap();
     serving.await.unwrap();
-    assert_eq!(driver.replies(), ["replayed"]);
+    assert!(
+        driver.replies().is_empty(),
+        "replayed wakes without a route are settled silently"
+    );
 }
 
 #[test]
@@ -1259,12 +1311,7 @@ fn a_subscription_synchronize_while_pending_keeps_the_pending_delivery() {
     let acquired = acquire(&directory.path().join("state.sqlite"));
     let (store, _replay) = restored(&acquired, now);
     let anchor = subscriptions::subscription_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(anchor.clone(), target, now).unwrap();
     let event = subscriptions::synchronize_event("acme/widget", 17);
     let first = store
@@ -1717,7 +1764,6 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
         input["routes"][0]["memory"] =
             json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
-        input["routes"][0]["follow"] = json!(true);
         input["sessions"] = json!({
             "durable": {"path": path},
             "journal": {"path": directory.path().join("journal")},
@@ -1750,7 +1796,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
                 .unwrap();
         }
         if !follow {
-            input["routes"][0]["follow"] = json!(false);
+            input["transports"][0]["messageContent"] = json!(false);
         }
         let config = resolved(directory.path(), &input).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();

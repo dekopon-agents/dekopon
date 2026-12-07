@@ -43,6 +43,8 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Print the versioned gateway control OpenAPI contract
+    ControlOpenapi,
     /// Manage model-account authentication without starting the gateway.
     Auth(AuthOptions),
     /// Run startup validation on a configuration without serving: the broker is never contacted,
