@@ -906,7 +906,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
+        while durable.snapshot_for_test(&anchor().key()).is_some() {
             tokio::task::yield_now().await;
         }
     })
@@ -915,7 +915,10 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
     durable.deny_writes_for_test(true);
     assert!(
         durable
-            .commit(vec![(anchor().key(), Change::JobEnded(JobId::new(9)))])
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 9, 1))
+            )])
             .is_err()
     );
     let outcome = tokio::time::timeout(Duration::from_secs(5), serving)
