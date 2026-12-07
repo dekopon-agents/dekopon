@@ -68,7 +68,13 @@ instead of declining, even if you requested to leave the conversation.";
 const DECLINE_AFTER_WORK_RESULT: &str = "Not declined: a capability already ran, so reply with what \
 happened. None of this turn's tool calls ran.";
 
+pub const INSPECT_AGENT_CONFIG_CAPABILITY: &str = "gateway-actions.inspect-agent-config";
+
 pub trait ScriptRuntime {
+    fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
+        false
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome;
 
     fn capability_calls_used(&self) -> u32;
@@ -412,6 +418,7 @@ pub struct SessionInputs<'a> {
     usage_observer: Option<&'a dyn ModelUsageObserver>,
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
+    authorize_agent_config: bool,
     wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
@@ -420,6 +427,7 @@ pub struct SessionInputs<'a> {
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
+    authorize_wakes: bool,
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
@@ -446,6 +454,7 @@ impl<'a> SessionInputs<'a> {
             usage_observer: None,
             agent: None,
             agent_config: None,
+            authorize_agent_config: false,
             wake_reason: None,
             cancellation: None,
             steering: None,
@@ -454,6 +463,7 @@ impl<'a> SessionInputs<'a> {
             skills: &[],
             progress_notes: false,
             wakes: None,
+            authorize_wakes: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
@@ -485,6 +495,13 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
         self.recorded = Some(recorded);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_authorized_wakes(mut self, wakes: &'a dyn WakeRegistrar) -> Self {
+        self.wakes = Some(wakes);
+        self.authorize_wakes = true;
         self
     }
 
@@ -552,6 +569,13 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub const fn with_authorized_agent_config(mut self, config: &'a AgentConfigView) -> Self {
+        self.agent_config = Some(config);
+        self.authorize_agent_config = true;
+        self
+    }
+
+    #[must_use]
     pub const fn with_agent(mut self, agent: &'a str) -> Self {
         self.agent = Some(agent);
         self
@@ -602,6 +626,7 @@ struct SessionExtensions<'a> {
     usage_observer: Option<&'a dyn ModelUsageObserver>,
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
+    authorize_agent_config: bool,
     wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
@@ -610,6 +635,7 @@ struct SessionExtensions<'a> {
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
+    authorize_wakes: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     native_asset_bytes: usize,
 }
@@ -634,6 +660,7 @@ where
         usage_observer,
         agent,
         agent_config,
+        authorize_agent_config,
         wake_reason,
         cancellation,
         steering,
@@ -642,6 +669,7 @@ where
         skills,
         progress_notes,
         wakes,
+        authorize_wakes,
         capture_cap,
         memory_tools,
         memory_notice,
@@ -700,6 +728,7 @@ where
             usage_observer,
             agent,
             agent_config,
+            authorize_agent_config,
             wake_reason,
             cancellation,
             steering,
@@ -708,6 +737,7 @@ where
             skills,
             progress_notes,
             wakes,
+            authorize_wakes,
         },
     );
     (result, Some(record.finish()))
@@ -801,6 +831,7 @@ where
         usage_observer,
         agent,
         agent_config,
+        authorize_agent_config,
         wake_reason,
         cancellation,
         steering: _,
@@ -809,6 +840,7 @@ where
         skills,
         progress_notes,
         wakes,
+        authorize_wakes,
         memory_tools,
         native_asset_bytes,
     } = extensions;
@@ -1230,14 +1262,19 @@ where
             if call.function.name == AGENT_CONFIG_TOOL_NAME
                 && let Some(config) = agent_config
             {
-                inspect_agent_config_into(
+                let outcome = inspect_agent_config_into(
                     &mut messages,
                     config,
                     &call,
                     model_turns,
                     &mut agent_config_shown,
+                    || {
+                        !authorize_agent_config
+                            || runtime
+                                .authorize_host_action(INSPECT_AGENT_CONFIG_CAPABILITY, json!({}))
+                    },
                 )?;
-                record.result(&call, &messages, RecordedOutcome::Exit(0));
+                record.result(&call, &messages, outcome);
                 continue;
             }
             if call.function.name == WAKE_REASON_TOOL_NAME
@@ -1298,6 +1335,9 @@ where
                     &call,
                     model_turns,
                     &mut first_rejected_turn,
+                    |capability| {
+                        !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
+                    },
                 )?;
                 record.result(&call, &messages, outcome);
                 continue;
@@ -1687,10 +1727,18 @@ fn inspect_agent_config_into(
     call: &ModelToolCall,
     model_turn: u32,
     already_shown: &mut bool,
-) -> Result<(), PromptError> {
+    authorize: impl FnOnce() -> bool,
+) -> Result<RecordedOutcome, PromptError> {
     if let Err(error) = agent_config_argument(&call.function.name, &call.function.arguments) {
         reject_tool_call(model_turn, call.id.as_str(), error.telemetry_kind(), false);
         return Err(error);
+    }
+    if !authorize() {
+        messages.push(ModelMessage::tool(
+            call.id.clone(),
+            "Configuration inspection is not authorized.".to_owned(),
+        ));
+        return Ok(RecordedOutcome::Refused);
     }
     let result = if *already_shown {
         AGENT_CONFIG_ALREADY_SHOWN.to_owned()
@@ -1710,7 +1758,7 @@ fn inspect_agent_config_into(
     );
     *already_shown = true;
     messages.push(ModelMessage::tool(call.id.clone(), result));
-    Ok(())
+    Ok(RecordedOutcome::Exit(0))
 }
 
 fn decline_reply_argument(tool: &str, arguments: &str) -> Result<(), PromptError> {
@@ -2025,7 +2073,7 @@ Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments,
 tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
 `[exit code: N]` trailer.
 
-- Capabilities are reached only through this tool. Do the whole job in one script; send another \
+- Batch provider commands in one Bash script; send another \
 only when the next step needs a result you do not have yet.
 - Provider command words are programs inside the script, like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. A \

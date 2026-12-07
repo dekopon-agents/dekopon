@@ -302,7 +302,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     const ROUTINE: &str = "untrusted-routine-model-sentinel";
     let meter = json!({"meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]});
     config["metering"] = json!({"budgets": {
-        "reviewer": {"models": [MODEL], "meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]}
+        "reviewer": {"meteredModels": [MODEL], "meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]}
     }});
     config["metering"]["budgets"][KEY] = meter;
     config["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
@@ -330,14 +330,14 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     );
 
     assert!(
-        reason.contains("(agent reviewer) names an unknown model at models[0]"),
+        reason.contains("(agent reviewer) names an unknown model at meteredModels[0]"),
         "{reason}"
     );
 
     const VALID_UNSERVED: &str = "unserved-agent-sentinel";
     config["metering"] = json!({"budgets": {}});
-    config["metering"]["budgets"][KEY] = json!({"models": [], "meters": []});
-    config["metering"]["budgets"][VALID_UNSERVED] = json!({"models": ["missing-model"], "meters": [
+    config["metering"]["budgets"][KEY] = json!({"meteredModels": [], "meters": []});
+    config["metering"]["budgets"][VALID_UNSERVED] = json!({"meteredModels": ["missing-model"], "meters": [
         {"kind": "credit", "capacity": 10, "refill": 10, "per": "30s", "initial": 11}
     ]});
     config["routes"][0]
@@ -352,7 +352,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     assert_eq!(refused.len(), 2);
     let reason = refused[1].field("error").unwrap();
     assert!(
-        reason.contains("entry #1 names an unknown model at models[0]"),
+        reason.contains("entry #1 names an unknown model at meteredModels[0]"),
         "{reason}"
     );
     assert!(reason.contains("entry #2\" lists no meters"), "{reason}");
@@ -513,7 +513,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
             "clientCaFile": tls.join("ca.crt")
         },
         "jailIdentity": JAIL,
-        "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "models": ["claude"]}}
+        "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "meteredModels": ["claude"]}}
     });
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
@@ -637,7 +637,7 @@ async fn boot_never_echoes_auth_file_content() {
                 "clientCaFile": tls.join("ca.crt")
             },
             "jailIdentity": JAIL,
-            "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "models": ["codex"]}}
+            "guests": {"dekopon:reviewer-vm": {"agent": "reviewer", "meteredModels": ["codex"]}}
         });
         let path = write_config(root.path(), &config);
         let (capture, guard) = capture_spans();

@@ -44,6 +44,7 @@ fn bounds() -> WakeBounds {
         max_subscriptions_per_agent: 64,
         subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
         min_interval: Duration::from_secs(1),
+        watch_probe_max_runtime: Duration::from_secs(1),
         max_horizon: Duration::from_secs(40 * 24 * 60 * 60),
     }
 }
@@ -905,12 +906,12 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         ),
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while driver.replies().is_empty() {
+        while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the orphan notice is sent");
+    .expect("the orphan wake settles");
     durable.deny_writes_for_test(true);
     assert!(
         durable
@@ -922,7 +923,7 @@ async fn a_fatal_exit_joins_every_owned_task_within_the_shutdown_grace() {
         .expect("serving ends within the grace")
         .expect("serving joins");
     assert!(matches!(outcome, crate::ServeOutcome::StoreFailed(_)));
-    assert_eq!(driver.replies(), ["orphaned"]);
+    assert!(driver.replies().is_empty());
 }
 
 #[test]
@@ -1088,7 +1089,6 @@ async fn a_durable_off_gateway_keeps_waits_in_memory_and_warns_they_are_lost_on_
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"wakes": {}});
-    input["routes"][0]["wakes"] = json!(true);
     let config = resolved(directory.path(), &input).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     let (capture, _guard) = capture_spans();
@@ -1295,7 +1295,10 @@ async fn a_restored_delivery_is_admitted_when_serving_starts() {
     .expect("the replayed delivery settles");
     shutdown_tx.send(()).unwrap();
     serving.await.unwrap();
-    assert_eq!(driver.replies(), ["replayed"]);
+    assert!(
+        driver.replies().is_empty(),
+        "replayed wakes without a route are settled silently"
+    );
 }
 
 #[test]

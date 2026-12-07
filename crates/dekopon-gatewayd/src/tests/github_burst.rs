@@ -91,14 +91,23 @@ async fn fixture_with_subscriptions(
     if !anchors.is_empty() {
         doc["sessions"]["wakes"] = json!({});
         doc["transports"].as_array_mut().unwrap().push(json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"}));
-        doc["routes"].as_array_mut().unwrap().push(json!({"transport":"scientist-slack","agent":"reviewer","conversation":{"kind":["thread"]},"memory":{"mode":"oneShot"},"wakes":true}));
+        doc["routes"].as_array_mut().unwrap().push(json!({"transport":"scientist-slack","agent":"reviewer","conversation":{"kind":["thread"]},"memory":{"mode":"oneShot"}}));
     }
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let broker = BrokerFixture::scripted(directory.path(), |_, _| {
+    let broker = BrokerFixture::scripted(directory.path(), |request, _| {
+        if matches!(request.request, BrokerRequest::Invoke { .. }) {
+            return Some((
+                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                vec![],
+            ));
+        }
         Some((
             ResponseEnvelope::chat_capabilities(
-                vec![capability("repo.read")],
+                vec![
+                    capability("repo.read"),
+                    capability(crate::wake::DELIVER_WAKE_CAPABILITY),
+                ],
                 vec![],
                 BTreeMap::new(),
                 None,
@@ -827,7 +836,6 @@ async fn a_full_anchored_mailbox_returns_503_and_leaves_the_subscription_guid_re
     let mut fixture = fixture_with_subscriptions(Arc::new(Arc::clone(&models)), 4, &anchors).await;
     let mut bound = route(model_config());
     bound.transport = "scientist-slack".into();
-    bound.wakes = true;
     let mut held = Vec::new();
     for anchor in &anchors {
         let mut message = owned_slack_message("held", false);

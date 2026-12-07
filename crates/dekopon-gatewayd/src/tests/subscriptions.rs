@@ -1,3 +1,18 @@
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await
+}
+
 use super::*;
 use crate::wake::Anchor;
 
@@ -77,7 +92,7 @@ fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -99,7 +114,6 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let message = subscription_wake();
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
     assert!(http.calls().is_empty());
@@ -125,7 +139,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let refusal = dekopon_broker_protocol::SessionRefusal::AgentDenied {
         principal: "channel-space".parse().unwrap(),
     };
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::session_refused(&refusal)],
     )
@@ -140,7 +154,6 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     );
     let mut bound = route(model_config());
     bound.transport = "scientist-slack".into();
-    bound.wakes = true;
     run_session(running, bound, subscription_wake(), transport.driver()).await;
     assert_eq!(models.requests(), 0);
     assert!(http.calls().is_empty());
@@ -191,7 +204,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 Some("channel-space".parse().unwrap()),
             )),
             "gateway_session_rejected",
-            Some("unauthorized"),
+            Some("wake-delivery-not-authorized"),
         ),
         (None, "gateway_session_failed", None),
     ] {
@@ -216,7 +229,6 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), 0);
         assert!(http.calls().is_empty());
@@ -242,7 +254,6 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         let message = subscription_wake();
         let held = if sealed {
             let key = crate::conversation::ConversationKey::of(
@@ -284,7 +295,7 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
 async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability_work() {
     for max_steps in [2, 3] {
         let directory = temporary();
-        let (broker, mut observed) = stub_broker(
+        let (broker, mut observed) = host_stub_broker(
             directory.path(),
             vec![
                 probe_listing(),
@@ -307,7 +318,6 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         bound.limits.max_steps = max_steps;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), max_steps as usize);

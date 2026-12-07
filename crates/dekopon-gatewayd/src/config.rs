@@ -763,7 +763,13 @@ pub struct RouteLimits {
     #[serde(default)]
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
-    pub job_timeout_ms: Option<u64>,
+    pub background_job_max_runtime_ms: Option<u64>,
+    #[serde(
+        default,
+        rename = "jobTimeoutMs",
+        deserialize_with = "refuse_job_timeout"
+    )]
+    _retired_job_timeout: (),
 }
 
 impl Default for RouteLimits {
@@ -773,7 +779,8 @@ impl Default for RouteLimits {
             max_capability_calls: DEFAULT_MAX_CAPABILITY_CALLS,
             max_duration_ms: None,
             script_timeout_ms: None,
-            job_timeout_ms: None,
+            background_job_max_runtime_ms: None,
+            _retired_job_timeout: (),
         }
     }
 }
@@ -784,6 +791,13 @@ impl RouteLimits {
             Some(milliseconds) => Duration::from_millis(milliseconds),
             None => DEFAULT_MAX_DURATION,
         }
+    }
+
+    pub(crate) const fn background_job_max_runtime(self) -> Duration {
+        Duration::from_millis(match self.background_job_max_runtime_ms {
+            Some(milliseconds) => milliseconds,
+            None => 300_000,
+        })
     }
 
     #[must_use]
@@ -895,10 +909,6 @@ pub(crate) struct MessageTrigger {
     pub(crate) instructions: Option<String>,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent authored route switches are optional and retain their wire booleans"
-)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
@@ -927,8 +937,12 @@ pub struct RouteConfig {
         deserialize_with = "refuse_chat_asset_inputs"
     )]
     _retired_chat_asset_inputs: (),
-    #[serde(default)]
-    pub inspect_agent_config: bool,
+    #[serde(
+        default,
+        rename = "inspectAgentConfig",
+        deserialize_with = "refuse_inspection"
+    )]
+    _retired_inspection: (),
     #[serde(default)]
     pub limits: RouteLimits,
     #[serde(default)]
@@ -945,8 +959,8 @@ pub struct RouteConfig {
     pub memory: MemoryConfig,
     #[serde(default, deserialize_with = "null_as_default")]
     pub indicators: LivenessOverride,
-    #[serde(default)]
-    pub wakes: bool,
+    #[serde(default, rename = "wakes", deserialize_with = "refuse_route_wakes")]
+    _retired_wakes: (),
     #[serde(default, rename = "follow", deserialize_with = "refuse_follow")]
     _retired_follow: (),
 }
@@ -984,10 +998,6 @@ impl MemoryPolicy {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "resolved route preserves independent authored switches"
-)]
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
     pub(crate) trigger: Option<MessageTrigger>,
@@ -997,14 +1007,12 @@ pub struct ResolvedRoute {
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
     pub model: Option<String>,
-    pub inspect_agent_config: bool,
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
     pub memory: MemoryPolicy,
     pub memory_knobs: Option<MemoryKnobs>,
     pub(crate) indicators: BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
-    pub wakes: bool,
     pub follow: bool,
 }
 
@@ -1024,6 +1032,8 @@ pub struct WakesConfig {
     _retired_wake_interval: (),
     #[serde(default = "default_wake_max_horizon_ms")]
     pub max_horizon_ms: u64,
+    #[serde(default)]
+    pub watch_probe_max_runtime_ms: Option<u64>,
     #[serde(default = "default_max_subscriptions_per_agent")]
     pub max_subscriptions_per_agent: usize,
     #[serde(default = "default_subscription_expiry_ms")]
@@ -1054,6 +1064,7 @@ const fn default_wake_max_horizon_ms() -> u64 {
 pub struct WakeBounds {
     pub max_per_subject: usize,
     pub min_interval: Duration,
+    pub watch_probe_max_runtime: Duration,
     pub max_horizon: Duration,
     pub max_subscriptions_per_agent: usize,
     pub subscription_expiry: Duration,
@@ -1064,6 +1075,9 @@ impl Default for WakeBounds {
         Self {
             max_per_subject: default_wake_max_per_subject(),
             min_interval: Duration::from_millis(default_wake_min_interval_ms()),
+            watch_probe_max_runtime: Duration::from_millis(
+                DEFAULT_SCRIPT_TIMEOUT_MS.min(default_wake_min_interval_ms()),
+            ),
             max_horizon: Duration::from_millis(default_wake_max_horizon_ms()),
             max_subscriptions_per_agent: default_max_subscriptions_per_agent(),
             subscription_expiry: Duration::from_millis(default_subscription_expiry_ms()),
@@ -2748,7 +2762,7 @@ fn resolve_with_service(
                 agent: route.agent.to_string(),
             });
         }
-        match route.limits.job_timeout_ms {
+        match route.limits.background_job_max_runtime_ms {
             Some(0) => problems.push(ConfigProblem::InvalidJobTimeout {
                 agent: route.agent.to_string(),
             }),
@@ -2890,22 +2904,6 @@ fn resolve_with_service(
                 })
             }
         };
-        if route.wakes {
-            match &config.sessions.wakes {
-                None => problems.push(ConfigProblem::WakesWithoutStore { route: index }),
-                Some(wakes) => {
-                    if let Some(script_timeout_ms) = route.limits.script_timeout_ms
-                        && script_timeout_ms >= wakes.min_interval_ms
-                    {
-                        problems.push(ConfigProblem::WakeIntervalWithinScriptTimeout {
-                            route: index,
-                            min_interval_ms: wakes.min_interval_ms,
-                            script_timeout_ms,
-                        });
-                    }
-                }
-            }
-        }
         routes.push(ResolvedRoute {
             transport: route.transport,
             github_events: route.github_events,
@@ -2913,14 +2911,12 @@ fn resolve_with_service(
             subjects: route.subjects,
             agent: route.agent,
             model: route.model,
-            inspect_agent_config: route.inspect_agent_config,
             limits: route.limits,
             progress_detail: route.progress_detail,
             steering: route.steering,
             memory,
             memory_knobs,
             indicators,
-            wakes: route.wakes,
             follow,
             trigger,
         });
@@ -2953,6 +2949,7 @@ fn resolve_with_service(
     let wakes = config.sessions.wakes.as_ref().map(|wakes| {
         if wakes.max_per_subject == 0
             || wakes.min_interval_ms == 0
+            || wakes.watch_probe_max_runtime_ms == Some(0)
             || wakes.max_horizon_ms == 0
             || wakes.max_subscriptions_per_agent == 0
             || wakes.subscription_expiry_ms == 0
@@ -2963,6 +2960,12 @@ fn resolve_with_service(
             bounds: WakeBounds {
                 max_per_subject: wakes.max_per_subject,
                 min_interval: Duration::from_millis(wakes.min_interval_ms),
+                watch_probe_max_runtime: Duration::from_millis(
+                    wakes
+                        .watch_probe_max_runtime_ms
+                        .unwrap_or(DEFAULT_SCRIPT_TIMEOUT_MS)
+                        .min(wakes.min_interval_ms),
+                ),
                 max_horizon: Duration::from_millis(wakes.max_horizon_ms),
                 max_subscriptions_per_agent: wakes.max_subscriptions_per_agent,
                 subscription_expiry: Duration::from_millis(wakes.subscription_expiry_ms),
@@ -3649,11 +3652,11 @@ pub enum ConfigProblem {
     )]
     InvalidMaxJobs,
     #[error(
-        "route for agent {agent:?} sets limits.jobTimeoutMs to 0, which ends every job the instant it starts; omit it to turn jobs off"
+        "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to 0, which ends every job the instant it starts"
     )]
     InvalidJobTimeout { agent: String },
     #[error(
-        "route for agent {agent:?} sets limits.jobTimeoutMs to {job_timeout_ms}, a deadline this host or its job records cannot represent"
+        "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to {job_timeout_ms}, a deadline this host or its job records cannot represent"
     )]
     UnrepresentableJobTimeout { agent: String, job_timeout_ms: u64 },
     #[error(
@@ -3692,20 +3695,10 @@ pub enum ConfigProblem {
         "sessions.maxConversations must be greater than zero; a zero ceiling evicts every conversation immediately and turns a persistent route into an expensive one-shot one"
     )]
     InvalidMaxConversations,
-    #[error("routes[{route}]: `wakes: true` needs `sessions.wakes`")]
-    WakesWithoutStore { route: usize },
     #[error(
-        "sessions.wakes.maxPerSubject, minWatchIntervalMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
+        "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
-    #[error(
-        "routes[{route}]: sessions.wakes.minWatchIntervalMs ({min_interval_ms}) must exceed the route's script timeout ({script_timeout_ms} ms), or one watch's checks could overlap"
-    )]
-    WakeIntervalWithinScriptTimeout {
-        route: usize,
-        min_interval_ms: u64,
-        script_timeout_ms: u64,
-    },
     #[error("routes[{route}]: `memory.recall: journal` needs `sessions.journal`")]
     JournalRecallWithoutJournal { route: usize },
     #[error(
@@ -3758,6 +3751,24 @@ pub(crate) fn render_problems<P: std::error::Error>(problems: &[P]) -> String {
         }
     }
     rendered
+}
+
+fn refuse_route_wakes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route wakes was removed; configure sessions.wakes and grant the required gateway-actions wake capabilities in Cedar",
+    ))
+}
+
+fn refuse_job_timeout<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs; register and grant gateway-actions job capabilities in Cedar to enable jobs",
+    ))
+}
+
+fn refuse_inspection<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route inspectAgentConfig was removed; register and grant gateway-actions.inspect-agent-config in Cedar",
+    ))
 }
 
 fn refuse_progress_notes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -5094,9 +5105,8 @@ routes:
     }
 
     #[test]
-    fn agent_config_inspection_is_offered_only_where_a_route_writes_true() {
-        let config = resolved(
-            "transports:\n\
+    fn retired_inspection_points_to_explicit_cedar_authorization() {
+        let document = "transports:\n\
              \x20 - name: dev\n\
              \x20   kind: local\n\
              \x20   socketPath: dev.sock\n\
@@ -5107,12 +5117,13 @@ routes:
              \x20 - transport: dev\n\
              \x20   conversation: { kind: [channel, thread] }\n\
              \x20   agent: reviewer\n\
-             \x20   inspectAgentConfig: true\n",
-        )
-        .expect("a well-formed configuration resolves");
-
-        assert!(!config.routes[0].inspect_agent_config);
-        assert!(config.routes[1].inspect_agent_config);
+             \x20   inspectAgentConfig: true\n";
+        let config = super::decode(format!("{PREAMBLE}{document}").as_bytes())
+            .expect_err("the retired setting must be migrated");
+        assert!(
+            dekopon_core::error_chain(&config)
+                .contains("grant gateway-actions.inspect-agent-config in Cedar")
+        );
     }
 
     #[test]

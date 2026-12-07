@@ -192,7 +192,7 @@ impl RestoreConfig {
 pub enum MeteringProblem {
     #[error("metering.budgets entry #{entry} names an agent no route serves")]
     UnknownAgent { entry: usize },
-    #[error("metering.budgets entry #{entry}{} names an unknown model at models[{model}]", agent.as_ref().map_or_else(String::new, |agent| format!(" (agent {agent})")))]
+    #[error("metering.budgets entry #{entry}{} names an unknown model at meteredModels[{model}]", agent.as_ref().map_or_else(String::new, |agent| format!(" (agent {agent})")))]
     UnknownModel {
         entry: usize,
         agent: Option<AgentId>,

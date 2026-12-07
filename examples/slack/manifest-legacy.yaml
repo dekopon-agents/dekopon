@@ -4,7 +4,7 @@
 # manifest.yaml is the default. Use this one when the workspace plan or admin policy turns off
 # Slack's Agent features and you want the Stop button. Set the transport's `experience: classic`;
 # the default is `agent`. In classic, a channel thread needs the mention on every message unless the
-# route follows the thread.
+# agent chooses to stay in the thread.
 #
 # Create the app at https://api.slack.com/apps → "Create New App" → "From a manifest",
 # pick the workspace, and paste this file.
@@ -16,7 +16,7 @@
 #   needs no public HTTP endpoint.
 # - `message.im` events (requires `im:history`), so direct messages reach DM routes.
 # - `app_mention` events (requires `app_mentions:read`), so channel routes fire only
-#   when the bot is explicitly addressed. Channel-history events also feed opted-in follow routes.
+#   when the bot is explicitly addressed. Channel-history events also feed active follow invitations.
 # - `channels:read`, `groups:read`, `im:read`, `mpim:read` let the gateway look up a
 #   mention's conversation kind. If the lookup fails, an addressed message uses channel routing.
 # - `canvases:read`, so provider-slack's `slack.canvas.read` can read the one canvas pinned in its
@@ -93,7 +93,7 @@ settings:
   event_subscriptions:
     bot_events:
       - app_mention
-      # History events feed only explicitly enabled follow routes.
+      # History events feed active invitations and authorized sender/thread continuations.
       - message.channels
       - message.groups
       - message.im

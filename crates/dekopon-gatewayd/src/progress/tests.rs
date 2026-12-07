@@ -800,7 +800,10 @@ async fn an_available_status_text_surface_still_requires_transport_opt_in() {
     harness.sink.emit(started());
     harness.sink.emit(note);
     settle().await;
-    assert_eq!(harness.recorder.calls(), [Call::Status(Status::Working)]);
+    assert_eq!(
+        harness.recorder.calls(),
+        [Call::Status(Status::Working), Call::Post("waiting…".into())],
+    );
     harness.policy.terminal(Terminal::Silent).await;
 }
 

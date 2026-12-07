@@ -1187,10 +1187,8 @@ impl SessionAdmission {
                     continue;
                 };
                 let eligible = match &next.message.message_id {
-                    MessageId::Wake { .. } => route.wakes && route.agent == next.route.agent,
-                    MessageId::Job { agent, .. } => {
-                        route.job_timeout.is_some() && route.agent == *agent
-                    }
+                    MessageId::Wake { .. } => route.agent == next.route.agent,
+                    MessageId::Job { agent, .. } => route.agent == *agent,
                     MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
                 };
                 if !eligible {
@@ -2665,6 +2663,52 @@ async fn session_turn(
     };
     let identifiers = IdSequence::for_session();
     let leg = leg.with_identifiers(identifiers.clone());
+    let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
+        let threads = runner.shell_threads.clone();
+        let leg = leg.with_cancel_signal(cancellation.signal());
+        let authorize = move || {
+            let tree = dekopon_process::TreeContext::new(
+                ShellLimits::default(),
+                CallBudget::new(1),
+                threads,
+            )
+            .with_cancel(leg.cancel_signals());
+            let allowed = dekopon_shell::authorize_host_action(
+                &leg,
+                crate::wake::DELIVER_WAKE_CAPABILITY,
+                serde_json::json!({}),
+                &tree,
+            );
+            allowed.then_some(leg)
+        };
+        match runner
+            .thread_owner
+            .run(&runner.shell_threads, crate::threads::Work::Turn, authorize)
+            .await
+        {
+            Ok(Some(leg)) => leg,
+            Ok(None) => {
+                tracing::info!(
+                    event = "gateway_session_rejected",
+                    reason = "wake-delivery-not-authorized",
+                    "gateway.session.rejected"
+                );
+                return MessageOutcome::Unauthorized.into();
+            }
+            Err(error) => {
+                tracing::error!(
+                    event = "gateway_session_failed",
+                    category = "wake-delivery-authorization-task",
+                    error = %error,
+                    "gateway.session.failed"
+                );
+                return MessageOutcome::Failed.into();
+            }
+        }
+    } else {
+        leg
+    };
+
     let space_grants = if shared_state {
         leg.space_grants()
     } else {
@@ -3173,7 +3217,8 @@ async fn session_turn(
     let agent = route.agent.to_string();
     let agent_id = route.agent.clone();
     let metering = Arc::clone(&runner.metering);
-    let inspect_agent_config = route.inspect_agent_config;
+    let inspect_agent_config =
+        leg.is_granted(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY);
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
@@ -3184,7 +3229,7 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if let Some((timeout, anchor)) = route.job_timeout.zip(Anchor::for_job(message, route)) {
+    if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&runner.jobs),
@@ -3193,7 +3238,7 @@ async fn session_turn(
                 runner.broker.clone(),
                 ShellLimits {
                     max_capability_calls: limits.max_capability_calls,
-                    timeout,
+                    timeout: route.background_job_max_runtime,
                     ..ShellLimits::default()
                 },
             )
@@ -3226,8 +3271,9 @@ async fn session_turn(
     } else {
         None
     };
-    let wakes = route
-        .wakes
+    let wakes = dekopon_agent::wake::WAKE_CAPABILITIES
+        .iter()
+        .any(|capability| leg.is_granted(capability))
         .then_some(runner.wakes.as_ref())
         .flatten()
         .zip(Anchor::from_inbound(message, route))
@@ -3237,17 +3283,21 @@ async fn session_turn(
                 Arc::clone(store),
                 runner.broker.clone(),
                 tokio::runtime::Handle::current(),
-                dekopon_shell::Interpreter::new(shell, runner.shell_threads.clone()),
-                route.job_timeout.map(|timeout| {
-                    (
-                        Arc::clone(&runner.jobs),
-                        ShellLimits {
-                            max_capability_calls: limits.max_capability_calls,
-                            timeout,
-                            ..ShellLimits::default()
-                        },
-                    )
-                }),
+                dekopon_shell::Interpreter::new(
+                    ShellLimits {
+                        timeout: store.bounds().watch_probe_max_runtime,
+                        ..shell
+                    },
+                    runner.shell_threads.clone(),
+                ),
+                Some((
+                    Arc::clone(&runner.jobs),
+                    ShellLimits {
+                        max_capability_calls: limits.max_capability_calls,
+                        timeout: route.background_job_max_runtime,
+                        ..ShellLimits::default()
+                    },
+                )),
             )
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
@@ -3604,7 +3654,7 @@ async fn session_turn(
                 inputs = inputs.with_capture_cap(cap);
             }
             if inspect_agent_config {
-                inputs = inputs.with_agent_config(&agent_config);
+                inputs = inputs.with_authorized_agent_config(&agent_config);
             }
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
@@ -3614,7 +3664,7 @@ async fn session_turn(
                 inputs = inputs.with_optional_reply();
             }
             if let Some(wakes) = wakes.as_ref() {
-                inputs = inputs.with_wakes(wakes);
+                inputs = inputs.with_authorized_wakes(wakes);
             }
             let (outcome, captured) = run_prompt_session(model.as_ref(), &runtime, inputs, &prior);
             let outcome = outcome.map_err(SessionError::from);

@@ -58,6 +58,10 @@ pub(super) struct Runtime<I> {
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime for Runtime<I> {
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.asker.authorize_host_action(capability, input)
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self.asker.run_script(script, None);
@@ -545,11 +549,7 @@ fn with_jobs(
     mut leg: BrokerLeg,
     handle: Handle,
 ) -> BrokerLeg {
-    if let Some((timeout, anchor)) = inputs
-        .route
-        .job_timeout
-        .zip(Anchor::for_job(message, &inputs.route))
-    {
+    if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&inputs.jobs),
@@ -558,7 +558,7 @@ fn with_jobs(
                 inputs.broker.clone(),
                 ShellLimits {
                     max_capability_calls: inputs.shell.max_capability_calls,
-                    timeout,
+                    timeout: inputs.route.background_job_max_runtime,
                     ..ShellLimits::default()
                 },
             )

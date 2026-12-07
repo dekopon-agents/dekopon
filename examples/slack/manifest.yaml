@@ -31,7 +31,7 @@
 # - `channels:read`, `groups:read`, `im:read`, `mpim:read` let the gateway look up a
 #   mention's conversation kind. If the lookup fails, an addressed message uses channel routing.
 # - `message.channels`/`channels:history` and `message.groups`/`groups:history`: receive channel
-#   traffic for exact freshly authorized sender/thread continuations and opted-in thread follow.
+#   traffic for exact freshly authorized sender/thread continuations and active thread invitations.
 #   Other ambient messages are dropped before routing, authorization, telemetry, or inference.
 # - `files:read`: lazy access to attachments the sender included.
 # - `files:write`: shares the one bounded PNG an explicitly image-enabled route generated.

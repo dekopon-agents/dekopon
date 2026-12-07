@@ -256,6 +256,75 @@ jobs:
         shell: bash
         run: echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
+  gateway-actions-provider:
+    name: publish gateway actions provider
+    if: github.event_name == 'push'
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      ORAS_VERSION: "1.2.3"
+      ORAS_LINUX_AMD64_SHA256: "b4efc97a91f471f323f193ea4b4d63d8ff443ca3aab514151a30751330852827"
+    steps:
+      - name: Check out the component verified by source CI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Authenticate to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Install pinned ORAS
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          echo "$ORAS_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" oras
+      - name: Publish and verify the exact Wasm layer
+        id: provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          component=examples/providers/gateway-actions-provider.wasm
+          repository="ghcr.io/${GITHUB_REPOSITORY_OWNER}/provider-gateway-actions"
+          ref="$repository:${RELEASE_TAG#v}"
+          oras="$RUNNER_TEMP/oras"
+          manifest="$RUNNER_TEMP/gateway-actions-manifest.json"
+          if ! "$oras" manifest fetch "$ref" > "$manifest"; then
+            "$oras" push "$ref" \
+              --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --artifact-type application/vnd.dekopon.provider.v1+wasm \
+              "$component:application/wasm"
+            "$oras" manifest fetch "$ref" > "$manifest"
+          fi
+          layer="sha256:$(sha256sum "$component" | cut -d' ' -f1)"
+          jq -e --arg layer "$layer" '
+            .artifactType == "application/vnd.dekopon.provider.v1+wasm" and
+            (.layers | length) == 1 and
+            .layers[0].digest == $layer and
+            .layers[0].mediaType == "application/wasm"
+          ' "$manifest" >/dev/null
+          digest=$("$oras" resolve "$ref")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          printf 'Provider pin: `%s@%s`\n\nWasm layer: `%s`\n' "$repository" "$digest" "$layer" >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the published provider manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/provider-gateway-actions
+          subject-digest: ${{ steps.provider.outputs.digest }}
+          push-to-registry: true
+
   # `release: published` never reaches these two. GitHub does not create workflow runs from
   # events raised by `GITHUB_TOKEN`, and the job above publishes the release with exactly that
   # token, so its `release` event is dispatched to nothing: at v0.4.0 both workflows produced no

@@ -896,6 +896,18 @@ impl Started {
 }
 
 impl JobControl for JobContext {
+    fn requires_authorization(&self) -> bool {
+        true
+    }
+
+    fn start_capability(&self) -> &'static str {
+        if self.trigger() == Trigger::Probe {
+            "gateway-actions.start-read-only-probe-job"
+        } else {
+            dekopon_shell::START_JOB_CAPABILITY
+        }
+    }
+
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
         let Admitted {
             run,

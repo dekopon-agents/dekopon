@@ -2438,54 +2438,40 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
 }
 
 #[tokio::test]
-async fn a_wake_interval_can_be_shorter_than_the_default_script_timeout() {
+async fn foreground_script_and_job_deadlines_do_not_set_the_watch_probe_deadline() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 1000});
-    load(directory.path(), &config).await.unwrap();
+    config["routes"][0]["limits"] = json!({
+        "scriptTimeoutMs": 330_000,
+        "backgroundJobMaxRuntimeMs": 600_000
+    });
+    config["sessions"]["wakes"] = json!({
+        "minWatchIntervalMs": 1000,
+        "watchProbeMaxRuntimeMs": 800
+    });
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(800)
+    );
+
+    config["sessions"]["wakes"]["watchProbeMaxRuntimeMs"] = json!(2000);
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(1000)
+    );
 }
 
 #[tokio::test]
-async fn a_wake_interval_shorter_than_an_explicit_script_timeout_is_refused() {
+async fn the_retired_wake_flag_points_operators_to_cedar() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["routes"][0]["limits"] = json!({"scriptTimeoutMs": 330_000});
-    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 300_000});
+    config["routes"][0]["wakes"] = json!(false);
     let error = load(directory.path(), &config).await.unwrap_err();
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::WakeIntervalWithinScriptTimeout {
-            route: 0,
-            min_interval_ms: 300_000,
-            script_timeout_ms: 330_000
-        }
-    )));
-}
-
-#[tokio::test]
-async fn a_wake_store_interval_must_exceed_the_routed_script_timeout() {
-    let directory = temporary();
-    let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["routes"][0]["limits"]["scriptTimeoutMs"] = json!(300_000);
-    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 300_000});
-    let error = load(directory.path(), &config)
-        .await
-        .expect_err("equal intervals overlap");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::WakeIntervalWithinScriptTimeout {
-            route: 0,
-            min_interval_ms: 300_000,
-            script_timeout_ms: 300_000
-        }
-    )));
-    config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(360_000);
-    load(directory.path(), &config)
-        .await
-        .expect("longer interval loads");
+    assert!(
+        dekopon_core::error_chain(&error).contains("gateway-actions wake capabilities in Cedar")
+    );
 }
 
 #[tokio::test]
@@ -2654,9 +2640,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
             "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
-        (json!({"/routes/0/wakes": true}), |problem| {
-            matches!(problem, ConfigProblem::WakesWithoutStore { .. })
-        }),
         (
             json!({"/sessions": {"wakes": {"maxPerSubject": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
@@ -2664,16 +2647,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         (
             json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
-        ),
-        (
-            json!({"/sessions": {"wakes": {"minWatchIntervalMs": 1000}},
-            "/routes/0/wakes": true, "/routes/0/limits": {"scriptTimeoutMs": 30_000}}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::WakeIntervalWithinScriptTimeout { .. }
-                )
-            },
         ),
         (
             json!({"/routes/0/memory": {"mode": "persistent", "idleTimeoutMs": 0}}),
@@ -2777,8 +2750,8 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     let mut document = document(directory.path());
     let mut second = document["routes"][0].clone();
     second["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 0});
-    second["limits"] = json!({"jobTimeoutMs": u64::MAX});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 0});
+    second["limits"] = json!({"backgroundJobMaxRuntimeMs": u64::MAX});
     document["routes"]
         .as_array_mut()
         .expect("routes")
@@ -2807,15 +2780,18 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     assert!(
         error
             .to_string()
-            .contains("limits.jobTimeoutMs to 18446744073709551615")
+            .contains("limits.backgroundJobMaxRuntimeMs to 18446744073709551615")
     );
 
     let mut document = self::document(directory.path());
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 21_600_000});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 21_600_000});
     let config = load(directory.path(), &document)
         .await
         .expect("a six-hour job deadline loads");
-    assert_eq!(config.routes[0].limits.job_timeout_ms, Some(21_600_000));
+    assert_eq!(
+        config.routes[0].limits.background_job_max_runtime_ms,
+        Some(21_600_000)
+    );
     assert_eq!(config.sessions.max_jobs, crate::config::DEFAULT_MAX_JOBS);
 }
 
@@ -4564,13 +4540,61 @@ async fn stub_broker_assets(
     directory: &Path,
     responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
 ) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(directory, responses, &[]).await
+}
+
+pub(super) const FIXTURE_JOB_ACTIONS: &[&str] = &[
+    "gateway-actions.start-job",
+    "gateway-actions.start-read-only-probe-job",
+    "gateway-actions.list-jobs",
+    "gateway-actions.wait-jobs",
+    "gateway-actions.cancel-job",
+];
+pub(super) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
+    "gateway-actions.schedule-wake",
+    "gateway-actions.watch",
+    "gateway-actions.schedule-digest",
+    "gateway-actions.list-wakes",
+    "gateway-actions.cancel-wake",
+    "gateway-actions.list-subscriptions",
+    "gateway-actions.cancel-subscription",
+    "gateway-actions.check-watch",
+    "gateway-actions.deliver-wake",
+];
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "closed test sockets signal failure to the caller"
+)]
+pub(super) async fn host_action_responses(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        actions,
+    )
+    .await
+}
+
+pub(super) async fn stub_with_host_actions(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
     let (observed, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut responses = responses.into_iter().collect();
-        while !VecDeque::is_empty(&responses) {
+        while !VecDeque::is_empty(&responses) || !actions.is_empty() {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
@@ -4581,9 +4605,30 @@ async fn stub_broker_assets(
             else {
                 return;
             };
-            let (response, descriptors) =
-                dekopon_test_support::next_broker_reply(&request, &mut responses).unwrap();
-            let _ = observed.send(request);
+            let authorization = match &request.request {
+                BrokerRequest::Invoke { invocation, .. } => actions
+                    .iter()
+                    .any(|action| action == invocation.capability.as_str()),
+                _ => false,
+            };
+            let (mut response, descriptors) = if authorization {
+                (
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                    vec![],
+                )
+            } else {
+                let reply = dekopon_test_support::next_broker_reply(&request, &mut responses);
+                let _ = observed.send(request);
+                let Some(reply) = reply else {
+                    return;
+                };
+                reply
+            };
+            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
+                &mut response.response
+            {
+                capabilities.extend(actions.iter().map(|action| capability(action)));
+            }
             use std::os::fd::AsFd;
             let passed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
             let _ = stream
@@ -4670,20 +4715,18 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         instructions: Some("Answer briefly.".to_owned()),
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
-        inspect_agent_config: true,
         limits: PromptLimits {
             max_steps: 4,
             max_capability_calls: 8,
         },
         max_duration: None,
         script_timeout: Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS),
-        job_timeout: None,
+        background_job_max_runtime: Duration::from_secs(300),
         progress_detail: ProgressDetail::Plain,
         steering: crate::config::Steering::Abort,
         memory: MemoryPolicy::OneShot,
         memory_knobs: None,
         indicators: fixture_liveness(),
-        wakes: false,
         follow: false,
         trigger: None,
     }
@@ -6811,8 +6854,11 @@ async fn a_bound_route_carries_the_skills_its_agent_mounts() {
 async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
     let directory = temporary();
     let skill = mounted_skill(directory.path(), "counting");
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([
         read_skill("counting"),
         inspect_agent_config(),
@@ -6971,11 +7017,53 @@ async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses
     assert_eq!(driver.replies(), ["There is nothing to look at."]);
 }
 
+fn inspection_responses(outcome: InvocationOutcome) -> Vec<ResponseEnvelope> {
+    let mut responses = listings(
+        1,
+        &[
+            "cli-probe.upper",
+            dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY,
+        ],
+    );
+    responses.push(ResponseEnvelope::invocation(
+        record_result(outcome, None),
+        vec![],
+        vec![],
+        vec![],
+    ));
+    responses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_refusal_prevents_config_disclosure_even_after_a_positive_listing() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Denied),
+    )
+    .await;
+    let models = ModelScript::new([inspect_agent_config(), answer("Unavailable.")]);
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route(model_config()),
+        message("inspect"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        "Configuration inspection is not authorized."
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_authorized_agent_can_inspect_its_credential_free_effective_configuration() {
     let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([
         inspect_agent_config(),
         answer("I have prepared the configuration table."),
@@ -7050,17 +7138,22 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
             attestation: Some(Attestation { scope: Some(_), .. })
         }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "meta inspection makes no broker call"
-    );
+    let request = observed
+        .recv()
+        .await
+        .expect("fresh broker invocation for inspection");
+    assert!(matches!(request.request, BrokerRequest::Invoke { .. }));
+    assert!(observed.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_scope_is_visible_in_effective_configuration_without_identity() {
     let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([inspect_agent_config(), answer("Configured.")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -7630,8 +7723,7 @@ fn group_turn(user: &str, ts: &str) -> InboundMessage {
 #[test]
 fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     let gate = SessionGate::new(2);
-    let mut route = route(model_config());
-    route.job_timeout = Some(Duration::from_secs(60));
+    let route = route(model_config());
     let admit = |msg| {
         gate.admit(
             &route,
@@ -7658,8 +7750,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
 #[test]
 fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     let gate = SessionGate::new(1);
-    let mut owner = route(model_config());
-    owner.job_timeout = Some(Duration::from_secs(60));
+    let owner = route(model_config());
     let mut other = owner.clone();
     other.agent = "replacement".parse().unwrap();
     let admit =
@@ -7683,15 +7774,10 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
 
 #[test]
 fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
-    let mut original = route(model_config());
-    original.wakes = true;
-    original.job_timeout = Some(Duration::from_secs(60));
+    let original = route(model_config());
     let mut changed = original.clone();
     changed.agent = "replacement".parse().unwrap();
-    let mut disabled = original.clone();
-    disabled.wakes = false;
-    disabled.job_timeout = None;
-    for resolved in [changed, disabled] {
+    for resolved in [Some(changed), None] {
         let gate = SessionGate::new(1);
         let admit = |message| {
             gate.admit(
@@ -7718,7 +7804,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         assert!(matches!(admit(wake), crate::session::Admit::Queued));
         assert!(
             holder
-                .next_or_release_resolving(|_, _| Some(resolved.clone()))
+                .next_or_release_resolving(|_, _| resolved.clone())
                 .is_none()
         );
     }
@@ -15921,7 +16007,7 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
                     capability("gateway-actions.progress"),
                     capability("probe.upper"),
                 ],
-                vec!["progress".into(), "probe".into()],
+                vec!["chat-progress".into(), "probe".into()],
                 BTreeMap::new(),
             ),
             ResponseEnvelope::command_run(
@@ -15943,7 +16029,7 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     )
     .await;
     let models = ModelScript::new([
-        script_call("progress \"rendering the image\" --eta 40; probe upper --text hi"),
+        script_call("chat-progress \"rendering the image\" --eta 40; probe upper --text hi"),
         answer("done"),
     ]);
     let runner = runner(broker, models, 4);
@@ -17003,7 +17089,6 @@ async fn a_route_that_withholds_self_inspection_offers_no_such_tool() {
     let models = ModelScript::new([answer("Nothing to show.")]);
     let driver = Arc::new(RecordingDriver::default());
     let route = crate::routes::BoundRoute {
-        inspect_agent_config: false,
         ..route(model_config())
     };
 
@@ -21092,7 +21177,6 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
     document["sessions"]["wakes"] = json!({"minWatchIntervalMs":300_000});
-    document["routes"][0]["wakes"] = json!(true);
     let mut other_route = document["routes"][0].clone();
     other_route["agent"] = json!("other");
     other_route["conversation"]["ids"] = json!(["other"]);

@@ -31,6 +31,8 @@ pub(crate) use delivery::{
 };
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
+pub(crate) const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
+
 pub(crate) const DIGEST_HEADER: &str = "# dekopon: daily-digest\n";
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
@@ -674,7 +676,7 @@ pub(crate) fn run_tick(
     let verdict = match shell {
         None => Verdict::Failed {
             exit: ExitCode::DENIED,
-            output: "[gateway: no route answers this chat as this agent with wakes on]".to_owned(),
+            output: "[gateway: no route answers this chat as its scheduled agent]".to_owned(),
         },
         Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
             Some(mut leg) => {
@@ -688,7 +690,15 @@ pub(crate) fn run_tick(
                         std::time::Instant::now(),
                     )));
                 }
-                tick.run(&leg, &shell)
+                let authorization = "gateway-actions.check-watch";
+                if shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
+                    tick.run(&leg, &shell)
+                } else {
+                    Verdict::Failed {
+                        exit: ExitCode::DENIED,
+                        output: "[gateway: this watch is no longer authorized]".to_owned(),
+                    }
+                }
             }
             None => Verdict::Failed {
                 exit: ExitCode::DENIED,

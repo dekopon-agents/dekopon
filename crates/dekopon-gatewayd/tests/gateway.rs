@@ -261,22 +261,23 @@ fn spawn_model(
     let authorized = Arc::clone(&authorizations);
     let worker = thread::spawn(move || {
         for (index, response) in responses.into_iter().enumerate() {
-            let mut stream = loop {
+            let (stream, request, authorization) = loop {
                 if stopped.load(Ordering::SeqCst) {
                     return;
                 }
                 match listener.accept() {
-                    Ok((stream, _)) => break stream,
+                    Ok((mut stream, _)) => {
+                        if let Some((request, authorization)) = read_request(&mut stream) {
+                            break (stream, request, authorization);
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5))
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("model accept: {error}"),
                 }
             };
             counted.fetch_add(1, Ordering::SeqCst);
-            let Some((request, authorization)) = read_request(&mut stream) else {
-                return;
-            };
             recorded.lock().push(request);
             authorized.lock().push(authorization);
             if index == 0 {
@@ -352,7 +353,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(Value, Option<String>)> {
         bytes.extend_from_slice(&buffer[..count]);
     }
     Some((
-        serde_json::from_slice(&bytes[header_end..]).ok()?,
+        serde_json::from_slice(bytes.get(header_end..header_end + content_length)?).ok()?,
         authorization,
     ))
 }
@@ -794,6 +795,7 @@ struct Timing {
     #[cfg(feature = "fauxlack")]
     fauxlack_memory: bool,
     jobs: bool,
+    grant_progress: Option<bool>,
     route_seen_only: bool,
     keep_alive: Option<Value>,
     model_delay: Duration,
@@ -817,6 +819,69 @@ async fn boot_in_with_scope(
         &Timing::default(),
     )
     .await
+}
+
+fn configure_gateway_actions(
+    broker: &mut Value,
+    policies: &mut String,
+    jobs: bool,
+    wakes: bool,
+    progress: Option<bool>,
+) {
+    let mut actions = Vec::new();
+    if jobs {
+        actions.extend([
+            "start-job",
+            "start-read-only-probe-job",
+            "list-jobs",
+            "wait-jobs",
+            "cancel-job",
+        ]);
+    }
+    if wakes {
+        actions.extend([
+            "schedule-wake",
+            "watch",
+            "schedule-digest",
+            "list-wakes",
+            "cancel-wake",
+            "list-subscriptions",
+            "cancel-subscription",
+            "check-watch",
+            "deliver-wake",
+        ]);
+    }
+    if progress.is_some() {
+        actions.push("progress");
+    }
+    if actions.is_empty() {
+        return;
+    }
+    broker["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(provider("gateway-actions")));
+    let mut capabilities = serde_json::Map::new();
+    for name in actions {
+        let id = format!("gateway-actions.{name}");
+        capabilities.insert(id.clone(), json!({}));
+        use std::fmt::Write as _;
+        writeln!(policies, r#"
+@id("fixture-{name}")
+permit(principal, action == Dekopon::Action::"{id}", resource == Dekopon::Provider::"gateway-actions")
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#).unwrap();
+    }
+    if progress == Some(false) {
+        policies.push_str(
+            r#"
+@id("fixture-deny-progress")
+forbid(principal, action == Dekopon::Action::"gateway-actions.progress", resource);
+"#,
+        );
+    }
+    broker["capabilities"]["gateway-actions"] =
+        json!({"constraints": {"timeoutMs": 2_000}, "capabilities": capabilities});
 }
 
 async fn boot_with(
@@ -854,6 +919,17 @@ async fn boot_with(
             timing.digest_api.as_deref(),
         );
     }
+    #[cfg(feature = "fauxlack")]
+    let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
+    #[cfg(not(feature = "fauxlack"))]
+    let wakes = false;
+    configure_gateway_actions(
+        &mut broker_document,
+        &mut policies,
+        timing.jobs,
+        wakes,
+        timing.grant_progress,
+    );
     write_owner_only(
         &directory.path().join("policies.cedar"),
         policies.as_bytes(),
@@ -922,8 +998,11 @@ async fn boot_with(
     if let Some(keep_alive) = &timing.keep_alive {
         config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
     }
+    if timing.grant_progress.is_some() {
+        config["transports"][0]["indicators"]["progress"] = json!("off");
+    }
     if timing.jobs {
-        config["routes"][0]["limits"]["jobTimeoutMs"] = json!(20_000);
+        config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
     }
     if timing.route_seen_only {
         config["transports"][0]
@@ -1530,6 +1609,42 @@ async fn the_local_driver_streams_a_whole_run_and_finalizes_the_answer_in_place(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_auto_is_off() {
+    let _audit = Audit::exclusive().await;
+    for grant in [Some(true), Some(false), None] {
+        let fixture = boot_with(
+            temporary(),
+            vec![
+                bash_tool_call("note", "chat-progress 'Checking the sources' --eta 30"),
+                final_answer("Done."),
+            ],
+            None,
+            "off",
+            false,
+            &Timing {
+                grant_progress: grant,
+                ..Timing::default()
+            },
+        )
+        .await;
+        let socket = fixture.socket();
+        let lines = tokio::task::spawn_blocking(move || {
+            ask_lines(&socket, MAPPED_SUBJECT, "check sources")
+        })
+        .await
+        .expect("the request completes");
+        assert_eq!(
+            texts(&lines, "progress")
+                .iter()
+                .any(|text| text.contains("Checking the sources")),
+            grant == Some(true),
+            "permission {grant:?}, frames {lines:?}",
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_progress_message_carries_the_run_and_becomes_the_answer_in_place() {
     let _audit = Audit::exclusive().await;
     let fixture = boot_progress(tool_run()).await;
@@ -2124,7 +2239,6 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     config["sessions"]["journal"] = json!({"path": directory.join("journal")});
     config["sessions"]["assets"] = json!({"path": directory.join("assets")});
     for route in config["routes"].as_array_mut().unwrap() {
-        route["wakes"] = json!(true);
         route["memory"] = json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();

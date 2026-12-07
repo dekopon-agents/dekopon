@@ -299,7 +299,20 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             .post(container, "<@udekopon> remind this conversation")
             .await
             .unwrap();
-        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+        assert_eq!(
+            root.thread().next_from("udekopon", WAIT).await.text,
+            "Set.",
+            "{action} in {container}: {:?}",
+            audit
+                .records()
+                .into_iter()
+                .filter(|event| {
+                    event.contains("failed")
+                        || event.contains("refused")
+                        || event.contains("gateway-actions")
+                })
+                .collect::<Vec<_>>()
+        );
         let personal = (container != "cteam").then(|| fixture.tool_result("personal-list"));
         let directory = fixture.shutdown().await;
         let mut rows = stored(directory.path());
@@ -726,7 +739,16 @@ async fn a_queued_digest_is_dropped_when_a_reload_disables_wakes_or_changes_its_
         let path = fixture.directory.path().join("dekopon-gatewayd.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         match change {
-            QueuedDigestReload::WakesDisabled => config["routes"][0]["wakes"] = json!(false),
+            QueuedDigestReload::WakesDisabled => {
+                let policies = fixture.directory.path().join("policies.cedar");
+                let mut text = fs::read_to_string(&policies).unwrap();
+                text.push_str(
+                    r#"
+@id("revoke-wake-delivery")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource);"#,
+                );
+                write_owner_only(&policies, text.as_bytes());
+            }
             QueuedDigestReload::AgentChanged => {
                 let agent = "replacement-agent";
                 write_owner_only(

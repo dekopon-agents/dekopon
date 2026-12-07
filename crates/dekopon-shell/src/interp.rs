@@ -1881,6 +1881,17 @@ impl<'a> Evaluator<'a> {
             self.write_line(JOBS_OFF);
             return ExitCode::FAILURE;
         };
+        if control.requires_authorization()
+            && !crate::authorize_host_action(
+                self.invoker,
+                control.start_capability(),
+                serde_json::json!({}),
+                self.budget.tree(),
+            )
+        {
+            self.write_line("Starting background jobs is not authorized.");
+            return ExitCode::FAILURE;
+        }
         let seed = JobSeed {
             statement: Arc::clone(&background.statement),
             text: Arc::clone(&background.text),

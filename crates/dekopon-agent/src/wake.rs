@@ -8,6 +8,22 @@ use thiserror::Error;
 use crate::prompt::{PromptError, feed_back_rejection, reject_tool_call};
 
 pub const WAKE_TOOL_NAME: &str = "wake";
+pub const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
+pub const WATCH_CAPABILITY: &str = "gateway-actions.watch";
+pub const DIGEST_CAPABILITY: &str = "gateway-actions.schedule-digest";
+pub const LIST_CAPABILITY: &str = "gateway-actions.list-wakes";
+pub const CANCEL_CAPABILITY: &str = "gateway-actions.cancel-wake";
+pub const LIST_SUBSCRIPTIONS_CAPABILITY: &str = "gateway-actions.list-subscriptions";
+pub const CANCEL_SUBSCRIPTION_CAPABILITY: &str = "gateway-actions.cancel-subscription";
+pub const WAKE_CAPABILITIES: [&str; 7] = [
+    SCHEDULE_CAPABILITY,
+    WATCH_CAPABILITY,
+    DIGEST_CAPABILITY,
+    LIST_CAPABILITY,
+    CANCEL_CAPABILITY,
+    LIST_SUBSCRIPTIONS_CAPABILITY,
+    CANCEL_SUBSCRIPTION_CAPABILITY,
+];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct WakeId(pub u32);
@@ -298,6 +314,7 @@ pub(crate) fn wake_into(
     call: &ModelToolCall,
     model_turn: u32,
     first_rejected_turn: &mut Option<u32>,
+    authorize: impl FnOnce(&str) -> bool,
 ) -> Result<crate::memory::Outcome, PromptError> {
     let request = match decode_wake_call(&call.function.arguments) {
         Ok(request) => request,
@@ -328,6 +345,22 @@ pub(crate) fn wake_into(
             };
         }
     };
+    let capability = match request {
+        WakeCall::Schedule { .. } => SCHEDULE_CAPABILITY,
+        WakeCall::Watch { .. } => WATCH_CAPABILITY,
+        WakeCall::Digest { .. } => DIGEST_CAPABILITY,
+        WakeCall::List {} => LIST_CAPABILITY,
+        WakeCall::Cancel { .. } => CANCEL_CAPABILITY,
+        WakeCall::ListSubscriptions {} => LIST_SUBSCRIPTIONS_CAPABILITY,
+        WakeCall::CancelSubscription { .. } => CANCEL_SUBSCRIPTION_CAPABILITY,
+    };
+    if !authorize(capability) {
+        messages.push(ModelMessage::tool(
+            call.id.clone(),
+            "That wake action is not authorized.".to_owned(),
+        ));
+        return Ok(crate::memory::Outcome::Refused);
+    }
     let result = match request {
         WakeCall::Digest { note, script, every_seconds, for_seconds } => registrar
             .schedule(WakeRequest::Digest {

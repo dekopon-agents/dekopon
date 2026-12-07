@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 struct GatewayActions;
 
 #[derive(Parser)]
-#[command(name = "progress", about = "Send a short note to the current chat")]
+#[command(
+    name = "chat-progress",
+    about = "Send a short note to the current chat"
+)]
 struct ProgressArgs {
     text: String,
     #[arg(long, value_parser = dekopon_provider_sdk::clap::value_parser!(u32).range(1..=3600))]
@@ -41,12 +44,158 @@ impl Capability for Note {
     }
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoInput {}
+
+struct Inspect;
+
+impl Capability for Inspect {
+    type Provider = GatewayActions;
+    const NAME: &'static str = "inspect-agent-config";
+    const DESCRIPTION: &'static str = "Access the current agent's bounded effective configuration";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = NoInput;
+    type Needs = ();
+    type Error = std::convert::Infallible;
+
+    fn run(_: NoInput, (): (), _: &mut Stdout) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+macro_rules! host_action {
+    ($type:ident, $name:literal, $description:literal, $effect:ident) => {
+        struct $type;
+
+        impl Capability for $type {
+            type Provider = GatewayActions;
+            const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = $description;
+            const EFFECT: EffectKind = EffectKind::$effect;
+            const RISK: RiskLevel = RiskLevel::Low;
+            type Input = NoInput;
+            type Needs = ();
+            type Error = std::convert::Infallible;
+
+            fn run(_: NoInput, (): (), _: &mut Stdout) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+    };
+}
+
+host_action!(
+    StartJob,
+    "start-job",
+    "Start a background job in this chat",
+    LocalWrite
+);
+host_action!(
+    StartProbeJob,
+    "start-read-only-probe-job",
+    "Run a bounded read-only probe in the background",
+    ReadOnly
+);
+host_action!(
+    ListJobs,
+    "list-jobs",
+    "List the caller's background jobs",
+    ReadOnly
+);
+host_action!(
+    WaitJobs,
+    "wait-jobs",
+    "Wait for the caller's background jobs",
+    LocalWrite
+);
+host_action!(
+    CancelJob,
+    "cancel-job",
+    "Cancel the caller's background jobs",
+    LocalWrite
+);
+
+host_action!(
+    ScheduleWake,
+    "schedule-wake",
+    "Schedule a one-time wake in this conversation",
+    LocalWrite
+);
+host_action!(
+    Watch,
+    "watch",
+    "Schedule a watch in this conversation",
+    LocalWrite
+);
+host_action!(
+    ScheduleDigest,
+    "schedule-digest",
+    "Schedule a recurring space digest",
+    LocalWrite
+);
+host_action!(
+    ListWakes,
+    "list-wakes",
+    "List pending wakes in the caller's scope",
+    ReadOnly
+);
+host_action!(
+    CancelWake,
+    "cancel-wake",
+    "Cancel a pending wake in the caller's scope",
+    LocalWrite
+);
+host_action!(
+    ListSubscriptions,
+    "list-subscriptions",
+    "List existing subscriptions in the caller's space",
+    ReadOnly
+);
+host_action!(
+    CancelSubscription,
+    "cancel-subscription",
+    "Cancel an existing subscription in the caller's space",
+    LocalWrite
+);
+
+host_action!(
+    CheckWatch,
+    "check-watch",
+    "Recheck an already scheduled read-only watch or digest",
+    ReadOnly
+);
+host_action!(
+    DeliverWake,
+    "deliver-wake",
+    "Deliver a scheduled or subscribed wake to its original conversation",
+    LocalWrite
+);
+
 impl Provider for GatewayActions {
     const ID: &'static str = "gateway-actions";
-    const COMMAND_WORDS: &'static [&'static str] = &["progress"];
-    const DESCRIPTION: &'static str = Note::DESCRIPTION;
+    const COMMAND_WORDS: &'static [&'static str] = &["chat-progress"];
+    const DESCRIPTION: &'static str = "Explicit actions in the current gateway conversation";
     type Args = ProgressArgs;
-    type Capabilities = (Note,);
+    type Capabilities = (
+        Note,
+        Inspect,
+        StartJob,
+        StartProbeJob,
+        ListJobs,
+        WaitJobs,
+        CancelJob,
+        ScheduleWake,
+        Watch,
+        ScheduleDigest,
+        ListWakes,
+        CancelWake,
+        ListSubscriptions,
+        CancelSubscription,
+        CheckWatch,
+        DeliverWake,
+    );
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         if stdin_piped {

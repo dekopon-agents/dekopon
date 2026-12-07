@@ -1,3 +1,4 @@
+# WhatsApp does not support follow. For separately granted stay/leave on Slack, see ../slack/follow.md.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: /etc/dekopon/dekopon.yaml
 broker:

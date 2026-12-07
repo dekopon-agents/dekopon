@@ -350,9 +350,6 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
-    pub(crate) fn is_space(&self) -> bool {
-        self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
-    }
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
