@@ -388,7 +388,7 @@ pub(crate) mod tests {
             control_text: None,
             slack_private_follow: false,
             slack_room_text: None,
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: "wa".into(),
             transport_kind: ChatTransportKind::Whatsapp,
             subject: dekopon_core::AttestedSubject::one(

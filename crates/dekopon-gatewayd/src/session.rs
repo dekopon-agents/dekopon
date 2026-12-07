@@ -450,7 +450,7 @@ enum TurnParticipation {
 
 impl TurnParticipation {
     fn of(message: &InboundMessage) -> Self {
-        if message.pull_request_links.is_some() {
+        if message.trigger_instructions.is_some() {
             Self::PosterOnly
         } else {
             Self::Ordinary
@@ -675,7 +675,7 @@ pub(crate) fn record_admission(
             { audit.event = "gateway.admission", outcome, busy.cause = cause,
               transport = %message.transport, conversation.id = %message.conversation.key(),
               queue.depth = depth,
-              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.pull_request_links.as_ref().map(|_| "pull-request-link") }) },
+              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.trigger_instructions.as_ref().map(|_| "message-trigger") }) },
             "gateway.admission"
         )
     };
@@ -683,10 +683,7 @@ pub(crate) fn record_admission(
         Some(deliveries) => {
             dekopon_telemetry::with_event_string_array("github.deliveries", &deliveries, emit)
         }
-        None => match &message.pull_request_links {
-            Some(links) => links.record(emit),
-            None => emit(),
-        },
+        None => emit(),
     }
 }
 
@@ -2195,7 +2192,7 @@ async fn run_admitted(
         message.text = batch.note();
     }
     if matches!(message.message_id, MessageId::Github(_))
-        || message.pull_request_links.is_some()
+        || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
     {
         record_admission(&message, "started", 0, None);
@@ -2553,7 +2550,7 @@ async fn session_turn(
             refusal,
         )))) => {
             revoke_thread_ownership(runner, message).await;
-            let quiet = message.pull_request_links.is_some()
+            let quiet = message.trigger_instructions.is_some()
                 && match &refusal {
                     SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
                     SessionRefusal::Other => false,
@@ -2576,7 +2573,7 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "unmapped-subject",
-                        admission.trigger = quiet.then_some("pull-request-link"),
+                        admission.trigger = quiet.then_some("message-trigger"),
                         "gateway.session.rejected"
                     );
                     if room_journal {
@@ -2620,7 +2617,7 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "agent-denied",
-                        admission.trigger = quiet.then_some("pull-request-link"),
+                        admission.trigger = quiet.then_some("message-trigger"),
                         "gateway.session.rejected"
                     );
                     UNAUTHORIZED_REPLY.to_owned()
@@ -2968,13 +2965,9 @@ async fn session_turn(
             .as_ref()
             .map(|memory| memory.prompt_note.as_str()),
         assets_note,
-        (mapped_participants && message.pull_request_links.is_none())
+        (mapped_participants && message.trigger_instructions.is_none())
             .then_some(participants::FRAME),
-        message
-            .pull_request_links
-            .as_ref()
-            .map(|links| links.prompt())
-            .as_deref(),
+        message.trigger_instructions.as_deref(),
         Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
@@ -3056,7 +3049,7 @@ async fn session_turn(
     };
     let text = format!("{current}{text}\n\n{time_reference}");
     let (participant_drain, participant_requests) = participants::channel(
-        mapped_participants && message.pull_request_links.is_none(),
+        mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
     );
     let frame = |text: String| {
@@ -3234,19 +3227,6 @@ async fn session_turn(
             target: target.clone(),
             progress: Arc::clone(progress),
         })
-    } else if route.wakes && space_access && !is_space_wake {
-        message
-            .pull_request_links
-            .as_ref()
-            .zip(runner.wakes.as_ref())
-            .zip(Anchor::from_inbound(message, route).and_then(|anchor| anchor.as_space()))
-            .map(
-                |((links, store), anchor)| crate::wake::ReviewSubscriptions::Subscribe {
-                    anchor: Box::new(anchor),
-                    store: Arc::clone(store),
-                    links: links.clone(),
-                },
-            )
     } else {
         None
     };

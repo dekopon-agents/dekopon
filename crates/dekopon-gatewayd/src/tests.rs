@@ -2475,7 +2475,7 @@ async fn a_wake_interval_can_be_shorter_than_the_default_script_timeout() {
     let directory = temporary();
     let mut config = document(directory.path());
     config["routes"][0]["wakes"] = json!(true);
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 1000});
+    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 1000});
     load(directory.path(), &config).await.unwrap();
 }
 
@@ -2485,7 +2485,7 @@ async fn a_wake_interval_shorter_than_an_explicit_script_timeout_is_refused() {
     let mut config = document(directory.path());
     config["routes"][0]["wakes"] = json!(true);
     config["routes"][0]["limits"] = json!({"scriptTimeoutMs": 330_000});
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 300_000});
+    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 300_000});
     let error = load(directory.path(), &config).await.unwrap_err();
     assert!(reports(&error, |problem| matches!(
         problem,
@@ -2503,7 +2503,7 @@ async fn a_wake_store_interval_must_exceed_the_routed_script_timeout() {
     let mut config = document(directory.path());
     config["routes"][0]["wakes"] = json!(true);
     config["routes"][0]["limits"]["scriptTimeoutMs"] = json!(300_000);
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 300_000});
+    config["sessions"]["wakes"] = json!({"minWatchIntervalMs": 300_000});
     let error = load(directory.path(), &config)
         .await
         .expect_err("equal intervals overlap");
@@ -2515,7 +2515,7 @@ async fn a_wake_store_interval_must_exceed_the_routed_script_timeout() {
             script_timeout_ms: 300_000
         }
     )));
-    config["sessions"]["wakes"]["minIntervalMs"] = json!(360_000);
+    config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(360_000);
     load(directory.path(), &config)
         .await
         .expect("longer interval loads");
@@ -2699,7 +2699,7 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
         ),
         (
-            json!({"/sessions": {"wakes": {"minIntervalMs": 1000}},
+            json!({"/sessions": {"wakes": {"minWatchIntervalMs": 1000}},
             "/routes/0/wakes": true, "/routes/0/limits": {"scriptTimeoutMs": 30_000}}),
             |problem| {
                 matches!(
@@ -4701,7 +4701,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         indicators: fixture_liveness(),
         wakes: false,
         follow: false,
-        ambient: crate::config::AmbientConfig::default(),
+        trigger: None,
     }
 }
 
@@ -4869,7 +4869,7 @@ fn message(text: &str) -> InboundMessage {
         control_text: None,
         slack_private_follow: false,
         slack_room_text: None,
-        pull_request_links: None,
+        trigger_instructions: None,
         transport: "dev".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Local,
         subject: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
@@ -4958,7 +4958,7 @@ fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
         control_text: None,
         slack_private_follow: false,
         slack_room_text: None,
-        pull_request_links: None,
+        trigger_instructions: None,
         transport: "scientist-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
         subject: dekopon_core::AttestedSubject::one(
@@ -21095,7 +21095,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let mut document = document(root.path());
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["sessions"]["wakes"] = json!({"minIntervalMs":300_000});
+    document["sessions"]["wakes"] = json!({"minWatchIntervalMs":300_000});
     document["routes"][0]["wakes"] = json!(true);
     let mut other_route = document["routes"][0].clone();
     other_route["agent"] = json!("other");
@@ -23728,7 +23728,7 @@ impl SlackFollowFixture {
         doc["routes"][0]["conversation"] = json!({"kind": ["channel", "thread"]});
         doc["routes"][0]["follow"] = json!(true);
         if enabled {
-            doc["routes"][0]["ambient"] = json!({"pullRequestLinks": true});
+            doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }
         doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});

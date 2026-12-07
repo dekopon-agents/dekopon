@@ -767,17 +767,19 @@ impl SlackTransport {
             .as_ref()
             .map(crate::gateway::CurrentGeneration::load);
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
-        let pull_request_links = (!explicitly_addressed && kind == ConversationKind::Channel)
+        let trigger_instructions = (!explicitly_addressed && kind == ConversationKind::Channel)
             .then(|| {
-                generation
-                    .as_ref()?
-                    .routes
-                    .find(&self.name, &conversation, &subject)
-                    .filter(|(_, route)| route.ambient.pull_request_links)?;
-                crate::pull_request_links::PullRequestLinkContext::parse(top_text)
+                let (_, route) = generation.as_ref()?.routes.find(&self.name, &conversation, &subject)?;
+                let trigger = route.trigger.as_ref()?;
+                trigger.pattern.is_match(&bound_inbound(top_text)).then(|| {
+                    let frame = "[gateway: message matched a route trigger. Use only the poster's authority.]";
+                    trigger.instructions.as_ref().map_or_else(|| frame.to_owned(), |instructions| {
+                        format!("{frame}\n\n{instructions}")
+                    })
+                })
             })
             .flatten();
-        let ambient = pull_request_links.is_some();
+        let ambient = trigger_instructions.is_some();
         let follow_route = generation.as_ref().and_then(|active| {
             active
                 .routes
@@ -858,7 +860,7 @@ impl SlackTransport {
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
         Ok(Some(InboundMessage {
-            pull_request_links,
+            trigger_instructions,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject,
@@ -908,7 +910,9 @@ impl SlackTransport {
         ) else {
             return;
         };
-        if requested && message.pull_request_links.is_none() && forward_attachment(event).is_none()
+        if requested
+            && message.trigger_instructions.is_none()
+            && forward_attachment(event).is_none()
         {
             self.late_forwards.insert(
                 format!("{team}:{channel}:{ts}"),
@@ -955,7 +959,7 @@ impl SlackTransport {
         record_conversation(received, &late.conversation);
         received.record("message.id", ts);
         LateEvent::Forward(Box::new(InboundMessage {
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject: late.subject,

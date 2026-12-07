@@ -891,7 +891,7 @@ impl Gateway {
         if !matches!(message.message_id, MessageId::Follow(..))
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
-            && !(route.ambient.pull_request_links && message.pull_request_links.is_some())
+            && message.trigger_instructions.is_none()
             && ((route.follow
                 && message.transport_kind == dekopon_broker_protocol::ChatTransportKind::Slack)
                 || (!inherited_thread

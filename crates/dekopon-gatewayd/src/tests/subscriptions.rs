@@ -86,62 +86,6 @@ fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
     );
 }
 
-#[test]
-fn only_a_confirmed_review_of_a_link_target_creates_a_space_subscription() {
-    use dekopon_shell::CapabilityCallResult;
-    let directory = temporary();
-    let store = wakes::wake_store(directory.path());
-    let observer = crate::wake::ReviewSubscriptions::Subscribe {
-        anchor: Box::new(subscription_anchor()),
-        store: Arc::clone(&store),
-        links: PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17").unwrap(),
-    };
-    let input = json!({"owner":"acme","repo":"widget","number":17});
-    observer.reviewed(
-        "gh.pull-request.comment",
-        &input,
-        CapabilityCallResult::Denied {
-            reason: "policy".into(),
-        },
-    );
-    observer.reviewed(
-        "gh.pull-request.comment",
-        &json!({"owner":"acme","repo":"other","number":17}),
-        CapabilityCallResult::Succeeded,
-    );
-    assert!(
-        store
-            .list_subscriptions(&subscription_anchor(), std::time::SystemTime::now())
-            .unwrap()
-            .is_empty()
-    );
-    assert!(matches!(
-        observer.reviewed(
-            "gh.pull-request.comment",
-            &input,
-            CapabilityCallResult::Succeeded
-        ),
-        CapabilityCallResult::Succeeded
-    ));
-    let rows = wakes::stored_wakes(&store);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0]["anchor"]["subject"],
-        subscription_anchor().subject().canonical()
-    );
-    assert_eq!(
-        rows[0]["kind"]["target"],
-        json!({"repository":"acme/widget","number":17})
-    );
-    assert_eq!(
-        store
-            .list_subscriptions(&subscription_anchor(), std::time::SystemTime::now())
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let directory = temporary();

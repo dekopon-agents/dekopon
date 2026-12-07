@@ -356,6 +356,7 @@ impl Default for ResolvedLiveness {
 pub struct GatewaydConfig {
     pub api_version: ConfigApiVersion,
     pub catalog_path: PathBuf,
+    pub system_instructions: Option<String>,
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
@@ -879,11 +880,19 @@ const fn default_conversation_max_turns() -> usize {
 // One week matches how long WhatsApp keeps an inbound media id, so recalled photos stay fetchable.
 pub const DEFAULT_FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct AmbientConfig {
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MessageTriggerConfig {
+    #[serde(rename = "match")]
+    pattern: String,
     #[serde(default)]
-    pub(crate) pull_request_links: bool,
+    instructions: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MessageTrigger {
+    pub(crate) pattern: regex::Regex,
+    pub(crate) instructions: Option<String>,
 }
 
 #[expect(
@@ -894,7 +903,9 @@ pub(crate) struct AmbientConfig {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
     #[serde(default)]
-    pub(crate) ambient: AmbientConfig,
+    pub(crate) trigger: Option<MessageTriggerConfig>,
+    #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
+    _retired_ambient: (),
     pub transport: String,
     pub conversation: ConversationMatchConfig,
     #[serde(default, deserialize_with = "github_events_present")]
@@ -975,7 +986,7 @@ impl MemoryPolicy {
 )]
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
-    pub(crate) ambient: AmbientConfig,
+    pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
     pub conversation: ConversationMatch,
@@ -1000,7 +1011,14 @@ pub struct WakesConfig {
     #[serde(default = "default_wake_max_per_subject")]
     pub max_per_subject: usize,
     #[serde(default = "default_wake_min_interval_ms")]
+    #[serde(rename = "minWatchIntervalMs")]
     pub min_interval_ms: u64,
+    #[serde(
+        default,
+        rename = "minIntervalMs",
+        deserialize_with = "refuse_wake_interval"
+    )]
+    _retired_wake_interval: (),
     #[serde(default = "default_wake_max_horizon_ms")]
     pub max_horizon_ms: u64,
     #[serde(default = "default_max_subscriptions_per_agent")]
@@ -1217,6 +1235,7 @@ pub struct ResolvedConfig {
     pub(crate) service: InProcess,
     pub source: PathBuf,
     pub catalog_path: PathBuf,
+    pub system_instructions: Option<String>,
     pub broker: ResolvedBroker,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -2640,19 +2659,31 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
-        if route.ambient.pull_request_links {
+        let trigger = route.trigger.and_then(|trigger| {
             let slack = transports.iter().any(|transport| {
                 matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
             });
             if !slack
-                || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
+                || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
+                    if kinds.contains(&ConversationKind::Channel)
+                        && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
             {
-                problems.push(ConfigProblem::UnsupportedPullRequestLinksRoute { route: index });
+                problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            if !route.follow {
-                problems.push(ConfigProblem::PullRequestLinksWithoutFollow { route: index });
+            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+                Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
+                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                }
+                Ok(_) => {
+                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    None
+                }
+                Err(error) => {
+                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    None
+                }
             }
-        }
+        });
         if route.follow {
             if config.sessions.journal.is_none() {
                 problems.push(ConfigProblem::FollowWithoutJournal { route: index });
@@ -2904,7 +2935,7 @@ fn resolve_with_service(
             indicators,
             wakes: route.wakes,
             follow: route.follow,
-            ambient: route.ambient,
+            trigger,
         });
     }
 
@@ -3055,6 +3086,7 @@ fn resolve_with_service(
                     .collect(),
                 source,
                 catalog_path: resolve_path(config.catalog_path),
+                system_instructions: config.system_instructions,
                 broker: ResolvedBroker {
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
@@ -3564,10 +3596,12 @@ pub enum ConfigProblem {
         "routes[{route}]: follow requires a Slack channel, thread, or group DM route or a Discord channel/thread route with messageContent enabled"
     )]
     UnsupportedFollowRoute { route: usize },
-    #[error("routes[{route}]: ambient.pullRequestLinks requires a Slack channel/thread route")]
-    UnsupportedPullRequestLinksRoute { route: usize },
-    #[error("routes[{route}]: ambient.pullRequestLinks requires follow: true and its journal")]
-    PullRequestLinksWithoutFollow { route: usize },
+    #[error(
+        "routes[{route}]: trigger requires a Slack route that matches top-level channel messages"
+    )]
+    UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: invalid trigger.match: {reason}")]
+    InvalidMessageTrigger { route: usize, reason: String },
     #[error(
         "stopWords must not be empty and no word may be blank; omit the key to keep the default list"
     )]
@@ -3684,11 +3718,11 @@ pub enum ConfigProblem {
     #[error("routes[{route}]: `wakes: true` needs `sessions.wakes`")]
     WakesWithoutStore { route: usize },
     #[error(
-        "sessions.wakes.maxPerSubject, minIntervalMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
+        "sessions.wakes.maxPerSubject, minWatchIntervalMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
     #[error(
-        "routes[{route}]: sessions.wakes.minIntervalMs ({min_interval_ms}) must exceed the route's script timeout ({script_timeout_ms} ms), or one watch's checks could overlap"
+        "routes[{route}]: sessions.wakes.minWatchIntervalMs ({min_interval_ms}) must exceed the route's script timeout ({script_timeout_ms} ms), or one watch's checks could overlap"
     )]
     WakeIntervalWithinScriptTimeout {
         route: usize,
@@ -3747,6 +3781,18 @@ pub(crate) fn render_problems<P: std::error::Error>(problems: &[P]) -> String {
         }
     }
     rendered
+}
+
+fn refuse_wake_interval<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "sessions.wakes.minIntervalMs was renamed to minWatchIntervalMs",
+    ))
+}
+
+fn refuse_ambient<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "ambient.pullRequestLinks was removed; use trigger.match and optional trigger.instructions",
+    ))
 }
 
 fn refuse_provider_attachments<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -4451,59 +4497,20 @@ routes:
     }
 
     #[test]
-    fn pull_request_links_require_slack_channel_kinds_and_existing_follow() {
+    fn message_trigger_compiles_without_follow_and_rejects_invalid_patterns() {
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let local = "transports:\n  - name: chat\n    kind: local\n    socketPath: dev.sock\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    follow: true\n    ambient: { pullRequestLinks: true }\n";
-        let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
-        assert!(
-            resolved(&format!("{journal}{slack}{route}"))
-                .unwrap()
-                .routes[0]
-                .ambient
-                .pull_request_links
-        );
-        for (transport, route) in [
-            (local, route.to_owned()),
-            (slack, route.replace("channel, thread", "directMessage")),
-            (
-                slack,
-                route.replace("channel, thread", "groupDirectMessage"),
-            ),
-        ] {
-            assert!(
-                matches!(resolved(&format!("{journal}{transport}{route}")), Err(ConfigError::Invalid { problems, .. })
-                if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedPullRequestLinksRoute { route: 0 })))
-            );
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
+        let config = resolved(&format!("{slack}{route}")).unwrap();
+        let trigger = config.routes[0].trigger.as_ref().unwrap();
+        assert!(trigger.pattern.is_match("please review-me"));
+        assert!(!trigger.pattern.is_match("ordinary chat"));
+        for invalid in ["(", ".*"] {
+            assert!(matches!(
+                resolved(&format!("{slack}{}", route.replace("review-me", invalid))),
+                Err(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p|
+                    matches!(p, super::ConfigProblem::InvalidMessageTrigger { route: 0, .. }))
+            ));
         }
-        assert!(
-            matches!(resolved(&format!("{slack}{}", route.replace("follow: true", "follow: false"))), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::PullRequestLinksWithoutFollow { route: 0 })))
-        );
-        assert!(
-            matches!(resolved(&format!("{slack}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 })))
-        );
-        assert!(
-            !resolved(&format!(
-                "{journal}{slack}{}",
-                route.replace("    ambient: { pullRequestLinks: true }\n", "")
-            ))
-            .unwrap()
-            .routes[0]
-                .ambient
-                .pull_request_links
-        );
-        assert!(matches!(
-            super::decode(
-                format!(
-                    "{PREAMBLE}{journal}{slack}{}",
-                    route.replace("pullRequestLinks: true", "pullRequestLinks: yes")
-                )
-                .as_bytes()
-            ),
-            Err(ConfigError::Decode { .. })
-        ));
     }
 
     #[test]

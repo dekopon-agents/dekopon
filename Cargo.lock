@@ -1192,6 +1192,7 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "rcgen",
+ "regex",
  "reqwest",
  "ring",
  "rusqlite",

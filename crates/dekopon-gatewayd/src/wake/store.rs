@@ -627,6 +627,7 @@ impl WakeStore {
         self.issue(wake)
     }
 
+    #[cfg(test)]
     pub(crate) fn subscribe(
         &self,
         anchor: Anchor,

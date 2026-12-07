@@ -50,7 +50,7 @@ pub(crate) struct BoundRoute {
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
     pub wakes: bool,
     pub follow: bool,
-    pub ambient: crate::config::AmbientConfig,
+    pub trigger: Option<crate::config::MessageTrigger>,
 }
 
 impl BoundRoute {
@@ -185,7 +185,11 @@ impl RoutingTable {
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
-                instructions: agent.spec.instructions.clone(),
+                instructions: match (&config.system_instructions, &agent.spec.instructions) {
+                    (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
+                    (Some(shared), None) => Some(shared.clone()),
+                    (None, agent) => agent.clone(),
+                },
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
                 inspect_agent_config: route.inspect_agent_config,
@@ -204,7 +208,7 @@ impl RoutingTable {
                 indicators: route.indicators.clone(),
                 wakes: route.wakes,
                 follow: route.follow,
-                ambient: route.ambient,
+                trigger: route.trigger.clone(),
             });
         }
         let mut table = Self {

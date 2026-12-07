@@ -38,8 +38,17 @@ pub struct MeteringConfig {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BudgetConfig {
     #[serde(default)]
+    #[serde(rename = "meteredModels")]
     pub models: Option<Vec<String>>,
+    #[serde(default, rename = "models", deserialize_with = "refuse_budget_models")]
+    _retired_models: (),
     pub meters: Vec<MeterConfig>,
+}
+
+fn refuse_budget_models<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "metering budget models was renamed to meteredModels",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -1011,7 +1020,7 @@ mod tests {
     #[test]
     fn every_meter_kind_parses() {
         let config = parse(
-            "budgets:\n  reviewer:\n    models: [local]\n    meters:\n    - {kind: rolling, limit: 200000, period: 5h}\n    - {kind: fixed, limit: 1000000, period: 1d}\n    - {kind: session, limit: 300000, length: 5h}\n    - {kind: credit, capacity: 2000000, refill: 500000, per: 1d, initial: full}\n    - {kind: credit, capacity: 20, refill: 5, per: 1h, initial: 3}\n",
+            "budgets:\n  reviewer:\n    meteredModels: [local]\n    meters:\n    - {kind: rolling, limit: 200000, period: 5h}\n    - {kind: fixed, limit: 1000000, period: 1d}\n    - {kind: session, limit: 300000, length: 5h}\n    - {kind: credit, capacity: 2000000, refill: 500000, per: 1d, initial: full}\n    - {kind: credit, capacity: 20, refill: 5, per: 1h, initial: 3}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
@@ -1059,7 +1068,7 @@ mod tests {
     #[test]
     fn every_metering_problem_is_reported_at_once() {
         let config = parse(
-            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    models: []\n    meters: []\n  reviewer:\n    models: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, timeout: 0s}\n",
+            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, timeout: 0s}\n",
         )
         .unwrap();
         let mut problems = Vec::new();

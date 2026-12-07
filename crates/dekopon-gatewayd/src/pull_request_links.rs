@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashSet;
 
 use dekopon_core::github::{GithubNumber, GithubThread, RepoFullName};
@@ -10,11 +11,13 @@ pub(crate) struct PullRequestLinkTarget {
     pub(crate) number: GithubNumber,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct PullRequestLinkContext {
     pub(crate) targets: Vec<PullRequestLinkTarget>,
 }
 
+#[cfg(test)]
 impl PullRequestLinkContext {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let delimiter = |c: char| c.is_whitespace() || "<>|\"[]()`".contains(c);
@@ -55,40 +58,6 @@ impl PullRequestLinkContext {
             .retain(|target| seen.insert((target.repository.clone(), target.number.to_string())));
         (!targets.is_empty()).then_some(Self { targets })
     }
-
-    pub(crate) fn prompt(&self) -> String {
-        let targets = self
-            .targets
-            .iter()
-            .map(|target| {
-                let (owner, repo) = target.coordinates();
-                format!(
-                    r#"{{"owner":"{}","repo":"{}","number":{}}}"#,
-                    owner, repo, target.number
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "[gateway: pull-request-link trigger] This turn was started by a pull-request link. Review each structured target using granted tools, submit only a head-pinned COMMENT review, follow this thread using the granted follow command (follow stay), and reply with a short summary and the returned review link. Only the poster's leg is available throughout this turn; other speakers wait for separate turns. Targets: [{targets}]"
-        )
-    }
-
-    pub(crate) fn record<T>(&self, emit: impl FnOnce() -> T) -> T {
-        let owners: Vec<_> = self
-            .targets
-            .iter()
-            .map(|target| target.coordinates().0)
-            .collect();
-        let names: Vec<_> = self
-            .targets
-            .iter()
-            .map(|target| target.coordinates().1)
-            .collect();
-        dekopon_telemetry::with_event_string_array("github.repository.owners", &owners, || {
-            dekopon_telemetry::with_event_string_array("github.repository.names", &names, emit)
-        })
-    }
 }
 
 impl PullRequestLinkTarget {
@@ -96,6 +65,7 @@ impl PullRequestLinkTarget {
         self.repository.as_str().split_once('/').unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn parse(candidate: &str) -> Option<Self> {
         let candidate = candidate.trim_end_matches([',', '.', ';', ':', '!', '?']);
         if !candidate
