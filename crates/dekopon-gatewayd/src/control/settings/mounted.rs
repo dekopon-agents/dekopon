@@ -186,30 +186,18 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
                 last_status.load(Ordering::Relaxed),
                 count.load(Ordering::Relaxed)
             );
-            let view: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(view["effective"]["progressDetail"], progress_detail);
-            assert_eq!(
-                view["effective"]["promptInstructionsSource"],
-                prompt_instructions
+            assert_private_view(
+                &bytes,
+                progress_detail,
+                prompt_instructions,
+                &[OPERATOR_TEXT, &long_private],
             );
-            assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
-            assert!(view["defaults"].get("promptInstructions").is_none());
-            assert!(view["effective"].get("promptInstructions").is_none());
-            assert!(
-                view["overrides"]["promptInstructions"]
-                    .get("value")
-                    .is_none()
-            );
-            let response = String::from_utf8_lossy(&bytes);
-            assert!(!response.contains(OPERATOR_TEXT));
-            assert!(!response.contains(&long_private));
             if prompt_instructions == "override" {
                 let owned = store
                     .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
                     .unwrap();
                 assert_eq!(owned.prompt_instructions(), Some(long_private.as_str()));
             }
-            assert!(view["schema"]["description"].is_string());
         } else {
             assert_eq!(result.outcome, InvocationOutcome::Failed);
             if reaches_gateway {
@@ -227,6 +215,25 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     }
     server.abort();
     let _stopped = server.await;
+}
+
+fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden: &[&str]) {
+    let view: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(view["effective"]["progressDetail"], progress_detail);
+    assert_eq!(view["effective"]["promptInstructionsSource"], source);
+    assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
+    assert!(view["defaults"].get("promptInstructions").is_none());
+    assert!(view["effective"].get("promptInstructions").is_none());
+    assert!(
+        view["overrides"]["promptInstructions"]
+            .get("value")
+            .is_none()
+    );
+    assert!(view["schema"]["description"].is_string());
+    let response = String::from_utf8_lossy(bytes);
+    for text in hidden {
+        assert!(!response.contains(text));
+    }
 }
 
 async fn invoke(

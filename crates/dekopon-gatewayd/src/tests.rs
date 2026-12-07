@@ -11339,10 +11339,12 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
 
     let (broker, _) = stub_broker(
         directory.path(),
-        principal_listings(&["alice", "bob", "alice", "alice", "alice", "alice", "alice"]),
+        principal_listings(&[
+            "alice", "bob", "alice", "alice", "alice", "alice", "alice", "alice", "alice",
+        ]),
     )
     .await;
-    let models = ModelScript::new((0..7).map(|_| answer("Done.")));
+    let models = ModelScript::new((0..9).map(|_| answer("Done.")));
     let driver = Arc::new(RecordingDriver::default());
     let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
     runner.durable = Some(Arc::clone(&store));
@@ -11350,18 +11352,25 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
     let mut route = route(model_config());
     route.instructions = Some(AUTHORED.to_owned());
 
+    let (dm, group, thread) = (
+        Some(ConversationKind::DirectMessage),
+        Some(ConversationKind::GroupDirectMessage),
+        None,
+    );
     let cases = [
-        ("u9xyz", true, Some(PRIVATE), AUTHORED),
-        ("u7abc", true, Some(AUTHORED), PRIVATE),
-        ("u9xyz", false, Some(AUTHORED), PRIVATE),
-        ("u9xyz", true, Some(PRIVATE), AUTHORED),
-        ("u9xyz", true, None, AUTHORED),
-        ("u9xyz", true, Some(UPDATED), PRIVATE),
-        ("u9xyz", true, Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u7abc", dm, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", thread, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", group, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "writer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", None, AUTHORED),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
     ];
-    for (index, (user, private, expected, excluded)) in cases.into_iter().enumerate() {
+    for (index, (user, kind, bound, expected, excluded)) in cases.into_iter().enumerate() {
         match index {
-            3 => {
+            5 => {
                 let value = json!({"set":{"promptInstructions":false,"progressDetail":"off"}});
                 assert!(serde_json::from_value::<crate::settings::Patch>(value).is_err());
                 assert!(
@@ -11372,14 +11381,14 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
                         .is_none()
                 );
             }
-            4 => {
+            6 => {
                 patch(&store, json!({"set": {"promptInstructions":""}}));
             }
-            5 => {
+            7 => {
                 route.instructions = Some(UPDATED.to_owned());
                 patch(&store, json!({"reset": ["promptInstructions"]}));
             }
-            6 => {
+            8 => {
                 store
                     .hold_for_test()
                     .execute(
@@ -11395,18 +11404,27 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
             format!("drn:slack:user:t0123abc:{user}").parse().unwrap(),
         )
         .unwrap();
-        if private {
-            message.conversation.kind = ConversationKind::DirectMessage;
-            message.conversation.id = "d0123abc".to_owned();
+        if let Some(kind) = kind {
+            message.conversation.kind = kind;
+            message.conversation.id = format!(
+                "{}0123abc",
+                if kind == ConversationKind::DirectMessage {
+                    "d"
+                } else {
+                    "g"
+                }
+            );
             message.reply = ReplyTarget::Slack {
                 channel: message.conversation.id.clone(),
                 thread_ts: message.conversation.thread.clone(),
             };
             message.thread_continuation = None;
         }
+        let mut bound_route = route.clone();
+        bound_route.agent = bound.parse().unwrap();
         run_session(
             Arc::clone(&runner),
-            route.clone(),
+            bound_route,
             message,
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )

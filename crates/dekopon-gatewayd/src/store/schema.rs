@@ -51,10 +51,16 @@ pub(crate) const STEPS: &[Step] = &[
         PRIMARY KEY (principal, agent)
     ) STRICT;",
     },
+    Step {
+        to: SchemaVersion(3),
+        sql: PRIVATE_PROMPT_FENCE,
+    },
 ];
 
+const PRIVATE_PROMPT_FENCE: &str = "";
+
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(2);
+    pub(crate) const CURRENT: Self = Self(3);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {
