@@ -1,5 +1,39 @@
 use super::*;
 
+#[tokio::test]
+async fn shared_system_instructions_reload_with_the_route_table() {
+    let root = catalog_root();
+    let mut edited = document(root.path());
+    edited["broker"]["serverUid"] = json!(crate::current_uid());
+    edited["systemInstructions"] = json!("Prior instruction.");
+    let path = write_config(root.path(), &edited);
+    let (before, _) = crate::boot_candidate(&path).await.unwrap();
+
+    edited["systemInstructions"] = json!("Batch commands.");
+    write_config(root.path(), &edited);
+    let (after, report) = crate::load_candidate_against(
+        &path,
+        None,
+        config::LoadMode::Check,
+        None,
+        Some((&before.config, &before.sources, &before.routes)),
+    )
+    .await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let after = after.expect("new instructions bind without restarting");
+    assert_eq!(
+        before.sources.changes(&after.sources).unwrap().swap,
+        ["routes"]
+    );
+    assert!(
+        after.routes.routes()[0]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .starts_with("Batch commands.\n\n")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_configuration_emits_no_indicator_records_on_reload_ticks() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};

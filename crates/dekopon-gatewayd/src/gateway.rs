@@ -882,6 +882,10 @@ impl Gateway {
             }
             return;
         };
+        if !addressed && message.trigger_instructions.is_some() && route.trigger.is_none() {
+            session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
+            return;
+        }
         let inherited_thread = message
             .thread_continuation
             .as_ref()
@@ -986,7 +990,7 @@ impl Gateway {
                 && generation
                     .routes
                     .route(message)
-                    .is_some_and(|route| route.follow),
+                    .is_some_and(|route| route.supports_follow(&message.conversation)),
         )
     }
 

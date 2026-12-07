@@ -1677,6 +1677,7 @@ impl GatewaySources {
             ("models", "models"),
             ("extraCABundles", "extraCABundles"),
             ("routes", "routes"),
+            ("systemInstructions", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -1717,7 +1718,9 @@ impl GatewaySources {
             }
             match category {
                 "models" | "routes" | "stopWords" | "catalog" | "extraCABundles" | "probe" => {
-                    changes.swap.push(category)
+                    if !changes.swap.contains(&category) {
+                        changes.swap.push(category);
+                    }
                 }
                 "transports" | "sessions" => {
                     let before = split_reload_fields(before, category);

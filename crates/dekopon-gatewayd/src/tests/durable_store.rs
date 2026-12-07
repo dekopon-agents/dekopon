@@ -1242,7 +1242,7 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restored_delivery_is_admitted_when_serving_starts() {
+async fn a_restored_delivery_without_a_route_is_settled_silently() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();

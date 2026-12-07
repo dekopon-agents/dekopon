@@ -784,7 +784,7 @@ fn status_harness(keep_alive: KeepAlive) -> Harness {
 }
 
 #[tokio::test]
-async fn an_available_status_text_surface_still_requires_transport_opt_in() {
+async fn a_note_posts_without_switching_to_status_text_when_status_text_is_off() {
     let note = note_event("waiting", None).await;
     tokio::time::pause();
     let mut config = ticking();
