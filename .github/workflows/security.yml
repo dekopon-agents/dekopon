@@ -38,6 +38,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: rustup toolchain install
       - name: Select the optimized graph
         shell: bash
         run: |
@@ -48,7 +50,8 @@ jobs:
           cp .cargo/wasmtime-optimization.lock Cargo.lock
           cp .cargo/wasmtime-optimization.toml .cargo/config.toml
           rev=$(python3 -c 'import tomllib; print(tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]["rev"])')
-          grep -q "^source = \"git+https://github.com/dekopon-agents/wasmtime?rev=${rev}#" Cargo.lock
+          spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
+          cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"
           echo "Checking advisories for the optimized graph: lock .cargo/wasmtime-optimization.lock, config .cargo/wasmtime-optimization.toml, Wasmtime fork rev ${rev}"
       - name: Check RustSec advisories and yanked crates (optimized graph)
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
