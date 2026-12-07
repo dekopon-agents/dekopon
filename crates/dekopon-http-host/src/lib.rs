@@ -36,7 +36,7 @@ use dekopon_capability::{
 use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 use reqwest::{
     Method, Url,
-    header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
     redirect,
 };
 use serde::{Deserialize, Serialize};
@@ -1635,6 +1635,18 @@ impl BufferedHttpClient {
             guest_headers.push((name.as_str().to_owned(), header.value));
             headers.append(name, value);
         }
+        let agent = user_agent(&headers)?;
+        headers
+            .try_insert(USER_AGENT, agent)
+            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
+            .map_err(|cause| {
+                http_error(
+                    ErrorCode::RequestTooLarge,
+                    format!(
+                        "request headers leave no room for host and transport headers: {cause}"
+                    ),
+                )
+            })?;
 
         let request_bytes = encoded_request_bytes(
             method.as_str(),
@@ -2182,6 +2194,45 @@ fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool
         || (scheme == "https"
             && allowed == canonical_host(host).as_ref()
             && port == DEFAULT_HTTPS_PORT)
+}
+
+const LATER_HEADERS: usize = [
+    "authorization",
+    "credential companion",
+    EGRESS_PUSH_HEADER,
+    "traceparent",
+    "accept",
+    "accept-encoding",
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "entry spare",
+]
+.len();
+
+const USER_AGENT_SUFFIX: &str = concat!(
+    "dekopon/",
+    env!("CARGO_PKG_VERSION"),
+    " (+",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
+
+fn user_agent(headers: &HeaderMap) -> Result<HeaderValue, HttpError> {
+    let value = headers
+        .get_all(USER_AGENT)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .chain([USER_AGENT_SUFFIX.as_bytes()])
+        .collect::<Vec<_>>()
+        .join(&b' ');
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "`InvalidHeaderValue` is an opaque unit error naming neither the offending byte \
+                  nor its position"
+    )]
+    HeaderValue::from_bytes(&value)
+        .map_err(|_| http_error(ErrorCode::InvalidHeader, "request user agent is invalid"))
 }
 
 fn is_forbidden_request_header(name: &HeaderName) -> bool {
@@ -3083,6 +3134,113 @@ mod tests {
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].authority, authority);
         server.join();
+    }
+
+    #[tokio::test]
+    async fn every_request_carries_one_user_agent_ending_in_the_host_suffix() {
+        for (sent, expected) in [
+            (vec![], crate::USER_AGENT_SUFFIX.to_owned()),
+            (
+                vec!["probe/1"],
+                format!("probe/1 {}", crate::USER_AGENT_SUFFIX),
+            ),
+            (
+                vec!["probe/1", "extra/2"],
+                format!("probe/1 extra/2 {}", crate::USER_AGENT_SUFFIX),
+            ),
+        ] {
+            let server = LoopbackServer::once(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let authority = server.authority().to_owned();
+            let mut client = BufferedHttpClient::authorized(
+                grant(authority.clone(), "GET"),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .expect("valid fixture authorization");
+            client
+                .send(Request {
+                    method: "GET".to_owned(),
+                    uri: format!("http://{authority}/agent"),
+                    headers: sent
+                        .into_iter()
+                        .map(|value| Header {
+                            name: "user-agent".to_owned(),
+                            value: value.as_bytes().to_vec(),
+                        })
+                        .collect(),
+                    body: vec![],
+                })
+                .await
+                .expect("bounded request succeeds");
+            let request = server.request_text();
+            let agents = request
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value.trim())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(agents, [expected.as_str()]);
+            server.join();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_map_without_room_for_later_headers_is_refused_and_the_largest_fits() {
+        let refused = 24576 - 3;
+        let fits = 24576 - 1 - crate::LATER_HEADERS;
+        for (count, admitted) in [(24576, false), (refused, false), (fits, true)] {
+            let server = LoopbackServer::once(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let authority = server.authority().to_owned();
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    max_request_bytes: 1048576,
+                    ..grant(authority.clone(), "GET")
+                },
+                HttpHostCeilings {
+                    max_headers: 24576,
+                    max_header_bytes: 1048576,
+                    ..HttpHostCeilings::default()
+                },
+                Duration::from_secs(5),
+            )
+            .expect("valid fixture authorization");
+            let result = client
+                .send(Request {
+                    method: "GET".to_owned(),
+                    uri: format!("http://{authority}/agent"),
+                    headers: (0..count)
+                        .map(|index| Header {
+                            name: format!("x-{index}"),
+                            value: b"x".to_vec(),
+                        })
+                        .collect(),
+                    body: vec![],
+                })
+                .await;
+            if admitted {
+                assert_eq!(
+                    result.expect("the largest admitted map is sent").status,
+                    200
+                );
+                assert!(
+                    server
+                        .request_text()
+                        .contains(&format!("\r\nx-{}: x\r\n", count - 1))
+                );
+                server.join();
+            } else {
+                assert_eq!(
+                    result.expect_err("no room for later headers").code,
+                    ErrorCode::RequestTooLarge
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
