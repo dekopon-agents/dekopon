@@ -10,9 +10,8 @@
 )]
 use std::{
     collections::BTreeMap,
-    env, fmt, fs, io,
+    env, fs, io,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 use dekopon_core::{AgentId, IdentifierError};
@@ -137,13 +136,13 @@ impl LocalCatalog {
             return Err(ConfigError::Empty { path: source_name });
         }
 
-        let mut agents = ResourceSet::<Agent>::default();
+        let mut agents = Agents::default();
         let mut problems = Vec::new();
 
         for (origin, value) in resources {
             let outcome = match string_field(&value, "kind").map(str::to_owned) {
                 Some(kind) => match kind.as_str() {
-                    Agent::KIND => agents.insert(&origin, value),
+                    "Agent" => agents.insert(&origin, value),
                     _ => Err(CatalogProblem::UnsupportedKind { origin, kind }),
                 },
                 None => Err(CatalogProblem::MissingKind { origin }),
@@ -239,36 +238,10 @@ fn string_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
 }
 
-trait Resource: Sized + for<'de> Deserialize<'de> {
-    type Id: FromStr<Err = IdentifierError> + Ord + fmt::Display;
+#[derive(Default)]
+struct Agents(BTreeMap<AgentId, (String, Agent)>);
 
-    const KIND: &'static str;
-
-    fn name(&self) -> &str;
-}
-
-impl Resource for Agent {
-    type Id = AgentId;
-    const KIND: &'static str = "Agent";
-
-    fn name(&self) -> &str {
-        &self.metadata.name
-    }
-}
-
-struct ResourceSet<T: Resource> {
-    entries: BTreeMap<T::Id, (String, T)>,
-}
-
-impl<T: Resource> Default for ResourceSet<T> {
-    fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-        }
-    }
-}
-
-impl<T: Resource> ResourceSet<T> {
+impl Agents {
     fn insert(&mut self, origin: &str, value: Value) -> Result<(), CatalogProblem> {
         if let Some(version) = string_field(&value, "apiVersion")
             && version != ApiVersion::V1Alpha1.to_string()
@@ -280,41 +253,36 @@ impl<T: Resource> ResourceSet<T> {
         }
 
         let resource =
-            serde_yaml::from_value::<T>(value).map_err(|source| CatalogProblem::Decode {
+            serde_yaml::from_value::<Agent>(value).map_err(|source| CatalogProblem::Decode {
                 origin: origin.to_owned(),
-                kind: T::KIND,
                 source,
             })?;
-        let id =
-            resource
-                .name()
-                .parse::<T::Id>()
-                .map_err(|source| CatalogProblem::InvalidName {
-                    origin: origin.to_owned(),
-                    kind: T::KIND,
-                    name: resource.name().to_owned(),
-                    source: Box::new(source),
-                })?;
-        if let Some((first, _)) = self.entries.get(&id) {
+        let id = resource
+            .metadata
+            .name
+            .parse::<AgentId>()
+            .map_err(|source| CatalogProblem::InvalidName {
+                origin: origin.to_owned(),
+                name: resource.metadata.name.clone(),
+                source: Box::new(source),
+            })?;
+        if let Some((first, _)) = self.0.get(&id) {
             return Err(CatalogProblem::DuplicateResource {
-                kind: T::KIND,
                 name: id.to_string(),
                 first: first.clone(),
                 duplicate: origin.to_owned(),
             });
         }
-        self.entries.insert(id, (origin.to_owned(), resource));
+        self.0.insert(id, (origin.to_owned(), resource));
         Ok(())
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&T::Id, &T)> {
-        self.entries
-            .iter()
-            .map(|(id, (_, resource))| (id, resource))
+    fn iter(&self) -> impl Iterator<Item = (&AgentId, &Agent)> {
+        self.0.iter().map(|(id, (_, resource))| (id, resource))
     }
 
-    fn into_map(self) -> BTreeMap<T::Id, T> {
-        self.entries
+    fn into_map(self) -> BTreeMap<AgentId, Agent> {
+        self.0
             .into_iter()
             .map(|(id, (_, resource))| (id, resource))
             .collect()
@@ -322,7 +290,7 @@ impl<T: Resource> ResourceSet<T> {
 }
 
 fn load_agent_skills(
-    agents: &ResourceSet<Agent>,
+    agents: &Agents,
     base: &Path,
     problems: &mut Vec<CatalogProblem>,
 ) -> BTreeMap<AgentId, Vec<Skill>> {
@@ -474,14 +442,6 @@ pub enum ConfigError {
         #[source]
         source: serde_yaml::Error,
     },
-    #[error("{path}: {origin}: invalid {kind}: {source}")]
-    Decode {
-        path: String,
-        origin: String,
-        kind: String,
-        #[source]
-        source: serde_yaml::Error,
-    },
     #[error("{path}: configuration contains no resources")]
     Empty { path: String },
     #[error("{path}: {}", render_problems(.problems))]
@@ -537,24 +497,21 @@ pub enum CatalogProblem {
     },
     #[error("{origin}: unsupported API version {version:?}")]
     UnsupportedApiVersion { origin: String, version: String },
-    #[error("{origin}: invalid {kind}: {source}")]
+    #[error("{origin}: invalid Agent: {source}")]
     Decode {
         origin: String,
-        kind: &'static str,
         #[source]
         source: serde_yaml::Error,
     },
-    #[error("{origin}: invalid {kind} name {name:?}: {source}")]
+    #[error("{origin}: invalid Agent name {name:?}: {source}")]
     InvalidName {
         origin: String,
-        kind: &'static str,
         name: String,
         #[source]
         source: Box<IdentifierError>,
     },
-    #[error("duplicate {kind} {name:?} at {duplicate}; first declared at {first}")]
+    #[error("duplicate Agent {name:?} at {duplicate}; first declared at {first}")]
     DuplicateResource {
-        kind: &'static str,
         name: String,
         first: String,
         duplicate: String,
