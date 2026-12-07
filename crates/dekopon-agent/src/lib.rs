@@ -632,6 +632,16 @@ impl CapabilityInvoker for BrokerLeg {
             (word, Instant::now())
         });
         let outcome = self.run_call(call, streams, tree);
+        if let dekopon_shell::RunResult::Invoked {
+            capability,
+            input,
+            secret_use: None,
+            result,
+        } = &outcome
+            && capability == "gateway-actions.progress"
+        {
+            self.emit_authorized_note(input, result);
+        }
         let result = match &outcome {
             dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
@@ -690,7 +700,12 @@ impl CapabilityInvoker for BrokerLeg {
                 ToolOutcome::Cancelled,
             )
         } else {
+            let note = (capability == "gateway-actions.progress" && secret_use.is_none())
+                .then(|| input.clone());
             let result = self.submit(capability, input, secret_use, streams, tree);
+            if let Some(input) = note {
+                self.emit_authorized_note(&input, &result);
+            }
             let outcome = call_outcome(&result);
             (result, outcome)
         };
@@ -707,9 +722,43 @@ impl CapabilityInvoker for BrokerLeg {
         result
     }
 
+    fn has_local_progress(&self) -> bool {
+        self.notes_enabled
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
+        if self.notes_enabled {
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        self.jobs.as_deref()
+    }
+}
+
+#[cfg(unix)]
+impl BrokerLeg {
+    fn emit_authorized_note(&self, input: &serde_json::Value, result: &CapabilityCallResult) {
+        if !matches!(
+            result,
+            CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+        ) {
+            return;
+        }
+        if let Some(text) = input.get("text").and_then(serde_json::Value::as_str) {
+            let eta = input
+                .get("eta")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|seconds| (1..=3600).contains(seconds))
+                .map(Duration::from_secs);
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn emit_note(&self, text: &str, eta: Option<Duration>) {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        if !self.notes_enabled || self.progress.is_none() {
+        if self.progress.is_none() {
             return;
         }
         let Some(text) = ProgressNote::new(text) else {
@@ -735,10 +784,6 @@ impl CapabilityInvoker for BrokerLeg {
             return;
         }
         self.emit(ProgressEvent::Note { text, eta });
-    }
-
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        self.jobs.as_deref()
     }
 }
 

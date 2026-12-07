@@ -938,45 +938,12 @@ async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
 }
 
 #[tokio::test]
-async fn progress_notes_default_off_and_bind_only_when_enabled() {
+async fn obsolete_progress_notes_points_to_cedar() {
     let directory = temporary();
-    for enabled in [false, true] {
-        let mut document = document(directory.path());
-        if enabled {
-            document["routes"][0]["progressNotes"] = json!(true);
-        }
-        let resolved = load(directory.path(), &document).await.unwrap();
-        assert_eq!(resolved.routes[0].progress_notes, enabled);
-        let routes = RoutingTable::bind(&resolved, &catalog(true, Some("reasoning"))).unwrap();
-        assert_eq!(
-            routes.route(&message("hello")).unwrap().progress_notes,
-            enabled
-        );
-    }
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!("yes");
-    assert!(matches!(
-        load(directory.path(), &document).await,
-        Err(ConfigError::Decode { .. })
-    ));
-}
-
-#[tokio::test]
-async fn progress_notes_without_detail_reports_every_conflicting_route() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!(true);
-    document["routes"][0]["progressDetail"] = json!("off");
-    let route = document["routes"][0].clone();
-    document["routes"].as_array_mut().unwrap().push(route);
-    let Err(ConfigError::Invalid { problems, .. }) = load(directory.path(), &document).await else {
-        panic!("both note/detail conflicts must be refused");
-    };
-    for index in 0..2 {
-        assert!(problems.iter().any(|problem| matches!(
-            problem, crate::config::ConfigProblem::ProgressNotesWithoutDetail { route } if *route == index
-        )));
-    }
+    let mut doc = document(directory.path());
+    doc["routes"][0]["progressNotes"] = json!(true);
+    let error = load(directory.path(), &doc).await.unwrap_err();
+    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
 }
 
 #[tokio::test]
@@ -4713,7 +4680,6 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         job_timeout: None,
         progress_detail: ProgressDetail::Plain,
         steering: crate::config::Steering::Abort,
-        progress_notes: false,
         memory: MemoryPolicy::OneShot,
         memory_knobs: None,
         indicators: fixture_liveness(),
@@ -15949,7 +15915,25 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     let directory = temporary();
     let (broker, reached, release) = parked_broker(
         directory.path(),
-        vec![probe_listing(), upper_proposal("hi")],
+        vec![
+            ResponseEnvelope::capabilities(
+                vec![
+                    capability("gateway-actions.progress"),
+                    capability("probe.upper"),
+                ],
+                vec!["progress".into(), "probe".into()],
+                BTreeMap::new(),
+            ),
+            ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed", "capability": "gateway-actions.progress",
+                    "input": {"text": "rendering the image", "eta": 40},
+                }))
+                .unwrap(),
+            ),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            upper_proposal("hi"),
+        ],
         ResponseEnvelope::invocation(
             record_result(InvocationOutcome::Succeeded, None),
             Vec::new(),
@@ -15965,10 +15949,11 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     let runner = runner(broker, models, 4);
     let settings = LivenessSettings {
         mode: LivenessMode::Native,
-        progress: ProgressSurface::Message,
+        progress: ProgressSurface::Off,
         ..LivenessSettings::default()
     };
     let mut route = route(model_config());
+    route.progress_detail = ProgressDetail::Off;
     route.indicators.insert(
         ConversationKind::DirectMessage,
         Arc::new(ResolvedLiveness {
@@ -15976,7 +15961,6 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
             ..ResolvedLiveness::default()
         }),
     );
-    route.progress_notes = true;
     let socket_path = directory.path().join("notes.sock");
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),

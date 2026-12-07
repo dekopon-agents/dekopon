@@ -526,7 +526,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         span.record("error", tracing::field::display(error));
     }
     let leg = result?;
-    let mut leg = leg
+    let leg = leg
         .with_identifiers(inputs.identifiers.clone())
         .with_cancel_signal(inputs.cancellation.signal())
         .with_provider_attachments(Arc::clone(&inputs.attachments))
@@ -535,9 +535,6 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
         .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
-    if inputs.route.progress_notes {
-        leg = leg.with_progress_notes();
-    }
 
     Ok(leg)
 }

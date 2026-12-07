@@ -3173,7 +3173,6 @@ async fn session_turn(
     let agent = route.agent.to_string();
     let agent_id = route.agent.clone();
     let metering = Arc::clone(&runner.metering);
-    let progress_notes = route.progress_notes;
     let inspect_agent_config = route.inspect_agent_config;
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
@@ -3185,9 +3184,6 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if progress_notes {
-        leg = leg.with_progress_notes();
-    }
     if let Some((timeout, anchor)) = route.job_timeout.zip(Anchor::for_job(message, route)) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
@@ -3609,9 +3605,6 @@ async fn session_turn(
             }
             if inspect_agent_config {
                 inputs = inputs.with_agent_config(&agent_config);
-            }
-            if progress_notes {
-                inputs = inputs.with_progress_notes();
             }
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);

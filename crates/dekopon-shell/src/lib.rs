@@ -278,6 +278,10 @@ pub trait CapabilityInvoker: Send + Sync {
         None
     }
 
+    fn has_local_progress(&self) -> bool {
+        true
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
         let _ = (text, eta);
     }
@@ -340,6 +344,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.as_ref().describe(capability)
+    }
+
+    fn has_local_progress(&self) -> bool {
+        self.as_ref().has_local_progress()
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {

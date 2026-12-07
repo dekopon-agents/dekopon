@@ -193,6 +193,7 @@ impl Anchor {
             && self.conversation.id == other.conversation.id
     }
 
+    #[cfg(test)]
     pub(crate) fn same_thread(&self, other: &Self) -> bool {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }

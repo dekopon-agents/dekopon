@@ -935,8 +935,12 @@ pub struct RouteConfig {
     pub(crate) progress_detail: ProgressDetail,
     #[serde(default)]
     pub(crate) steering: Steering,
-    #[serde(default)]
-    pub(crate) progress_notes: bool,
+    #[serde(
+        default,
+        rename = "progressNotes",
+        deserialize_with = "refuse_progress_notes"
+    )]
+    _retired_progress_notes: (),
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -997,7 +1001,6 @@ pub struct ResolvedRoute {
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
-    pub(crate) progress_notes: bool,
     pub memory: MemoryPolicy,
     pub memory_knobs: Option<MemoryKnobs>,
     pub(crate) indicators: BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
@@ -2623,9 +2626,6 @@ fn resolve_with_service(
         if github_route && !matches!(route.memory, MemoryConfig::OneShot { .. }) {
             problems.push(ConfigProblem::GithubRequiresOneShot { route: index });
         }
-        if route.progress_notes && route.progress_detail == ProgressDetail::Off {
-            problems.push(ConfigProblem::ProgressNotesWithoutDetail { route: index });
-        }
         let mut indicators = BTreeMap::new();
         if let Some(transport) = transports.iter().find(|t| t.name() == route.transport) {
             for kind in [
@@ -2917,7 +2917,6 @@ fn resolve_with_service(
             limits: route.limits,
             progress_detail: route.progress_detail,
             steering: route.steering,
-            progress_notes: route.progress_notes,
             memory,
             memory_knobs,
             indicators,
@@ -3589,10 +3588,6 @@ pub enum ConfigProblem {
     )]
     InvalidStopWords,
     #[error(
-        "routes[{route}]: `progressNotes: true` needs a progress line, and `progressDetail: off` has none"
-    )]
-    ProgressNotesWithoutDetail { route: usize },
-    #[error(
         "route for agent {agent:?} sets limits.maxDurationMs to 0, which cancels every session the instant it starts; omit it for no wall-clock bound"
     )]
     InvalidRouteDuration { agent: String },
@@ -3763,6 +3758,12 @@ pub(crate) fn render_problems<P: std::error::Error>(problems: &[P]) -> String {
         }
     }
     rendered
+}
+
+fn refuse_progress_notes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route progressNotes was removed; register and grant gateway-actions.progress in Cedar",
+    ))
 }
 
 fn refuse_follow<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
