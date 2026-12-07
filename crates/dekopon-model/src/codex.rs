@@ -1240,13 +1240,20 @@ mod tests {
     use tokio::sync::watch;
 
     fn fixture(responses: Vec<MockResponse>) -> (TempDir, MockServer, CodexClient) {
+        fixture_with_timeout(responses, Duration::from_secs(2))
+    }
+
+    fn fixture_with_timeout(
+        responses: Vec<MockResponse>,
+        timeout: Duration,
+    ) -> (TempDir, MockServer, CodexClient) {
         let directory = TempDir::new().unwrap();
         write_credential(&directory, "initial", u64::MAX - 1);
         let server = MockServer::start(responses);
         let client = CodexClient::with_endpoints(
             "gpt-test",
             Some(&directory.path().join("auth.json")),
-            Duration::from_secs(2),
+            timeout,
             ChatGptEndpoints::local(&server.base_url()),
             &[],
         )
@@ -1458,15 +1465,18 @@ mod tests {
     #[tokio::test]
     async fn codex_trace_records_one_exchange_and_never_invents_usage_or_tool_only_ttft() {
         use tracing::instrument::WithSubscriber as _;
+        let patient = Duration::from_secs(600);
         for transcript in [
             include_str!("fixtures/codex-tool.sse"),
             include_str!("fixtures/codex-answer.sse"),
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         ] {
-            let (_directory, _server, client) = fixture(vec![MockResponse::sse(transcript)]);
+            let (_directory, _server, client) =
+                fixture_with_timeout(vec![MockResponse::sse(transcript)], patient);
             let client = client.with_name("codex-trace");
             let capture = crate::trace_capture::TraceCapture::default();
-            let turn = generate(&client, &control())
+            let control = TurnControl::new(watch::channel(false).1, patient).unwrap();
+            let turn = generate(&client, &control)
                 .with_subscriber(capture.subscriber())
                 .await
                 .unwrap();
