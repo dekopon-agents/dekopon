@@ -1455,16 +1455,65 @@ mod tests {
         crate::trace_capture::assert_tool_options(&span, &body);
     }
 
-    #[tokio::test]
+    async fn serve_one_sse(listener: tokio::net::TcpListener, body: &'static str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        let body_start = loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "client closed before sending its request");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let length = String::from_utf8_lossy(&request[..body_start])
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        while request.len() < body_start + length {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "client closed mid-request");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn codex_trace_records_one_exchange_and_never_invents_usage_or_tool_only_ttft() {
         use tracing::instrument::WithSubscriber as _;
+        let runnable = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
         for transcript in [
             include_str!("fixtures/codex-tool.sse"),
             include_str!("fixtures/codex-answer.sse"),
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         ] {
-            let (_directory, _server, client) = fixture(vec![MockResponse::sse(transcript)]);
-            let client = client.with_name("codex-trace");
+            let directory = TempDir::new().unwrap();
+            write_credential(&directory, "initial", u64::MAX - 1);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(serve_one_sse(listener, transcript));
+            let client = CodexClient::with_endpoints(
+                "gpt-test",
+                Some(&directory.path().join("auth.json")),
+                Duration::from_secs(2),
+                ChatGptEndpoints::local(&base),
+                &[],
+            )
+            .unwrap()
+            .with_name("codex-trace");
             let capture = crate::trace_capture::TraceCapture::default();
             let turn = generate(&client, &control())
                 .with_subscriber(capture.subscriber())
@@ -1515,7 +1564,9 @@ mod tests {
             ] {
                 assert!(!capture.text().contains(secret));
             }
+            server.await.unwrap();
         }
+        runnable.abort();
     }
 
     #[tokio::test]
