@@ -52,7 +52,7 @@ use crate::{
     collection::Dispositions,
     config::{
         MemoryPolicy, MemoryScope, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply,
+        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency,
@@ -3409,7 +3409,8 @@ async fn session_turn(
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), memory_window) =>
                 {
-                    if let crate::config::memory::Selection::Decider(decider) = &knobs.selection
+                    if knobs.journal_projection == JournalProjection::Ladder
+                        && let crate::config::memory::Selection::Decider(decider) = &knobs.selection
                         && let Some(record) = crate::memory::project::decider_candidate(
                             &snapshot.records,
                             knobs.hot_turns.get(),
@@ -3427,6 +3428,7 @@ async fn session_turn(
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {
+                            projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,
                             prior,
@@ -3498,6 +3500,8 @@ async fn session_turn(
                                         memory.omitted = projected.omitted.len() as u64,
                                         memory.opaque.dropped = projected.opaque_dropped,
                                         memory.repacked = projected.repacked,
+                                        memory.journal_projection =
+                                            knobs.journal_projection.as_str(),
                                         memory.bytes = projected.bytes,
                                         memory.body.chunks = slices.count,
                                         memory.body.file_bytes = slices.bytes,

@@ -4722,6 +4722,7 @@ fn persistent_route(model: ModelConfig, window: MemoryWindow) -> crate::routes::
 
 pub(crate) fn knobs(window: MemoryWindow) -> crate::config::MemoryKnobs {
     crate::config::MemoryKnobs {
+        journal_projection: crate::config::memory::JournalProjection::Ladder,
         hot_turns: std::num::NonZeroUsize::new(window.limits.max_turns.clamp(1, 10))
             .expect("positive hot window"),
         summaries: None,

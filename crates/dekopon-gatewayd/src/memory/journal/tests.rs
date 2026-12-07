@@ -219,6 +219,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         .unwrap();
     let model = ModelKey::new(Backend::OpenAiCompatible, "model");
     let projected = project(&ProjectionInput {
+        projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
         prior: &[],
@@ -1093,6 +1094,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
             .snapshot
             .unwrap();
         let projected = project(&ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior: &prior,
@@ -1125,6 +1127,7 @@ fn project_native(journal: &Journal) -> Vec<ModelMessage> {
         .snapshot
         .unwrap();
     project(&ProjectionInput {
+        projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
         prior: &[],
