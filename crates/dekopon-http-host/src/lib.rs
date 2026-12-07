@@ -1636,7 +1636,12 @@ impl BufferedHttpClient {
             headers.append(name, value);
         }
         let agent = user_agent(&headers)?;
-        headers.insert(USER_AGENT, agent);
+        headers.try_insert(USER_AGENT, agent).map_err(|cause| {
+            http_error(
+                ErrorCode::RequestTooLarge,
+                format!("request headers leave no room for the user agent: {cause}"),
+            )
+        })?;
 
         let request_bytes = encoded_request_bytes(
             method.as_str(),
@@ -3162,6 +3167,36 @@ mod tests {
             assert_eq!(agents, [expected.as_str()]);
             server.join();
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_header_map_refuses_the_user_agent_instead_of_panicking() {
+        let authority = "127.0.0.1:9".to_owned();
+        let mut client = BufferedHttpClient::authorized(
+            grant(authority.clone(), "GET"),
+            HttpHostCeilings {
+                max_headers: 24576,
+                max_header_bytes: 1048576,
+                ..HttpHostCeilings::default()
+            },
+            Duration::from_secs(5),
+        )
+        .expect("valid fixture authorization");
+        let error = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri: format!("http://{authority}/agent"),
+                headers: (0..24576)
+                    .map(|index| Header {
+                        name: format!("x-{index}"),
+                        value: b"x".to_vec(),
+                    })
+                    .collect(),
+                body: vec![],
+            })
+            .await
+            .expect_err("a full header map has no room for the user agent");
+        assert_eq!(error.code, ErrorCode::RequestTooLarge);
     }
 
     #[tokio::test(flavor = "multi_thread")]
