@@ -1,3 +1,4 @@
+# Follow authorization and operator setup: follow.md. Optional message triggers: message-trigger.md.
 # Slack app manifest for the dekopon-gatewayd gateway: the classic profile.
 #
 # manifest.yaml is the default. Use this one when the workspace plan or admin policy turns off
@@ -41,7 +42,7 @@
 #    sends the configured reaction, the progress message, and replies.
 #
 # `message.channels`/`channels:history` and `message.groups`/`groups:history` deliver replies
-# for `follow: true`; unmentioned messages outside followed threads are ignored.
+# for active follow invitations. See follow.md for provider registration and Cedar grants.
 #
 # `files:read` is what lets the gateway open an attachment. An attachment is part of
 # the message that carried it — Slack just delivers it by reference rather than by

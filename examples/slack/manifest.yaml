@@ -1,3 +1,4 @@
+# Follow authorization and operator setup: follow.md. Optional message triggers: message-trigger.md.
 # Slack app manifest for the dekopon-gatewayd gateway: the Agent profile, and the default.
 #
 # Create the app at https://api.slack.com/apps → "Create New App" → "From a manifest", pick the

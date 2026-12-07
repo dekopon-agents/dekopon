@@ -1305,12 +1305,7 @@ fn a_subscription_synchronize_while_pending_keeps_the_pending_delivery() {
     let acquired = acquire(&directory.path().join("state.sqlite"));
     let (store, _replay) = restored(&acquired, now);
     let anchor = subscriptions::subscription_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(anchor.clone(), target, now).unwrap();
     let event = subscriptions::synchronize_event("acme/widget", 17);
     let first = store
@@ -1763,7 +1758,6 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
         input["routes"][0]["memory"] =
             json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
-        input["routes"][0]["follow"] = json!(true);
         input["sessions"] = json!({
             "durable": {"path": path},
             "journal": {"path": directory.path().join("journal")},
@@ -1796,7 +1790,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
                 .unwrap();
         }
         if !follow {
-            input["routes"][0]["follow"] = json!(false);
+            input["transports"][0]["messageContent"] = json!(false);
         }
         let config = resolved(directory.path(), &input).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();

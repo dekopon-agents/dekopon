@@ -943,8 +943,8 @@ pub struct RouteConfig {
     pub indicators: LivenessOverride,
     #[serde(default)]
     pub wakes: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub follow: bool,
+    #[serde(default, rename = "follow", deserialize_with = "refuse_follow")]
+    _retired_follow: (),
 }
 
 pub use dekopon_core::github::GithubEventName as GithubEvent;
@@ -2684,23 +2684,11 @@ fn resolve_with_service(
                 }
             }
         });
-        if route.follow {
-            if config.sessions.journal.is_none() {
-                problems.push(ConfigProblem::FollowWithoutJournal { route: index });
-            }
-            let supported = transports.iter().any(|transport| {
-                let slack = matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport);
-                let discord = matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport);
-                (slack || discord) && matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| match kind {
-                    ConversationKind::Channel | ConversationKind::Thread => true,
-                    ConversationKind::GroupDirectMessage => slack,
-                    ConversationKind::DirectMessage => false,
-                }))
-            });
-            if !supported {
-                problems.push(ConfigProblem::UnsupportedFollowRoute { route: index });
-            }
-        }
+        // This is a transport precondition, not agent authorization.
+        let follow = config.sessions.journal.is_some() && transports.iter().any(|transport| {
+            matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
+                || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
+        });
         let direct_message_only = conversation.kind
             == ConversationKindMatch::Kinds(vec![ConversationKind::DirectMessage]);
         if route.subjects.is_some() && !direct_message_only {
@@ -2934,7 +2922,7 @@ fn resolve_with_service(
             memory_knobs,
             indicators,
             wakes: route.wakes,
-            follow: route.follow,
+            follow,
             trigger,
         });
     }
@@ -3590,12 +3578,6 @@ pub enum ConfigProblem {
         field: &'static str,
         placeholder: String,
     },
-    #[error("routes[{route}]: follow needs sessions.journal")]
-    FollowWithoutJournal { route: usize },
-    #[error(
-        "routes[{route}]: follow requires a Slack channel, thread, or group DM route or a Discord channel/thread route with messageContent enabled"
-    )]
-    UnsupportedFollowRoute { route: usize },
     #[error(
         "routes[{route}]: trigger requires a Slack route that matches top-level channel messages"
     )]
@@ -3781,6 +3763,12 @@ pub(crate) fn render_problems<P: std::error::Error>(problems: &[P]) -> String {
         }
     }
     rendered
+}
+
+fn refuse_follow<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route follow was removed; register the follow provider and grant stay and leave in Cedar",
+    ))
 }
 
 fn refuse_wake_interval<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -4514,68 +4502,31 @@ routes:
     }
 
     #[test]
-    fn slack_follow_accepts_channels_threads_and_group_dms() {
+    fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
         let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
-        let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    follow: true\n";
+        let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n";
         assert!(
-            resolved(&format!("{journal}{slack}{route}"))
+            resolved(&format!("{journal}{discord}{route}"))
                 .unwrap()
                 .routes[0]
                 .follow
         );
+        assert!(!resolved(&format!("{discord}{route}")).unwrap().routes[0].follow);
         assert!(
-            resolved(&format!(
-                "{journal}{slack}{}",
-                route.replace("channel, thread", "groupDirectMessage")
+            !resolved(&format!(
+                "{journal}{}{route}",
+                discord.replace("true", "false")
             ))
             .unwrap()
             .routes[0]
                 .follow
         );
-        let error = resolved(&format!(
-            "{slack}{}",
-            route.replace("channel, thread", "directMessage")
-        ))
+        let error = super::decode(
+            format!("{PREAMBLE}{journal}{discord}{route}    follow: true\n").as_bytes(),
+        )
         .unwrap_err();
-        assert!(matches!(error, ConfigError::Invalid { problems, .. }
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 }))
-            && problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 }))));
-        let local = "transports:\n  - name: chat\n    kind: local\n    socketPath: dev.sock\n";
-        assert!(
-            matches!(resolved(&format!("{journal}{local}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
-        let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: false\n";
-        assert!(
-            matches!(resolved(&format!("{journal}{discord}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
-    }
-
-    #[test]
-    fn follow_requires_a_durable_discord_channel_with_message_content() {
-        let route = "routes:\n  - transport: discord\n    conversation: { kind: [channel] }\n    agent: reviewer\n    follow: true\n";
-        let discord = "transports:\n  - name: discord\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
-        let error = resolved(&format!("{discord}{route}")).unwrap_err();
-        assert!(
-            matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 })))
-        );
-        let with_journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
-        let config = resolved(&format!("{with_journal}{discord}{route}")).unwrap();
-        assert!(config.routes[0].follow);
-        let disabled = route.replace("follow: true", "follow: null");
-        assert!(
-            !resolved(&format!("{with_journal}{discord}{disabled}"))
-                .unwrap()
-                .routes[0]
-                .follow
-        );
-        let dm = route.replace("channel", "directMessage");
-        let error = resolved(&format!("{with_journal}{discord}{dm}")).unwrap_err();
-        assert!(
-            matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
+        assert!(dekopon_core::error_chain(&error).contains("grant stay and leave in Cedar"));
     }
 
     #[test]

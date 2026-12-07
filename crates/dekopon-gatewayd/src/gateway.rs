@@ -564,7 +564,7 @@ impl Gateway {
                     for message in follow_pending.due(tokio::time::Instant::now()) {
                         let generation = self.active.load();
                         if let Some(route) = generation.routes.route(&message)
-                            && route.follow
+                            && route.supports_follow(&message.conversation)
                             && let Some(table) = self.runner.follow.as_ref()
                         {
                             let key = route.follow_key(&message.conversation);
@@ -737,7 +737,9 @@ impl Gateway {
             && (message.slack_private_follow
                 || (message.is_slack_group_dm()
                     && (matches!(message.message_id, MessageId::Follow(..))
-                        || route.is_some_and(|(_, route)| route.follow))));
+                        || route.is_some_and(|(_, route)| {
+                            route.supports_follow(&message.conversation)
+                        }))));
         if !room_stop
             && matches!(message.message_id, MessageId::Follow(..))
             && !route.is_some_and(|(_, route)| {
@@ -765,7 +767,7 @@ impl Gateway {
             if !message.is_slack_group_dm()
                 && !message.slack_private_follow
                 && let Some(route) = generation.routes.route(&message)
-                && route.follow
+                && route.supports_follow(&message.conversation)
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
@@ -884,7 +886,8 @@ impl Gateway {
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
-        if addressed && route.follow && !message.is_slack_group_dm() {
+        if addressed && route.supports_follow(&message.conversation) && !message.is_slack_group_dm()
+        {
             let key = route.follow_key(&message.conversation);
             follow_pending.cancel(&key, message.subject.name());
         }
@@ -892,14 +895,14 @@ impl Gateway {
             && message.conversation.kind != ConversationKind::DirectMessage
             && !addressed
             && message.trigger_instructions.is_none()
-            && ((route.follow
+            && ((route.supports_follow(&message.conversation)
                 && message.transport_kind == dekopon_broker_protocol::ChatTransportKind::Slack)
                 || (!inherited_thread
                     && !collector
                         .is_native_continuation(&RouteIdentity::of(route, &message), &message)))
         {
             if !message.is_slack_group_dm()
-                && route.follow
+                && route.supports_follow(&message.conversation)
                 && let Some(table) = self.runner.follow.as_ref()
             {
                 let key = route.follow_key(&message.conversation);
@@ -1001,7 +1004,7 @@ impl Gateway {
         if let Some(route) = generation
             .routes
             .route(message)
-            .filter(|route| route.follow)
+            .filter(|route| route.supports_follow(&message.conversation))
         {
             self.stop_group_follow(
                 stops,

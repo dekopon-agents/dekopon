@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     config::WakeBounds,
-    pull_request_links::PullRequestLinkTarget,
+    pr_subscription::PullRequestLinkTarget,
     store::{
         AnchorRow, Change, ConversationKey, Durability, DurableStore, JobRow, PendingDelivery,
         StoreFailed, WakeRow, WakeRowKind, WatchRow, millis,

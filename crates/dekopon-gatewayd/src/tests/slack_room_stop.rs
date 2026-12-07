@@ -24,7 +24,6 @@ async fn room_config(
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["follow"] = json!(true);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
@@ -1099,7 +1098,6 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!(TRANSPORT);
     doc["routes"][0]["conversation"] = json!({"kind": ["thread"]});
-    doc["routes"][0]["follow"] = json!(true);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},

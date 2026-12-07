@@ -3505,6 +3505,24 @@ async fn resolved(directory: &Path, document: &Value) -> crate::ResolvedConfig {
 }
 
 #[tokio::test]
+async fn gateway_instructions_precede_agent_instructions() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    for (shared, expected) in [
+        (Value::Null, "Answer briefly and never claim authority."),
+        (
+            json!("Batch commands."),
+            "Batch commands.\n\nAnswer briefly and never claim authority.",
+        ),
+    ] {
+        doc["systemInstructions"] = shared;
+        let config = resolved(directory.path(), &doc).await;
+        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        assert_eq!(routes.routes()[0].instructions.as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
     let directory = temporary();
     let config = resolved(directory.path(), &document(directory.path())).await;
@@ -9903,7 +9921,6 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     document["routes"][0]["transport"] = json!("discord");
     document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["follow"] = json!(true);
     document["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -10003,7 +10020,6 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     config["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     config["routes"][0]["transport"] = json!("discord");
     config["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    config["routes"][0]["follow"] = json!(true);
     config["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &config).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -20426,7 +20442,7 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
 }
 
 #[tokio::test]
-async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
+async fn obsolete_route_follow_refuses_check_and_boot() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("chat.yaml");
@@ -20441,11 +20457,7 @@ async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
     let [problem] = report.problems.as_slice() else {
         panic!("expected one config refusal: {:?}", report.problems);
     };
-    assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })
-        if problems.iter().any(|p| matches!(p, ConfigProblem::FollowWithoutJournal { route: 0 }))
-        && problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-    );
+    assert!(dekopon_core::error_chain(problem).contains("grant stay and leave in Cedar"));
     assert_eq!(
         dekopon_core::error_chain(&boot),
         dekopon_core::error_chain(problem)
@@ -23726,7 +23738,6 @@ impl SlackFollowFixture {
         let mut doc = document(directory.path());
         doc["routes"][0]["transport"] = json!("scientist-slack");
         doc["routes"][0]["conversation"] = json!({"kind": ["channel", "thread"]});
-        doc["routes"][0]["follow"] = json!(true);
         if enabled {
             doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }

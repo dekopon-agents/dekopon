@@ -530,8 +530,8 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
     }
 }
 
-fn independent_follow_thread(route: &BoundRoute, message: &InboundMessage) -> bool {
-    route.follow && message.slack_private_follow
+fn independent_follow_thread(_route: &BoundRoute, message: &InboundMessage) -> bool {
+    message.slack_private_follow
 }
 
 impl Running {
@@ -3256,8 +3256,7 @@ async fn session_turn(
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
         });
-    let follow_ticket = route
-        .follow
+    let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
             runner.follow.as_ref().map(|table| {
                 (
@@ -3654,6 +3653,10 @@ async fn session_turn(
     participant_worker.finish().await;
     grants.release_all();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
+    if message.slack_private_follow && !deferred.follows.is_empty() {
+        // A private thread's invitation takes over from sender-owned continuation.
+        release_thread_ownership(runner, message).await;
+    }
     let Turn {
         outcome,
         captured,

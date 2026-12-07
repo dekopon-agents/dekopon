@@ -119,12 +119,7 @@ async fn fixture_with_subscriptions(
     let mut runner = Arc::into_inner(runner).expect("sole runner owner");
     if !anchors.is_empty() {
         let store = wakes::wake_store(directory.path());
-        let target = crate::pull_request_links::PullRequestLinkContext::parse(
-            "https://github.com/owner/repo/pull/7",
-        )
-        .unwrap()
-        .targets
-        .remove(0);
+        let target = subscriptions::subscription_target("owner/repo", 7);
         for message in anchors {
             store
                 .subscribe(

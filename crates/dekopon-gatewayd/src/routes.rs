@@ -54,6 +54,10 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
+        self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
+    }
+
     pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
         let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
             crate::transport::slack::group_scope(
@@ -99,7 +103,7 @@ impl RoutingTable {
                 route.transport == transport && route.conversation.matches(conversation)
             })
             .take(1)
-            .filter(|route| route.follow)
+            .filter(move |route| route.supports_follow(conversation))
     }
 
     pub(crate) fn has_persistent_memory(&self) -> bool {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{pull_request_links::PullRequestLinkContext, wake::Anchor};
+use crate::wake::Anchor;
 
 pub(super) fn subscription_anchor() -> Anchor {
     Anchor::from_inbound(&owned_slack_message("review", false), &journal_route())
@@ -8,16 +8,14 @@ pub(super) fn subscription_anchor() -> Anchor {
         .unwrap()
 }
 
-#[test]
-fn a_dotted_repository_pr_link_parses_to_its_lowercase_full_name() {
-    let links = PullRequestLinkContext::parse(
-        "https://github.com/Dekopon-Agents/Dekopon-Agents.github.io/pull/18",
-    )
-    .expect("a dotted repository is a pull request link");
-    assert_eq!(
-        links.targets[0].repository.as_str(),
-        "dekopon-agents/dekopon-agents.github.io"
-    );
+pub(super) fn subscription_target(
+    repo: &str,
+    number: u64,
+) -> crate::pr_subscription::PullRequestLinkTarget {
+    crate::pr_subscription::PullRequestLinkTarget {
+        repository: dekopon_core::github::RepoFullName::new(repo).unwrap(),
+        number: number.try_into().unwrap(),
+    }
 }
 
 #[test]
@@ -27,11 +25,7 @@ fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
     let anchor = subscription_anchor();
     let now = std::time::SystemTime::now();
     for number in 1..=64 {
-        let target =
-            PullRequestLinkContext::parse(&format!("https://github.com/acme/widget/pull/{number}"))
-                .unwrap()
-                .targets
-                .remove(0);
+        let target = subscription_target("acme/widget", number);
         let mut message = owned_slack_message("review", false);
         message.conversation.id = if number % 2 == 0 { "cfirst" } else { "csecond" }.into();
         message.reply = ReplyTarget::Slack {
@@ -44,10 +38,7 @@ fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
             .unwrap();
         store.subscribe(channel, target, now).unwrap();
     }
-    let target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/65")
-        .unwrap()
-        .targets
-        .remove(0);
+    let target = subscription_target("acme/widget", 65);
     assert_eq!(
         store.subscribe(anchor.clone(), target, now),
         Err(dekopon_agent::wake::WakeRefusal::SubscriptionsFull { maximum: 64 })
@@ -61,10 +52,7 @@ fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
     let store = wakes::wake_store(directory.path());
     let anchor = subscription_anchor();
     let created = std::time::SystemTime::now();
-    let target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-        .unwrap()
-        .targets
-        .remove(0);
+    let target = subscription_target("acme/widget", 17);
     let summary = store
         .subscribe(anchor.clone(), target.clone(), created)
         .unwrap();
@@ -124,12 +112,7 @@ pub(super) fn subscription_wake() -> InboundMessage {
     message.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
-        origin: crate::wake::WakeOrigin::Subscription(
-            PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-                .unwrap()
-                .targets
-                .remove(0),
-        ),
+        origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
     };
     message.thread_continuation = None;
     message
@@ -358,10 +341,7 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
 fn only_a_successful_review_of_the_subscribed_target_confirms_a_refresh() {
     use dekopon_agent::prompt::ReviewProgress;
     use dekopon_shell::CapabilityCallResult;
-    let review_target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-        .unwrap()
-        .targets
-        .remove(0);
+    let review_target = subscription_target("acme/widget", 17);
     let target = json!({"owner":"acme","repo":"widget","number":17});
     for (capability, input, outcome) in [
         (
@@ -464,11 +444,7 @@ fn a_subscription_close_is_recorded_separately_from_deadline_expiry() {
         (17, now),
         (18, now - Duration::from_secs(14 * 24 * 60 * 60)),
     ] {
-        let target =
-            PullRequestLinkContext::parse(&format!("https://github.com/acme/widget/pull/{number}"))
-                .unwrap()
-                .targets
-                .remove(0);
+        let target = subscription_target("acme/widget", number);
         store
             .subscribe(subscription_anchor(), target, created)
             .unwrap();

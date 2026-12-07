@@ -51,7 +51,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
-    Subscription(crate::pull_request_links::PullRequestLinkTarget),
+    Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest,
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn record_digest(id: WakeId, operation: WakeOperation, cause: Option<
 
 pub(crate) enum ReviewSubscriptions {
     Refresh {
-        target: crate::pull_request_links::PullRequestLinkTarget,
+        target: crate::pr_subscription::PullRequestLinkTarget,
         progress: Arc<ReviewProgress>,
     },
 }

@@ -790,14 +790,19 @@ impl SlackTransport {
             self.follow_ticket(route, &conversation)
         });
         let followed = ticket != crate::follow::FollowTicket::Absent;
+        let private_thread =
+            posted_in == SlackChannelKind::PrivateChannel && kind == ConversationKind::Thread;
+        let previous_private_invitation = private_thread
+            && observed
+                .as_ref()
+                .is_some_and(|receipt| receipt.thread_invitation.is_some());
         let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
         let mut room_received_at = None;
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
-                    || (posted_in == SlackChannelKind::PrivateChannel
-                        && kind == ConversationKind::Thread))
+                    || (private_thread && (followed || previous_private_invitation)))
                     && follow_route.is_some() =>
             {
                 // Use the original receipt so a redelivered stop cannot cancel newer explicit work.
@@ -847,9 +852,19 @@ impl SlackTransport {
             (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
             _ => Some(root_ts.clone()),
         };
-        let slack_private_follow = posted_in == SlackChannelKind::PrivateChannel
-            && kind == ConversationKind::Thread
-            && follow_route.is_some();
+        let slack_private_follow = private_thread
+            && (followed
+                || previous_private_invitation
+                || generation.as_ref().is_some_and(|active| {
+                    active
+                        .routes
+                        .find(&self.name, &conversation, &subject)
+                        .is_some_and(|(_, route)| {
+                            matches!(route.memory, crate::config::MemoryPolicy::Persistent(window)
+                        if window.scope == crate::config::MemoryScope::SharedConversation
+                            && window.recall == crate::config::RecallSource::Journal)
+                        })
+                }));
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);

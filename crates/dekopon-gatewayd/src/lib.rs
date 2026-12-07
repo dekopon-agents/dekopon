@@ -28,7 +28,7 @@ mod probe;
 mod progress;
 mod proxy;
 pub use control::openapi as control_openapi;
-mod pull_request_links;
+mod pr_subscription;
 mod routes;
 mod session;
 mod settings;

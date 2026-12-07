@@ -209,12 +209,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
         )
         .unwrap();
     let space = space_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(space.clone(), target, now).unwrap();
     store
         .register(
