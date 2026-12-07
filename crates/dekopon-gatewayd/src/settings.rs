@@ -12,11 +12,27 @@ const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
 
-#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Table {
+pub(crate) struct Defaults {
     pub(crate) progress_detail: ProgressDetail,
-    pub(crate) prompt_instructions: Option<String>,
+    pub(crate) has_authored_prompt: bool,
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Effective {
+    progress_detail: ProgressDetail,
+    prompt_instructions_source: PromptSource,
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum PromptSource {
+    Authored,
+    Override,
+    Removed,
+    Unset,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -195,14 +211,17 @@ impl Overrides {
             .filter(|text| valid_prompt_instructions(text))
     }
 
-    pub(crate) fn view(self, defaults: Table) -> View {
+    pub(crate) fn view(self, defaults: Defaults) -> View {
         let progress = self.progress_detail();
         let prompt = self.prompt_instructions();
-        let effective = Table {
+        let effective = Effective {
             progress_detail: progress.unwrap_or(defaults.progress_detail),
-            prompt_instructions: prompt
-                .map(str::to_owned)
-                .or_else(|| defaults.prompt_instructions.clone()),
+            prompt_instructions_source: match prompt {
+                Some("") => PromptSource::Removed,
+                Some(_) => PromptSource::Override,
+                None if defaults.has_authored_prompt => PromptSource::Authored,
+                None => PromptSource::Unset,
+            },
         };
         let prompt_active = prompt.is_some();
         let overrides = self
@@ -219,6 +238,7 @@ impl Overrides {
                     Some(false) => OverrideStatus::InvalidValue,
                     None => OverrideStatus::UnknownProperty,
                 };
+                let value = (name != PROMPT_INSTRUCTIONS).then_some(value);
                 (name, StoredOverride { value, status })
             })
             .collect();
@@ -236,14 +256,15 @@ impl Overrides {
 pub(crate) struct View {
     #[schemars(with = "serde_json::Value")]
     schema: schemars::Schema,
-    defaults: Table,
-    effective: Table,
+    defaults: Defaults,
+    effective: Effective,
     overrides: std::collections::BTreeMap<String, StoredOverride>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
 struct StoredOverride {
-    value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
     status: OverrideStatus,
 }
 
@@ -280,9 +301,9 @@ mod tests {
             );
         }
 
-        let defaults = Table {
+        let defaults = Defaults {
             progress_detail: ProgressDetail::Plain,
-            prompt_instructions: None,
+            has_authored_prompt: false,
         };
         let mut overrides = Overrides::default();
         let set: Patch =
@@ -308,19 +329,18 @@ mod tests {
 
     #[test]
     fn the_table_schema_describes_the_same_private_prompt_limit_as_the_decoder() {
-        let authored = Table {
+        let authored = Defaults {
             progress_detail: ProgressDetail::Plain,
-            prompt_instructions: Some("The authored default.".into()),
+            has_authored_prompt: true,
         };
         let view = json!(Overrides::default().view(authored));
         let schema = &view["schema"]["properties"]["promptInstructions"];
         assert_eq!(schema["type"], "string");
         assert_eq!(schema["maxLength"], MAX_PROMPT_CHARS);
         assert!(schema["description"].is_string());
-        assert_eq!(
-            view["defaults"]["promptInstructions"],
-            "The authored default."
-        );
+        assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
+        assert_eq!(view["effective"]["promptInstructionsSource"], "authored");
+        assert!(view["defaults"].get("promptInstructions").is_none());
         for valid in ["".to_owned(), "é".repeat(MAX_PROMPT_CHARS)] {
             assert!(
                 serde_json::from_value::<Patch>(json!({"set": {"promptInstructions": valid}}),)
@@ -350,12 +370,41 @@ mod tests {
     }
 
     #[test]
+    fn prompt_state_reports_its_source_and_never_includes_the_stored_text() {
+        let defaults = Defaults {
+            progress_detail: ProgressDetail::Plain,
+            has_authored_prompt: true,
+        };
+        for (raw, source, status) in [
+            (json!("personal text"), "override", "active"),
+            (json!(""), "removed", "active"),
+            (json!(false), "authored", "invalidValue"),
+            (
+                json!("a".repeat(MAX_PROMPT_CHARS + 1)),
+                "authored",
+                "invalidValue",
+            ),
+        ] {
+            let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
+            let view = json!(Overrides::from_value(stored).view(defaults));
+            assert_eq!(view["effective"]["promptInstructionsSource"], source);
+            assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
+            assert!(
+                view["overrides"]["promptInstructions"]
+                    .get("value")
+                    .is_none()
+            );
+            assert!(view["effective"].get("promptInstructions").is_none());
+        }
+    }
+
+    #[test]
     fn a_stored_value_outside_the_current_schema_remains_visible_and_inactive() {
         let stored = json!({"progressDetail": {"detailed": null}, "other": true});
         let overrides = Overrides::from_value(stored.as_object().unwrap().clone());
-        let defaults = Table {
+        let defaults = Defaults {
             progress_detail: ProgressDetail::Off,
-            prompt_instructions: None,
+            has_authored_prompt: false,
         };
         let view = serde_json::to_value(overrides.view(defaults)).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");
