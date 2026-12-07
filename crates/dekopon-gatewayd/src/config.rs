@@ -1720,13 +1720,16 @@ impl GatewaySources {
                     changes.swap.push(category)
                 }
                 "transports" | "sessions" => {
-                    let (resident_before, indicators_before) = split_indicators(before, category);
-                    let (resident_after, indicators_after) = split_indicators(after, category);
-                    if resident_before != resident_after {
+                    let before = split_reload_fields(before, category);
+                    let after = split_reload_fields(after, category);
+                    if before.resident != after.resident {
                         changes.restart_required.push(category);
                     }
-                    if indicators_before != indicators_after {
+                    if before.indicators != after.indicators {
                         changes.swap.push("indicators");
+                    }
+                    if before.journal_projection != after.journal_projection {
+                        changes.swap.push("journalProjection");
                     }
                 }
                 "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
@@ -1747,6 +1750,39 @@ impl GatewaySources {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn journal_projection_changes_reload_without_restarting_session_infrastructure() {
+    let snapshot = |yaml: &str| GatewaySources {
+        config: SourceSnapshot(BTreeMap::from([(
+            PathBuf::from("gateway.yaml"),
+            yaml.as_bytes().to_owned(),
+        )])),
+        catalog: SourceSnapshot(BTreeMap::new()),
+        ca_bundles: BTreeMap::new(),
+    };
+    let default = snapshot("sessions: {maxJobs: 2}");
+    let native = snapshot("sessions: {maxJobs: 2, memory: {journalProjection: nativeOnly}}");
+    let ladder = snapshot("sessions: {maxJobs: 2, memory: {journalProjection: ladder}}");
+    let other = snapshot("sessions: {maxJobs: 3, memory: {journalProjection: nativeOnly}}");
+    assert_eq!(
+        default.changes(&native).unwrap().swap,
+        ["journalProjection"]
+    );
+    assert!(
+        default
+            .changes(&native)
+            .unwrap()
+            .restart_required
+            .is_empty()
+    );
+    assert!(default.changes(&ladder).unwrap().swap.is_empty());
+    assert_eq!(
+        native.changes(&other).unwrap().restart_required,
+        ["sessions"]
+    );
+}
+
 fn effective_value<'a>(
     mapping: &'a serde_yaml::Mapping,
     key: &str,
@@ -1754,23 +1790,27 @@ fn effective_value<'a>(
     mapping.get(key).filter(|value| !value.is_null())
 }
 
-fn split_indicators(
-    value: Option<&serde_yaml::Value>,
-    category: &str,
-) -> (Option<serde_yaml::Value>, Option<serde_yaml::Value>) {
+#[derive(Default)]
+struct ReloadFields {
+    resident: Option<serde_yaml::Value>,
+    indicators: Option<serde_yaml::Value>,
+    journal_projection: Option<serde_yaml::Value>,
+}
+
+fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> ReloadFields {
     let Some(value) = value else {
-        return if category == "sessions" {
-            (
-                Some(serde_yaml::Value::Mapping(serde_yaml::Mapping::new())),
-                None,
-            )
-        } else {
-            (None, None)
+        return ReloadFields {
+            resident: (category == "sessions")
+                .then(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new())),
+            ..ReloadFields::default()
         };
     };
     if category == "sessions" {
         let Some(mapping) = value.as_mapping() else {
-            return (Some(value.clone()), None);
+            return ReloadFields {
+                resident: Some(value.clone()),
+                ..ReloadFields::default()
+            };
         };
         let mut resident = mapping.clone();
         let indicators = resident
@@ -1783,10 +1823,30 @@ fn split_indicators(
         {
             resident.remove("maxConcurrent");
         }
-        return (Some(serde_yaml::Value::Mapping(resident)), indicators);
+        let mut projection = None;
+        if let Some(memory) = resident
+            .get_mut("memory")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+        {
+            projection = memory.remove("journalProjection").filter(|value| {
+                !value.is_null()
+                    && value.as_str() != Some(memory::JournalProjection::default().as_str())
+            });
+            if memory.is_empty() {
+                resident.remove("memory");
+            }
+        }
+        return ReloadFields {
+            resident: Some(serde_yaml::Value::Mapping(resident)),
+            indicators,
+            journal_projection: projection,
+        };
     }
     let Some(items) = value.as_sequence() else {
-        return (Some(value.clone()), None);
+        return ReloadFields {
+            resident: Some(value.clone()),
+            ..ReloadFields::default()
+        };
     };
     let mut resident = items.clone();
     let mut indicators = Vec::new();
@@ -1799,10 +1859,11 @@ fn split_indicators(
             );
         }
     }
-    (
-        Some(serde_yaml::Value::Sequence(resident)),
-        Some(serde_yaml::Value::Sequence(indicators)),
-    )
+    ReloadFields {
+        resident: Some(serde_yaml::Value::Sequence(resident)),
+        indicators: Some(serde_yaml::Value::Sequence(indicators)),
+        ..ReloadFields::default()
+    }
 }
 
 pub(crate) fn merged_mapping(
@@ -2818,6 +2879,7 @@ fn resolve_with_service(
                 });
                 if journaled && max_turns > 0 {
                     match resolve_knobs(&KnobInputs {
+                        journal_projection: config.sessions.memory.journal_projection,
                         route: &KnobOverrides {
                             hot_turns,
                             summaries,

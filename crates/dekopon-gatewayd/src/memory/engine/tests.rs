@@ -1192,8 +1192,25 @@ fn projection(
     max_turns: usize,
     max_bytes: usize,
 ) -> super::super::project::Projected {
+    projection_in_mode(
+        journal,
+        prior,
+        max_turns,
+        max_bytes,
+        crate::config::memory::JournalProjection::Ladder,
+    )
+}
+
+fn projection_in_mode(
+    journal: &Journal,
+    prior: &[super::super::project::PriorRecord],
+    max_turns: usize,
+    max_bytes: usize,
+    mode: crate::config::memory::JournalProjection,
+) -> super::super::project::Projected {
     let snapshot = journal.record_snapshot(STEM, false).unwrap().unwrap();
     super::super::project::project(&super::super::project::ProjectionInput {
+        projection: mode,
         file: &snapshot.file,
         records: &snapshot.records,
         prior,
@@ -1298,6 +1315,56 @@ async fn a_failing_or_refusing_summarizer_leaves_errors_not_fakes() {
         assert!(!text.contains("fake summary error"), "{text}");
         assert!(!text.contains("summary 1/"), "{text}");
     }
+}
+
+#[test]
+fn native_only_retains_originals_across_the_hot_edge_and_reload() {
+    use crate::config::memory::JournalProjection::NativeOnly;
+
+    let (_dir, journal) = journal();
+    let mut older = record(1, "older original", 1);
+    older.summaries[0] = Slot::Generated("stored summary".to_owned());
+    journal.append_record(STEM, &older, Vec::new()).unwrap();
+    journal
+        .append_record(STEM, &record(2, "newer original", 0), Vec::new())
+        .unwrap();
+
+    let ladder = projection(&journal, &[], 8, 64 * 1024);
+    assert_eq!(ladder.rungs.summary, 1);
+
+    let native = projection_in_mode(&journal, &ladder.prior, 8, 64 * 1024, NativeOnly);
+    assert_eq!(native.rungs.native, 2);
+    assert_eq!(projected_text(&native), "older originalnewer original");
+    assert_eq!(
+        projected_text(&projection_in_mode(&journal, &[], 8, 64 * 1024, NativeOnly)),
+        projected_text(&native),
+    );
+
+    journal
+        .append_record(STEM, &record(3, "appended original", 0), Vec::new())
+        .unwrap();
+
+    let appended = projection_in_mode(&journal, &native.prior, 8, 64 * 1024, NativeOnly);
+    assert!(!appended.repacked);
+    assert_eq!(
+        projected_text(&appended),
+        "older originalnewer originalappended original",
+    );
+
+    let pressure = projection_in_mode(&journal, &appended.prior, 8, 36, NativeOnly);
+    assert!(pressure.repacked);
+    assert_eq!(pressure.omitted.len(), 2);
+    assert_eq!(projected_text(&pressure), "appended original");
+    assert_eq!(
+        summaries_of(&journal, 1),
+        vec![Slot::Generated("stored summary".to_owned())],
+    );
+    assert_eq!(
+        projection(&journal, &pressure.prior, 8, 64 * 1024)
+            .rungs
+            .summary,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1441,6 +1508,7 @@ fn window_projection(
     let walked = snapshot.records.len().saturating_sub(max_turns * 2);
     snapshot.records.drain(..walked);
     let projected = super::super::project::project(&super::super::project::ProjectionInput {
+        projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
         prior,

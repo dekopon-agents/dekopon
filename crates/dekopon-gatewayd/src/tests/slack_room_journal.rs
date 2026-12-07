@@ -488,6 +488,15 @@ async fn failed_room_identity_lookup_allows_a_later_authenticated_redelivery() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invited_private_threads_share_tool_exchanges_only_within_the_native_root() {
+    for mode in [
+        crate::config::memory::JournalProjection::Ladder,
+        crate::config::memory::JournalProjection::NativeOnly,
+    ] {
+        verify_invited_private_thread_audience(mode).await;
+    }
+}
+
+async fn verify_invited_private_thread_audience(mode: crate::config::memory::JournalProjection) {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(
@@ -507,6 +516,7 @@ async fn invited_private_threads_share_tool_exchanges_only_within_the_native_roo
     ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let mut route = room_route();
+    route.memory_knobs.as_mut().unwrap().journal_projection = mode;
     route.follow = true;
     route.conversation.kind = ConversationKindMatch::Kinds(vec![ConversationKind::Thread]);
     let driver = Arc::new(RoomDriver::default());
@@ -542,6 +552,15 @@ async fn invited_private_threads_share_tool_exchanges_only_within_the_native_roo
 
 #[tokio::test(flavor = "multi_thread")]
 async fn room_journals_are_isolated_from_other_rooms_and_direct_messages() {
+    for mode in [
+        crate::config::memory::JournalProjection::Ladder,
+        crate::config::memory::JournalProjection::NativeOnly,
+    ] {
+        verify_room_and_dm_audiences(mode).await;
+    }
+}
+
+async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjection) {
     let directory = temporary();
     let journal = temporary();
     let (broker, _observed) = stub_broker(
@@ -560,8 +579,10 @@ async fn room_journals_are_isolated_from_other_rooms_and_direct_messages() {
     let models = ModelScript::new((0..7).map(|_| answer("ok")));
     let driver = Arc::new(RecordingDriver::default());
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let room_route = room_route();
-    let dm_route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut room_route = room_route();
+    room_route.memory_knobs.as_mut().unwrap().journal_projection = mode;
+    let mut dm_route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    dm_route.memory_knobs.as_mut().unwrap().journal_projection = mode;
     let private_room_route = persistent_route(model_config(), recall_window(RecallSource::None));
     let dm = |user, channel: &str, text| {
         let mut inbound = room_message(user, "1700000000.000001", "1700000000.000001", text);

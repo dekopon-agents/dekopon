@@ -11,6 +11,8 @@ use dekopon_model::{
     text::Text,
 };
 
+use crate::config::memory::JournalProjection;
+
 use super::{
     journal::{
         JournalError,
@@ -29,6 +31,7 @@ pub(crate) struct PriorAsset {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PriorRecord {
+    pub projection: JournalProjection,
     pub record: RecordId,
     pub rung: Option<Rung>,
     pub pin: Option<Rung>,
@@ -37,6 +40,7 @@ pub(crate) struct PriorRecord {
 }
 
 pub(crate) struct ProjectionInput<'a> {
+    pub projection: JournalProjection,
     pub file: &'a Arc<File>,
     pub records: &'a [Head],
     pub prior: &'a [PriorRecord],
@@ -45,6 +49,15 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_bytes: usize,
     pub model: &'a ModelKey,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
+}
+
+impl ProjectionInput<'_> {
+    fn hot_from(&self) -> usize {
+        match self.projection {
+            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns.max(1)),
+            JournalProjection::NativeOnly => 0,
+        }
+    }
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -425,9 +438,13 @@ fn asset_visible(rung: Option<Rung>) -> bool {
 pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalError> {
     let records = input.records;
     let hot_turns = input.hot_turns.max(1);
-    let hot_from = records.len().saturating_sub(hot_turns);
+    let hot_from = input.hot_from();
     let share = (input.max_bytes / hot_turns) as u64;
-    let prior_of = |record: RecordId| input.prior.iter().find(|prior| prior.record == record);
+    let prior = match input.prior.first() {
+        Some(first) if first.projection == input.projection => input.prior,
+        Some(_) | None => &[],
+    };
+    let prior_of = |record: RecordId| prior.iter().find(|prior| prior.record == record);
     let fresh = |index: usize, head: &Head| {
         if index >= hot_from {
             Some(Rung::Native)
@@ -482,7 +499,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
     let mut repacked = false;
     if total(&rungs, &natives, &rows) > budget
         || shown > input.max_turns.saturating_mul(2)
-        || (input.prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
+        || (prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
     {
         repacked = true;
         rungs = records
@@ -604,9 +621,10 @@ fn assemble(
     let mut asset_counts = assets::Counts::default();
     let mut opaque_dropped = 0;
     let mut bytes = 0;
-    let hot_from = input.records.len().saturating_sub(input.hot_turns.max(1));
+    let hot_from = input.hot_from();
     for (i, ((head, rung), native)) in input.records.iter().zip(&rungs).zip(natives).enumerate() {
         prior.push(PriorRecord {
+            projection: input.projection,
             record: head.header.id,
             rung: *rung,
             pin: head.header.pin,
