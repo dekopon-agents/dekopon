@@ -4021,6 +4021,17 @@ async fn session_turn(
     } else {
         None
     };
+    if matches!(completed_outcome, MessageOutcome::Answered)
+        && message.slack_private_follow
+        && matches!(
+            leave_request,
+            Some(crate::follow::LeaveTarget::Invitation(None))
+        )
+    {
+        // There is no invitation to retire, but this sender can still continue without a
+        // mention. Revoke their claim before exposing an answer they can reply to.
+        revoke_thread_ownership(runner, message).await;
+    }
     let delivery = progress.terminal(terminal).await;
     let delivered = delivery.accepted();
     if delivered {
