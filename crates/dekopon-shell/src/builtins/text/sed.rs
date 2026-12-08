@@ -252,10 +252,7 @@ fn unescape_replacement(replacement: &str) -> String {
         }
         match characters.next() {
             Some(escaped @ ('\\' | '&')) => unescaped.push(escaped),
-            Some(other) => {
-                unescaped.push('\\');
-                unescaped.push(other);
-            }
+            Some(other) => unescaped.push(other),
             None => unescaped.push('\\'),
         }
     }
@@ -298,7 +295,11 @@ fn split_unescaped(body: &str, delimiter: char) -> Vec<String> {
         if character == '\\' {
             match characters.next() {
                 Some(escaped) if escaped == delimiter => {
+                    let in_pattern = fields.len() == 1;
                     if let Some(last) = fields.last_mut() {
+                        if !in_pattern {
+                            last.push('\\');
+                        }
                         last.push(escaped);
                     }
                 }
@@ -378,6 +379,26 @@ mod tests {
     fn a_doubled_backslash_in_a_replacement_writes_one_backslash() {
         assert_eq!(sed(&[r"s/a/\\1/"], json!("a")).value, json!(r"\1"));
         assert_eq!(sed(&[r"s/a/\\\\1/"], json!("a")).value, json!(r"\\1"));
+    }
+
+    #[test]
+    fn an_escaped_character_in_a_replacement_writes_the_character() {
+        assert_eq!(sed(&[r"s/,/\./g"], json!("1,5")).value, json!("1.5"));
+        assert_eq!(
+            sed(&[r"s/USD/\$/"], json!("cost USD")).value,
+            json!("cost $")
+        );
+        assert_eq!(
+            sed(&["-E", r"s/USD/\$/"], json!("cost USD")).value,
+            json!("cost $")
+        );
+        assert_eq!(sed(&[r"s/a/\&/"], json!("a")).value, json!("&"));
+    }
+
+    #[test]
+    fn an_escaped_delimiter_in_a_replacement_writes_the_delimiter() {
+        assert_eq!(sed(&[r"s&a&\&&"], json!("a")).value, json!("&"));
+        assert_eq!(sed(&[r"s|a|\||"], json!("a")).value, json!("|"));
     }
 
     #[test]
