@@ -748,6 +748,43 @@ fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_ex
 }
 
 #[test]
+fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    let replaced = "${s//x/x}".repeat(5);
+    let nested = format!("{}x{}", "${a[*]:+".repeat(4), "}".repeat(4));
+    let wide = "x".repeat(18_200);
+    for script in [
+        format!("{doubled}; true ${{unset:-{replaced}}}; echo done"),
+        format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); true {nested}; echo done"),
+        format!("s={wide}; case z in ${{s//x/x}}) echo hit;; *) echo done;; esac"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
+fn unset_references_in_a_local_word_charge_nothing() {
+    let references = "$u".repeat(48);
+    let outcome = run_with(
+        &format!("f() {{ local y={references}; echo \"[$y]\"; }}; f"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[]");
+}
+
+#[test]
 fn a_discarded_function_does_not_retain_its_output() {
     let outcome = run_with(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",

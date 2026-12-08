@@ -1167,10 +1167,12 @@ impl<'a> Evaluator<'a> {
         for clause in &statement.clauses {
             for pattern in &clause.patterns {
                 self.budget.charge_step()?;
-                let matched = match self
+                let mark = self.expansion_charges.len();
+                let matched = self
                     .expand_case_pattern(pattern)
-                    .and_then(|expanded| case_pattern::matches(&expanded, &subject, &self.budget))
-                {
+                    .and_then(|expanded| case_pattern::matches(&expanded, &subject, &self.budget));
+                self.expansion_charges.truncate(mark);
+                let matched = match matched {
                     Ok(matched) => matched,
                     Err(failure) => {
                         self.last_status = self.absorb(failure)?;
@@ -3206,39 +3208,32 @@ impl<'a> Evaluator<'a> {
         output: PreservedExpansion,
     ) -> Result<Vec<String>, CommandFailure> {
         let maximum = self.budget.max_value_bytes();
-        let field_bytes = size_of::<String>() as u64;
         let mut charge = self.budget.charge_value_bytes(0)?;
+        let mut moved_charges = Vec::new();
         let mut fields = Vec::new();
         let mut separated = Boundary::Start;
         for part in &word.parts {
             match part {
                 WordPart::Literal(text) | WordPart::SingleQuoted(text) => {
-                    charge.grow(text.len() as u64 + field_bytes)?;
-                    append_field(&mut fields, &mut separated, text);
+                    append_field_charged(&mut fields, &mut separated, &mut charge, text)?;
                 }
                 WordPart::Asset(number) => {
                     let text = number.to_string();
-                    charge.grow(text.len() as u64 + field_bytes)?;
-                    append_field(&mut fields, &mut separated, &text);
+                    append_field_charged(&mut fields, &mut separated, &mut charge, &text)?;
                 }
                 WordPart::Arithmetic(expression) => {
                     let text = render_number(self.evaluate_arithmetic(expression)?);
-                    charge.grow(text.len() as u64 + field_bytes)?;
-                    append_field(&mut fields, &mut separated, &text);
+                    append_field_charged(&mut fields, &mut separated, &mut charge, &text)?;
                 }
                 WordPart::DoubleQuoted(parts) => {
-                    let (expanded, _expanded_charge) = self.expand_quoted_fields(parts)?;
-                    charge.grow(
-                        expanded
-                            .iter()
-                            .map(|field| field.len() as u64 + field_bytes)
-                            .sum(),
-                    )?;
+                    let (expanded, mut moved) = self.expand_quoted_fields(parts)?;
                     let mut expanded = expanded.into_iter();
                     if let Some(first) = expanded.next() {
-                        append_field(&mut fields, &mut separated, &first);
+                        append_field_charged(&mut fields, &mut separated, &mut charge, &first)?;
+                        moved.shrink(moved.bytes().min(first.len() as u64));
                     }
                     fields.extend(expanded);
+                    moved_charges.push(moved);
                 }
                 WordPart::Parameter(parameter) => {
                     let output = match output {
@@ -3247,8 +3242,13 @@ impl<'a> Evaluator<'a> {
                     };
                     let mark = self.expansion_charges.len();
                     let value = self.parameter_value_with(parameter, output)?;
-                    charge.grow(unsplit_bytes(&value, maximum)?)?;
-                    append_unsplit_value(&mut fields, &mut separated, &value);
+                    append_unsplit_value(
+                        &mut fields,
+                        &mut separated,
+                        &mut charge,
+                        &value,
+                        maximum,
+                    )?;
                     self.expansion_charges.truncate(mark);
                 }
                 WordPart::CommandSubstitution(program) => {
@@ -3256,13 +3256,19 @@ impl<'a> Evaluator<'a> {
                     match (&result.value, output) {
                         (Value::String(text), PreservedExpansion::Legacy) => {
                             if !text.is_empty() {
-                                let lines = text.split('\n').count() as u64;
-                                charge.grow(text.len() as u64 + lines * field_bytes)?;
                                 let mut lines = text.split('\n');
                                 if let Some(first) = lines.next() {
-                                    append_field(&mut fields, &mut separated, first);
+                                    append_field_charged(
+                                        &mut fields,
+                                        &mut separated,
+                                        &mut charge,
+                                        first,
+                                    )?;
                                 }
-                                fields.extend(lines.map(str::to_owned));
+                                for line in lines {
+                                    charge.grow(line.len() as u64 + size_of::<String>() as u64)?;
+                                    fields.push(line.to_owned());
+                                }
                             }
                         }
                         (
@@ -3281,15 +3287,19 @@ impl<'a> Evaluator<'a> {
                             | Value::Array(_)
                             | Value::Object(_),
                             PreservedExpansion::Unsplit,
-                        ) => {
-                            charge.grow(unsplit_bytes(&result.value, maximum)?)?;
-                            append_unsplit_value(&mut fields, &mut separated, &result.value);
-                        }
+                        ) => append_unsplit_value(
+                            &mut fields,
+                            &mut separated,
+                            &mut charge,
+                            &result.value,
+                            maximum,
+                        )?,
                     }
                 }
             }
         }
         self.expansion_charges.push(charge);
+        self.expansion_charges.extend(moved_charges);
         Ok(fields)
     }
 
@@ -3344,12 +3354,14 @@ impl<'a> Evaluator<'a> {
     fn expand_case_pattern(&mut self, word: &Word) -> Result<Vec<PatternChar>, CommandFailure> {
         let mut spans = Vec::new();
         for part in &word.parts {
+            let mark = self.expansion_charges.len();
             self.collect_field_part(
                 part,
                 &mut spans,
                 ExpansionOutput::Unsplit,
                 FieldContext::CasePattern,
             )?;
+            self.expansion_charges.truncate(mark);
         }
         let mut characters = Vec::new();
         for span in spans {
@@ -3894,6 +3906,7 @@ impl<'a> Evaluator<'a> {
         let mut text = String::new();
         for part in &word.parts {
             let start = spans.len();
+            let mark = self.expansion_charges.len();
             let value = match part {
                 WordPart::Literal(literal) => {
                     match context {
@@ -3925,11 +3938,11 @@ impl<'a> Evaluator<'a> {
             if word.parts.len() == 1 {
                 return Ok(value);
             }
-            match &value {
+            let copied = match &value {
                 Value::String(part) => {
-                    self.expansion_charges
-                        .push(self.budget.charge_value_bytes(part.len() as u64)?);
+                    let charge = self.budget.charge_value_bytes(part.len() as u64)?;
                     text.push_str(part);
+                    charge
                 }
                 Value::Null
                 | Value::Bool(_)
@@ -3944,9 +3957,12 @@ impl<'a> Evaluator<'a> {
                     charge.shrink(charge.bytes().saturating_sub(bytes.saturating_mul(2)));
                     text.push_str(&rendered);
                     charge.shrink(bytes);
-                    self.expansion_charges.push(charge);
+                    charge
                 }
-            }
+            };
+            drop(value);
+            self.expansion_charges.truncate(mark);
+            self.expansion_charges.push(copied);
         }
         Ok(Value::String(text))
     }
@@ -4193,6 +4209,7 @@ impl<'a> Evaluator<'a> {
         mut split: Option<FieldExpansion<'_>>,
         output: ExpansionOutput,
     ) -> Result<Value, CommandFailure> {
+        let mark = self.expansion_charges.len();
         let (value, bound) = self.select_parameter(
             name,
             indices,
@@ -4229,6 +4246,7 @@ impl<'a> Evaluator<'a> {
             Modifier::Default { colon, word } => {
                 if absent(self, *colon)? {
                     drop(value);
+                    self.expansion_charges.truncate(mark);
                     self.expand_selected_word(word, split.take(), output)?
                 } else {
                     value
@@ -4264,22 +4282,29 @@ impl<'a> Evaluator<'a> {
                     Value::Null
                 } else {
                     drop(value);
+                    self.expansion_charges.truncate(mark);
                     self.expand_selected_word(word, split.take(), output)?
                 }
             }
             Modifier::StripPrefix(pattern) => {
+                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
+                drop(source);
                 let mut text = into_text(value);
                 if text.starts_with(&pattern) {
                     text.drain(..pattern.len());
+                    text.shrink_to_fit();
                 }
                 Value::String(text)
             }
             Modifier::StripSuffix(pattern) => {
+                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
+                drop(source);
                 let mut text = into_text(value);
                 if text.ends_with(&pattern) {
                     text.truncate(text.len() - pattern.len());
+                    text.shrink_to_fit();
                 }
                 Value::String(text)
             }
@@ -4288,9 +4313,11 @@ impl<'a> Evaluator<'a> {
                 pattern,
                 replacement,
             } => {
+                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 let replacement = self.expand_preserved_fields(&replacement.parts, output)?;
                 let (replacement, _replacement_charge) = self.joined(replacement)?;
+                drop(source);
                 let text = into_text(value);
                 if pattern.is_empty() {
                     return Err(CommandFailure::usage(format!(
@@ -4919,47 +4946,55 @@ fn append(fields: &mut Vec<String>, text: &str) {
     }
 }
 
-fn unsplit_bytes(value: &Value, maximum: u64) -> Result<u64, LimitExceeded> {
-    let fields = match value {
-        Value::Array(items) => items.len(),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => 1,
-    };
-    quoted_bytes(value, maximum)?
-        .checked_add(fields as u64 * size_of::<String>() as u64)
-        .ok_or(LimitExceeded::ValueBytes { maximum })
-}
-
-fn append_unsplit_value(fields: &mut Vec<String>, separated: &mut Boundary, value: &Value) {
+fn append_unsplit_value(
+    fields: &mut Vec<String>,
+    separated: &mut Boundary,
+    charge: &mut dekopon_process::RetainedBytes,
+    value: &Value,
+    maximum: u64,
+) -> Result<(), LimitExceeded> {
     match value {
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     *separated = Boundary::Start;
                 }
-                append_field_value(fields, separated, item);
+                append_field_value(fields, separated, charge, item, maximum)?;
             }
         }
         Value::Null => {}
         Value::String(text) if text.is_empty() => {}
         Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => {
-            append_field_value(fields, separated, value);
+            append_field_value(fields, separated, charge, value, maximum)?;
         }
     }
+    Ok(())
 }
 
-fn append_field_value(fields: &mut Vec<String>, separated: &mut Boundary, value: &Value) {
+fn append_field_value(
+    fields: &mut Vec<String>,
+    separated: &mut Boundary,
+    charge: &mut dekopon_process::RetainedBytes,
+    value: &Value,
+    maximum: u64,
+) -> Result<(), LimitExceeded> {
+    let bytes = rendered_bytes(value, maximum)?;
     match separated.accept(Kind::Text) {
-        Action::Append => match fields.last_mut() {
-            Some(last) => push_display(last, value),
-            None => fields.push(display(value)),
-        },
-        Action::Start => {
+        Action::Append if !fields.is_empty() => {
+            charge.grow(bytes)?;
+            if let Some(last) = fields.last_mut() {
+                push_display(last, value);
+            }
+        }
+        Action::Append | Action::Start => {
+            charge.grow(bytes + size_of::<String>() as u64)?;
             let mut field = String::new();
             push_display(&mut field, value);
             fields.push(field);
         }
         Action::Empty | Action::Separate => {}
     }
+    Ok(())
 }
 
 fn append_field(fields: &mut Vec<String>, separated: &mut Boundary, text: &str) {
@@ -4968,6 +5003,26 @@ fn append_field(fields: &mut Vec<String>, separated: &mut Boundary, text: &str) 
         Action::Start => fields.push(text.to_owned()),
         Action::Empty | Action::Separate => {}
     }
+}
+
+fn append_field_charged(
+    fields: &mut Vec<String>,
+    separated: &mut Boundary,
+    charge: &mut dekopon_process::RetainedBytes,
+    text: &str,
+) -> Result<(), LimitExceeded> {
+    match separated.accept(Kind::Text) {
+        Action::Append if !fields.is_empty() => {
+            charge.grow(text.len() as u64)?;
+            append(fields, text);
+        }
+        Action::Append | Action::Start => {
+            charge.grow(text.len() as u64 + size_of::<String>() as u64)?;
+            fields.push(text.to_owned());
+        }
+        Action::Empty | Action::Separate => {}
+    }
+    Ok(())
 }
 
 #[expect(

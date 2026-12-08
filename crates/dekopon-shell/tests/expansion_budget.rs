@@ -187,3 +187,28 @@ fn quoting_an_array_renders_into_one_buffer() {
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert!(growth < 3 * 256 * 1024, "peak heap growth {growth} bytes");
 }
+
+#[test]
+fn stripped_values_keep_no_capacity_of_their_source() {
+    for operator in ["#", "%"] {
+        let assignments = (0..64)
+            .map(|index| format!("y{index}=${{s{operator}$s}}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let (outcome, growth) =
+            peak_growth(&format!("{}; {assignments}; echo reached", doubled(18)));
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert!(
+            growth < PEAK_BOUND,
+            "{operator}: peak heap growth {growth} bytes"
+        );
+    }
+}
+
+#[test]
+fn nested_strip_patterns_charge_the_source_they_hold() {
+    let nested = format!("{}x{}", "${s#".repeat(20), "}".repeat(20));
+    let (outcome, growth) = peak_growth(&format!("{}; y={nested}; echo reached", doubled(18)));
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
