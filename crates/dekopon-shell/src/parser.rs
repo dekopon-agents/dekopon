@@ -349,6 +349,9 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_function(&mut self) -> Result<Option<FunctionDefinition>, ParseError> {
+        if self.unsupported_assignment().is_some() {
+            return Ok(None);
+        }
         let Some(TokenKind::Word(word)) = self.peek_kind() else {
             return Ok(None);
         };
@@ -365,9 +368,6 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
-        if self.unsupported_assignment().is_some() {
-            return Ok(None);
-        }
         let line = self.line();
         if !is_valid_name(&name) {
             return Err(ParseError::refused(
@@ -740,55 +740,34 @@ impl<'a> Parser<'a> {
     }
 
     fn unsupported_assignment(&mut self) -> Option<Refusal> {
-        let Some(TokenKind::Word(word)) = self.peek_kind() else {
-            return None;
+        let offset = match self.peek()? {
+            Token {
+                kind: TokenKind::Word(_),
+                offset,
+                ..
+            } => *offset,
+            Token {
+                kind:
+                    TokenKind::Pipe
+                    | TokenKind::Semicolon
+                    | TokenKind::DoubleSemicolon
+                    | TokenKind::Newline
+                    | TokenKind::AndAnd
+                    | TokenKind::OrOr
+                    | TokenKind::Ampersand
+                    | TokenKind::LeftParen
+                    | TokenKind::RightParen
+                    | TokenKind::LeftBrace
+                    | TokenKind::RightBrace
+                    | TokenKind::Redirect { .. }
+                    | TokenKind::Duplicate { .. }
+                    | TokenKind::Less
+                    | TokenKind::HereDoc(_)
+                    | TokenKind::LessParen,
+                ..
+            } => return None,
         };
-        let word = word.clone();
-        let first = match word.parts.first()? {
-            WordPart::Literal(text) => text,
-            WordPart::Asset(_)
-            | WordPart::SingleQuoted(_)
-            | WordPart::DoubleQuoted(_)
-            | WordPart::Parameter(_)
-            | WordPart::CommandSubstitution(_)
-            | WordPart::Arithmetic(_) => return None,
-        };
-        if let Some(equals) = first.find('=')
-            && let Some(name) = first[..equals].strip_suffix('+')
-            && is_valid_name(name)
-        {
-            return Some(Refusal::AppendAssignment);
-        }
-        let bracket = first.find('[')?;
-        if !is_valid_name(&first[..bracket]) {
-            return None;
-        }
-        let mut depth = 1;
-        let mut closed = closes_subscript(&mut depth, &first[bracket + 1..])
-            .or_else(|| parts_close_subscript(&mut depth, &word.parts[1..]));
-        let mut position = self.position;
-        while closed.is_none() {
-            position += 1;
-            match &self.token_at(position)?.kind {
-                TokenKind::Word(next) => closed = parts_close_subscript(&mut depth, &next.parts),
-                TokenKind::LeftParen | TokenKind::RightParen => {}
-                TokenKind::Pipe
-                | TokenKind::Semicolon
-                | TokenKind::DoubleSemicolon
-                | TokenKind::Newline
-                | TokenKind::AndAnd
-                | TokenKind::OrOr
-                | TokenKind::Ampersand
-                | TokenKind::LeftBrace
-                | TokenKind::RightBrace
-                | TokenKind::Redirect { .. }
-                | TokenKind::Duplicate { .. }
-                | TokenKind::Less
-                | TokenKind::HereDoc(_)
-                | TokenKind::LessParen => return None,
-            }
-        }
-        closed?.then_some(Refusal::ElementAssignment)
+        unsupported_assignment(self.source.get(offset..)?)
     }
 
     fn parse_simple_command(&mut self) -> Result<SimpleCommand, ParseError> {
@@ -939,33 +918,55 @@ fn is_valid_name(name: &str) -> bool {
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-fn closes_subscript(depth: &mut usize, text: &str) -> Option<bool> {
-    for (index, character) in text.char_indices() {
+fn unsupported_assignment(text: &str) -> Option<Refusal> {
+    let name_end = text
+        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .unwrap_or(text.len());
+    if !is_valid_name(&text[..name_end]) {
+        return None;
+    }
+    let rest = &text[name_end..];
+    if rest.starts_with("+=") {
+        return Some(Refusal::AppendAssignment);
+    }
+    let subscript = rest.strip_prefix('[')?;
+    let after = &subscript[subscript_end(subscript)?..];
+    (after.starts_with('=') || after.starts_with("+=")).then_some(Refusal::ElementAssignment)
+}
+
+fn subscript_end(subscript: &str) -> Option<usize> {
+    let mut depth = 1_usize;
+    let mut characters = subscript.char_indices();
+    while let Some((index, character)) = characters.next() {
         match character {
-            '[' => *depth += 1,
+            '\\' => {
+                characters.next();
+            }
+            '\'' => {
+                characters.find(|(_, quoted)| *quoted == '\'');
+            }
+            '"' => {
+                while let Some((_, quoted)) = characters.next() {
+                    match quoted {
+                        '\\' => {
+                            characters.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '[' => depth += 1,
             ']' => {
-                *depth -= 1;
-                if *depth == 0 {
-                    let rest = &text[index + 1..];
-                    return Some(rest.starts_with('=') || rest.starts_with("+="));
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
                 }
             }
             _ => {}
         }
     }
     None
-}
-
-fn parts_close_subscript(depth: &mut usize, parts: &[WordPart]) -> Option<bool> {
-    parts.iter().find_map(|part| match part {
-        WordPart::Literal(text) => closes_subscript(depth, text),
-        WordPart::Asset(_)
-        | WordPart::SingleQuoted(_)
-        | WordPart::DoubleQuoted(_)
-        | WordPart::Parameter(_)
-        | WordPart::CommandSubstitution(_)
-        | WordPart::Arithmetic(_) => None,
-    })
 }
 
 fn split_assignment(word: &Word) -> Option<(String, Word)> {

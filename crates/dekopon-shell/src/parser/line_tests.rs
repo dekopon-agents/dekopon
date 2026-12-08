@@ -116,5 +116,25 @@ fn empty_array_append_is_refused_inside_functions_and_substitutions() {
 fn a_bracketed_command_word_without_an_assignment_still_parses() {
     parse("echo a[1 + 1]=x").expect("arguments are not assignments");
     parse("a[1 + 1] x").expect("a subscript closed without `=` is a command word");
-    parse("a[1 2\necho b]=x").expect("a subscript does not span lines");
+    parse("a[\"]=x\"").expect("a quoted bracket does not close the subscript");
+}
+
+#[test]
+fn element_assignment_subscripts_are_not_command_syntax() {
+    for subscript in [
+        "1 | 2", "1 & 2", "1 && 2", "1 || 2", "1 > 2", "1 >> 2", "1 < 2", "1 << 2", "x;y", "{x}",
+        "<(x)", "x #y", "\"]\"", "'['",
+    ] {
+        assert_refusal_line(
+            &format!("\na[{subscript}]=x; echo done"),
+            2,
+            Refusal::ElementAssignment,
+        );
+    }
+}
+
+#[test]
+fn element_assignment_subscripts_span_lines_from_the_opening_line() {
+    assert_refusal_line("a[1\n+1]=x\necho done", 1, Refusal::ElementAssignment);
+    assert_refusal_line("f() {\n  a[1 |\n2]+=x\n}", 2, Refusal::ElementAssignment);
 }
