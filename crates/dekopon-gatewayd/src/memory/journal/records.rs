@@ -1316,6 +1316,8 @@ impl Read for SliceReader<'_> {
 }
 
 #[cfg(test)]
+mod boot_io;
+#[cfg(test)]
 pub(crate) mod tests;
 
 #[derive(Default)]
@@ -1395,27 +1397,49 @@ impl Journal {
                     .write(true)
                     .mode(0o600)
                     .open(&marker)?;
-                marker_file.write_all(stem.as_bytes())?;
+                let marked = marker_file.write_all(stem.as_bytes());
                 drop(marker_file);
-                let loaded = self.record_snapshot(&stem, true);
-                match loaded {
-                    Ok(Some(snapshot)) => {
-                        let mut append = OpenOptions::new().append(true).open(&path)?;
-                        for head in snapshot.records {
-                            boot_record(&mut append, &stem, &head, queue, &mut boot)?;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_unloadable) => {
+                let loaded = marked
+                    .map_err(JournalError::from)
+                    .and_then(|()| self.record_snapshot(&stem, true));
+                let booted = match loaded {
+                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, &mut boot),
+                    Ok(None) => Ok(()),
+                    Err(JournalError::Corrupt) => {
                         fs::remove_file(&path)?;
                         boot.reset = boot.reset.saturating_add(1);
+                        Ok(())
                     }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = booted {
+                    fs::remove_file(&marker)?;
+                    return Err(error);
                 }
                 fs::remove_file(&marker)?;
             }
         }
         Ok(boot)
     }
+}
+
+fn boot_file(
+    path: &std::path::Path,
+    stem: &str,
+    snapshot: &Snapshot,
+    queue: NonZeroUsize,
+    boot: &mut Boot,
+) -> Result<(), JournalError> {
+    let mut append = OpenOptions::new().append(true).open(path)?;
+    let length = append.metadata()?.len();
+    let appended = snapshot
+        .records
+        .iter()
+        .try_for_each(|head| boot_record(&mut append, stem, head, queue, boot));
+    if appended.is_err() {
+        append.set_len(length)?;
+    }
+    appended
 }
 
 fn boot_record(
@@ -1515,9 +1539,24 @@ fn boot_record(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_BOOT_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_boot_append() {
+    FAIL_BOOT_APPEND.with(|cell| cell.set(true));
+}
+
 fn append_boot_slot(file: &mut File, line: SlotLine) -> Result<(), JournalError> {
     let mut bytes = serde_json::to_vec(&SummaryLine { s: line }).map_err(corrupt)?;
     bytes.push(b'\n');
+    #[cfg(test)]
+    if FAIL_BOOT_APPEND.with(|cell| cell.replace(false)) {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+    }
     file.write_all(&bytes)?;
     Ok(())
 }
