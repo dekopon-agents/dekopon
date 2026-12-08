@@ -23,6 +23,7 @@ STAND_IN_KEY = "SMOKE_MODEL_KEY"
 CREDENTIAL = "native-readonly-loopback-credential"
 UNMAPPED = "drn:tel:number::15550000002"
 REMEMBER = "Earlier you said HELLO."
+SUMMARY = "Write only new additive summary information"
 
 
 class Failed(Exception):
@@ -63,6 +64,7 @@ def tree(directory):
 class Model:
     def __init__(self):
         self.calls = []
+        self.summaries = 0
         self.failures = []
         model = self
 
@@ -79,8 +81,12 @@ class Model:
                     size = int(self.headers.get("Content-Length", "0"))
                     expect(0 < size <= 4 * 1048576, "model request bound")
                     request = json.loads(self.rfile.read(size))
-                    model.calls.append(request)
-                    message = model.answer(request["messages"])
+                    if SUMMARY in (request["messages"][0].get("content") or ""):
+                        model.summaries += 1
+                        message = {"role": "assistant", "content": "A summary.", "tool_calls": []}
+                    else:
+                        model.calls.append(request)
+                        message = model.answer(request["messages"])
                     body = json.dumps({"choices": [{"message": message}]}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -354,8 +360,10 @@ def validate(binaries, directory):
         before = len(model.calls)
         reply = ask(local, render.SUBJECT, "remember what you said?")
         expect(not model.failures, "; ".join(model.failures))
-        expect(len(model.calls) - before == 1 and reply.get("reply") == REMEMBER,
-               f"unexpected reply after restart {reply}")
+        expect(reply.get("reply") == REMEMBER, f"unexpected reply after restart {reply}")
+        expect(len(model.calls) - before == 1, f"{len(model.calls) - before} model calls, wanted 1: "
+               + json.dumps([[m.get("role"), (m.get("content") or "")[:60]] for c in model.calls[before:]
+                             for m in c["messages"][-2:]]))
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
