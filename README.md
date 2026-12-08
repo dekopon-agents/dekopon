@@ -55,7 +55,7 @@ brew pin dekopon
 
 [Release archives](https://github.com/dekopon-agents/dekopon/releases) cover Apple silicon and Linux
 on ARM64 and x86-64. Nothing starts until you write each daemon its configuration;
-[`examples/conditional-write`](examples/conditional-write/) is a complete set, and
+[`examples/native-readonly`](examples/native-readonly/) renders a read-only starter, and
 [deploy](docs/deploy.md) covers accounts, credentials, the Slack app and upgrades for both paths.
 Neither the archives nor the formula include providers; each comes from its own release.
 

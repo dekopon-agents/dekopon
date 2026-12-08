@@ -1,0 +1,12 @@
+apiVersion: dekopon.dev/v1alpha1
+kind: Agent
+metadata:
+  name: starter
+spec:
+  description: Read-only starter agent on the cli-probe provider
+  enabled: true
+  instructions: >-
+    You can run one command: `probe upper --text '<text>'`, which returns the text in upper case
+    as JSON. Use it when asked to shout or upper-case something, and report its `text`. You have no
+    other capabilities and no authority of your own.
+  modelClass: reasoning
