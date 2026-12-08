@@ -490,6 +490,46 @@ fn upgrading_a_v1_store_for_settings_preserves_pending_wakes_and_jobs() {
 }
 
 #[test]
+fn a_gateway_from_before_private_prompts_refuses_the_store_that_can_hold_one() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let before = &STEPS[..2];
+    let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+    assert_eq!(prior.report.schema, SchemaVersion::new(2));
+    drop(prior);
+    let (owner, agent) = ("alice".parse().unwrap(), "reviewer".parse().unwrap());
+    {
+        let upgraded = acquire(&path);
+        assert_eq!(
+            upgraded.report.migration.unwrap().from,
+            SchemaVersion::new(2)
+        );
+        let patch = serde_json::from_value(serde_json::json!(
+            {"set": {"promptInstructions": "Private."}}
+        ))
+        .unwrap();
+        upgraded
+            .store
+            .patch_settings(&owner, &agent, patch)
+            .unwrap();
+    }
+    assert!(matches!(
+        acquire_with(&settings(&path), &LegacyInputs::default(), before),
+        Err(StoreError::SchemaTooNew { found, known })
+            if found == SchemaVersion::CURRENT && known == SchemaVersion::new(2)
+    ));
+    let reopened = acquire(&path);
+    assert_eq!(
+        reopened
+            .store
+            .settings(&owner, &agent)
+            .unwrap()
+            .prompt_instructions(),
+        Some("Private.")
+    );
+}
+
+#[test]
 fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
