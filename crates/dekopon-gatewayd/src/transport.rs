@@ -749,10 +749,11 @@ pub(crate) trait ChatHistory: Send + Sync {
     async fn shared_at_group_move(
         &self,
         _conversation: &Conversation,
+        _after: std::time::SystemTime,
         _before: &str,
         _known_roots: &HashSet<String>,
         _limit: usize,
-    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+    ) -> Result<Option<GroupMove>, TransportError> {
         Ok(None)
     }
 
@@ -775,6 +776,15 @@ pub(crate) struct PastMessage {
     pub text: String,
     pub assets: Vec<PendingAsset>,
     pub at: std::time::SystemTime,
+}
+
+pub(crate) struct GroupMove {
+    pub at: String,
+    pub messages: Vec<PastMessage>,
+    pub existing_members: usize,
+    pub new_members: usize,
+    pub dropped: usize,
+    pub capped: bool,
 }
 
 pub(crate) trait AssetFetcher: Send + Sync {

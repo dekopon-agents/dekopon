@@ -242,10 +242,25 @@ pub(super) async fn visible_at_move(
         .collect();
     let deadline = tokio::time::Instant::now() + PLATFORM_RECALL_TIMEOUT;
     let before = recall.message.message_id.native_id()?;
-    let (at, mut messages) = match tokio::time::timeout_at(
+    let pooled;
+    let conversation = match window.level {
+        MemoryLevel::Thread => &recall.message.conversation,
+        MemoryLevel::Channel => {
+            pooled = dekopon_broker_protocol::Conversation {
+                thread: None,
+                ..recall.message.conversation.clone()
+            };
+            &pooled
+        }
+    };
+    let cutoff = recall
+        .sealed_at
+        .map_or(horizon(window), |seal| horizon(window).max(seal));
+    let moved = match tokio::time::timeout_at(
         deadline,
         history.shared_at_group_move(
-            &recall.message.conversation,
+            conversation,
+            cutoff,
             before,
             &known,
             window.limits.max_turns.min(PLATFORM_RECALL_MAX_MESSAGES),
@@ -271,15 +286,12 @@ pub(super) async fn visible_at_move(
             return None;
         }
     };
-    let cutoff = recall
-        .sealed_at
-        .map_or(horizon(window), |seal| horizon(window).max(seal));
-    messages.retain(|msg| msg.at >= cutoff);
-    let names = recall.names(&messages, window.scope, deadline).await;
+    let names = recall.names(&moved.messages, window.scope, deadline).await;
     let header = "[gateway: earlier messages visible in this Slack group when membership changed]";
     let mut bytes = header.len();
     let mut lines = Vec::new();
-    for msg in messages.into_iter().rev() {
+    let mut over_budget = 0;
+    for msg in &moved.messages {
         let line = if msg.from_bot {
             format!("[Dekopon] {}", msg.text)
         } else if let Some(principal) = names.principals.get(&msg.subject) {
@@ -291,13 +303,32 @@ pub(super) async fn visible_at_move(
         };
         bytes += line.len() + 1;
         if bytes > window.limits.max_bytes / 2 {
-            break;
+            over_budget += 1;
+        } else {
+            lines.push(line);
         }
-        lines.push(line);
     }
+    tracing::info!(
+        event = "gateway_room_moved",
+        moved.ts = %moved.at,
+        moved.members.existing = moved.existing_members,
+        moved.members.new = moved.new_members,
+        moved.rows.seen = moved.messages.len() + moved.dropped,
+        moved.rows.injected = lines.len(),
+        moved.rows.dropped.limit = moved.dropped,
+        moved.rows.dropped.budget = over_budget,
+        moved.capped = moved.capped,
+        "gateway.room.moved"
+    );
     if lines.is_empty() {
         return None;
     }
-    lines.reverse();
-    Some((at, format!("{header}\n{}", lines.join("\n"))))
+    let mut block = format!("{header}\n{}", lines.join("\n"));
+    let left_out = moved.dropped + over_budget;
+    if left_out > 0 {
+        block.push_str(&format!(
+            "\n[gateway: newest of these messages left out: {left_out}]"
+        ));
+    }
+    Some((moved.at, block))
 }

@@ -3100,10 +3100,7 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let mut moved_history = if message.is_slack_group_dm()
-        && room_journal
-        && window.is_some_and(|window| window.level == MemoryLevel::Channel)
-    {
+    let mut moved_history = if message.is_slack_group_dm() && room_journal {
         slack_history::visible_at_move(&recall, window, recalled_journal.as_ref()).await
     } else {
         None

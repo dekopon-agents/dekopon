@@ -1556,9 +1556,29 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
     }
 }
 
+const MOVED_AT: &str = "1700000000.000050";
+const MOVE_HEADER: &str =
+    "[gateway: earlier messages visible in this Slack group when membership changed]";
+
 struct MovedDriver {
     replies: RoomDriver,
-    moves: AtomicUsize,
+    threads: Vec<(&'static str, Vec<crate::transport::PastMessage>)>,
+    dropped: usize,
+    reads: Mutex<Vec<Option<String>>>,
+}
+
+impl MovedDriver {
+    fn new(
+        threads: Vec<(&'static str, Vec<crate::transport::PastMessage>)>,
+        dropped: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            replies: RoomDriver::default(),
+            threads,
+            dropped,
+            reads: Mutex::new(Vec::new()),
+        })
+    }
 }
 
 #[async_trait]
@@ -1594,58 +1614,199 @@ impl crate::transport::ChatHistory for MovedDriver {
 
     async fn shared_at_group_move(
         &self,
-        _conversation: &Conversation,
+        conversation: &Conversation,
+        _after: SystemTime,
         _before: &str,
         _known_roots: &std::collections::HashSet<String>,
         _limit: usize,
-    ) -> Result<Option<(String, Vec<crate::transport::PastMessage>)>, TransportError> {
-        self.moves.fetch_add(1, Ordering::SeqCst);
-        Ok(Some((
-            "1699999999.000001".to_owned(),
-            vec![crate::transport::PastMessage {
-                from_bot: true,
-                ..past(
-                    "1699999999.000002",
-                    "B1",
-                    "drn:tel:number::16035550000",
-                    "MOVED-MARKER",
-                )
-            }],
-        )))
+    ) -> Result<Option<crate::transport::GroupMove>, TransportError> {
+        let thread = conversation.thread.as_deref();
+        self.reads.lock().push(thread.map(str::to_owned));
+        if thread.is_some_and(|root| root > MOVED_AT) {
+            return Ok(None);
+        }
+        Ok(Some(crate::transport::GroupMove {
+            at: MOVED_AT.to_owned(),
+            messages: self
+                .threads
+                .iter()
+                .filter(|(root, _)| thread.is_none_or(|thread| thread == *root))
+                .flat_map(|(_, rows)| rows.iter().cloned())
+                .collect(),
+            existing_members: 3,
+            new_members: 1,
+            dropped: self.dropped,
+            capped: false,
+        }))
+    }
+}
+
+async fn moved_turns(
+    level: MemoryLevel,
+    driver: &Arc<MovedDriver>,
+    turns: Vec<InboundMessage>,
+) -> Vec<String> {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        turns
+            .iter()
+            .map(|_| mapped("alice", "cli-probe.upper"))
+            .collect(),
+    )
+    .await;
+    let models = ModelScript::new(turns.iter().map(|_| answer("ok")));
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut route = level_route(level);
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.limits.max_bytes = 8 * 1024;
+    }
+    let count = turns.len();
+    for inbound in turns {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    (0..count)
+        .map(|index| joined(&models.prompt(index)))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_moved_thread_sees_only_its_own_moved_rows_unless_the_route_pools_the_channel() {
+    let (a, b) = ("1700000000.000010", "1700000000.000020");
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let driver = MovedDriver::new(
+            vec![
+                (
+                    a,
+                    vec![
+                        bot_past(a, "A-MOVED"),
+                        bot_past("1700000000.000011", "A-REPLY"),
+                    ],
+                ),
+                (b, vec![bot_past(b, "B-MOVED")]),
+            ],
+            0,
+        );
+        let prompts = moved_turns(
+            level,
+            &driver,
+            vec![
+                room_message("u1", "1700000000.000060", a, "in thread a"),
+                room_message("u1", "1700000000.000061", b, "in thread b"),
+            ],
+        )
+        .await;
+        let shown =
+            |prompt: &str| ["A-MOVED", "A-REPLY", "B-MOVED"].map(|text| prompt.contains(text));
+        match level {
+            MemoryLevel::Thread => {
+                assert_eq!(shown(&prompts[0]), [true, true, false], "{}", prompts[0]);
+                assert_eq!(shown(&prompts[1]), [false, false, true], "{}", prompts[1]);
+                assert_eq!(
+                    *driver.reads.lock(),
+                    [Some(a.to_owned()), Some(b.to_owned())]
+                );
+            }
+            MemoryLevel::Channel => {
+                assert_eq!(shown(&prompts[0]), [true, true, true], "{}", prompts[0]);
+                assert_eq!(*driver.reads.lock(), [None, None]);
+            }
+        }
+        let posted = driver.replies.0.lock();
+        assert!(posted.iter().all(|(_, text)| text == "ok"), "{posted:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_membership_move_splice_runs_only_when_the_route_pools_the_channel() {
+async fn a_post_move_top_level_post_gets_the_moved_block_only_when_the_route_pools_the_channel() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, _) =
-            stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
-        let models = ModelScript::new([answer("ok")]);
-        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let driver = Arc::new(MovedDriver {
-            replies: RoomDriver::default(),
-            moves: AtomicUsize::new(0),
-        });
-        let root = "1700000000.000001";
-        run_session(
-            runner,
-            level_route(level),
-            room_message("u1", root, root, "after the move"),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        let driver = MovedDriver::new(
+            vec![(
+                "1700000000.000010",
+                vec![bot_past("1700000000.000010", "MOVED-MARKER")],
+            )],
+            0,
+        );
+        let post = "1700000000.000070";
+        let prompts = moved_turns(
+            level,
+            &driver,
+            vec![room_message("u1", post, post, "after the move")],
         )
         .await;
-        let prompt = joined(&models.prompt(0));
         let pooled = level == MemoryLevel::Channel;
-        assert_eq!(driver.moves.load(Ordering::SeqCst), usize::from(pooled));
+        assert_eq!(prompts[0].contains(MOVE_HEADER), pooled, "{}", prompts[0]);
         assert_eq!(
-            prompt.contains(
-                "[gateway: earlier messages visible in this Slack group when membership changed]"
-            ),
+            prompts[0].contains("MOVED-MARKER"),
             pooled,
-            "{prompt}"
+            "{}",
+            prompts[0]
         );
-        assert_eq!(prompt.contains("MOVED-MARKER"), pooled, "{prompt}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_reply_over_the_budget_keeps_the_oldest_moved_rows_and_logs_the_splice() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let root = "1700000000.000010";
+    let essay = "E".repeat(6 * 1024);
+    let driver = MovedDriver::new(
+        vec![(
+            root,
+            vec![
+                bot_past(root, "OLDEST-ROOT"),
+                bot_past("1700000000.000011", "OLDEST-REPLY"),
+                bot_past("1700000000.000012", &essay),
+                bot_past("1700000000.000013", "NEWER-REPLY"),
+            ],
+        )],
+        2,
+    );
+    let prompts = moved_turns(
+        MemoryLevel::Thread,
+        &driver,
+        vec![room_message(
+            "u1",
+            "1700000000.000060",
+            root,
+            "in the thread",
+        )],
+    )
+    .await;
+    let prompt = &prompts[0];
+    assert!(
+        prompt.contains("OLDEST-ROOT") && prompt.contains("OLDEST-REPLY"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains(&essay) && !prompt.contains("NEWER-REPLY"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("[gateway: newest of these messages left out: 4]"),
+        "{prompt}"
+    );
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_moved")]);
+    assert_eq!(events.len(), 1);
+    for (field, value) in [
+        ("moved.ts", MOVED_AT),
+        ("moved.members.existing", "3"),
+        ("moved.members.new", "1"),
+        ("moved.rows.seen", "6"),
+        ("moved.rows.injected", "2"),
+        ("moved.rows.dropped.limit", "2"),
+        ("moved.rows.dropped.budget", "2"),
+        ("moved.capped", "false"),
+    ] {
+        assert_eq!(events[0].field(field), Some(value), "{field}");
+    }
+    let recorded = format!("{:?}", events[0]);
+    assert!(!recorded.contains("OLDEST"), "{recorded}");
 }
