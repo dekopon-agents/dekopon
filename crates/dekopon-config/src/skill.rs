@@ -126,10 +126,17 @@ struct FrontMatter {
 }
 
 pub fn load_skill(directory: impl AsRef<Path>) -> Result<Skill, SkillError> {
+    load_skill_on(directory.as_ref(), Projection::mounted_read_only)
+}
+
+fn load_skill_on(
+    directory: &Path,
+    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+) -> Result<Skill, SkillError> {
     let uid = rustix::process::geteuid().as_raw();
-    load_skill_with(directory.as_ref(), |mount| match mount {
-        Mount::Entry(entry) => Projection::resolve(entry, uid),
-        Mount::Root(root) => Projection::resolve_root(root, uid),
+    load_skill_with(directory, |mount| match mount {
+        Mount::Entry(entry) => Projection::resolve_with(entry, uid, read_only),
+        Mount::Root(root) => Projection::resolve_root_with(root, uid, read_only),
     })
 }
 
@@ -571,7 +578,7 @@ mod tests {
 
     use super::{
         MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_RESOURCES, Mount,
-        SKILL_FILE_NAME, SkillError, load_skill, load_skill_with,
+        SKILL_FILE_NAME, SkillError, load_skill, load_skill_on, load_skill_with,
     };
     use crate::{Projection, ProjectionError};
 
@@ -798,6 +805,18 @@ mod tests {
 
     fn load_projected(entry: &Path, uid: u32, read_only: bool) -> Result<super::Skill, SkillError> {
         load_skill_with(entry, |mount| verify(mount, uid, read_only))
+    }
+
+    #[test]
+    fn load_skill_takes_the_root_and_entry_constructors_on_a_read_only_mount() {
+        let (_mount, root) = configmap_root();
+        let (_root, entry) = atomic_writer_mount();
+        for declared in [&root, &entry] {
+            let skill = load_skill_on(declared, |_| Ok(true))
+                .expect("a read-only projection owned by this uid loads");
+            assert_eq!(skill.body(), "first");
+            assert_eq!(skill.source(), declared);
+        }
     }
 
     #[test]

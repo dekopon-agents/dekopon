@@ -365,13 +365,14 @@ grammar. */}}
 {{- $problems = append $problems (printf "%s must be a map keyed by skill name, %s" $name $shape) -}}
 {{- else -}}
 {{- range $skill, $entry := $skills -}}
-{{- if or (eq $skill "configMap") (eq $skill "items") -}}
+{{- if kindIs "invalid" $entry -}}
+{{- else if or (eq $skill "configMap") (eq $skill "items") -}}
 {{- $problems = append $problems (printf "%s.%s is a removed single-ConfigMap key; give each skill its own ConfigMap as %s" $name $skill $shape) -}}
 {{- else if or (gt (len $skill) 64) (not (regexMatch "^[a-z0-9]+(-[a-z0-9]+)*$" $skill)) -}}
 {{- $problems = append $problems (printf "%s key %q is not a skill name: lowercase letters, digits and single inner hyphens, at most 64 characters" $name $skill) -}}
 {{- else if or (not (kindIs "map" $entry)) (not (kindIs "string" $entry.configMap)) (not $entry.configMap) -}}
 {{- $problems = append $problems (printf "%s.%s needs a non-empty configMap, %s" $name $skill $shape) -}}
-{{- else if and (hasKey $entry "items") (not (kindIs "slice" $entry.items)) -}}
+{{- else if not (or (kindIs "slice" $entry.items) (kindIs "invalid" $entry.items)) -}}
 {{- $problems = append $problems (printf "%s.%s.items must be a list of {key, path}, %s" $name $skill $shape) -}}
 {{- end -}}
 {{- end -}}
@@ -387,7 +388,9 @@ grammar. */}}
 {{- define "dekopon.skillVolumes" -}}
 {{- $volumes := list -}}
 {{- range $skill, $entry := . -}}
+{{- if not (kindIs "invalid" $entry) -}}
 {{- $volumes = append $volumes (dict "volume" (printf "skills-%d" (len $volumes)) "skill" $skill "configMap" $entry.configMap "items" (default (list) $entry.items)) -}}
+{{- end -}}
 {{- end -}}
 {{- toYaml $volumes -}}
 {{- end -}}
