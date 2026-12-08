@@ -1,5 +1,5 @@
 use super::{Construct, ParseError, Refusal, parse};
-use crate::lexer::LexError;
+use crate::lexer::{LexError, TokenKind};
 
 const MISSING_THEN: Refusal = Refusal::ExpectedReserved {
     expected: "then",
@@ -266,5 +266,64 @@ fn reserved_words_and_braces_stand_only_where_a_command_starts() {
         ),
     ] {
         assert_refusal_line(script, 1, refusal);
+    }
+}
+
+#[test]
+fn a_refusal_later_on_a_header_line_beats_a_body_error() {
+    for (script, refusal) in [
+        (
+            "cat <<A <<B <input\nx\nA\n\n$(if true)\nB\n",
+            Refusal::MultipleHereDocuments,
+        ),
+        (
+            "cat <<A; }\nx\n$(if true)\nA\n",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::RightBrace,
+            },
+        ),
+        (
+            "cat <<A ;;\nx\n$(if true)\nA\n",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::DoubleSemicolon,
+            },
+        ),
+        (
+            "echo $(cat <<A ;;\nx\n$(if true)\nA\n)",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::DoubleSemicolon,
+            },
+        ),
+    ] {
+        assert_eq!(
+            parse(script).expect_err(script),
+            ParseError::refused(1, refusal),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_second_header_refused_in_a_substitution_beats_a_body_error_after_an_inner_close() {
+    let refusals = [
+        "cat <<A <<B <input; ",
+        "cat <<A <<B; }; ",
+        "cat <<A <<B ;; ",
+        "cat <<A <<B |; ",
+        "cat <<A <<B; g() { true; } & ",
+        "cat <<A <<B; 1f() { true; }; ",
+    ];
+    let inner_closes = ["f() { true; }", "case x in x) true;; esac", "[[ ( x ) ]]"];
+    let header_lines = refusals
+        .iter()
+        .flat_map(|refusal| inner_closes.map(|inner| format!("{refusal}{inner}")))
+        .chain(["case x in x) cat <<A <<B <input;; y) true;; esac".to_owned()]);
+    for header_line in header_lines {
+        let script = format!("echo $({header_line}\nx\nA\n$(if true)\nB\n)");
+        assert_eq!(
+            parse(&script).expect_err(&script),
+            ParseError::refused(1, Refusal::MultipleHereDocuments),
+            "{script}"
+        );
     }
 }

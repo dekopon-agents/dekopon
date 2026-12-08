@@ -7,6 +7,36 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.112.0] - 2026-12-08
+
+### Added
+
+- sed takes `-n`, line-number and `$` addresses and ranges, the `p`, `d` and `q` commands, the `s///p` flag and a buffer operand, as GNU sed does, so `sed -n '120,180p'` prints a slice.
+- `memory.level: thread | channel` on persistent routes, default `thread`: a Slack group DM keeps one history per thread, and `channel` keeps one history across the group DM's threads.
+
+### Changed
+
+- updated non-Wasm dependencies
+- Session limits reload without a restart; new limits apply to new admissions only.
+- after upgrading, an existing Slack group-DM thread under the default `level: thread` starts with no recalled history on its next turn; its earlier records leave recall at once and are deleted by the journal sweep.
+
+### Removed
+
+- **Breaking Rust API.** dekopon_telemetry::Install::with_layer is removed; nothing called it.
+
+### Fixed
+
+- The broker refuses a config file, workflow file, provider set, provider lock or secret map whose YAML aliases expand past a fixed byte budget, instead of exhausting memory and aborting at boot or reload.
+- Release prep lists a changelog entry repeated across a PR's commits once.
+- Streaming a long answer no longer copies the whole cumulative text on every delta.
+- a provider's streamed HTTP request that fails in transport returns the error to the provider instead of ending the call as asset-call-rejected.
+
+## [dekopon-chart-0.98.1] - 2026-12-08
+
+### Changed
+
+- Chart 0.98.1 targets core v0.112.0 and renders the `v0.112.0` image tag.
+
 ## [0.111.0] - 2026-12-08
 
 ### Added

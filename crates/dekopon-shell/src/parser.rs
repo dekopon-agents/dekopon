@@ -34,17 +34,18 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
 
 fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program, ParseError> {
     let mut parser = Parser::new(source, depth, start_line);
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        return Err(error);
-    }
-    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
-    if let Some(token) = parser.peek() {
-        let line = token.line;
-        let kind = token.kind.clone();
-        return Err(ParseError::refused(line, Refusal::UnexpectedToken { kind }));
-    }
-    Ok(program)
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| match parser.peek() {
+            None => Ok(program),
+            Some(token) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken {
+                    kind: token.kind.clone(),
+                },
+            )),
+        });
+    parser.settle(result)
 }
 
 pub(crate) fn parse_substitution(
@@ -55,46 +56,10 @@ pub(crate) fn parse_substitution(
     let depth = depth.substitution(line)?;
     let mut parser = Parser::new(source, depth, line);
     parser.substitution = true;
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        return Err(error);
-    }
-    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
-    let Some(token) = parser.peek() else {
-        return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
-    };
-    let token_line = token.line;
-    let end = token.offset + 1;
-    match &token.kind {
-        TokenKind::RightParen => {
-            parser.lexer.bodies_read()?;
-            Ok((program, end))
-        }
-        kind @ (TokenKind::Word(_)
-        | TokenKind::Reserved(_)
-        | TokenKind::Bang
-        | TokenKind::Assignment(_)
-        | TokenKind::ElementAssignment
-        | TokenKind::CompoundAssignment
-        | TokenKind::Pipe
-        | TokenKind::Semicolon
-        | TokenKind::DoubleSemicolon
-        | TokenKind::Newline
-        | TokenKind::AndAnd
-        | TokenKind::OrOr
-        | TokenKind::Ampersand
-        | TokenKind::LeftParen
-        | TokenKind::LeftBrace
-        | TokenKind::RightBrace
-        | TokenKind::Redirect { .. }
-        | TokenKind::Duplicate { .. }
-        | TokenKind::Less
-        | TokenKind::HereDoc(_)
-        | TokenKind::LessParen) => Err(ParseError::refused(
-            token_line,
-            Refusal::UnexpectedToken { kind: kind.clone() },
-        )),
-    }
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| parser.close_substitution(line).map(|end| (program, end)));
+    parser.settle(result)
 }
 
 fn check_duplication_order(redirects: &[Redirect], line: usize) -> Result<(), ParseError> {
@@ -172,6 +137,50 @@ impl<'a> Parser<'a> {
 
     fn peek(&mut self) -> Option<&Token> {
         self.token_at(self.position)
+    }
+
+    fn close_substitution(&mut self, line: usize) -> Result<usize, ParseError> {
+        let Some(token) = self.peek() else {
+            return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
+        };
+        match &token.kind {
+            TokenKind::RightParen => {
+                let end = token.offset + 1;
+                self.lex_error = self.lexer.bodies_read().err();
+                Ok(end)
+            }
+            kind @ (TokenKind::Word(_)
+            | TokenKind::Reserved(_)
+            | TokenKind::Bang
+            | TokenKind::Assignment(_)
+            | TokenKind::ElementAssignment
+            | TokenKind::CompoundAssignment
+            | TokenKind::Pipe
+            | TokenKind::Semicolon
+            | TokenKind::DoubleSemicolon
+            | TokenKind::Newline
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Ampersand
+            | TokenKind::LeftParen
+            | TokenKind::LeftBrace
+            | TokenKind::RightBrace
+            | TokenKind::Redirect { .. }
+            | TokenKind::Duplicate { .. }
+            | TokenKind::Less
+            | TokenKind::HereDoc(_)
+            | TokenKind::LessParen) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken { kind: kind.clone() },
+            )),
+        }
+    }
+
+    fn settle<T>(&mut self, result: Result<T, ParseError>) -> Result<T, ParseError> {
+        match self.lex_error.take() {
+            Some(error) => Err(error),
+            None => result.map_err(|refusal| self.duplicate_here_doc.take().unwrap_or(refusal)),
+        }
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -1293,6 +1302,41 @@ mod tests {
                         delimiter: "A".to_owned()
                     }
                 ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_before_a_substitution_close_or_end_of_input_beats_an_unread_body() {
+        for (source, refusal) in [
+            (
+                "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
+                Refusal::MultipleHereDocuments,
+            ),
+            (
+                "echo $(cat <<A; })\na\nA\n",
+                Refusal::UnexpectedToken {
+                    kind: TokenKind::RightBrace,
+                },
+            ),
+            (
+                "echo $(cat <<A <input; f() { true; })\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; echo case x in y)\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; [[ ( x ) && case == in ]])`x`\nbody\nA\n",
+                Refusal::InputRedirect,
+            ),
+            ("cat <<A <<B <input", Refusal::MultipleHereDocuments),
+        ] {
+            assert_eq!(
+                parse(source).expect_err(source),
+                ParseError::refused(1, refusal),
                 "{source}"
             );
         }

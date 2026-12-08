@@ -135,7 +135,6 @@ fn uri_names(certificate: &CertificateDer<'_>) -> Vec<String> {
 }
 
 pub fn server_config(files: &TlsFiles, identity: &str) -> Result<Arc<ServerConfig>, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     for certificate in certificates(&files.client_ca)? {
         roots
@@ -145,16 +144,14 @@ pub fn server_config(files: &TlsFiles, identity: &str) -> Result<Arc<ServerConfi
                 source,
             })?;
     }
-    let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+    let inner = WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
         .map_err(TlsError::Verifier)?;
     let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|source| TlsError::Read {
         path: files.key.clone(),
         source,
     })?;
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(TlsError::Config)?
+    let config = ServerConfig::builder()
         .with_client_cert_verifier(Arc::new(JailVerifier {
             inner,
             identity: identity.to_owned(),
@@ -169,13 +166,10 @@ pub fn server_only_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, 
         path: key.to_owned(),
         source,
     })?;
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(TlsError::Config)?
-            .with_no_client_auth()
-            .with_single_cert(certificates(cert)?, private_key)
-            .map_err(TlsError::Config)?;
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates(cert)?, private_key)
+        .map_err(TlsError::Config)?;
     Ok(Arc::new(config))
 }
 
@@ -457,12 +451,7 @@ mod tests {
     ) -> Result<String, std::io::Error> {
         let mut roots = RootCertStore::empty();
         roots.add(server_ca.issuer.der().clone()).unwrap();
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots);
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
         let config = match client {
             Some((cert, key)) => builder
                 .with_client_auth_cert(

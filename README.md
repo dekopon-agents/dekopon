@@ -37,6 +37,8 @@ Firecracker VM reach models through the gateway's proxy, which injects the key a
 agent's token budget. The VM never holds a model key; the proxy trusts the jail that connects over
 mTLS to say which VM it serves.
 
+[Inspirations](docs/inspirations.md) compares these ideas to Haskell and GHC, with the limits of each comparison.
+
 ## Install
 
 Kubernetes, preferred:

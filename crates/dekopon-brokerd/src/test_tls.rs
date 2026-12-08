@@ -39,17 +39,13 @@ impl TestTls {
         let server_cert = server_params
             .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
             .expect("server certificate");
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![server_cert.into()],
-            PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
-        )
-        .expect("server configuration");
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![server_cert.into()],
+                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .expect("server configuration");
         Self {
             ca_pem: ca.pem(),
             config: Arc::new(config),
