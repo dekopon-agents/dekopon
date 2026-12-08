@@ -836,6 +836,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_capacity_lowered_below_pending_keeps_them_and_refuses_new_batches() {
+        let mut collector = collector(3000, 2);
+        for agent in ["a", "b"] {
+            assert!(matches!(
+                collector.offer(route(agent), message(1, "")),
+                Offered::Pending
+            ));
+        }
+        collector.resize(1);
+        assert!(matches!(
+            collector.offer(route("c"), message(1, "")),
+            Offered::Refused(_, "collection-full")
+        ));
+        assert_eq!(collector.pending.len(), 2);
+    }
+
+    #[test]
     fn capacity_stop_and_shutdown_dispose_without_a_deferred_queue() {
         let mut collector = collector(3000, 1);
         let first = message(1, "");

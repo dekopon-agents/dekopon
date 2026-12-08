@@ -21842,6 +21842,32 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
     }
 }
 
+#[test]
+fn a_lowered_gate_admits_again_once_held_permits_repay_the_debt() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |conversation: &str| {
+        gate.admit(
+            &route,
+            message_in(conversation, "hello"),
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(a, _, _) = admit("a") else {
+        panic!("a is admitted under the starting limit");
+    };
+    let crate::session::Admit::Admitted(b, _, _) = admit("b") else {
+        panic!("b is admitted under the starting limit");
+    };
+    gate.resize(1);
+    drop(a);
+    assert!(matches!(admit("c"), crate::session::Admit::Saturated(..)));
+    drop(b);
+    let crate::session::Admit::Admitted(..) = admit("c") else {
+        panic!("the lowered limit admits once the debt is repaid, without a raise");
+    };
+}
+
 #[tokio::test]
 async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     use dekopon_broker_protocol::{
