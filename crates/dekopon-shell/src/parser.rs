@@ -1333,6 +1333,8 @@ mod tests {
                 Refusal::InputRedirect,
             ),
             ("cat <<A <<B <input", Refusal::MultipleHereDocuments),
+            ("cat <<A; esac", Refusal::UnmatchedEsac),
+            ("cat <<A; esac ", Refusal::UnmatchedEsac),
         ] {
             assert_eq!(
                 parse(source).expect_err(source),

@@ -359,7 +359,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn offset(&mut self) -> usize {
+    fn offset(&mut self) -> usize {
         self.chars
             .peek()
             .map_or(self.source.len(), |(index, _)| *index)
@@ -400,8 +400,11 @@ impl<'a> Lexer<'a> {
             }
         }
         self.finish_word();
+        if let Some(token) = self.tokens.pop_front() {
+            return Ok(Some(token));
+        }
         self.bodies_read()?;
-        Ok(self.tokens.pop_front())
+        Ok(None)
     }
 
     fn push(&mut self, kind: TokenKind) {
