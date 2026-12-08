@@ -3179,7 +3179,7 @@ source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4859,7 +4859,7 @@ dependencies = [
  "anyhow",
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 3.0.10",
  "wasmtime-internal-component-util",
  "wasmtime-internal-wit-bindgen",
  "wit-parser 0.261.0",
@@ -4955,7 +4955,7 @@ source = "git+https://github.com/dekopon-agents/wasmtime?rev=5c6c4e61bacf8467b65
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 3.0.10",
 ]
 
 [[package]]
