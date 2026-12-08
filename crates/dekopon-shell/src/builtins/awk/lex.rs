@@ -386,11 +386,11 @@ impl Bracket {
 }
 
 enum Escape {
-    Byte(u8),
+    Code(u32),
     Kept(char),
 }
 
-fn escaped(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Escape> {
+fn escaped(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, hex: bool) -> Option<Escape> {
     let c = chars.next()?;
     let digits = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, radix, first, max| {
         let mut number = first;
@@ -403,20 +403,20 @@ fn escaped(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Escap
                 None => break,
             }
         }
-        Escape::Byte(number as u8)
+        Escape::Code(number)
     };
     Some(match c {
-        '"' => Escape::Byte(b'"'),
-        '/' => Escape::Byte(b'/'),
-        'a' => Escape::Byte(0x07),
-        'b' => Escape::Byte(0x08),
-        'f' => Escape::Byte(0x0c),
-        'n' => Escape::Byte(b'\n'),
-        'r' => Escape::Byte(b'\r'),
-        't' => Escape::Byte(b'\t'),
-        'v' => Escape::Byte(0x0b),
+        '"' => Escape::Code('"'.into()),
+        '/' => Escape::Code('/'.into()),
+        'a' => Escape::Code(0x07),
+        'b' => Escape::Code(0x08),
+        'f' => Escape::Code(0x0c),
+        'n' => Escape::Code('\n'.into()),
+        'r' => Escape::Code('\r'.into()),
+        't' => Escape::Code('\t'.into()),
+        'v' => Escape::Code(0x0b),
         '0'..='7' => digits(chars, 8, c as u32 - '0' as u32, 2),
-        'x' if chars.peek().is_some_and(char::is_ascii_hexdigit) => digits(chars, 16, 0, 2),
+        'x' if hex && chars.peek().is_some_and(char::is_ascii_hexdigit) => digits(chars, 16, 0, 2),
         c => Escape::Kept(c),
     })
 }
@@ -432,8 +432,8 @@ pub(super) fn escapes(source: &str) -> Option<String> {
             push(&mut output, c);
             continue;
         }
-        match escaped(&mut chars) {
-            Some(Escape::Byte(byte)) => output.push(byte),
+        match escaped(&mut chars, true) {
+            Some(Escape::Code(code)) => output.push(code as u8),
             Some(Escape::Kept(c)) => {
                 if c != '\\' {
                     output.push(b'\\');
@@ -453,10 +453,10 @@ pub(super) fn rewrite_regex(source: &str) -> Result<String, Refusal> {
     while let Some(c) = chars.next() {
         if c == '\\' {
             output.push('\\');
-            if let Some(escape) = escaped(&mut chars) {
+            if let Some(escape) = escaped(&mut chars, false) {
                 let c = match escape {
-                    Escape::Byte(byte) => {
-                        let c = char::from(byte);
+                    Escape::Code(code) => {
+                        let c = char::from_u32(code).unwrap_or('\0');
                         if !"\\.^$|?*+()[]{}-".contains(c) {
                             output.pop();
                         }

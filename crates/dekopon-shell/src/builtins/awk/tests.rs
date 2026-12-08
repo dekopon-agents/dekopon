@@ -504,6 +504,24 @@ fn groups_compile_non_capturing() {
 }
 
 #[test]
+fn regex_escapes_keep_code_points_and_leave_hex_to_the_engine() {
+    let budget = Budget::start(Limits::default());
+    for (source, rewritten, matched) in [
+        (r"\400", "\u{100}", "\u{100}"),
+        (r"\777", "\u{1ff}", "\u{1ff}"),
+        (r"[\x26&]", r"[\x26&]", "&"),
+        (r"[\x7e~]", r"[\x7e~]", "~"),
+    ] {
+        assert_eq!(lex::rewrite_regex(source).unwrap(), rewritten);
+        let regex = ChargedRegex::compile(source, &budget).unwrap();
+        assert!(regex.regex.is_match(matched));
+        assert!(!regex.regex.is_match("\0"));
+    }
+    assert_eq!(lex::rewrite_regex(r"\xA").unwrap(), r"\xA");
+    assert!(ChargedRegex::compile(r"\xA", &budget).is_err());
+}
+
+#[test]
 fn escapes_and_original_regex_diagnostics_survive_translation() {
     assert_eq!(
         lex::escapes(r#"\"\\\/\a\b\f\n\r\t\v\101\q"#).unwrap(),
