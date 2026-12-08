@@ -652,12 +652,14 @@ impl<'a> Lexer<'a> {
             return Ok(None);
         };
         match next {
-            '\'' if matches!(enclosure, Enclosure::Bare) => {
-                Err(ParseError::lexical(self.line, LexError::AnsiCQuoted))
-            }
-            '"' if matches!(enclosure, Enclosure::Bare) => {
-                Err(ParseError::lexical(self.line, LexError::LocaleQuoted))
-            }
+            '\'' => match enclosure {
+                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::AnsiCQuoted)),
+                Enclosure::DoubleQuoted => Ok(None),
+            },
+            '"' => match enclosure {
+                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::LocaleQuoted)),
+                Enclosure::DoubleQuoted => Ok(None),
+            },
             '(' => {
                 self.chars.next();
                 if self.chars.peek().map(|(_, character)| *character) == Some('(') {
