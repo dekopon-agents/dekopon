@@ -3117,6 +3117,9 @@ impl<'a> Evaluator<'a> {
                     break;
                 }
             };
+            if text.trim_start_matches([' ', '\t']).is_empty() {
+                continue;
+            }
             let Some(bytes) = template.expanded_bytes(&text) else {
                 status = self.absorb(CommandFailure::failed(
                     "xargs: expanded arguments exceed the retained budget",

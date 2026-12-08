@@ -1814,6 +1814,31 @@ fn xargs_never_invokes_its_command_for_empty_input() {
 }
 
 #[test]
+fn xargs_skips_blank_input_lines() {
+    for script in [
+        "printf 'a\\n\\nb\\n' | xargs -I{} probe upper --text {}",
+        "printf 'a\\n \\t\\nb\\n' | xargs -I{} probe upper --text {}",
+    ] {
+        let fixture = Fixture::default();
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &fixture);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.capability_calls, 2, "{script}: {outcome:?}");
+        assert_eq!(
+            *fixture.calls.lock(),
+            vec![
+                ("cli-probe.upper".to_owned(), json!({"text": "a"})),
+                ("cli-probe.upper".to_owned(), json!({"text": "b"})),
+            ],
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn xargs_maps_a_command_over_a_list() {
     let fixture = Fixture::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
