@@ -2196,8 +2196,7 @@ async fn execute(
                 "gateway.session.rejected"
             );
             let can_reply = match &message.message_id {
-                MessageId::Github(_) | MessageId::Follow(..) => false,
-                MessageId::Wake { .. } => !crate::wake::space_wake(&message),
+                MessageId::Github(_) | MessageId::Follow(..) | MessageId::Wake { .. } => false,
                 MessageId::Native(_) | MessageId::Job { .. } => true,
             };
             if can_reply
