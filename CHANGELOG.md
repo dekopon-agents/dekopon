@@ -7,6 +7,51 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.110.0] - 2026-12-08
+
+### Added
+
+- operators turn private prompt overrides on with the gateway-wide `privatePromptOverrides` setting, off by default; while it is off, saved prompts stay dormant and a prompt settings change returns 409.
+- Standalone gateway examples for Slack, Discord, Telegram, WhatsApp, GitHub and local transports, each checked offline.
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+- examples/native-readonly renders a same-UID, read-only development setup on the cli-probe provider and smoke-tests it against the release binaries.
+- Personal prompt override and reset for Slack direct messages.
+
+### Changed
+
+- updated non-Wasm dependencies
+- an active private prompt override replaces the whole authored instruction slot, gateway-wide `systemInstructions` included; rolling back to a gateway older than schema v3 needs the `.schema-2.bak` store backup.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+- Unrecognised broker.d entries are refused at boot and at check instead of skipped.
+- The gateway store moves to schema 3; older gateways refuse it.
+
+### Removed
+
+- dekopon-brokerd provider verify; provider precompile now also refuses a component whose declared provider ID differs from its lock, and provider list still checks each blob's size and digest offline.
+- **Breaking Rust API.** dekopon_agent::grant removes GrantLedger, GrantRelease, GrantLedgerFailed, GrantRefusal::Ledger and SessionGrants::with_ledger, with the agent_grant_ledger_failed warning; no production code attached a ledger, and a durable grant row belongs at the spend governor's boundary.
+- **Breaking Rust API.** dekopon_config::CatalogProblem::Decode, InvalidName and DuplicateResource lose their kind field, and the never-constructed dekopon_config::ConfigError::Decode is removed. Catalog YAML and error text are unchanged.
+
+### Fixed
+
+- after a restart, Slack room journals resume interrupted summaries instead of leaving them stalled.
+- Show activity and failures in followed Slack group DMs and keep stale queued chatter as context instead of replying to every message.
+- provider sync and sync --locked now delete store blobs the active lock no longer references and report removedFiles and removedBytes, so a long-lived store no longer fills to its blob or byte ceiling and blocks every provider change; a store serves one lock, and a rollback re-downloads the old blobs.
+- The HTTP host appends dekopon/<version> and the project URL to every provider request's user agent, so crates.io no longer answers the curl provider with 403.
+- A command made only of a failed command substitution, such as $(false), now exits with the substitution's status instead of 0.
+
+## [dekopon-chart-0.97.0] - 2026-12-08
+
+### Added
+
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+
+### Changed
+
+- Chart 0.97.0 targets core v0.110.0 and renders the `v0.110.0` image tag.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+
 ## [0.109.1] - 2026-12-07
 
 ### Fixed
