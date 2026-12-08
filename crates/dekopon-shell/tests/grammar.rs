@@ -509,6 +509,8 @@ fn break_and_continue_respect_nesting_levels() {
         (ExitCode::SUCCESS, "a\ndone")
     );
     assert_eq!(code("nosuchcmd\ncase x in x) ;; esac"), 0);
+    assert_eq!(code("false; case x in x) exit $?;; esac"), 1);
+    assert_eq!(output("while break 2; do :; done; echo after"), "after");
     assert_eq!(
         output("for a in 1; do for b in 1; do break 3; done; done; echo after"),
         "after"
@@ -2523,6 +2525,9 @@ fn errexit_leaves_a_tested_status_alone() {
         "set -e\nnosuchcmd && echo x\necho after",
         "set -e\nfalse || false && echo x\necho after",
         "set -e\n! true\necho after",
+        "set -e\n{ ! true; }\necho after",
+        "set -e\n{ false && echo x; }\necho after",
+        "set -e\ni=0\nwhile [ $i -lt 1 ]; do i=1; false && x; done\necho after",
     ] {
         let outcome = run(script);
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");

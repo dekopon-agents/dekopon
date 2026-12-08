@@ -61,6 +61,12 @@ enum Flow {
     Exit(ExitCode),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusOrigin {
+    Checked,
+    Exempt,
+}
+
 enum Executed {
     Result(CommandResult),
     Flow(Flow),
@@ -647,6 +653,7 @@ pub(crate) fn run_with_tree(
         options: ShellOptions::default(),
         testing_status: 0,
         loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         script_stdin: stdin.is_some(),
         stdin: stdin.into_iter().collect(),
         stdout: None,
@@ -695,6 +702,7 @@ pub(crate) fn run_seed(
         options: scope.options,
         testing_status: 0,
         loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         script_stdin: false,
         stdin: Vec::new(),
         stdout: None,
@@ -827,6 +835,7 @@ struct Evaluator<'a> {
     options: ShellOptions,
     testing_status: u32,
     loop_depth: u32,
+    status_origin: StatusOrigin,
     stderr_capture: Vec<StderrCapture>,
     counters: telemetry::ScriptCounters,
     last_status: ExitCode,
@@ -1102,6 +1111,7 @@ impl<'a> Evaluator<'a> {
 
     fn execute_statement(&mut self, statement: &Statement) -> Result<Flow, FatalError> {
         self.budget.charge_step()?;
+        self.status_origin = StatusOrigin::Checked;
         match statement {
             Statement::List(list) => {
                 let (status, flow) = self.execute_list(list)?;
@@ -1185,7 +1195,9 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 if matched {
-                    self.last_status = ExitCode::SUCCESS;
+                    if clause.body.statements.is_empty() {
+                        self.last_status = ExitCode::SUCCESS;
+                    }
                     return self.execute_program(&clause.body);
                 }
             }
@@ -1245,7 +1257,7 @@ impl<'a> Evaluator<'a> {
         reason = "reshaped by the unit that next rewrites this"
     )]
     fn execute_while(&mut self, statement: &WhileLoop) -> Result<Flow, FatalError> {
-        let mut body_status = ExitCode::SUCCESS;
+        let mut body_status = (ExitCode::SUCCESS, StatusOrigin::Checked);
         loop {
             self.budget.charge_step()?;
             let (status, flow) = self.tested(true, |evaluator| {
@@ -1253,7 +1265,12 @@ impl<'a> Evaluator<'a> {
             })?;
             self.last_status = status;
             if let Some(flow) = flow {
-                return Ok(flow);
+                match flow {
+                    Flow::Break(level) => return Ok(unwind_break(level)),
+                    Flow::Continue(level) if level > 1 => return Ok(Flow::Continue(level - 1)),
+                    Flow::Continue(_) | Flow::Normal => continue,
+                    terminal => return Ok(terminal),
+                }
             }
             let satisfied = if statement.until {
                 status != ExitCode::SUCCESS
@@ -1261,21 +1278,21 @@ impl<'a> Evaluator<'a> {
                 status == ExitCode::SUCCESS
             };
             if !satisfied {
-                self.last_status = body_status;
+                (self.last_status, self.status_origin) = body_status;
                 return Ok(Flow::Normal);
             }
 
             let flow = self.execute_program(&statement.body)?;
-            body_status = self.last_status;
+            body_status = (self.last_status, self.status_origin);
             match flow {
                 Flow::Normal => {}
                 Flow::Break(level) => {
-                    self.last_status = body_status;
+                    (self.last_status, self.status_origin) = body_status;
                     return Ok(unwind_break(level));
                 }
                 Flow::Continue(level) => {
                     if level > 1 {
-                        self.last_status = body_status;
+                        (self.last_status, self.status_origin) = body_status;
                         return Ok(Flow::Continue(level - 1));
                     }
                 }
@@ -1294,7 +1311,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let last = list.rest.len().saturating_sub(1);
-        let mut final_ran = list.rest.is_empty() && !list.first.negated;
+        let mut final_ran = list.rest.is_empty() && self.trips(&list.first);
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
             let should_run = match operator {
                 AndOr::And => status == ExitCode::SUCCESS,
@@ -1311,12 +1328,23 @@ impl<'a> Evaluator<'a> {
             if flow.is_some() {
                 return Ok((status, flow));
             }
-            final_ran = index == last && !pipeline.negated;
+            final_ran = index == last && self.trips(pipeline);
         }
+        self.status_origin = if final_ran {
+            StatusOrigin::Checked
+        } else {
+            StatusOrigin::Exempt
+        };
         if final_ran && let Some(exit) = self.errexit_trip(status) {
             return Ok((status, Some(exit)));
         }
         Ok((status, None))
+    }
+
+    fn trips(&self, pipeline: &Pipeline) -> bool {
+        let exempt_compound = self.status_origin == StatusOrigin::Exempt
+            && matches!(pipeline.commands.as_slice(), [Command::Compound { .. }]);
+        !pipeline.negated && !exempt_compound
     }
 
     fn run_read(
@@ -1824,6 +1852,7 @@ impl<'a> Evaluator<'a> {
             options: self.options,
             testing_status: 0,
             loop_depth: 0,
+            status_origin: StatusOrigin::Checked,
             script_stdin: false,
             stdin: Vec::new(),
             stdout: Some(writer),
@@ -1982,6 +2011,7 @@ impl<'a> Evaluator<'a> {
         redirects: &[Redirect],
         input: StageInput,
     ) -> Result<Executed, FatalError> {
+        self.status_origin = StatusOrigin::Checked;
         let (stdout, stderr) = match self.resolve_redirects(redirects) {
             Ok(sinks) => sinks,
             Err(failure) => {
