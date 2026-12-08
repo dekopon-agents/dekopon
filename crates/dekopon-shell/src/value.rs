@@ -81,7 +81,9 @@ pub fn scalar_from_token(token: &str) -> Value {
         "null" => return Value::Null,
         _ => {}
     }
-    if let Ok(Value::Number(number)) = serde_json::from_str::<Value>(token) {
+    if let Ok(Value::Number(number)) = serde_json::from_str::<Value>(token)
+        && number.to_string() == token
+    {
         return Value::Number(number);
     }
     Value::String(token.to_owned())
@@ -132,6 +134,8 @@ mod tests {
         assert_eq!(scalar_from_token("-1.5"), json!(-1.5));
         assert_eq!(scalar_from_token("true"), json!(true));
         assert_eq!(scalar_from_token("null"), Value::Null);
+        assert_eq!(scalar_from_token("1.10"), json!("1.10"));
+        assert_eq!(scalar_from_token("1e3"), json!("1e3"));
         assert_eq!(scalar_from_token("hello"), json!("hello"));
         assert_eq!(scalar_from_token(r#"{"a":1}"#), json!(r#"{"a":1}"#));
     }
