@@ -16,7 +16,7 @@ use std::{
     io::{self, BufRead, Read},
     os::unix::fs::FileExt as _,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -78,9 +78,66 @@ struct StreamBody {
     span: tracing::Span,
     parts: VecDeque<Part>,
     active: Option<ActiveFile>,
-    pending: Option<dekopon_core::Offload<Completed<io::Result<Chunk>>>>,
+    pending: Option<dekopon_core::Offload<Completed<Result<Chunk, AssetIoError>>>>,
     remaining: u64,
-    failure: Arc<OnceLock<AssetIoError>>,
+    upload: Arc<Upload>,
+}
+
+#[derive(Default)]
+struct UploadState {
+    failure: Option<AssetIoError>,
+    reading: bool,
+}
+
+struct Upload(tokio::sync::watch::Sender<UploadState>);
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self(tokio::sync::watch::Sender::new(UploadState::default()))
+    }
+}
+
+impl Upload {
+    fn start(self: &Arc<Self>) -> Reading {
+        self.0.send_modify(|state| state.reading = true);
+        Reading(Arc::clone(self))
+    }
+
+    fn fail(&self, failure: AssetIoError) {
+        self.0.send_modify(|state| {
+            state.failure.get_or_insert(failure);
+        });
+    }
+
+    async fn settle(&self) -> Option<AssetIoError> {
+        let mut settled = self.0.subscribe();
+        let state = settled.wait_for(|state| !state.reading).await.ok()?;
+        state.failure.as_ref().map(duplicate)
+    }
+}
+
+struct Reading(Arc<Upload>);
+
+impl Reading {
+    fn finish<T>(self, result: io::Result<T>) -> Result<T, AssetIoError> {
+        result.map_err(|error| {
+            let failure = AssetIoError::from(error);
+            self.0.fail(duplicate(&failure));
+            failure
+        })
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let panicked = std::thread::panicking();
+        self.0.0.send_modify(|state| {
+            if panicked {
+                state.failure.get_or_insert(AssetIoError::Worker);
+            }
+            state.reading = false;
+        });
+    }
 }
 
 impl StreamBody {
@@ -136,7 +193,7 @@ impl StreamBody {
                 active: None,
                 pending: None,
                 remaining: lengths.total,
-                failure: Arc::default(),
+                upload: Arc::default(),
             },
             lengths,
         ))
@@ -158,13 +215,14 @@ impl Body for StreamBody {
                 this.pending = None;
                 let chunk = match result {
                     Ok(Ok(chunk)) => chunk,
-                    Ok(Err(error)) => return Poll::Ready(Some(Err(this.fail(error.into())))),
+                    Ok(Err(failure)) => return Poll::Ready(Some(Err(failure))),
                     Err(failure) => {
                         tracing::error!(
                             failure = dekopon_core::TaskOutcome::from(failure).category(),
                             "http.asset.worker.failed"
                         );
-                        return Poll::Ready(Some(Err(this.fail(AssetIoError::Worker))));
+                        this.upload.fail(AssetIoError::Worker);
+                        return Poll::Ready(Some(Err(AssetIoError::Worker)));
                     }
                 };
                 this.remaining -= chunk.bytes.len() as u64;
@@ -181,7 +239,10 @@ impl Body for StreamBody {
                 } else {
                     let span = this.span.clone();
                     let jobs = active.part.file.jobs().clone();
-                    this.pending = Some(jobs.spawn(move || span.in_scope(|| read_chunk(active))));
+                    let reading = this.upload.start();
+                    this.pending = Some(
+                        jobs.spawn(move || span.in_scope(|| reading.finish(read_chunk(active)))),
+                    );
                     continue;
                 }
             }
@@ -210,14 +271,6 @@ impl Body for StreamBody {
     }
     fn is_end_stream(&self) -> bool {
         self.remaining == 0
-    }
-}
-
-impl StreamBody {
-    fn fail(&self, failure: AssetIoError) -> AssetIoError {
-        let copy = duplicate(&failure);
-        let _first = self.failure.set(failure);
-        copy
     }
 }
 
@@ -357,7 +410,7 @@ impl BufferedHttpClient {
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
         let (body, lengths) = StreamBody::new(request.body)?;
-        let upload = Arc::clone(&body.failure);
+        let upload = Arc::clone(&body.upload);
         let head = Request {
             method: request.method,
             uri: request.uri,
@@ -365,9 +418,22 @@ impl BufferedHttpClient {
             body: Vec::new(),
         };
         let result = self.exchange(head, body, lengths, directory).await;
-        match upload.get() {
-            Some(failure) => Err(self.asset_error(duplicate(failure))),
-            None => result,
+        let upload = upload.settle().await;
+        self.select(result, upload)
+    }
+
+    fn select(
+        &mut self,
+        result: Result<StreamedResponse, HttpError>,
+        upload: Option<AssetIoError>,
+    ) -> Result<StreamedResponse, HttpError> {
+        let Some(failure) = upload else {
+            return result;
+        };
+        let spool = self.asset_error(failure);
+        match result {
+            Err(error) if super::PolicyViolation::from_error(&error).is_some() => Err(error),
+            _ => Err(spool),
         }
     }
 
@@ -1198,6 +1264,50 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Internal);
         assert!(client.asset_spool_failed());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_failure_on_either_side_of_a_response_denial_keeps_the_denial() {
+        let limit = crate::byte_limit_error(
+            crate::ByteLimitKey::MaxResponseBytes,
+            8,
+            9,
+            "response exceeds the authorized byte limit",
+        );
+        let denials = [
+            (
+                limit.clone(),
+                crate::PolicyViolation::ByteLimit(limit.byte_limit),
+            ),
+            (echoed(), crate::PolicyViolation::Denied),
+        ];
+        for late in [false, true] {
+            for kind in [io::ErrorKind::StorageFull, io::ErrorKind::UnexpectedEof] {
+                for (denial, violation) in denials.clone() {
+                    let mut client = client("fixture.example.test:1", 1024, None);
+                    let upload = Arc::new(Upload::default());
+                    let reading = upload.start();
+                    let settled = tokio::spawn({
+                        let upload = Arc::clone(&upload);
+                        async move { upload.settle().await }
+                    });
+                    if late {
+                        tokio::task::yield_now().await;
+                        assert!(!settled.is_finished());
+                    }
+                    let _failed = reading.finish::<()>(Err(kind.into()));
+                    let selected = client.select(Err(denial.clone()), settled.await.unwrap());
+                    client.record_request(&tracing::Span::none(), usize::MAX, &selected);
+                    assert_eq!(selected.err(), Some(denial));
+                    assert_eq!(client.policy_violation(), Some(violation));
+                    assert!(client.asset_spool_failed());
+                    assert_eq!(
+                        client.asset_over_budget(),
+                        kind == io::ErrorKind::StorageFull
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
