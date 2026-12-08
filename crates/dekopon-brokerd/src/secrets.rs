@@ -28,7 +28,7 @@ use dekopon_core::{
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use reqwest::{Method, Url, header};
+use reqwest::{Url, header};
 use serde::{
     Deserialize,
     de::{MapAccess, SeqAccess, Visitor},
@@ -859,40 +859,16 @@ impl MapResolver {
                 field,
                 timeout_ms,
             } => {
-                let token = read_token(token_file, self.expected_uid).await?;
-                let mut url = endpoint_url(endpoint, true)?;
-                {
-                    let mut segments = url
-                        .path_segments_mut()
-                        .map_err(|source| classified(SourceError::Config, &source))?;
-                    segments.extend(["v1", "vaults", vault, "items", item]);
-                }
-                let value = self
-                    .request_json(
-                        client,
-                        Method::GET,
-                        url,
-                        Some((header::AUTHORIZATION, format!("Bearer {}", token.expose()))),
-                        None,
-                        *timeout_ms,
-                    )
-                    .await?;
-                let fields = value
-                    .get("fields")
-                    .and_then(Value::as_array)
-                    .ok_or(SourceError::Malformed)?;
-                let mut matches = fields.iter().filter(|candidate| {
-                    candidate.get("id").and_then(Value::as_str) == Some(field)
-                        || candidate.get("label").and_then(Value::as_str) == Some(field)
-                });
-                let selected = matches.next().ok_or(SourceError::Missing)?;
-                if matches.next().is_some() {
-                    return Err(SourceError::Malformed);
-                }
-                reject_bootstrap_reflection(
-                    scalar_bytes(selected.get("value").ok_or(SourceError::Missing)?)?,
-                    &[token.expose()],
-                )
+                let row = TokenGet {
+                    endpoint,
+                    token_file,
+                    header: TokenHeader::Bearer,
+                    path: vec!["v1", "vaults", vault.as_str(), "items", item.as_str()],
+                    query: None,
+                    timeout_ms: *timeout_ms,
+                    pick: Pick::OnePasswordField(field),
+                };
+                self.token_get(client, row).await
             }
             SecretSource::VaultKv1 {
                 endpoint,
@@ -903,19 +879,23 @@ impl MapResolver {
                 key,
                 timeout_ms,
             } => {
-                self.vault_read(
-                    client,
+                let parts = logical_parts(path)
+                    .map_err(|source| classified(SourceError::Config, &source))?;
+                let row = TokenGet {
                     endpoint,
                     token_file,
-                    namespace.as_deref(),
-                    mount,
-                    path,
-                    false,
-                    None,
-                    key,
-                    *timeout_ms,
-                )
-                .await
+                    header: TokenHeader::Vault {
+                        namespace: namespace.as_deref(),
+                    },
+                    path: [&["v1", mount.as_str()][..], &parts].concat(),
+                    query: None,
+                    timeout_ms: *timeout_ms,
+                    pick: Pick::VaultData {
+                        object: "/data",
+                        key,
+                    },
+                };
+                self.token_get(client, row).await
             }
             SecretSource::VaultKv2 {
                 endpoint,
@@ -927,19 +907,24 @@ impl MapResolver {
                 version,
                 timeout_ms,
             } => {
-                self.vault_read(
-                    client,
+                let parts = logical_parts(path)
+                    .map_err(|source| classified(SourceError::Config, &source))?;
+                let version = version.map(|version| version.to_string());
+                let row = TokenGet {
                     endpoint,
                     token_file,
-                    namespace.as_deref(),
-                    mount,
-                    path,
-                    true,
-                    *version,
-                    key,
-                    *timeout_ms,
-                )
-                .await
+                    header: TokenHeader::Vault {
+                        namespace: namespace.as_deref(),
+                    },
+                    path: [&["v1", mount.as_str(), "data"][..], &parts].concat(),
+                    query: version.as_deref().map(|version| ("version", version)),
+                    timeout_ms: *timeout_ms,
+                    pick: Pick::VaultData {
+                        object: "/data/data",
+                        key,
+                    },
+                };
+                self.token_get(client, row).await
             }
             SecretSource::AwsSecretsManager {
                 endpoint,
@@ -966,25 +951,21 @@ impl MapResolver {
                 let (value, credentials) = self
                     .aws_post(
                         client,
-                        &endpoint,
-                        region,
-                        "secretsmanager",
-                        "secretsmanager.GetSecretValue",
-                        credentials_file,
-                        Value::Object(body),
-                        *timeout_ms,
+                        AwsPost {
+                            endpoint: &endpoint,
+                            region,
+                            service: "secretsmanager",
+                            target: "secretsmanager.GetSecretValue",
+                            credentials_file,
+                            body: Value::Object(body),
+                            timeout_ms: *timeout_ms,
+                        },
                     )
                     .await?;
                 let material = if let Some(text) = value.get("SecretString") {
                     scalar_bytes(text)?
                 } else {
-                    let encoded = value
-                        .get("SecretBinary")
-                        .and_then(Value::as_str)
-                        .ok_or(SourceError::Missing)?;
-                    STANDARD
-                        .decode(encoded)
-                        .map_err(|source| classified(SourceError::Malformed, &source))?
+                    base64_at(&value, "/SecretBinary")?
                 };
                 reject_bootstrap_reflection(
                     material,
@@ -1014,13 +995,15 @@ impl MapResolver {
                 let (value, credentials) = self
                     .aws_post(
                         client,
-                        &endpoint,
-                        region,
-                        "ssm",
-                        "AmazonSSM.GetParameter",
-                        credentials_file,
-                        serde_json::json!({"Name": selected, "WithDecryption": true}),
-                        *timeout_ms,
+                        AwsPost {
+                            endpoint: &endpoint,
+                            region,
+                            service: "ssm",
+                            target: "AmazonSSM.GetParameter",
+                            credentials_file,
+                            body: serde_json::json!({"Name": selected, "WithDecryption": true}),
+                            timeout_ms: *timeout_ms,
+                        },
                     )
                     .await?;
                 reject_bootstrap_reflection(
@@ -1047,55 +1030,27 @@ impl MapResolver {
                 version,
                 timeout_ms,
             } => {
-                let token = read_token(token_file, self.expected_uid).await?;
-                let base = endpoint
-                    .as_deref()
-                    .unwrap_or("https://secretmanager.googleapis.com");
-                let mut url = endpoint_url(base, true)?;
-                {
-                    let mut segments = url
-                        .path_segments_mut()
-                        .map_err(|source| classified(SourceError::Config, &source))?;
-                    segments.push("v1").push("projects").push(project);
-                    if let Some(location) = location {
-                        segments.push("locations").push(location);
-                    }
-                    segments
-                        .push("secrets")
-                        .push(secret)
-                        .push("versions")
-                        .push(&format!("{version}:access"));
-                }
-                let value = self
-                    .request_json(
-                        client,
-                        Method::GET,
-                        url,
-                        Some((header::AUTHORIZATION, format!("Bearer {}", token.expose()))),
-                        None,
-                        *timeout_ms,
-                    )
-                    .await?;
-                let encoded = value
-                    .pointer("/payload/data")
-                    .and_then(Value::as_str)
-                    .ok_or(SourceError::Missing)?;
-                let material = STANDARD
-                    .decode(encoded)
-                    .map_err(|source| classified(SourceError::Malformed, &source))?;
-                let expected_crc = value
-                    .pointer("/payload/dataCrc32c")
-                    .and_then(|value| {
-                        value
-                            .as_str()
-                            .and_then(|value| value.parse::<u32>().ok())
-                            .or_else(|| value.as_u64().and_then(|value| u32::try_from(value).ok()))
-                    })
-                    .ok_or(SourceError::Malformed)?;
-                if crc32c(&material) != expected_crc {
-                    return Err(SourceError::Integrity);
-                }
-                reject_bootstrap_reflection(material, &[token.expose()])
+                let access = format!("{version}:access");
+                let row = TokenGet {
+                    endpoint: endpoint
+                        .as_deref()
+                        .unwrap_or("https://secretmanager.googleapis.com"),
+                    token_file,
+                    header: TokenHeader::Bearer,
+                    path: ["v1", "projects", project.as_str()]
+                        .into_iter()
+                        .chain(
+                            location
+                                .iter()
+                                .flat_map(|location| ["locations", location.as_str()]),
+                        )
+                        .chain(["secrets", secret.as_str(), "versions", access.as_str()])
+                        .collect(),
+                    query: None,
+                    timeout_ms: *timeout_ms,
+                    pick: Pick::GcpPayload,
+                };
+                self.token_get(client, row).await
             }
             SecretSource::AzureKeyVault {
                 vault_url,
@@ -1104,32 +1059,19 @@ impl MapResolver {
                 version,
                 timeout_ms,
             } => {
-                let token = read_token(token_file, self.expected_uid).await?;
-                let mut url = endpoint_url(vault_url, true)?;
-                {
-                    let mut segments = url
-                        .path_segments_mut()
-                        .map_err(|source| classified(SourceError::Config, &source))?;
-                    segments.push("secrets").push(secret);
-                    if let Some(version) = version {
-                        segments.push(version);
-                    }
-                }
-                url.query_pairs_mut().append_pair("api-version", "7.4");
-                let value = self
-                    .request_json(
-                        client,
-                        Method::GET,
-                        url,
-                        Some((header::AUTHORIZATION, format!("Bearer {}", token.expose()))),
-                        None,
-                        *timeout_ms,
-                    )
-                    .await?;
-                reject_bootstrap_reflection(
-                    scalar_bytes(value.get("value").ok_or(SourceError::Missing)?)?,
-                    &[token.expose()],
-                )
+                let row = TokenGet {
+                    endpoint: vault_url,
+                    token_file,
+                    header: TokenHeader::Bearer,
+                    path: ["secrets", secret.as_str()]
+                        .into_iter()
+                        .chain(version.as_deref())
+                        .collect(),
+                    query: Some(("api-version", "7.4")),
+                    timeout_ms: *timeout_ms,
+                    pick: Pick::AzureValue,
+                };
+                self.token_get(client, row).await
             }
             SecretSource::KubernetesTokenRequest {
                 endpoint,
@@ -1195,158 +1137,78 @@ impl MapResolver {
                 object_kind,
                 name,
                 key,
+                acknowledge_non_secret_source: _,
                 timeout_ms,
-                ..
             } => {
-                let token = read_token(token_file, self.expected_uid).await?;
-                let mut url = endpoint_url(endpoint, true)?;
-                let collection = match object_kind {
-                    KubernetesObjectKind::Secret => "secrets",
-                    KubernetesObjectKind::ConfigMap => "configmaps",
-                };
-                {
-                    let mut segments = url
-                        .path_segments_mut()
-                        .map_err(|source| classified(SourceError::Config, &source))?;
-                    segments.extend(["api", "v1", "namespaces", namespace, collection, name]);
-                }
-                let value = self
-                    .request_json(
-                        client,
-                        Method::GET,
-                        url,
-                        Some((header::AUTHORIZATION, format!("Bearer {}", token.expose()))),
-                        None,
-                        *timeout_ms,
-                    )
-                    .await?;
-                let material = match object_kind {
-                    KubernetesObjectKind::Secret => {
-                        let encoded = value
-                            .pointer(&format!("/data/{}", escape_pointer(key)))
-                            .and_then(Value::as_str)
-                            .ok_or(SourceError::Missing)?;
-                        STANDARD
-                            .decode(encoded)
-                            .map_err(|source| classified(SourceError::Malformed, &source))?
-                    }
+                let (collection, pick) = match object_kind {
+                    KubernetesObjectKind::Secret => ("secrets", Pick::KubernetesSecret(key)),
                     KubernetesObjectKind::ConfigMap => {
-                        if let Some(text) = value
-                            .pointer(&format!("/data/{}", escape_pointer(key)))
-                            .and_then(Value::as_str)
-                        {
-                            text.as_bytes().to_vec()
-                        } else {
-                            let encoded = value
-                                .pointer(&format!("/binaryData/{}", escape_pointer(key)))
-                                .and_then(Value::as_str)
-                                .ok_or(SourceError::Missing)?;
-                            STANDARD
-                                .decode(encoded)
-                                .map_err(|source| classified(SourceError::Malformed, &source))?
-                        }
+                        ("configmaps", Pick::KubernetesConfigMap(key))
                     }
                 };
-                reject_bootstrap_reflection(material, &[token.expose()])
+                let row = TokenGet {
+                    endpoint,
+                    token_file,
+                    header: TokenHeader::Bearer,
+                    path: vec![
+                        "api",
+                        "v1",
+                        "namespaces",
+                        namespace.as_str(),
+                        collection,
+                        name.as_str(),
+                    ],
+                    query: None,
+                    timeout_ms: *timeout_ms,
+                    pick,
+                };
+                self.token_get(client, row).await
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
-    async fn vault_read(
+    async fn token_get(
         &self,
         client: &reqwest::Client,
-        endpoint: &str,
-        token_file: &Path,
-        namespace: Option<&str>,
-        mount: &str,
-        path: &str,
-        kv2: bool,
-        version: Option<u64>,
-        key: &str,
-        timeout_ms: u64,
+        row: TokenGet<'_>,
     ) -> Result<Vec<u8>, SourceError> {
-        let token = read_token(token_file, self.expected_uid).await?;
-        let mut url = endpoint_url(endpoint, true)?;
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|source| classified(SourceError::Config, &source))?;
-            segments.push("v1").push(mount);
-            if kv2 {
-                segments.push("data");
+        let token = read_token(row.token_file, self.expected_uid).await?;
+        let mut url = endpoint_url(row.endpoint, true)?;
+        url.path_segments_mut()
+            .map_err(|source| classified(SourceError::Config, &source))?
+            .extend(row.path);
+        if let Some((name, value)) = row.query {
+            url.query_pairs_mut().append_pair(name, value);
+        }
+        let request = client.get(url);
+        let request = match row.header {
+            TokenHeader::Bearer => request.bearer_auth(token.expose()),
+            TokenHeader::Vault { namespace } => {
+                let request = request.header("x-vault-token", token.expose());
+                match namespace {
+                    Some(namespace) => request.header("x-vault-namespace", namespace),
+                    None => request,
+                }
             }
-            for part in
-                logical_parts(path).map_err(|source| classified(SourceError::Config, &source))?
-            {
-                segments.push(part);
-            }
-        }
-        if let Some(version) = version {
-            url.query_pairs_mut()
-                .append_pair("version", &version.to_string());
-        }
-        let mut request = client.get(url).header("x-vault-token", token.expose());
-        if let Some(namespace) = namespace {
-            request = request.header("x-vault-namespace", namespace);
-        }
-        let value = bounded_json(request, timeout_ms).await?;
-        let data = if kv2 {
-            value.pointer("/data/data")
-        } else {
-            value.get("data")
-        }
-        .and_then(Value::as_object)
-        .ok_or(SourceError::Malformed)?;
-        reject_bootstrap_reflection(
-            scalar_bytes(data.get(key).ok_or(SourceError::Missing)?)?,
-            &[token.expose()],
-        )
+        };
+        let value = bounded_json(request, row.timeout_ms).await?;
+        reject_bootstrap_reflection(row.pick.material(&value)?, &[token.expose()])
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
-    async fn request_json(
-        &self,
-        client: &reqwest::Client,
-        method: Method,
-        url: Url,
-        authorization: Option<(header::HeaderName, String)>,
-        body: Option<Vec<u8>>,
-        timeout_ms: u64,
-    ) -> Result<Value, SourceError> {
-        let mut request = client.request(method, url);
-        if let Some((name, value)) = authorization {
-            request = request.header(name, value);
-        }
-        if let Some(body) = body {
-            request = request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body);
-        }
-        bounded_json(request, timeout_ms).await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     async fn aws_post(
         &self,
         client: &reqwest::Client,
-        endpoint: &str,
-        region: &str,
-        service: &str,
-        target: &str,
-        credentials_file: &Path,
-        body: Value,
-        timeout_ms: u64,
+        row: AwsPost<'_>,
     ) -> Result<(Value, AwsCredentialsFile), SourceError> {
+        let AwsPost {
+            endpoint,
+            region,
+            service,
+            target,
+            credentials_file,
+            body,
+            timeout_ms,
+        } = row;
         let credentials = read_aws_credentials(credentials_file, self.expected_uid).await?;
         let url = endpoint_url(endpoint, true)?;
         let host = url.host_str().ok_or(SourceError::Config)?;
@@ -1417,6 +1279,136 @@ impl MapResolver {
     }
 }
 
+struct TokenGet<'a> {
+    endpoint: &'a str,
+    token_file: &'a Path,
+    header: TokenHeader<'a>,
+    path: Vec<&'a str>,
+    query: Option<(&'static str, &'a str)>,
+    timeout_ms: u64,
+    pick: Pick<'a>,
+}
+
+enum TokenHeader<'a> {
+    Bearer,
+    Vault { namespace: Option<&'a str> },
+}
+
+enum Pick<'a> {
+    OnePasswordField(&'a str),
+    VaultData { object: &'static str, key: &'a str },
+    GcpPayload,
+    AzureValue,
+    KubernetesSecret(&'a str),
+    KubernetesConfigMap(&'a str),
+}
+
+impl Pick<'_> {
+    fn material(self, value: &Value) -> Result<Vec<u8>, SourceError> {
+        match self {
+            Self::OnePasswordField(field) => {
+                let fields = value
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .ok_or(SourceError::Malformed)?;
+                let mut matches = fields.iter().filter(|candidate| {
+                    candidate.get("id").and_then(Value::as_str) == Some(field)
+                        || candidate.get("label").and_then(Value::as_str) == Some(field)
+                });
+                let selected = matches.next().ok_or(SourceError::Missing)?;
+                if matches.next().is_some() {
+                    return Err(SourceError::Malformed);
+                }
+                scalar_bytes(selected.get("value").ok_or(SourceError::Missing)?)
+            }
+            Self::VaultData { object, key } => {
+                let data = value
+                    .pointer(object)
+                    .and_then(Value::as_object)
+                    .ok_or(SourceError::Malformed)?;
+                scalar_bytes(data.get(key).ok_or(SourceError::Missing)?)
+            }
+            Self::GcpPayload => {
+                let material = base64_at(value, "/payload/data")?;
+                let expected_crc = value
+                    .pointer("/payload/dataCrc32c")
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .or_else(|| value.as_u64().and_then(|value| u32::try_from(value).ok()))
+                    })
+                    .ok_or(SourceError::Malformed)?;
+                if crc32c(&material) != expected_crc {
+                    return Err(SourceError::Integrity);
+                }
+                Ok(material)
+            }
+            Self::AzureValue => scalar_bytes(value.get("value").ok_or(SourceError::Missing)?),
+            Self::KubernetesSecret(key) => {
+                base64_at(value, &format!("/data/{}", escape_pointer(key)))
+            }
+            Self::KubernetesConfigMap(key) => {
+                match value
+                    .pointer(&format!("/data/{}", escape_pointer(key)))
+                    .and_then(Value::as_str)
+                {
+                    Some(text) => Ok(text.as_bytes().to_vec()),
+                    None => base64_at(value, &format!("/binaryData/{}", escape_pointer(key))),
+                }
+            }
+        }
+    }
+}
+
+fn base64_at(value: &Value, pointer: &str) -> Result<Vec<u8>, SourceError> {
+    let encoded = value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .ok_or(SourceError::Missing)?;
+    STANDARD
+        .decode(encoded)
+        .map_err(|source| classified(SourceError::Malformed, &source))
+}
+
+struct AwsPost<'a> {
+    endpoint: &'a str,
+    region: &'a str,
+    service: &'static str,
+    target: &'static str,
+    credentials_file: &'a Path,
+    body: Value,
+    timeout_ms: u64,
+}
+
+enum Check<'a> {
+    Absolute(&'a Path),
+    Endpoint(&'a str),
+    HttpsEndpoint(&'a str),
+    Text(&'a str),
+    Segment(&'a str),
+    OneComponent(&'a str),
+    LogicalPath(&'a str),
+    TimeoutMs(u64),
+    Refuse(&'static str),
+}
+
+impl Check<'_> {
+    fn run(self) -> Result<(), &'static str> {
+        match self {
+            Self::Absolute(path) => validate_absolute(path),
+            Self::Endpoint(endpoint) => validate_endpoint(endpoint, true),
+            Self::HttpsEndpoint(endpoint) => validate_endpoint(endpoint, false),
+            Self::Text(value) => validate_text(value),
+            Self::Segment(value) => validate_locator_segment(value),
+            Self::OneComponent(value) => validate_one_component(value),
+            Self::LogicalPath(path) => logical_parts(path).map(drop),
+            Self::TimeoutMs(value) => validate_timeout(value),
+            Self::Refuse(reason) => Err(reason),
+        }
+    }
+}
+
 impl SecretSource {
     fn bootstrap_path(&self) -> Option<PathBuf> {
         match self {
@@ -1481,58 +1473,63 @@ impl SecretSource {
         }
     }
 
+    fn validate(&self) -> Result<(), &'static str> {
+        self.checks().into_iter().flatten().try_for_each(Check::run)
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "reshaped by the unit that next rewrites this"
+        reason = "one check row per SecretSource variant"
     )]
-    fn validate(&self) -> Result<(), &'static str> {
+    fn checks(&self) -> Vec<Option<Check<'_>>> {
+        use Check::{
+            Absolute, Endpoint, HttpsEndpoint, LogicalPath, OneComponent, Refuse, Segment, Text,
+            TimeoutMs,
+        };
         match self {
             Self::SecureFile { path } | Self::ChatgptSubscription { auth_file: path } => {
-                validate_absolute(path)
+                vec![Some(Absolute(path))]
             }
-            Self::SignedJwt(_) => Ok(()),
+            Self::SignedJwt(_) => Vec::new(),
             Self::HttpAssertion {
                 private_key,
                 issuer,
                 audience,
                 operation,
             } => {
-                validate_absolute(private_key)?;
                 let origin = |value: &str| {
                     Url::parse(value).is_ok_and(|url| {
                         url.scheme() == "https" && url.origin().ascii_serialization() == value
                     })
                 };
-                if !origin(issuer) || !origin(audience) {
-                    return Err("HTTP assertion issuer and audience must be exact HTTPS origins");
-                }
-                if operation.is_empty()
-                    || operation.len() > 128
-                    || !operation.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-                    })
-                {
-                    return Err("invalid HTTP assertion operation");
-                }
-                Ok(())
+                vec![
+                    Some(Absolute(private_key)),
+                    (!origin(issuer) || !origin(audience)).then_some(Refuse(
+                        "HTTP assertion issuer and audience must be exact HTTPS origins",
+                    )),
+                    (operation.is_empty()
+                        || operation.len() > 128
+                        || !operation.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                        }))
+                    .then_some(Refuse("invalid HTTP assertion operation")),
+                ]
             }
             Self::GithubApp {
+                app_id: _,
+                installation_id: _,
                 private_key,
                 repositories,
                 permissions,
-                ..
-            } => {
-                validate_absolute(private_key)?;
-                if repositories.as_ref().is_some_and(Vec::is_empty)
-                    || permissions.as_ref().is_some_and(BTreeMap::is_empty)
-                {
-                    return Err(
-                        "an empty repositories or permissions downscope; omit it to keep \
+            } => vec![
+                Some(Absolute(private_key)),
+                (repositories.as_ref().is_some_and(Vec::is_empty)
+                    || permissions.as_ref().is_some_and(BTreeMap::is_empty))
+                .then_some(Refuse(
+                    "an empty repositories or permissions downscope; omit it to keep \
                                 the installation's full grant",
-                    );
-                }
-                Ok(())
-            }
+                )),
+            ],
             Self::OAuth2Refresh {
                 record_path,
                 token_endpoint,
@@ -1540,29 +1537,31 @@ impl SecretSource {
                 timeout_ms,
                 seed_path,
                 refresh: _,
-            } => {
-                validate_absolute(record_path)?;
-                if let Some(seed_path) = seed_path {
-                    validate_absolute(seed_path)?;
-                }
-                validate_endpoint(token_endpoint, true)?;
-                validate_texts([client_id])?;
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                Some(Absolute(record_path)),
+                seed_path.as_deref().map(Absolute),
+                Some(Endpoint(token_endpoint)),
+                Some(Text(client_id)),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::KubernetesProjection {
                 root,
                 key,
                 declared_origin,
                 acknowledge_non_secret_source,
             } => {
-                validate_absolute(root)?;
-                validate_one_component(key)?;
-                if matches!(declared_origin, KubernetesProjectionOrigin::ConfigMap)
-                    && !acknowledge_non_secret_source
-                {
-                    return Err("ConfigMap projection requires acknowledgeNonSecretSource: true");
-                }
-                Ok(())
+                let refuse = match declared_origin {
+                    KubernetesProjectionOrigin::ConfigMap => !acknowledge_non_secret_source,
+                    KubernetesProjectionOrigin::Secret
+                    | KubernetesProjectionOrigin::ServiceAccountToken => false,
+                };
+                vec![
+                    Some(Absolute(root)),
+                    Some(OneComponent(key)),
+                    refuse.then_some(Refuse(
+                        "ConfigMap projection requires acknowledgeNonSecretSource: true",
+                    )),
+                ]
             }
             Self::OnePasswordConnect {
                 endpoint,
@@ -1571,46 +1570,55 @@ impl SecretSource {
                 item,
                 field,
                 timeout_ms,
-            } => {
-                validate_endpoint(endpoint, true)?;
-                validate_absolute(token_file)?;
-                validate_texts([vault, item, field])?;
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                Some(Endpoint(endpoint)),
+                Some(Absolute(token_file)),
+                Some(Text(vault)),
+                Some(Text(item)),
+                Some(Text(field)),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::VaultKv1 {
                 endpoint,
                 token_file,
+                namespace,
                 mount,
                 path,
                 key,
                 timeout_ms,
-                ..
-            }
-            | Self::VaultKv2 {
+            } => vec![
+                Some(Endpoint(endpoint)),
+                Some(Absolute(token_file)),
+                Some(Text(mount)),
+                Some(Text(path)),
+                Some(Text(key)),
+                Some(Segment(mount)),
+                Some(LogicalPath(path)),
+                namespace.as_deref().map(Text),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
+            Self::VaultKv2 {
                 endpoint,
                 token_file,
+                namespace,
                 mount,
                 path,
                 key,
+                version,
                 timeout_ms,
-                ..
-            } => {
-                validate_endpoint(endpoint, true)?;
-                validate_absolute(token_file)?;
-                validate_texts([mount, path, key])?;
-                validate_locator_segment(mount)?;
-                logical_parts(path)?;
-                if let Self::VaultKv2 {
-                    version: Some(0), ..
-                } = self
-                {
-                    return Err("Vault KV v2 version must be greater than zero");
-                }
-                if let Self::VaultKv1 { namespace, .. } | Self::VaultKv2 { namespace, .. } = self {
-                    validate_optional_text(namespace.as_ref())?;
-                }
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                Some(Endpoint(endpoint)),
+                Some(Absolute(token_file)),
+                Some(Text(mount)),
+                Some(Text(path)),
+                Some(Text(key)),
+                Some(Segment(mount)),
+                Some(LogicalPath(path)),
+                (*version == Some(0))
+                    .then_some(Refuse("Vault KV v2 version must be greater than zero")),
+                namespace.as_deref().map(Text),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::AwsSecretsManager {
                 endpoint,
                 region,
@@ -1619,39 +1627,35 @@ impl SecretSource {
                 version_id,
                 version_stage,
                 timeout_ms,
-            } => {
-                if version_id.is_some() && version_stage.is_some() {
-                    return Err("AWS versionId and versionStage are mutually exclusive");
-                }
-                if let Some(endpoint) = endpoint {
-                    validate_endpoint(endpoint, true)?;
-                }
-                validate_absolute(credentials_file)?;
-                validate_texts([region, secret_id])?;
-                validate_locator_segment(region)?;
-                validate_optional_text(version_id.as_ref())?;
-                validate_optional_text(version_stage.as_ref())?;
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                (version_id.is_some() && version_stage.is_some()).then_some(Refuse(
+                    "AWS versionId and versionStage are mutually exclusive",
+                )),
+                endpoint.as_deref().map(Endpoint),
+                Some(Absolute(credentials_file)),
+                Some(Text(region)),
+                Some(Text(secret_id)),
+                Some(Segment(region)),
+                version_id.as_deref().map(Text),
+                version_stage.as_deref().map(Text),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::AwsSsmParameter {
                 endpoint,
                 region,
                 credentials_file,
                 name,
+                selector,
                 timeout_ms,
-                ..
-            } => {
-                if let Some(endpoint) = endpoint {
-                    validate_endpoint(endpoint, true)?;
-                }
-                validate_absolute(credentials_file)?;
-                validate_texts([region, name])?;
-                validate_locator_segment(region)?;
-                if let Self::AwsSsmParameter { selector, .. } = self {
-                    validate_optional_text(selector.as_ref())?;
-                }
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                endpoint.as_deref().map(Endpoint),
+                Some(Absolute(credentials_file)),
+                Some(Text(region)),
+                Some(Text(name)),
+                Some(Segment(region)),
+                selector.as_deref().map(Text),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::GcpSecretManager {
                 endpoint,
                 token_file,
@@ -1660,43 +1664,37 @@ impl SecretSource {
                 secret,
                 version,
                 timeout_ms,
-            } => {
-                if location.is_some() && endpoint.is_none() {
-                    return Err("regional GCP secrets require an explicit regional endpoint");
-                }
-                if let Some(endpoint) = endpoint {
-                    validate_endpoint(endpoint, true)?;
-                }
-                validate_absolute(token_file)?;
-                validate_texts([project, secret, version])?;
-                validate_locator_segment(project)?;
-                validate_locator_segment(secret)?;
-                validate_locator_segment(version)?;
-                validate_optional_text(location.as_ref())?;
-                if let Some(location) = location {
-                    validate_locator_segment(location)?;
-                }
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                (location.is_some() && endpoint.is_none()).then_some(Refuse(
+                    "regional GCP secrets require an explicit regional endpoint",
+                )),
+                endpoint.as_deref().map(Endpoint),
+                Some(Absolute(token_file)),
+                Some(Text(project)),
+                Some(Text(secret)),
+                Some(Text(version)),
+                Some(Segment(project)),
+                Some(Segment(secret)),
+                Some(Segment(version)),
+                location.as_deref().map(Text),
+                location.as_deref().map(Segment),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::AzureKeyVault {
                 vault_url,
                 token_file,
                 secret,
+                version,
                 timeout_ms,
-                ..
-            } => {
-                validate_endpoint(vault_url, true)?;
-                validate_absolute(token_file)?;
-                validate_texts([secret])?;
-                validate_locator_segment(secret)?;
-                if let Self::AzureKeyVault { version, .. } = self {
-                    validate_optional_text(version.as_ref())?;
-                    if let Some(version) = version {
-                        validate_locator_segment(version)?;
-                    }
-                }
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                Some(Endpoint(vault_url)),
+                Some(Absolute(token_file)),
+                Some(Text(secret)),
+                Some(Segment(secret)),
+                version.as_deref().map(Text),
+                version.as_deref().map(Segment),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::KubernetesTokenRequest {
                 endpoint,
                 bootstrap_root,
@@ -1707,19 +1705,21 @@ impl SecretSource {
                 audience,
                 expiration_seconds,
                 timeout_ms,
-            } => {
-                validate_endpoint(endpoint, false)?;
-                validate_absolute(bootstrap_root)?;
-                validate_one_component(token_key)?;
-                validate_one_component(ca_key)?;
-                validate_texts([namespace, service_account, audience])?;
-                validate_locator_segment(namespace)?;
-                validate_locator_segment(service_account)?;
-                if *expiration_seconds < 600 {
-                    return Err("TokenRequest expirationSeconds must be at least 600");
-                }
-                validate_timeout(*timeout_ms)
-            }
+            } => vec![
+                Some(HttpsEndpoint(endpoint)),
+                Some(Absolute(bootstrap_root)),
+                Some(OneComponent(token_key)),
+                Some(OneComponent(ca_key)),
+                Some(Text(namespace)),
+                Some(Text(service_account)),
+                Some(Text(audience)),
+                Some(Segment(namespace)),
+                Some(Segment(service_account)),
+                (*expiration_seconds < 600).then_some(Refuse(
+                    "TokenRequest expirationSeconds must be at least 600",
+                )),
+                Some(TimeoutMs(*timeout_ms)),
+            ],
             Self::KubernetesApi {
                 endpoint,
                 token_file,
@@ -1730,18 +1730,24 @@ impl SecretSource {
                 acknowledge_non_secret_source,
                 timeout_ms,
             } => {
-                validate_endpoint(endpoint, true)?;
-                validate_absolute(token_file)?;
-                validate_texts([namespace, name, key])?;
-                for segment in [namespace, name, key] {
-                    validate_locator_segment(segment)?;
-                }
-                if matches!(object_kind, KubernetesObjectKind::ConfigMap)
-                    && !acknowledge_non_secret_source
-                {
-                    return Err("ConfigMap source requires acknowledgeNonSecretSource: true");
-                }
-                validate_timeout(*timeout_ms)
+                let refuse = match object_kind {
+                    KubernetesObjectKind::ConfigMap => !acknowledge_non_secret_source,
+                    KubernetesObjectKind::Secret => false,
+                };
+                vec![
+                    Some(Endpoint(endpoint)),
+                    Some(Absolute(token_file)),
+                    Some(Text(namespace)),
+                    Some(Text(name)),
+                    Some(Text(key)),
+                    Some(Segment(namespace)),
+                    Some(Segment(name)),
+                    Some(Segment(key)),
+                    refuse.then_some(Refuse(
+                        "ConfigMap source requires acknowledgeNonSecretSource: true",
+                    )),
+                    Some(TimeoutMs(*timeout_ms)),
+                ]
             }
         }
     }
@@ -2770,20 +2776,12 @@ fn validate_locator_segment(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_optional_text(value: Option<&String>) -> Result<(), &'static str> {
-    match value {
-        Some(value) => validate_texts([value]),
-        None => Ok(()),
-    }
-}
-
-fn validate_texts<'a>(values: impl IntoIterator<Item = &'a String>) -> Result<(), &'static str> {
-    if values.into_iter().any(|value| {
-        value.is_empty()
-            || value.len() > 4096
-            || value.trim() != value
-            || value.bytes().any(|byte| byte.is_ascii_control())
-    }) {
+fn validate_text(value: &str) -> Result<(), &'static str> {
+    if value.is_empty()
+        || value.len() > 4096
+        || value.trim() != value
+        || value.bytes().any(|byte| byte.is_ascii_control())
+    {
         return Err("locator parts must be nonempty bounded text without controls");
     }
     Ok(())
