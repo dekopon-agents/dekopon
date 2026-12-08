@@ -2537,6 +2537,15 @@ fn errexit_leaves_a_tested_status_alone() {
             outcome.output
         );
     }
+    for (script, status) in [
+        ("set -e\n[[ \"$(false && :)\" == x ]]\necho after", 1),
+        ("set -e\n{ :; } >$(false && :)\necho after", 2),
+        ("set -e\nf() { false && :; }\n{ f; }\necho after", 1),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+    }
     let outcome = run("set -e\ntrue && nosuchcmd\necho after");
     assert_eq!(outcome.exit_code.get(), 127);
     assert!(!outcome.output.contains("after"), "{outcome:?}");

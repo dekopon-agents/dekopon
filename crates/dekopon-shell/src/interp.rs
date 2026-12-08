@@ -1269,7 +1269,7 @@ impl<'a> Evaluator<'a> {
                     Flow::Break(level) => return Ok(unwind_break(level)),
                     Flow::Continue(level) if level > 1 => return Ok(Flow::Continue(level - 1)),
                     Flow::Continue(_) | Flow::Normal => continue,
-                    terminal => return Ok(terminal),
+                    Flow::Return(_) | Flow::Exit(_) => return Ok(flow),
                 }
             }
             let satisfied = if statement.until {
@@ -1342,9 +1342,15 @@ impl<'a> Evaluator<'a> {
     }
 
     fn trips(&self, pipeline: &Pipeline) -> bool {
-        let exempt_compound = self.status_origin == StatusOrigin::Exempt
-            && matches!(pipeline.commands.as_slice(), [Command::Compound { .. }]);
-        !pipeline.negated && !exempt_compound
+        let compound = match pipeline.commands.as_slice() {
+            [Command::Compound { .. }] => true,
+            [Command::Simple(_)] | [] | [_, _, ..] => false,
+        };
+        let exempt = match self.status_origin {
+            StatusOrigin::Exempt => compound,
+            StatusOrigin::Checked => false,
+        };
+        !pipeline.negated && !exempt
     }
 
     fn run_read(
@@ -3008,6 +3014,7 @@ impl<'a> Evaluator<'a> {
         };
 
         self.budget.charge_step()?;
+        let origin = self.status_origin;
         let flow = self.nested(|this| {
             let positional = arguments
                 .iter()
@@ -3057,7 +3064,9 @@ impl<'a> Evaluator<'a> {
             }
             this.frames.pop();
             Ok::<_, FatalError>(flow)
-        })?;
+        });
+        self.status_origin = origin;
+        let flow = flow?;
 
         let mut result = CommandResult::status(self.last_status);
         retain_value(&self.budget, &result.value, &mut result.retained)?;
@@ -4538,7 +4547,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<CommandResult, CommandFailure> {
-        let (flow, mut captured) = self.nested(|this| {
+        let origin = self.status_origin;
+        let nested = self.nested(|this| {
             let frames = this.copy_frames()?;
             let saved_frames = std::mem::replace(&mut this.frames, frames);
             let globals = Arc::clone(&this.globals);
@@ -4561,7 +4571,9 @@ impl<'a> Evaluator<'a> {
             this.last_status = status;
             this.last_substitution_status = status;
             Ok::<_, CommandFailure>((flow, captured))
-        })?;
+        });
+        self.status_origin = origin;
+        let (flow, mut captured) = nested?;
         let flow = flow.map_err(CommandFailure::Fatal)?;
 
         if let Flow::Exit(status) = flow {
