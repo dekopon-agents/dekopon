@@ -75,6 +75,12 @@ impl fmt::Display for TokenKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LexError {
     Backtick,
+    AnsiCQuoted,
+    LocaleQuoted,
+    AnchoredReplacement {
+        name: String,
+        anchor: char,
+    },
     UnterminatedHereDocument {
         delimiter: String,
     },
@@ -127,6 +133,9 @@ impl std::fmt::Display for LexError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Backtick => formatter.write_str("backtick command substitution is not supported; use `$( ... )`, which nests and quotes cleanly"),
+            Self::AnsiCQuoted => formatter.write_str("ANSI-C quoting `$'...'` is not supported; put the literal character inside single quotes instead, as in a real tab or newline between `'` and `'`"),
+            Self::LocaleQuoted => formatter.write_str("locale quoting `$\"...\"` is not supported; use plain double quotes, as in `\"...\"`"),
+            Self::AnchoredReplacement { name, anchor } => write!(formatter, "the anchored replacement `${{{name}/{anchor}pattern/replacement}}` is not supported; this shell keeps `${{{name}/pattern/replacement}}`, `${{{name}//pattern/replacement}}`, and `#` and `%` to strip a prefix or suffix"),
             Self::UnterminatedHereDocument { delimiter } => write!(formatter, "unterminated here-document: the script ended before a line containing exactly {:?}", delimiter),
             Self::TrailingBackslash => formatter.write_str("script ends with a trailing backslash"),
             Self::UnterminatedSingleQuoted => formatter.write_str("unterminated single-quoted string"),
@@ -643,6 +652,12 @@ impl<'a> Lexer<'a> {
             return Ok(None);
         };
         match next {
+            '\'' if matches!(enclosure, Enclosure::Bare) => {
+                Err(ParseError::lexical(self.line, LexError::AnsiCQuoted))
+            }
+            '"' if matches!(enclosure, Enclosure::Bare) => {
+                Err(ParseError::lexical(self.line, LexError::LocaleQuoted))
+            }
             '(' => {
                 self.chars.next();
                 if self.chars.peek().map(|(_, character)| *character) == Some('(') {
@@ -888,6 +903,14 @@ impl<'a> Lexer<'a> {
                 let all = self.chars.peek().map(|(_, character)| *character) == Some('/');
                 if all {
                     self.chars.next();
+                } else if let Some((_, anchor @ ('#' | '%'))) = self.chars.peek().copied() {
+                    return Err(ParseError::lexical(
+                        line,
+                        LexError::AnchoredReplacement {
+                            name: name.to_owned(),
+                            anchor,
+                        },
+                    ));
                 }
                 let (pattern, terminator) =
                     self.read_modifier_word(line, &['/', '}'], Enclosure::Bare)?;
@@ -1653,6 +1676,20 @@ mod tests {
                     other: '@',
                 },
             ),
+            (
+                "echo ${x/#ab/X}",
+                LexError::AnchoredReplacement {
+                    name: "x".to_owned(),
+                    anchor: '#',
+                },
+            ),
+            (
+                "echo ${x/%ab/X}",
+                LexError::AnchoredReplacement {
+                    name: "x".to_owned(),
+                    anchor: '%',
+                },
+            ),
             ("echo ${}", LexError::EmptyParameter),
             ("echo ${name", LexError::UnterminatedParameter),
             (
@@ -1713,6 +1750,47 @@ mod tests {
                 .expect_err(source);
             assert_eq!(error, ParseError::lexical(1, expected), "{source}");
         }
+    }
+
+    #[test]
+    fn dollar_quotes_are_refused_in_a_bare_word_and_stay_literal_where_bash_keeps_them() {
+        for (source, expected) in [
+            (r"printf '%s' $'a\tb'", LexError::AnsiCQuoted),
+            (r"IFS=$'\n'", LexError::AnsiCQuoted),
+            (r#"echo $"hello""#, LexError::LocaleQuoted),
+        ] {
+            let error = tokenize(source).expect_err(source);
+            assert_eq!(error, ParseError::lexical(1, expected), "{source}");
+        }
+        assert_eq!(
+            single_word(r#""$'a\tb'""#),
+            vec![WordPart::DoubleQuoted(vec![WordPart::Literal(
+                r"$'a\tb'".to_owned()
+            )])]
+        );
+        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n")[1] else {
+            panic!("expected a here-document token");
+        };
+        assert_eq!(
+            body.parts,
+            vec![WordPart::Literal(r#"$'a\tb' $"hello""#.to_owned())]
+        );
+        let global = single_word("${x//#ab/X}");
+        let [WordPart::Parameter(Parameter::Named { modifier, .. })] = global.as_slice() else {
+            panic!("expected one parameter");
+        };
+        assert_eq!(
+            *modifier,
+            Modifier::Replace {
+                all: true,
+                pattern: crate::ast::Pattern::Literal(Word {
+                    parts: vec![WordPart::Literal("#ab".to_owned())],
+                }),
+                replacement: Word {
+                    parts: vec![WordPart::Literal("X".to_owned())],
+                },
+            }
+        );
     }
 
     #[test]
