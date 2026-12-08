@@ -100,6 +100,17 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
 }
 
 #[test]
+fn string_escapes_decode_to_utf8_bytes() {
+    let (result, output, _) = run(
+        &[r#"{n=gsub("\302\240"," ");printf "%d %s \x27%s\x27 \342\234\223\n",n,$0,"q"}"#],
+        b"a\xc2\xa0b\n",
+        Limits::default(),
+    );
+    assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8(output).unwrap(), "1 a b 'q' \u{2713}\n");
+}
+
+#[test]
 fn argv_initialization_is_ordered_and_fields_do_not_resplit_on_assignment() {
     for (args, input, expected) in [
         (vec!["-F:", "{print $1,$NF}"], "root:x:0:sh\n", "root sh\n"),
@@ -309,6 +320,10 @@ fn argv_triggers_the_frozen_refusals_before_input_exists() {
         (vec!["-vRS=x", "{}"], Refusal::RecordSeparator),
         (vec!["-v", "", "{}"], Refusal::BadVariable("".into())),
         (vec!["-F", "", "{}"], Refusal::EmptySeparator),
+        (
+            vec!["-F", r"\377", "{}"],
+            Refusal::NonUtf8Escape(r"\377".into()),
+        ),
         (vec!["-va=1", "{a[1]}"], Refusal::ScalarArray("a".into())),
     ] {
         let budget = Budget::start(Limits::default());

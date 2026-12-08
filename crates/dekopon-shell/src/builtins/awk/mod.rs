@@ -260,7 +260,8 @@ pub(crate) fn parse(
                 parse::check_name(name)?;
                 (name, value)
             };
-            let value = Text::build(value.len(), budget, || lex::escapes(value))?;
+            let decoded = lex::escapes(value).ok_or_else(|| Refusal::NonUtf8Escape(raw.into()))?;
+            let value = Text::build(value.len(), budget, || decoded)?;
             if field {
                 if value.as_str().is_empty() {
                     return Err(Refusal::EmptySeparator.into());

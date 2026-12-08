@@ -273,7 +273,13 @@ impl<'a> Lexer<'a> {
         let mut source = String::new();
         while let Some(c) = self.take() {
             match c {
-                '"' => return Ok(escapes(&source)),
+                '"' => {
+                    return escapes(&source).ok_or_else(|| AwkError::Syntax {
+                        line,
+                        column,
+                        expected: "escapes that decode to UTF-8 text".into(),
+                    });
+                }
                 '\n' => break,
                 '\\' => match self.take() {
                     Some('\n') => {}
@@ -379,55 +385,65 @@ impl Bracket {
     }
 }
 
-fn escaped(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(char, bool)> {
-    let c = chars.next()?;
-    let value = match c {
-        '"' => '"',
-        '/' => '/',
-        '\\' => return Some(('\\', false)),
-        'a' => '\x07',
-        'b' => '\x08',
-        'f' => '\x0c',
-        'n' => '\n',
-        'r' => '\r',
-        't' => '\t',
-        'v' => '\x0b',
-        '0'..='7' => {
-            let mut number = c as u32 - '0' as u32;
-            for _ in 0..2 {
-                if let Some(next) = chars.peek().copied().filter(|c| ('0'..='7').contains(c)) {
-                    number = number * 8 + next as u32 - '0' as u32;
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            char::from_u32(number).unwrap_or('\0')
-        }
-        c => return Some((c, false)),
-    };
-    Some((value, true))
+enum Escape {
+    Byte(u8),
+    Kept(char),
 }
 
-pub(super) fn escapes(source: &str) -> String {
-    let mut output = String::new();
+fn escaped(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Escape> {
+    let c = chars.next()?;
+    let digits = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, radix, first, max| {
+        let mut number = first;
+        for _ in 0..max {
+            match chars.peek().and_then(|c| c.to_digit(radix)) {
+                Some(digit) => {
+                    number = number * radix + digit;
+                    chars.next();
+                }
+                None => break,
+            }
+        }
+        Escape::Byte(number as u8)
+    };
+    Some(match c {
+        '"' => Escape::Byte(b'"'),
+        '/' => Escape::Byte(b'/'),
+        'a' => Escape::Byte(0x07),
+        'b' => Escape::Byte(0x08),
+        'f' => Escape::Byte(0x0c),
+        'n' => Escape::Byte(b'\n'),
+        'r' => Escape::Byte(b'\r'),
+        't' => Escape::Byte(b'\t'),
+        'v' => Escape::Byte(0x0b),
+        '0'..='7' => digits(chars, 8, c as u32 - '0' as u32, 2),
+        'x' if chars.peek().is_some_and(char::is_ascii_hexdigit) => digits(chars, 16, 0, 2),
+        c => Escape::Kept(c),
+    })
+}
+
+pub(super) fn escapes(source: &str) -> Option<String> {
+    let mut output = Vec::with_capacity(source.len());
     let mut chars = source.chars().peekable();
+    let push = |output: &mut Vec<u8>, c: char| {
+        output.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    };
     while let Some(c) = chars.next() {
         if c != '\\' {
-            output.push(c);
+            push(&mut output, c);
             continue;
         }
         match escaped(&mut chars) {
-            Some((c, translated)) => {
-                if !translated && c != '\\' {
-                    output.push('\\');
+            Some(Escape::Byte(byte)) => output.push(byte),
+            Some(Escape::Kept(c)) => {
+                if c != '\\' {
+                    output.push(b'\\');
                 }
-                output.push(c);
+                push(&mut output, c);
             }
-            None => output.push('\\'),
+            None => output.push(b'\\'),
         }
     }
-    output
+    String::from_utf8(output).ok()
 }
 
 pub(super) fn rewrite_regex(source: &str) -> Result<String, Refusal> {
@@ -437,10 +453,17 @@ pub(super) fn rewrite_regex(source: &str) -> Result<String, Refusal> {
     while let Some(c) = chars.next() {
         if c == '\\' {
             output.push('\\');
-            if let Some((c, translated)) = escaped(&mut chars) {
-                if translated && !"\\.^$|?*+()[]{}-".contains(c) {
-                    output.pop();
-                }
+            if let Some(escape) = escaped(&mut chars) {
+                let c = match escape {
+                    Escape::Byte(byte) => {
+                        let c = char::from(byte);
+                        if !"\\.^$|?*+()[]{}-".contains(c) {
+                            output.pop();
+                        }
+                        c
+                    }
+                    Escape::Kept(c) => c,
+                };
                 output.push(c);
                 bracket.character(c, true);
             }
