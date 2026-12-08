@@ -546,6 +546,9 @@ answers every probe `unauthenticated`, and never becomes ready. */}}
 {{- if or (eq .Values.gateway.chatgpt.subdir ".") (eq .Values.gateway.chatgpt.subdir "..") -}}
 {{- fail "gateway.chatgpt.subdir must not be . or .." -}}
 {{- end -}}
+{{- if eq .Values.gateway.chatgpt.subdir "config-check" -}}
+{{- fail "gateway.chatgpt.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.gateway.chatgpt.fileName) -}}
 {{- fail (printf "gateway.chatgpt.fileName must be one path segment, got %q" .Values.gateway.chatgpt.fileName) -}}
 {{- end -}}
@@ -569,6 +572,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- end -}}
 {{- if or (eq .Values.broker.chatgpt.subdir ".") (eq .Values.broker.chatgpt.subdir "..") -}}
 {{- $problems = append $problems "broker.chatgpt.subdir must not be . or .." -}}
+{{- end -}}
+{{- if eq .Values.broker.chatgpt.subdir "config-check" -}}
+{{- $problems = append $problems "broker.chatgpt.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.broker.chatgpt.fileName) -}}
 {{- $problems = append $problems (printf "broker.chatgpt.fileName must be one path segment, got %q" .Values.broker.chatgpt.fileName) -}}
@@ -623,6 +629,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "gateway.journal.subdir must be one non-dot path segment joined onto paths.stateDir, got %q" $subdir) -}}
 {{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "gateway.journal.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- $taken := dict "gateway.chatgpt.subdir" (and (include "dekopon.chatgptEnabled" .) .Values.gateway.chatgpt.subdir) "broker.chatgpt.subdir" (and (include "dekopon.brokerChatgptEnabled" .) .Values.broker.chatgpt.subdir) "broker.providerSet.subdir" (and (include "dekopon.providerSetEnabled" .) .Values.broker.providerSet.subdir) -}}
 {{- range $name, $other := $taken -}}
 {{- if eq $other $subdir -}}
@@ -645,6 +654,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- $subdir := .Values.gateway.wakes.subdir -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "gateway.wakes.subdir must be one non-dot path segment joined onto paths.stateDir, got %q" $subdir) -}}
+{{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "gateway.wakes.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
 {{- end -}}
 {{- $taken := dict "gateway.journal.subdir" (and (include "dekopon.journalEnabled" .) .Values.gateway.journal.subdir) "gateway.chatgpt.subdir" (and (include "dekopon.chatgptEnabled" .) .Values.gateway.chatgpt.subdir) "broker.chatgpt.subdir" (and (include "dekopon.brokerChatgptEnabled" .) .Values.broker.chatgpt.subdir) "broker.providerSet.subdir" (and (include "dekopon.providerSetEnabled" .) .Values.broker.providerSet.subdir) -}}
 {{- range $name, $other := $taken -}}
@@ -674,6 +686,9 @@ same reason: an operator who fixes one only to be told about the next has to rol
 {{- $subdir := .Values.broker.providerSet.subdir -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "broker.providerSet.subdir must be one non-dot path segment joined onto paths.stateDir, got %q; the lock and the store have to live on the claim" $subdir) -}}
+{{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "broker.providerSet.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate lock there and the running broker would restart onto it" -}}
 {{- end -}}
 {{- if and (include "dekopon.brokerChatgptEnabled" .) (eq $subdir .Values.broker.chatgpt.subdir) -}}
 {{- $problems = append $problems (printf "broker.providerSet.subdir and broker.chatgpt.subdir are both %q; they are separate subtrees of one claim and the broker would mount the same directory twice" $subdir) -}}
@@ -750,6 +765,9 @@ broker that lands mid-invocation. */}}
 {{- end -}}
 
 {{- $records := .Values.broker.oauth2Records -}}
+{{- if eq $records.subdir "config-check" -}}
+{{- fail "broker.oauth2Records.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*$" $records.subdir)) (eq $records.subdir .Values.broker.chatgpt.subdir) (eq $records.subdir .Values.gateway.chatgpt.subdir) (eq $records.subdir .Values.broker.providerSet.subdir) (eq $records.subdir .Values.gateway.journal.subdir) (eq $records.subdir .Values.gateway.wakes.subdir) -}}
 {{- fail "broker.oauth2Records.subdir must be a distinct non-dot state-claim segment" -}}
 {{- end -}}

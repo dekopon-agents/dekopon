@@ -8,6 +8,10 @@
 # against a fixture built to match a Kubernetes projected volume exactly: real files under
 # ..<timestamp>/, ..data -> ..<timestamp>, and key -> ..data/key.
 #
+# It also asserts that the chart refuses to render when any of the six state subdirectories
+# (providerSet, journal, wakes, oauth2Records, either ChatGPT credential directory) is config-check,
+# with or without configCheck.enabled.
+#
 # It asserts the filesystem tiers as each distinct UID and runs the rendered config-check
 # init and the broker built from this checkout, on the image's runtime base, against a non-sticky
 # tmpfs before accepting the hook.
@@ -902,6 +906,33 @@ if helm template shared-set "$chart_dir" -f "$values" \
   exit 1
 fi
 echo "PASS the provider set cannot claim the gateway's credential directory"
+
+refuse_config_check() {
+  local key="$1"; shift
+  local with
+  for with in without with; do
+    local check=()
+    if [ "$with" = with ]; then
+      check=(--set configCheck.enabled=true --set configCheck.broker.configMap=candidate-broker)
+    fi
+    if out=$(helm template refuse-check "$chart_dir" -f "$values" --set state.existingClaim=refuse-state \
+      "$@" --set "$key=config-check" "${check[@]}" 2>&1); then
+      echo "FAIL $key=config-check rendered ($with configCheck.enabled)" >&2
+      exit 1
+    fi
+    if ! grep -q "$key must not be config-check, the broker config-check directory" <<<"$out"; then
+      echo "FAIL $key=config-check was refused for another reason ($with configCheck.enabled): $out" >&2
+      exit 1
+    fi
+  done
+  echo "PASS $key cannot be config-check"
+}
+refuse_config_check broker.providerSet.subdir --set broker.providerSet.enabled=true
+refuse_config_check gateway.journal.subdir --set gateway.journal.enabled=true --set gateway.assets.enabled=true
+refuse_config_check gateway.wakes.subdir --set gateway.wakes.enabled=true
+refuse_config_check broker.oauth2Records.subdir
+refuse_config_check gateway.chatgpt.subdir --set gateway.chatgpt.enabled=true --set gateway.chatgpt.existingSecret=dekopon-chatgpt-auth
+refuse_config_check broker.chatgpt.subdir --set broker.chatgpt.enabled=true --set broker.chatgpt.existingSecret=dekopon-broker-chatgpt-auth
 
 if helm template shadow-set "$chart_dir" -f "$values" \
   --set broker.providerSet.enabled=true \
