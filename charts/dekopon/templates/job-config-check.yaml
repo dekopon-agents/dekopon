@@ -240,6 +240,11 @@ spec:
               mountPath: /etc/dekopon-proxy-tls
               readOnly: true
 {{- end }}
+{{- if and .Values.gateway.enabled .Values.gateway.control.tlsSecret }}
+            - name: control-tls
+              mountPath: /etc/dekopon-control-tls
+              readOnly: true
+{{- end }}
 {{- range $skills }}
             - name: {{ .volume }}
               mountPath: {{ $.Values.paths.skillsDir }}/{{ .skill }}
@@ -251,6 +256,11 @@ spec:
         - name: proxy-tls
           secret:
             secretName: {{ .Values.gateway.proxy.tlsSecret }}
+{{- end }}
+{{- if and $check.gateway.configMap .Values.gateway.enabled .Values.gateway.control.tlsSecret }}
+        - name: control-tls
+          secret:
+            secretName: {{ .Values.gateway.control.tlsSecret }}
 {{- end }}
         - name: check
           emptyDir:

@@ -508,6 +508,14 @@ gateway:
     port: 9090
     tlsSecret: ""
 
+  # Server certificate for the controlApi listener, which binds loopback, so no port or Service.
+  # The Secret holds tls.crt and tls.key, mounted read-only at /etc/dekopon-control-tls in the
+  # gateway and the gateway config check: point controlApi.certFile and controlApi.keyFile at
+  # those two files. The broker never mounts it; it trusts the issuing CA through its own
+  # http.extraCABundles.
+  control:
+    tlsSecret: ""
+
 # ---------------------------------------------------------------------------------------------
 # Configuration check
 # ---------------------------------------------------------------------------------------------

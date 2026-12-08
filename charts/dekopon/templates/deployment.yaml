@@ -503,6 +503,11 @@ spec:
               mountPath: /etc/dekopon-proxy-tls
               readOnly: true
 {{- end }}
+{{- if .Values.gateway.control.tlsSecret }}
+            - name: control-tls
+              mountPath: /etc/dekopon-control-tls
+              readOnly: true
+{{- end }}
             - name: gateway-tmp
               mountPath: /tmp
 {{- if .Values.otlp.caBundle.configMap }}
@@ -638,6 +643,11 @@ spec:
         - name: proxy-tls
           secret:
             secretName: {{ .Values.gateway.proxy.tlsSecret }}
+{{- end }}
+{{- if and .Values.gateway.enabled .Values.gateway.control.tlsSecret }}
+        - name: control-tls
+          secret:
+            secretName: {{ .Values.gateway.control.tlsSecret }}
 {{- end }}
         # Chat payload leases use private scratch files, not pod memory.
         - name: gateway-tmp

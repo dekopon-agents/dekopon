@@ -437,6 +437,26 @@ def test_against_config_mounts_the_live_catalog_from_the_deployment_source():
                 assert "catalog" not in volumes
 
 
+def test_control_tls_mounts_only_the_gateway_and_its_check():
+    path = "/etc/dekopon-control-tls"
+    mount = {"name": "control-tls", "mountPath": path, "readOnly": True}
+    for secret in ("", "dekopon-control-tls"):
+        extra = ("--set", f"gateway.control.tlsSecret={secret}") if secret else ()
+        docs, _, pod, volumes, _, _, _ = render("-f", str(DIRECTORY), *CHECK, *extra)
+        job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+        spec = job["spec"]["template"]["spec"]
+        containers = pod["spec"]["initContainers"] + pod["spec"]["containers"] + spec["initContainers"] + spec["containers"]
+        assert {c["name"] for c in containers} >= {"broker", "gateway", "check-gateway"}
+        mounted = [
+            (c["name"], m) for c in containers for m in c["volumeMounts"]
+            if m["name"] == "control-tls" or m["mountPath"] == path
+        ]
+        assert mounted == ([("gateway", mount), ("check-gateway", mount)] if secret else []), mounted
+        volume = {"name": "control-tls", "secret": {"secretName": secret}} if secret else None
+        assert volumes.get("control-tls") == volume
+        assert {v["name"]: v for v in spec["volumes"]}.get("control-tls") == volume
+
+
 def test_console_trusts_the_gateway_otlp_ca():
     def certificate(container):
         return [e for e in container["env"] if e["name"] == "OTEL_EXPORTER_OTLP_CERTIFICATE"]
@@ -474,4 +494,5 @@ if __name__ == "__main__":
     test_obsolete_and_malformed_skill_values_fail_the_render()
     test_a_skill_override_of_only_its_configmap_keeps_inherited_items()
     test_against_config_mounts_the_live_catalog_from_the_deployment_source()
+    test_control_tls_mounts_only_the_gateway_and_its_check()
     test_console_trusts_the_gateway_otlp_ca()
