@@ -24,6 +24,7 @@ use dekopon_core::{
         sweep_private_temporaries, sync_directory,
     },
     read_trusted_file,
+    yaml::{self, YamlError},
 };
 use futures_util::{StreamExt as _, stream};
 use http_auth::parser::ChallengeParser;
@@ -610,7 +611,7 @@ pub(crate) async fn load_locked_digest(
     expected_uid: u32,
 ) -> Result<(Vec<LockedProviderSource>, String), ProviderManagerError> {
     let bytes = read_secure_file(lock_path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    let lock = decode_lock(&bytes)?;
+    let lock = decode_lock(lock_path, &bytes)?;
     let store = ProviderStore::open(store_path, expected_uid, false)?;
     let sources = lock.sources(&store)?;
     for source in &sources {
@@ -786,9 +787,11 @@ async fn load_provider_set(
     expected_uid: u32,
 ) -> Result<ProviderSet, ProviderManagerError> {
     let bytes = read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    let mut set = serde_yaml::from_slice::<ProviderSet>(&bytes).map_err(|source| {
-        ProviderManagerError::config_decode("provider set is not strict valid YAML", source)
-    })?;
+    let mut set = ProviderManagerError::decode_yaml::<ProviderSet>(
+        path,
+        &bytes,
+        "provider set is not strict valid YAML",
+    )?;
     if set.providers.is_empty() {
         return Err(ProviderManagerError::config(
             "provider set must contain at least one provider",
@@ -827,7 +830,7 @@ async fn load_optional_lock(
     expected_uid: u32,
 ) -> Result<Option<ProviderLock>, ProviderManagerError> {
     match read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await {
-        Ok(bytes) => decode_lock(&bytes).map(Some),
+        Ok(bytes) => decode_lock(path, &bytes).map(Some),
         Err(ProviderManagerError::Io { reason, source, .. })
             if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound =>
         {
@@ -842,13 +845,15 @@ pub(crate) async fn load_lock(
     expected_uid: u32,
 ) -> Result<ProviderLock, ProviderManagerError> {
     let bytes = read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    decode_lock(&bytes)
+    decode_lock(path, &bytes)
 }
 
-fn decode_lock(bytes: &[u8]) -> Result<ProviderLock, ProviderManagerError> {
-    let mut lock = serde_yaml::from_slice::<ProviderLock>(bytes).map_err(|source| {
-        ProviderManagerError::config_decode("provider lock is not strict valid YAML", source)
-    })?;
+fn decode_lock(path: &Path, bytes: &[u8]) -> Result<ProviderLock, ProviderManagerError> {
+    let mut lock = ProviderManagerError::decode_yaml::<ProviderLock>(
+        path,
+        bytes,
+        "provider lock is not strict valid YAML",
+    )?;
     lock.providers
         .sort_by(|left, right| left.source.cmp(&right.source));
     validate_lock_shape(&lock)?;
@@ -2685,6 +2690,8 @@ pub enum ProviderManagerError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    #[error("{} has YAML aliases that expand past the {budget}-byte decode budget", path.display())]
+    Expansion { path: PathBuf, budget: usize },
     #[error(
         "provider state has {} conflict(s): {}",
         problems.len(),
@@ -2827,6 +2834,7 @@ impl ProviderManagerError {
             | Self::SkillOutputNotEmpty { .. }
             | Self::DuplicateSkill { .. }
             | Self::Configuration { .. }
+            | Self::Expansion { .. }
             | Self::StateConflicts { .. }
             | Self::FileSecurity { .. }
             | Self::Registry { .. }
@@ -2860,6 +2868,20 @@ impl ProviderManagerError {
             detail: Some(detail.into()),
             source: None,
         }
+    }
+
+    fn decode_yaml<T: serde::de::DeserializeOwned>(
+        path: &Path,
+        bytes: &[u8],
+        reason: &'static str,
+    ) -> Result<T, Self> {
+        yaml::from_slice(bytes).map_err(|error| match error {
+            YamlError::Syntax(source) => Self::config_decode(reason, source),
+            YamlError::Expansion { budget } => Self::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            },
+        })
     }
 
     fn config_decode(reason: &'static str, source: serde_yaml::Error) -> Self {
@@ -4743,6 +4765,18 @@ mod tests {
         assert!(matches!(
             validate_lock_shape(&lock),
             Err(ProviderManagerError::LockMismatch { reason, .. }) if reason == RESOLVED_VERSION_MISMATCH
+        ));
+    }
+
+    #[test]
+    fn an_alias_bomb_provider_state_file_is_refused_as_expansion() {
+        assert!(matches!(
+            ProviderManagerError::decode_yaml::<serde_yaml::Value>(
+                Path::new("providers.lock"),
+                crate::config::alias_bomb().as_bytes(),
+                "provider lock is not strict valid YAML",
+            ),
+            Err(ProviderManagerError::Expansion { path, .. }) if path == Path::new("providers.lock")
         ));
     }
 

@@ -7,6 +7,7 @@ use std::{
 };
 
 use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent};
+use dekopon_model::ModelText;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
@@ -450,8 +451,8 @@ impl Delivery {
 }
 
 impl Pending {
-    async fn open(self, now: Instant) -> Live {
-        let mut live = Live::new(self.inputs, self.coordination, self.counters, now);
+    async fn open(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
+        let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
         live.schedule_keep_alive(now);
         if !live.visibility.defers_activity() {
             live.open_indicators().await;
@@ -514,7 +515,7 @@ struct Live {
     streaming: bool,
     visibility: Visibility,
     activity: Deadline,
-    latest_text: Option<StreamedText>,
+    text: watch::Receiver<StreamedText>,
     posted_on_text: bool,
     typing: Schedule<()>,
     keep_alive_schedule: Schedule<()>,
@@ -537,6 +538,7 @@ impl Live {
         inputs: ProgressInputs,
         coordination: Arc<Coordination>,
         counters: Arc<ProgressCounters>,
+        text: watch::Receiver<StreamedText>,
         now: Instant,
     ) -> Self {
         Self {
@@ -564,7 +566,7 @@ impl Live {
                     .defers_activity()
                     .then_some(FOLLOW_ACTIVITY_DELAY),
             ),
-            latest_text: None,
+            text,
             posted_on_text: false,
             typing: Schedule::new(now),
             keep_alive_schedule: Schedule::new(now),
@@ -731,16 +733,14 @@ impl Live {
         }
     }
 
-    async fn on_text(&mut self, text: StreamedText) {
+    async fn on_text(&mut self) {
         if self.visibility.defers_activity() {
             return;
         }
-        if text.text.as_str().is_empty() {
-            self.latest_text = None;
+        if self.text.borrow().text.is_empty() {
             self.stream.clear();
             return;
         }
-        self.latest_text = Some(text);
         if self.streams() {
             self.flush_stream().await;
             return;
@@ -1006,7 +1006,7 @@ impl Live {
         if self.stream.ready(()).is_none() {
             return;
         }
-        let (Some(target), Some(latest)) = (self.target.clone(), self.latest_text.clone()) else {
+        let Some(target) = self.target.clone() else {
             self.stream.clear();
             return;
         };
@@ -1016,15 +1016,9 @@ impl Live {
             return;
         };
         let limits = stream.limits();
-        let truncated = latest.text.as_str().chars().count() > limits.max_chars;
-        let text = StreamedText {
-            generation: latest.generation,
-            text: if truncated {
-                latest.text.truncated(limits.max_chars)
-            } else {
-                latest.text
-            },
-            truncated,
+        let Some(text) = streamed_render(&self.text.borrow(), limits.max_chars) else {
+            self.stream.clear();
+            return;
         };
         let chars = text.text.as_str().chars().count();
         let cancel = self.cancel_control();
@@ -1060,7 +1054,7 @@ impl Live {
         }
     }
 
-    async fn terminal(mut self, terminal: Terminal, text: StreamedText) -> Delivery {
+    async fn terminal(mut self, terminal: Terminal) -> Delivery {
         let terminal = match terminal {
             Terminal::Stopped(StopCause::Cancelled(_))
                 if self.visibility.defers_activity()
@@ -1076,13 +1070,12 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.state.note = None;
-        let generation = text.generation;
-        self.latest_text = (!text.text.as_str().is_empty()).then_some(text);
+        let generation = self.text.borrow().generation;
+        let streamed = self.streamed_text();
         self.stream.clear();
         self.coordination.seal();
         self.clear_status_text().await;
         record_terminal(&terminal, &self.counters, self.edits, self.keep_alives);
-        let streamed = self.streamed_text();
         let delivered = match terminal {
             Terminal::Answered(reply) => self.finalize(reply, generation).await,
             Terminal::Failed(line) if self.visibility.defers_activity() => {
@@ -1090,8 +1083,11 @@ impl Live {
             }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
-                    self.finalize(OutboundReply::text(ended(&partial, &line)), generation)
-                        .await
+                    self.finalize(
+                        OutboundReply::text(ended(partial.as_str(), &line)),
+                        generation,
+                    )
+                    .await
                 }
                 None => {
                     self.discard().await;
@@ -1103,8 +1099,11 @@ impl Live {
                     crate::transport::bound_outbound(cause.line(&self.liveness.templates));
                 match (cause, streamed) {
                     (StopCause::Cancelled(_), Some(partial)) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (StopCause::Cancelled(_), None) => {
                         self.finalize(OutboundReply::text(stopped), generation)
@@ -1117,8 +1116,11 @@ impl Live {
                         | StopCause::SessionTask,
                         Some(partial),
                     ) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (
                         StopCause::Model(_)
@@ -1139,7 +1141,7 @@ impl Live {
             Terminal::Silent => {
                 match streamed.filter(|partial| !partial.is_empty()) {
                     Some(partial) => {
-                        self.finalize_in_place(OutboundReply::text(partial), generation)
+                        self.finalize_in_place(OutboundReply::text(partial.as_str()), generation)
                             .await;
                     }
                     None => self.discard().await,
@@ -1154,14 +1156,9 @@ impl Live {
         delivered
     }
 
-    fn streamed_text(&self) -> Option<String> {
-        self.streaming.then(|| {
-            self.latest_text
-                .as_ref()
-                .map(|text| text.text.as_str())
-                .unwrap_or_default()
-                .to_owned()
-        })
+    fn streamed_text(&self) -> Option<ModelText> {
+        self.streaming
+            .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
     async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
@@ -1337,6 +1334,28 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
     );
 }
 
+fn streamed_render(latest: &StreamedText, max_chars: usize) -> Option<StreamedText> {
+    if latest.text.is_empty() {
+        return None;
+    }
+    Some(StreamedText {
+        generation: latest.generation,
+        text: copy_cumulative(&latest.text, max_chars),
+        truncated: latest.text.as_str().chars().count() > max_chars,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CUMULATIVE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn copy_cumulative(text: &ModelText, max_chars: usize) -> ModelText {
+    #[cfg(test)]
+    CUMULATIVE_COPIES.with(|copies| copies.set(copies.get() + 1));
+    text.truncated(max_chars)
+}
+
 fn ended(partial: &str, ending: &str) -> String {
     if partial.is_empty() {
         return ending.to_owned();
@@ -1374,7 +1393,7 @@ async fn run(
             event = events.recv() => match event {
                 Some(event) => match event.event {
                     ProgressEvent::Started { .. } => {
-                        let mut live = pending.open(Instant::now()).await;
+                        let mut live = pending.open(text.clone(), Instant::now()).await;
                         live.on_event(event).await;
                         break live;
                     }
@@ -1402,15 +1421,13 @@ async fn run(
             biased;
             request = &mut terminal => {
                 let Ok(request) = request else { break };
-                let latest = text.borrow_and_update().clone();
-                let delivered = surface.terminal(request.terminal, latest).await;
+                let delivered = surface.terminal(request.terminal).await;
                 acknowledge(request.done, delivered);
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
-                let latest = text.borrow_and_update().clone();
-                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by)), latest).await;
+                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
@@ -1431,10 +1448,7 @@ async fn run(
                 None => events_open = false,
             },
             changed = text.changed(), if text_open => match changed {
-                Ok(()) => {
-                    let latest = text.borrow_and_update().clone();
-                    surface.on_text(latest).await;
-                }
+                Ok(()) => surface.on_text().await,
                 Err(_) => text_open = false,
             },
             () = surface.typing.due() => surface.renew_typing().await,
