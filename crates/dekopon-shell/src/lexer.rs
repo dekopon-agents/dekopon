@@ -87,6 +87,7 @@ pub(crate) enum LexError {
     TrailingBackslash,
     UnterminatedSingleQuoted,
     HereString,
+    IndirectExpansion,
     UnterminatedHereDelimiter,
     SplitHereDelimiter,
     ExpectedHereDelimiter,
@@ -139,6 +140,7 @@ impl std::fmt::Display for LexError {
             Self::UnterminatedHereDocument { delimiter } => write!(formatter, "unterminated here-document: the script ended before a line containing exactly {:?}", delimiter),
             Self::TrailingBackslash => formatter.write_str("script ends with a trailing backslash"),
             Self::UnterminatedSingleQuoted => formatter.write_str("unterminated single-quoted string"),
+            Self::IndirectExpansion => formatter.write_str("indirect expansion `${!name}` is not supported; there is no way to name a variable through another, so use the name directly"),
             Self::HereString => formatter.write_str("the here-string `<<<` is not supported; pipe the value instead, as in `echo \"$x\" | cmd`, or use a here-document `<<EOF ... EOF`"),
             Self::UnterminatedHereDelimiter => formatter.write_str("unterminated quoted here-document delimiter"),
             Self::SplitHereDelimiter => formatter.write_str("a here-document delimiter cannot be split across lines; write it on the same line as `<<`"),
@@ -758,6 +760,9 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 self.expect_brace_close(line)?;
                 return Ok(WordPart::Parameter(Parameter::AllPositionalJoined));
+            }
+            Some('!') => {
+                return Err(ParseError::lexical(line, LexError::IndirectExpansion));
             }
             Some('#') => {
                 self.chars.next();
@@ -1693,6 +1698,7 @@ mod tests {
                 },
             ),
             ("echo ${}", LexError::EmptyParameter),
+            ("echo ${!x}", LexError::IndirectExpansion),
             ("echo ${name", LexError::UnterminatedParameter),
             (
                 "echo ${name:-a|b}",
