@@ -132,6 +132,10 @@ fn boundary_refusals() -> Vec<(Refusal, &'static str)> {
             "awk: -v needs NAME=VALUE with NAME an identifier, got `1=x`",
         ),
         (
+            Refusal::NonUtf8Escape(r"x=\377".into()),
+            r"awk: the escapes in `x=\377` decode to bytes that are not UTF-8; awk values are UTF-8 text",
+        ),
+        (
             Refusal::BadFieldRegex(
                 crate::builtins::text::extended_pattern("awk", &"x".repeat(1025), false)
                     .unwrap_err(),
@@ -207,7 +211,9 @@ fn refusal_arguments(refusal: &Refusal) -> Vec<String> {
         Refusal::OperandAssignment(value) => return vec!["{}".into(), value.clone()],
         Refusal::SecondInput => return vec!["{}".into(), "a".into(), "b".into()],
         Refusal::NoProgram => return vec![],
-        Refusal::BadVariable(value) => return vec!["-v".into(), value.clone(), "{}".into()],
+        Refusal::BadVariable(value) | Refusal::NonUtf8Escape(value) => {
+            return vec!["-v".into(), value.clone(), "{}".into()];
+        }
         Refusal::BadFieldRegex(_) => return vec!["-F".into(), "x".repeat(1025), "{}".into()],
         Refusal::EmptySeparator => return vec!["-F".into(), "".into(), "{}".into()],
         Refusal::FormatStar => "BEGIN{printf \"%*s\",2,\"x\"}".into(),
@@ -498,11 +504,39 @@ fn groups_compile_non_capturing() {
 }
 
 #[test]
+fn regex_escapes_keep_code_points_and_leave_hex_to_the_engine() {
+    let budget = Budget::start(Limits::default());
+    for (source, rewritten, matched) in [
+        (r"\400", "\u{100}", "\u{100}"),
+        (r"\777", "\u{1ff}", "\u{1ff}"),
+        (r"[\x26&]", r"[\x26&]", "&"),
+        (r"[\x7e~]", r"[\x7e~]", "~"),
+    ] {
+        assert_eq!(lex::rewrite_regex(source).unwrap(), rewritten);
+        let regex = ChargedRegex::compile(source, &budget).unwrap();
+        assert!(regex.regex.is_match(matched));
+        assert!(!regex.regex.is_match("\0"));
+    }
+    assert_eq!(lex::rewrite_regex(r"\xA").unwrap(), r"\xA");
+    assert!(ChargedRegex::compile(r"\xA", &budget).is_err());
+}
+
+#[test]
 fn escapes_and_original_regex_diagnostics_survive_translation() {
     assert_eq!(
-        lex::escapes(r#"\"\\\/\a\b\f\n\r\t\v\101\q"#),
+        lex::escapes(r#"\"\\\/\a\b\f\n\r\t\v\101\q"#).unwrap(),
         "\"\\/\x07\x08\x0c\n\r\t\x0bA\\q"
     );
+    assert!(matches!(
+        compile(r#"BEGIN{print "\377"}"#, &Budget::start(Limits::default())),
+        Err(AwkError::Syntax { .. })
+    ));
+    let outcome = crate::Interpreter::new(Limits::default(), crate::test_threads()).run(
+        r"awk -v x='\342\234\223' 'BEGIN{print x}'",
+        &crate::builtins::test_support::NoCapabilities,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output, "\u{2713}");
     let budget = Budget::start(Limits::default());
     let regex = ChargedRegex::compile(r"[\101\b]", &budget).unwrap();
     assert!(regex.regex.is_match("A"));

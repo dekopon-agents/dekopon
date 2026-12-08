@@ -133,10 +133,14 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
                 Some('s') => output.push_str(next.next().map_or("", String::as_str)),
                 Some('d') => {
                     let argument = next.next().map_or("0", String::as_str);
-                    let number = argument.trim().parse::<f64>().map_err(|_| {
-                        CommandFailure::usage(format!("printf: {argument:?} is not a number"))
-                    })?;
-                    output.push_str(&format!("{}", number.trunc() as i64));
+                    if let Ok(integer) = argument.trim().parse::<i64>() {
+                        output.push_str(&integer.to_string());
+                    } else {
+                        let number = argument.trim().parse::<f64>().map_err(|_| {
+                            CommandFailure::usage(format!("printf: {argument:?} is not a number"))
+                        })?;
+                        output.push_str(&format!("{}", number.trunc() as i64));
+                    }
                 }
                 Some('f') => {
                     let argument = next.next().map_or("0", String::as_str);
@@ -559,6 +563,22 @@ mod tests {
             json!("100%")
         );
         assert!(run_builtin(Printf, &["%q", "x"], None).is_err());
+    }
+
+    #[test]
+    fn printf_d_prints_an_i64_exactly_and_truncates_a_fraction() {
+        let render = |argument: &str| {
+            run_builtin(Printf, &["%d", argument], None)
+                .expect("printf runs")
+                .value
+        };
+        assert_eq!(render("9007199254740993"), json!("9007199254740993"));
+        assert_eq!(
+            render("-9223372036854775808"),
+            json!("-9223372036854775808")
+        );
+        assert_eq!(render("3.7"), json!("3"));
+        assert!(run_builtin(Printf, &["%d", "seven"], None).is_err());
     }
 
     #[test]
