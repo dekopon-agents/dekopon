@@ -87,21 +87,25 @@ pub(crate) fn printf(
         ));
     };
     let mut output = String::new();
-    let mut retained = Vec::new();
+    let mut charges = Vec::new();
     let mut remaining = values;
+    let mut first = true;
     loop {
         context.budget.charge_step()?;
         let (pass, consumed) = format_pass(format, remaining)?;
-        retained.push(context.budget.charge_value_bytes(pass.len() as u64)?);
+        // The first pass is bounded by the format and arguments already held as words; only reuse amplifies.
+        if !first {
+            charges.push(context.budget.charge_value_bytes(pass.len() as u64)?);
+        }
+        first = false;
         output.push_str(&pass);
         remaining = &remaining[consumed..];
         if consumed == 0 || remaining.is_empty() {
             break;
         }
     }
-    let mut result = CommandResult::value(Value::String(output)).without_newline();
-    result.retained = retained;
-    Ok(result)
+    drop(charges);
+    Ok(CommandResult::value(Value::String(output)).without_newline())
 }
 
 #[allow(
