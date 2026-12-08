@@ -4683,7 +4683,7 @@ routes:
                 TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
                 TransportConfig::WhatsappCloudApi { graph_endpoint: Some(graph), .. },
                 TransportConfig::GithubWebhook { .. },
-            ] if *socket_path == PathBuf::from("/tmp/dev.sock")
+            ] if socket_path == std::path::Path::new("/tmp/dev.sock")
                 && slack == SLACK_ENDPOINT
                 && discord == DISCORD_ENDPOINT
                 && telegram == TELEGRAM_ENDPOINT
