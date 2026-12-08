@@ -116,11 +116,11 @@ expected={"config":"/etc/dekopon", "runtime":"/run/dekopon", "state":"/var/lib/d
 if "config-source" in volumes:
     expected["config-source"]="/dekopon-source"
 expected.update({"broker-assets": "/var/lib/dekopon-assets"})
-if "skills" in volumes:
-    assert volumes["skills"]["configMap"]["defaultMode"] & 0o022 == 0
-    assert "skills" not in {m["name"] for m in ic["volumeMounts"]}
-    assert gm["skills"] == {"name":"skills", "mountPath":"/etc/dekopon-skills", "readOnly":True}
-    assert "skills" not in bm
+for name in (v for v in volumes if v.startswith("skills-")):
+    assert volumes[name]["configMap"]["defaultMode"] & 0o022 == 0
+    assert name not in {m["name"] for m in ic["volumeMounts"]}
+    assert gm[name]["mountPath"].startswith("/etc/dekopon-skills/") and gm[name]["readOnly"] and "subPath" not in gm[name]
+    assert name not in bm
 if "provider-storage" in bm:
     expected.update({"provider-storage":"/var/lib/dekopon-provider-storage"})
 assert {m["name"]:m["mountPath"] for m in ic["volumeMounts"]}==expected

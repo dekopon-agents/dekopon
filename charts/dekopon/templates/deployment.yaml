@@ -471,9 +471,9 @@ spec:
             - name: catalog
               mountPath: {{ .Values.paths.catalogDir }}
               readOnly: true
-{{- if .Values.gateway.skills.configMap }}
-            - name: skills
-              mountPath: {{ .Values.paths.skillsDir }}
+{{- range include "dekopon.skillVolumes" .Values.gateway.skills | fromYamlArray }}
+            - name: {{ .volume }}
+              mountPath: {{ $.Values.paths.skillsDir }}/{{ .skill }}
               readOnly: true
 {{- end }}
 {{- if include "dekopon.chatgptEnabled" . }}
@@ -546,9 +546,9 @@ spec:
             - name: catalog
               mountPath: {{ .Values.paths.catalogDir }}
               readOnly: true
-{{- if .Values.gateway.skills.configMap }}
-            - name: skills
-              mountPath: {{ .Values.paths.skillsDir }}
+{{- range include "dekopon.skillVolumes" .Values.gateway.skills | fromYamlArray }}
+            - name: {{ .volume }}
+              mountPath: {{ $.Values.paths.skillsDir }}/{{ .skill }}
               readOnly: true
 {{- end }}
             - name: console-tmp
@@ -596,13 +596,17 @@ spec:
                       path: {{ default .file .source }}
               {{- end }}
 {{- end }}
-{{- if and .Values.gateway.enabled .Values.gateway.skills.configMap }}
-        - name: skills
+{{- if .Values.gateway.enabled }}
+{{- range include "dekopon.skillVolumes" .Values.gateway.skills | fromYamlArray }}
+        - name: {{ .volume }}
           configMap:
-            name: {{ .Values.gateway.skills.configMap }}
+            name: {{ .configMap }}
             defaultMode: 292
+{{- with .items }}
             items:
-              {{- toYaml .Values.gateway.skills.items | nindent 14 }}
+              {{- toYaml . | nindent 14 }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- range $configDirs }}
         - name: {{ .volume }}

@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs::{self, Metadata},
     io,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _},
@@ -35,29 +36,52 @@ pub enum ProjectionError {
 
 impl Projection {
     #[must_use]
+    pub fn is_root(directory: &Path) -> bool {
+        fs::symlink_metadata(directory.join(DATA_LINK))
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    }
+
+    #[must_use]
     pub fn is_claimed(entry: &Path) -> bool {
-        entry.parent().is_some_and(|root| {
-            fs::symlink_metadata(root.join(DATA_LINK))
-                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        })
+        entry.parent().is_some_and(Self::is_root)
     }
 
     pub fn resolve(entry: &Path, expected_uid: u32) -> Result<Self, ProjectionError> {
         let root = entry.parent().ok_or_else(|| ProjectionError::Untrusted {
             path: entry.to_path_buf(),
         })?;
-        let read_only = rustix::fs::statvfs(root)
-            .map_err(|source| ProjectionError::Io {
-                path: root.to_path_buf(),
-                source: source.into(),
-            })?
-            .f_flag
-            .contains(rustix::fs::StatVfsMountFlags::RDONLY);
-        Self::verify(entry, expected_uid, read_only)
+        Self::verify(entry, expected_uid, mounted_read_only(root)?)
+    }
+
+    pub fn resolve_root(root: &Path, expected_uid: u32) -> Result<Self, ProjectionError> {
+        Self::verify_root(root, expected_uid, mounted_read_only(root)?)
     }
 
     pub fn verify(
         entry: &Path,
+        expected_uid: u32,
+        read_only: bool,
+    ) -> Result<Self, ProjectionError> {
+        let untrusted = || ProjectionError::Untrusted {
+            path: entry.to_path_buf(),
+        };
+        let root = entry.parent().ok_or_else(untrusted)?;
+        let name = entry.file_name().ok_or_else(untrusted)?;
+        Self::check(entry, root, Some(name), expected_uid, read_only)
+    }
+
+    pub fn verify_root(
+        root: &Path,
+        expected_uid: u32,
+        read_only: bool,
+    ) -> Result<Self, ProjectionError> {
+        Self::check(root, root, None, expected_uid, read_only)
+    }
+
+    fn check(
+        entry: &Path,
+        root: &Path,
+        name: Option<&OsStr>,
         expected_uid: u32,
         read_only: bool,
     ) -> Result<Self, ProjectionError> {
@@ -77,20 +101,22 @@ impl Projection {
             })
         };
         let owned = |metadata: &Metadata| metadata.uid() == 0 || metadata.uid() == expected_uid;
-        let root = entry.parent().ok_or_else(untrusted)?;
-        let name = entry.file_name().ok_or_else(untrusted)?;
         let data = root.join(DATA_LINK);
         let root_metadata = inspect(root)?;
         if !read_only || !root_metadata.is_dir() || !owned(&root_metadata) {
             return Err(untrusted());
         }
-        let entry_link = inspect(entry)?;
+        let entry_link = name
+            .map(|name| inspect(entry).map(|metadata| (name, metadata)))
+            .transpose()?;
         let data_link = inspect(&data)?;
-        if !entry_link.file_type().is_symlink()
-            || !data_link.file_type().is_symlink()
-            || !owned(&entry_link)
-            || !owned(&data_link)
-            || link(entry)? != Path::new(DATA_LINK).join(name)
+        if !data_link.file_type().is_symlink() || !owned(&data_link) {
+            return Err(untrusted());
+        }
+        if let Some((name, entry_link)) = entry_link
+            && (!entry_link.file_type().is_symlink()
+                || !owned(&entry_link)
+                || link(entry)? != Path::new(DATA_LINK).join(name))
         {
             return Err(untrusted());
         }
@@ -102,7 +128,7 @@ impl Projection {
             return Err(untrusted());
         }
         let directory = root.join(&generation);
-        let target = directory.join(name);
+        let target = name.map_or_else(|| directory.clone(), |name| directory.join(name));
         let projection = Self {
             entry: entry.to_path_buf(),
             root: root.to_path_buf(),
@@ -153,4 +179,14 @@ impl Projection {
             })
         }
     }
+}
+
+fn mounted_read_only(root: &Path) -> Result<bool, ProjectionError> {
+    Ok(rustix::fs::statvfs(root)
+        .map_err(|source| ProjectionError::Io {
+            path: root.to_path_buf(),
+            source: source.into(),
+        })?
+        .f_flag
+        .contains(rustix::fs::StatVfsMountFlags::RDONLY))
 }

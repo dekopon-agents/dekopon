@@ -2016,7 +2016,10 @@ fn record_loaded<'a>(
     }
 }
 
-async fn read_source_entry(path: PathBuf, expected_uid: u32) -> Result<Vec<u8>, ConfigError> {
+pub(crate) async fn read_source_entry(
+    path: PathBuf,
+    expected_uid: u32,
+) -> Result<Vec<u8>, ConfigError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let metadata = std::fs::symlink_metadata(&path).map_err(|source| ConfigError::Read {
         path: path.clone(),
@@ -2030,6 +2033,11 @@ async fn read_source_entry(path: PathBuf, expected_uid: u32) -> Result<Vec<u8>, 
     }
     if !metadata.is_dir() {
         return read_config_file(path, expected_uid).await;
+    }
+    if Projection::is_root(&path) {
+        let projection =
+            Projection::resolve_root(&path, expected_uid).map_err(projection_refusal)?;
+        return read_projected_listing(&path, &projection);
     }
     let read_only = rustix::fs::statvfs(&path)
         .map_err(|source| ConfigError::Read {
