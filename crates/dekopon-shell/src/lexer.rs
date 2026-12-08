@@ -633,10 +633,12 @@ impl<'a> Lexer<'a> {
     fn read_bracketed(&mut self, unterminated: LexError) -> Result<(), ParseError> {
         let opened = self.line;
         let mut depth = 0_usize;
+        let mut paired = false;
         loop {
             let Some((index, character)) = self.chars.next() else {
                 return Err(ParseError::lexical(opened, unterminated));
             };
+            let pairs = std::mem::take(&mut paired);
             match character {
                 ']' if depth == 0 => {
                     self.push_literal(']');
@@ -647,11 +649,14 @@ impl<'a> Lexer<'a> {
                 '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 '`' => self.read_backtick()?,
-                '<' | '>' if self.chars.peek().is_some_and(|(_, next)| *next == '(') => {
+                '<' | '>' if !pairs && self.eat_joined("(") => {
                     self.refusals
                         .refuse(ParseError::refused(self.line, Refusal::ProcessSubstitution))?;
-                    self.chars.next();
                     self.read_substitution()?;
+                }
+                '<' | '>' => {
+                    paired = !pairs;
+                    self.push_literal(character);
                 }
                 other => {
                     match other {

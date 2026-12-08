@@ -312,11 +312,16 @@ fn a_subscripts_refused_constructs_end_where_their_own_grammar_ends_them() {
         "a[$(($'\\''))]=x",
         "a[<(echo ])]=x",
         "a[x>(echo ])]=x",
+        "a[<<<(echo ])]=x",
+        "a[<<(:)]=x",
+        "a[><(:)]=x",
     ] {
         assert_refusal_line(script, 1, ELEMENT);
     }
     assert_refusal_line("a[<(if true)]=x", 1, MISSING_THEN);
     assert_refusal_line("a[<(:)] x", 1, Refusal::ProcessSubstitution);
+    assert_refusal_line("a[<\\\n(if true)]=x", 2, MISSING_THEN);
+    assert_refusal_line("a[<<(echo ])]=x", 1, Refusal::UnexpectedRightParen);
     assert_eq!(
         parse("a[`echo ]`] x").expect_err("an ordinary word's backtick is refused"),
         ParseError::lexical(1, LexError::Backtick)
