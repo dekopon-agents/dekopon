@@ -152,7 +152,7 @@ impl Upload {
             .await
             .ok()?;
         match &*state {
-            UploadState::Closed(outcome) => outcome.as_ref().map(duplicate),
+            UploadState::Closed(outcome) => outcome.clone(),
             UploadState::Open
             | UploadState::Reading
             | UploadState::Draining
@@ -167,13 +167,13 @@ impl Reading {
     fn finish<T>(mut self, result: io::Result<T>) -> Result<T, AssetIoError> {
         let result = result.map_err(AssetIoError::from);
         if let Some(upload) = self.0.take() {
-            upload.finish(result.as_ref().err().map(duplicate));
+            upload.finish(result.as_ref().err().cloned());
         }
         result
     }
 }
 
-// A read whose closure never finished (a panic or a cancelled job) still failed the upload.
+// close waits on this finish to leave Draining, so an unfinished read must still settle.
 impl Drop for Reading {
     fn drop(&mut self) {
         if let Some(upload) = self.0.take() {
@@ -318,17 +318,6 @@ impl Body for StreamBody {
     }
 }
 
-fn duplicate(failure: &AssetIoError) -> AssetIoError {
-    match failure {
-        AssetIoError::OverBudget => AssetIoError::OverBudget,
-        AssetIoError::TooManySpools { maximum } => {
-            AssetIoError::TooManySpools { maximum: *maximum }
-        }
-        AssetIoError::Io { kind } => AssetIoError::Io { kind: *kind },
-        AssetIoError::Worker => AssetIoError::Worker,
-    }
-}
-
 fn record_asset(active: ActiveFile) {
     tracing::info!("asset.id" = active.part.id, "asset.content_type" = active.part.content_type,
         "asset.bytes" = active.cursor,
@@ -425,6 +414,7 @@ impl BufferedHttpClient {
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
         self.attempted = true;
+        self.asset_spool_failed = false;
         let span = tracing::info_span!(
             "http.request",
             "url.full" = request.uri,
@@ -1248,7 +1238,13 @@ mod tests {
         }
     }
 
-    async fn h2_fixture(max_request_bytes: u64) -> (H2Server, BufferedHttpClient, String) {
+    struct H2Fixture {
+        server: H2Server,
+        client: BufferedHttpClient,
+        uri: String,
+    }
+
+    async fn h2_fixture(max_request_bytes: u64) -> H2Fixture {
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
@@ -1290,11 +1286,11 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        (
-            H2Server { listener, acceptor },
+        H2Fixture {
+            server: H2Server { listener, acceptor },
             client,
-            format!("https://{authority}/"),
-        )
+            uri: format!("https://{authority}/"),
+        }
     }
 
     fn input_part(root: &std::path::Path, stored: &[u8], decoded_bytes: u64) -> FilePart {
@@ -1312,7 +1308,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_upload_read_over_http2_blames_the_spool() {
-        let (server, mut client, uri) = h2_fixture(1024).await;
+        let H2Fixture {
+            server,
+            mut client,
+            uri,
+        } = h2_fixture(1024).await;
         let server = tokio::spawn(async move {
             let (request, _respond) = server.accept().await;
             let mut body = request.into_body();
@@ -1340,7 +1340,11 @@ mod tests {
     #[tokio::test]
     async fn no_asset_read_begins_after_the_exchange_completes_though_flow_control_reopens() {
         let window = vec![b'x'; 100_000];
-        let (server, mut client, uri) = h2_fixture(1 << 20).await;
+        let H2Fixture {
+            server,
+            mut client,
+            uri,
+        } = h2_fixture(1 << 20).await;
         let (release, released) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (request, mut respond) = server.accept().await;
@@ -1537,6 +1541,71 @@ mod tests {
             abandoned.close().await,
             Some(AssetIoError::Worker)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_read_failing_before_the_response_head_lands_in_the_outcome_over_http2() {
+        let window = vec![b'x'; 100_000];
+        let H2Fixture {
+            server,
+            mut client,
+            uri,
+        } = h2_fixture(1 << 20).await;
+        let server = tokio::spawn(async move {
+            let (request, mut respond) = server.accept().await;
+            let mut body = request.into_body();
+            while let Some(Ok(chunk)) = body.data().await {
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+            }
+            let _late = respond.send_response(
+                http::Response::builder()
+                    .header("content-encoding", "br")
+                    .body(())
+                    .unwrap(),
+                true,
+            );
+        });
+        let root = tempfile::tempdir().unwrap();
+        let error = client
+            .stream(
+                StreamedRequest {
+                    method: "POST".to_owned(),
+                    uri,
+                    headers: vec![],
+                    body: vec![
+                        Part::Literal(window.clone()),
+                        Part::Asset(input_part(root.path(), b"ab", 4)),
+                    ],
+                },
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(client.asset_spool_failed());
+        assert!(!client.asset_over_budget());
+    }
+
+    #[tokio::test]
+    async fn an_earlier_spool_failure_does_not_blame_a_later_stream_transport_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let server = LoopbackServer::once(b"");
+        let mut client = client(server.authority(), 1024, None);
+        let _caught = client.asset_error(AssetIoError::TooManySpools { maximum: 1 });
+        assert!(client.asset_spool_failed());
+        let error = client
+            .stream(
+                request(&server, vec![]),
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_ne!(error.code, ErrorCode::Internal);
+        assert!(!client.asset_spool_failed());
+        server.join();
     }
 
     #[tokio::test]
