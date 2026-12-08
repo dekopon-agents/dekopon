@@ -1,0 +1,29 @@
+# Telegram. Message @BotFather, send /newbot, and export the token it returns as TELEGRAM_BOT_TOKEN.
+# A bot with a webhook set cannot long-poll: clear it first with the Bot API's deleteWebhook.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: telegram
+    kind: telegramLongPoll
+    botTokenEnv: TELEGRAM_BOT_TOKEN
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: telegram
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000

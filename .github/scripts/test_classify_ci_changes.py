@@ -108,6 +108,8 @@ class ClassifyCiChangesTests(unittest.TestCase):
         for path in (
             "examples/conditional-write/broker.yaml",
             "examples/slack/manifest.yaml",
+            "examples/standalone-gateways/telegram.yaml",
+            "examples/native-readonly/catalog.yaml",
             "examples/providers/build-component.sh",
         ):
             with self.subTest(path=path):
