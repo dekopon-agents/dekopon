@@ -1,6 +1,7 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, RetainedBytes};
+use std::cmp::Ordering;
 
 use clap::{Arg, ArgAction, Command};
 
@@ -392,7 +393,7 @@ impl State {
                     let right = right.strip_suffix(b"\n").unwrap_or(right);
                     let compare = if numeric {
                         number(left)
-                            .total_cmp(&number(right))
+                            .cmp(&number(right))
                             .then_with(|| left.cmp(right))
                     } else {
                         left.cmp(right)
@@ -507,34 +508,76 @@ fn emit_cut(
     Ok(true)
 }
 
-fn number(line: &[u8]) -> f64 {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
+#[derive(PartialEq, Eq)]
+struct Key<'a> {
+    negative: bool,
+    whole: &'a [u8],
+    fraction: &'a [u8],
+}
+
+impl Ord for Key<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let magnitude = |a: &Self, b: &Self| {
+            a.whole
+                .len()
+                .cmp(&b.whole.len())
+                .then_with(|| a.whole.cmp(b.whole))
+                .then_with(|| a.fraction.cmp(b.fraction))
+        };
+        match (self.negative, other.negative) {
+            (false, true) => Ordering::Greater,
+            (true, false) => Ordering::Less,
+            (false, false) => magnitude(self, other),
+            (true, true) => magnitude(other, self),
+        }
+    }
+}
+
+impl PartialOrd for Key<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn number(line: &[u8]) -> Key<'_> {
+    let zero = Key {
+        negative: false,
+        whole: &[],
+        fraction: &[],
+    };
     let start = line
         .iter()
         .position(|byte| !matches!(byte, b' ' | b'\t'))
         .unwrap_or(line.len());
     let rest = &line[start..];
-    let sign = usize::from(rest.first() == Some(&b'-'));
-    let digits = |from: usize| {
-        rest[from..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count()
-    };
-    let whole = digits(sign);
-    let mut end = sign + whole;
-    let mut fraction = 0;
-    if rest.get(end) == Some(&b'.') {
-        fraction = digits(end + 1);
-        end += 1 + fraction;
+    let negative = rest.first() == Some(&b'-');
+    let rest = &rest[usize::from(negative)..];
+    let digits = |text: &[u8]| text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let whole_len = digits(rest);
+    let whole = &rest[..whole_len];
+    let mut fraction: &[u8] = &[];
+    if rest.get(whole_len) == Some(&b'.') {
+        let tail = &rest[whole_len + 1..];
+        fraction = &tail[..digits(tail)];
     }
-    if whole + fraction == 0 {
-        return 0.0;
+    if whole.is_empty() && fraction.is_empty() {
+        return zero;
     }
-    std::str::from_utf8(&rest[..end])
-        .ok()
-        .and_then(|text| text.parse::<f64>().ok())
-        .map_or(0.0, |value| value + 0.0)
+    let skip = whole.iter().take_while(|byte| **byte == b'0').count();
+    let whole = &whole[skip..];
+    let kept = fraction
+        .iter()
+        .rposition(|byte| *byte != b'0')
+        .map_or(0, |at| at + 1);
+    let fraction = &fraction[..kept];
+    if whole.is_empty() && fraction.is_empty() {
+        return zero;
+    }
+    Key {
+        negative,
+        whole,
+        fraction,
+    }
 }
 
 #[cfg(test)]

@@ -217,6 +217,30 @@ fn streaming_sort_breaks_numeric_ties_on_whole_line_bytes_before_reversing() {
 }
 
 #[test]
+fn streaming_sort_places_underflowing_decimals_by_value_not_as_zero() {
+    let tiny = format!("0.{}1", "0".repeat(323));
+    let negative_tiny = format!("-{tiny}");
+    let input = format!("{tiny}\nnan\n-1\n{negative_tiny}\n");
+    assert_eq!(
+        sorted(&["-n"], &input).expect("sort"),
+        format!("-1\n{negative_tiny}\nnan\n{tiny}\n")
+    );
+}
+
+#[test]
+fn streaming_sort_keeps_integers_beyond_f64_precision_in_numeric_order() {
+    let input = "09007199254740993\n9007199254740992\n";
+    assert_eq!(
+        sorted(&["-n"], input).expect("sort"),
+        "9007199254740992\n09007199254740993\n"
+    );
+    assert_eq!(
+        sorted(&["-rn"], input).expect("sort"),
+        "09007199254740993\n9007199254740992\n"
+    );
+}
+
+#[test]
 fn streaming_sort_refuses_unsupported_flags() {
     let failure = sorted(&["-k", "2"], "a\n").expect_err("key sorting is unsupported");
     assert!(matches!(failure, CommandFailure::Status { message, .. } if message.contains("-k")));
