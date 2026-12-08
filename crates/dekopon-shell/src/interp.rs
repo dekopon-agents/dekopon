@@ -4647,7 +4647,23 @@ impl<'a> Evaluator<'a> {
                     Ok(position) => self.parameter_value(&Parameter::Positional(position))?,
                     Err(_) => self.lookup(name).cloned().unwrap_or(Value::Null),
                 };
-                to_number(&value)
+                let mut operand = to_number(name, &value)?;
+                let mut hops = 0;
+                loop {
+                    match operand {
+                        Operand::Number(number) => break number,
+                        Operand::Name(next) => {
+                            hops += 1;
+                            if hops > ARITHMETIC_NAME_HOPS {
+                                return Err(CommandFailure::failed(format!(
+                                    "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
+                                )));
+                            }
+                            let value = self.lookup(&next).cloned().unwrap_or(Value::Null);
+                            operand = to_number(&next, &value)?;
+                        }
+                    }
+                }
             }
             crate::ast::ArithNode::Unary(operator, operand) => {
                 let operand = self.evaluate_arithmetic(operand)?;
@@ -5304,8 +5320,8 @@ fn render_number(number: Number) -> String {
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
-fn to_number(value: &Value) -> Number {
-    match value {
+fn to_number(name: &str, value: &Value) -> Result<Operand, CommandFailure> {
+    Ok(Operand::Number(match value {
         Value::Number(number) => number.as_i64().map_or_else(
             || Number::Float(number.as_f64().unwrap_or_default()),
             Number::Integer,
@@ -5313,14 +5329,30 @@ fn to_number(value: &Value) -> Number {
         Value::Bool(flag) => Number::Integer(i64::from(*flag)),
         Value::String(text) => {
             let text = text.trim();
-            text.parse::<i64>().map_or_else(
-                |_| Number::Float(text.parse::<f64>().unwrap_or_default()),
-                Number::Integer,
-            )
+            if text.is_empty() {
+                Number::Integer(0)
+            } else if let Ok(integer) = text.parse::<i64>() {
+                Number::Integer(integer)
+            } else if let Some(float) = text.parse::<f64>().ok().filter(|float| float.is_finite()) {
+                Number::Float(float)
+            } else if is_variable_name(text) {
+                return Ok(Operand::Name(text.to_owned()));
+            } else {
+                return Err(CommandFailure::failed(format!(
+                    "dekopon-shell: arithmetic: {name}: `{text}` is not a number"
+                )));
+            }
         }
         _ => Number::Integer(0),
-    }
+    }))
 }
+
+enum Operand {
+    Number(Number),
+    Name(String),
+}
+
+const ARITHMETIC_NAME_HOPS: usize = 1024;
 
 #[expect(
     clippy::wildcard_enum_match_arm,

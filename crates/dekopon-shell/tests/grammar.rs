@@ -1481,6 +1481,22 @@ fn arithmetic_expansion_covers_the_documented_operators() {
 }
 
 #[test]
+fn arithmetic_reads_empty_as_zero_and_refuses_text_that_is_not_a_number() {
+    assert_eq!(output(r#"x=""; echo $(( (x + 7) / 2 ))"#), "3");
+    assert_eq!(output("n=null; echo $(( n + 1 ))"), "1");
+    assert_eq!(output("a=b; b=4; echo $(( a * 2 ))"), "8");
+    let outcome = run("size=12K; echo $(( size * 2 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+    assert!(outcome.output.contains("12K"), "{outcome:?}");
+    assert!(
+        !outcome.output.lines().any(|line| line == "0"),
+        "{outcome:?}"
+    );
+    let outcome = run("a=a; echo $(( a + 1 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+}
+
+#[test]
 fn division_by_zero_is_recoverable_not_fatal() {
     let outcome = run("echo $(( 1 / 0 ))\necho after");
     assert!(
