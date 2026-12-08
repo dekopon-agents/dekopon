@@ -401,22 +401,27 @@ impl StoreState {
         Ok(())
     }
 
+    /// `work` gets the bytes a read may take; `read` counts the bytes it took.
     async fn with_staged<T: Send + 'static>(
         &mut self,
         resource: &Resource<StagedFileResource>,
         charge: Charge,
-        work: impl FnOnce(&mut StagedFile) -> Result<T, WorkspaceError> + Send + 'static,
+        work: impl FnOnce(&mut StagedFile, u32) -> Result<T, WorkspaceError> + Send + 'static,
+        read: impl FnOnce(&T) -> usize,
     ) -> wasmtime::Result<Result<T, ws::StorageError>> {
         let mut staged = match self.take_staged(resource)? {
             Ok(staged) => staged,
             Err(error) => return Ok(Err(error)),
         };
-        if let Err(error) = self.storage.charge("", charge) {
-            self.return_staged(resource, staged)?;
-            return Ok(Err(error));
-        }
+        let allowed = match self.storage.charge("", charge) {
+            Ok((_, allowed)) => allowed,
+            Err(error) => {
+                self.return_staged(resource, staged)?;
+                return Ok(Err(error));
+            }
+        };
         let joined = offload(move || {
-            let result = work(&mut staged);
+            let result = work(&mut staged, allowed);
             (staged, result)
         })
         .await;
@@ -424,8 +429,7 @@ impl StoreState {
             return Ok(Err(ws_failure("", ws::Failure::Io)));
         };
         self.return_staged(resource, staged)?;
-        // A staged file holds the guest's own writes, so reading it back spends no read budget.
-        Ok(self.storage.settle(result, |_| 0))
+        Ok(self.storage.settle(result, read))
     }
 }
 
@@ -437,8 +441,13 @@ impl ws::HostStagedFile for StoreState {
         bytes: Vec<u8>,
     ) -> wasmtime::Result<Result<(), ws::StorageError>> {
         let charge = Charge::Write(bytes.len());
-        self.with_staged(&staged, charge, move |file| file.write_at(offset, &bytes))
-            .await
+        self.with_staged(
+            &staged,
+            charge,
+            move |file, _| file.write_at(offset, &bytes),
+            |()| 0,
+        )
+        .await
     }
 
     async fn read_at(
@@ -447,9 +456,12 @@ impl ws::HostStagedFile for StoreState {
         offset: u64,
         max_bytes: u32,
     ) -> wasmtime::Result<Result<Vec<u8>, ws::StorageError>> {
-        self.with_staged(&staged, Charge::Call, move |file| {
-            file.read_at(offset, max_bytes.min(MAX_STAGED_READ))
-        })
+        self.with_staged(
+            &staged,
+            Charge::Read(max_bytes),
+            move |file, allowed| file.read_at(offset, allowed),
+            Vec::len,
+        )
         .await
     }
 
@@ -458,7 +470,7 @@ impl ws::HostStagedFile for StoreState {
         staged: Resource<StagedFileResource>,
     ) -> wasmtime::Result<Result<ws::EntryStat, ws::StorageError>> {
         Ok(self
-            .with_staged(&staged, Charge::Call, |file| file.stat())
+            .with_staged(&staged, Charge::Call, |file, _| file.stat(), |_| 0)
             .await?
             .map(ws_stat))
     }
@@ -515,9 +527,6 @@ impl ws::HostStagedFile for StoreState {
         Ok(())
     }
 }
-
-/// A staged read is bounded like a committed one.
-const MAX_STAGED_READ: u32 = 1024 * 1024;
 
 impl ws::Host for StoreState {
     async fn open(
@@ -1159,5 +1168,223 @@ mod tests {
             .expect("drained job retained the lease forever")
             .expect("blocking task")
             .expect("followup grant");
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use std::{path::PathBuf, time::Duration};
+
+    use dekopon_capability::{
+        ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
+    };
+    use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
+    use wasmtime::component::Resource;
+
+    use super::{StorageState, Transaction, jsonl, ws};
+    use crate::{
+        BrokerHostLimits, BrokerHostOptions, Runtime, StoreState, clock::ClockState,
+        http::HttpState, settings::SettingsState,
+    };
+    use ws::{Host as _, HostStagedFile as _};
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        host: StorageHost,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("storage directory");
+            let root: PathBuf = directory
+                .path()
+                .canonicalize()
+                .expect("canonical directory")
+                .join("root");
+            let host = StorageHost::open(&root, StorageLimits::default()).expect("host");
+            Self {
+                _directory: directory,
+                host,
+            }
+        }
+
+        fn state(&self, access: StorageAccess) -> StoreState {
+            let request = StorageGrantRequest::new(
+                "workspace-glue".parse().expect("invocation"),
+                "fs.put".parse().expect("capability"),
+                "provider-fs".parse().expect("provider"),
+                StorageInterface::Workspace,
+                access,
+                StorageScope::SharedConversation,
+                "ergo".parse().expect("agent"),
+                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+                "slack",
+                "scientist-slack",
+                "c0cdh8pfhkk",
+                "unused",
+                ContinuityPolicy::Relaxed,
+                Vec::new(),
+            )
+            .with_workspace(
+                ConversationLevel::Thread,
+                StorageIsolation::Shared,
+                Some("1765100000.000100".to_owned()),
+            );
+            let session = self
+                .host
+                .begin_workspace(self.host.grant(request).expect("grant"))
+                .expect("session");
+            let runtime = Runtime::new(BrokerHostLimits::default(), &BrokerHostOptions::default())
+                .expect("runtime");
+            let http =
+                HttpState::describe(runtime.http_ceilings(), Duration::from_secs(5)).expect("http");
+            runtime
+                .store_for_provider(
+                    "provider-fs",
+                    http,
+                    StorageState::granted(Some(Transaction::Workspace(Box::new(session)))),
+                    ClockState::invoke(None),
+                    SettingsState::invoke(None),
+                )
+                .expect("store")
+                .into_data()
+        }
+
+        async fn read(&self, path: &str) -> Option<Vec<u8>> {
+            let mut state = self.state(StorageAccess::ReadOnly);
+            let file = state.open(path.to_owned()).await.expect("host").ok()?;
+            Some(
+                ws::HostFile::read_at(&mut state, file, 0, 1024)
+                    .await
+                    .expect("host")
+                    .expect("read"),
+            )
+        }
+    }
+
+    async fn stage(
+        state: &mut StoreState,
+        path: &str,
+        bytes: &[u8],
+    ) -> Resource<super::StagedFileResource> {
+        let staged = state
+            .stage(path.to_owned(), ws::StageFrom::Empty)
+            .await
+            .expect("host")
+            .expect("stage");
+        let rep = staged.rep();
+        state
+            .write_at(staged, 0, bytes.to_vec())
+            .await
+            .expect("host")
+            .expect("write");
+        Resource::new_own(rep)
+    }
+
+    async fn commit(state: &mut StoreState, path: &str, bytes: &[u8]) {
+        let staged = stage(state, path, bytes).await;
+        state.commit(staged).await.expect("host").expect("commit");
+    }
+
+    #[tokio::test]
+    async fn a_commit_publishes_only_when_the_invocation_succeeds_without_a_violation() {
+        let fixture = Fixture::new();
+        let mut seed = fixture.state(StorageAccess::ReadWrite);
+        commit(&mut seed, "f", b"old").await;
+        seed.storage.finish(true).await.expect("seed");
+
+        let mut failed = fixture.state(StorageAccess::ReadWrite);
+        commit(&mut failed, "f", b"failed").await;
+        failed.storage.finish(false).await.expect("finish");
+        assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
+
+        let mut violated = fixture.state(StorageAccess::ReadWrite);
+        commit(&mut violated, "f", b"violated").await;
+        assert!(
+            jsonl::Host::size(&mut violated, "turns.jsonl".to_owned())
+                .await
+                .expect("host")
+                .is_err()
+        );
+        assert_eq!(violated.storage.violation(), Some("interface"));
+        violated.storage.finish(true).await.expect("finish");
+        assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
+
+        let mut succeeded = fixture.state(StorageAccess::ReadWrite);
+        commit(&mut succeeded, "f", b"new").await;
+        assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
+        let evidence = succeeded.storage.finish(true).await.expect("finish");
+        assert_eq!(evidence.map(|evidence| evidence.syncs), Some(1));
+        assert_eq!(fixture.read("f").await.as_deref(), Some(&b"new"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_read_only_grant_refuses_every_write_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let mut seed = fixture.state(StorageAccess::ReadWrite);
+        commit(&mut seed, "f", b"kept").await;
+        seed.storage.finish(true).await.expect("seed");
+
+        let mut reader = fixture.state(StorageAccess::ReadOnly);
+        let denied = |result: Result<(), ws::StorageError>| {
+            matches!(
+                result,
+                Err(ws::StorageError {
+                    failure: ws::Failure::PermissionDenied,
+                    ..
+                })
+            )
+        };
+        assert!(denied(
+            reader
+                .stage("g".to_owned(), ws::StageFrom::Empty)
+                .await
+                .expect("host")
+                .map(drop)
+        ));
+        assert!(denied(reader.remove("f".to_owned()).await.expect("host")));
+        assert!(denied(
+            reader
+                .rename("f".to_owned(), "g".to_owned())
+                .await
+                .expect("host")
+        ));
+        assert!(denied(
+            reader.create_directory("d".to_owned()).await.expect("host")
+        ));
+        assert_eq!(reader.storage.violation(), None);
+        reader.storage.finish(true).await.expect("finish");
+        assert_eq!(fixture.read("f").await.as_deref(), Some(&b"kept"[..]));
+        for path in ["g", "d"] {
+            let mut probe = fixture.state(StorageAccess::ReadOnly);
+            assert!(
+                ws::Host::stat(&mut probe, path.to_owned())
+                    .await
+                    .expect("host")
+                    .expect("stat")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_staged_read_spends_the_read_budget_like_a_committed_one() {
+        let fixture = Fixture::new();
+        let per_call = StorageLimits::default().max_read_bytes_per_call;
+        let mut state = fixture.state(StorageAccess::ReadWrite);
+        let bytes = vec![7_u8; usize::try_from(per_call).expect("fits") * 2];
+        let staged = stage(&mut state, "big", &bytes).await;
+        let read = ws::HostStagedFile::read_at(&mut state, staged, 0, u32::MAX)
+            .await
+            .expect("host")
+            .expect("read");
+        assert_eq!(read.len() as u64, per_call);
+        let evidence = state
+            .storage
+            .finish(false)
+            .await
+            .expect("finish")
+            .expect("evidence");
+        assert_eq!(evidence.read_bytes, per_call);
     }
 }
