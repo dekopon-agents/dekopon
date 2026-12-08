@@ -2957,6 +2957,7 @@ pub(crate) mod retention_tests {
     pub(crate) fn durable_window() -> crate::config::MemoryWindow {
         crate::config::MemoryWindow {
             scope: crate::config::MemoryScope::PrivateConversation,
+            level: crate::config::MemoryLevel::Thread,
             idle_timeout: Duration::from_secs(3600),
             limits: dekopon_agent::prompt::HistoryLimits {
                 max_turns: 8,

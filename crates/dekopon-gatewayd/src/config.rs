@@ -827,6 +827,14 @@ pub enum MemoryScope {
     SharedConversation,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum MemoryLevel {
+    #[default]
+    Thread,
+    Channel,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(
     tag = "mode",
@@ -839,6 +847,8 @@ pub enum MemoryConfig {
     Persistent {
         #[serde(default)]
         scope: MemoryScope,
+        #[serde(default)]
+        level: MemoryLevel,
         #[serde(default = "default_idle_timeout_ms")]
         idle_timeout_ms: u64,
         #[serde(default = "default_conversation_max_turns")]
@@ -872,6 +882,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self::Persistent {
             scope: MemoryScope::default(),
+            level: MemoryLevel::default(),
             idle_timeout_ms: default_idle_timeout_ms(),
             max_turns: default_conversation_max_turns(),
             max_bytes: None,
@@ -978,6 +989,7 @@ fn github_events_present<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryWindow {
     pub scope: MemoryScope,
+    pub level: MemoryLevel,
     pub idle_timeout: Duration,
     pub limits: HistoryLimits,
     pub recall: RecallSource,
@@ -2840,6 +2852,17 @@ fn resolve_with_service(
         {
             problems.push(ConfigProblem::SharedMemoryOnDmRoute { route: index });
         }
+        if direct_message_only
+            && matches!(
+                &route.memory,
+                MemoryConfig::Persistent {
+                    level: MemoryLevel::Channel,
+                    ..
+                }
+            )
+        {
+            problems.push(ConfigProblem::ChannelLevelOnDmRoute { route: index });
+        }
         if let Some(model) = &route.model
             && !models_incomplete
             && !model_names.contains(model)
@@ -2902,6 +2925,7 @@ fn resolve_with_service(
             MemoryConfig::OneShot {} => MemoryPolicy::OneShot,
             MemoryConfig::Persistent {
                 scope,
+                level,
                 idle_timeout_ms,
                 max_turns,
                 max_bytes,
@@ -3000,6 +3024,7 @@ fn resolve_with_service(
                 }
                 MemoryPolicy::Persistent(MemoryWindow {
                     scope,
+                    level,
                     idle_timeout: Duration::from_millis(idle_timeout_ms),
                     limits: HistoryLimits {
                         max_turns,
@@ -3792,6 +3817,10 @@ pub enum ConfigProblem {
         "routes[{route}]: `memory.scope: sharedConversation` on a `kind: [directMessage]` route shares nothing; the direct message already is the subject"
     )]
     SharedMemoryOnDmRoute { route: usize },
+    #[error(
+        "routes[{route}]: `memory.level: channel` on a `kind: [directMessage]` route can never take effect; it only pools the threads of a group direct message"
+    )]
+    ChannelLevelOnDmRoute { route: usize },
     #[error(
         "transport {transport:?} overrides indicators for conversation kind {kind}, which it never produces"
     )]
@@ -4654,6 +4683,46 @@ routes:
                     matches!(p, super::ConfigProblem::InvalidMessageTrigger { route: 0, .. }))
             ));
         }
+    }
+
+    #[test]
+    fn memory_level_defaults_to_thread_and_channel_refuses_a_direct_message_route() {
+        let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
+        let route = |kind: &str, level: &str| {
+            format!(
+                "{slack}routes:\n  - transport: chat\n    conversation: {{ kind: [{kind}] }}\n    agent: reviewer\n    memory: {{ mode: persistent{level} }}\n"
+            )
+        };
+        let level = |document: String| {
+            resolved(&document).unwrap().routes[0]
+                .memory
+                .window()
+                .unwrap()
+                .level
+        };
+        assert_eq!(
+            level(route("groupDirectMessage", "")),
+            super::MemoryLevel::Thread
+        );
+        assert_eq!(
+            level(route("groupDirectMessage", ", level: channel")),
+            super::MemoryLevel::Channel
+        );
+        assert_eq!(
+            level(route("directMessage", ", level: thread")),
+            super::MemoryLevel::Thread
+        );
+        let error = resolved(&route("directMessage", ", level: channel")).unwrap_err();
+        assert!(matches!(
+            &error,
+            ConfigError::Invalid { problems, .. } if problems.iter().any(|p|
+                matches!(p, super::ConfigProblem::ChannelLevelOnDmRoute { route: 0 }))
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("routes[0]: `memory.level: channel`")
+        );
     }
 
     #[test]

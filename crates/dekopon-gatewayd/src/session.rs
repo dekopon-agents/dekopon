@@ -51,8 +51,8 @@ use crate::{
     asset::{self, AssetAccess, AssetStore, RecalledAsset, SessionAssets},
     collection::Dispositions,
     config::{
-        MemoryPolicy, MemoryScope, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
+        MemoryLevel, MemoryPolicy, MemoryScope, MemoryWindow, ModelConfig, RecallSource,
+        ResolvedBroker, SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency,
@@ -2886,13 +2886,7 @@ async fn session_turn(
     // The room owns its text history; live asset access stays with the sender and native root.
     let (journal_key, audience) = if room_message.is_some() {
         (
-            key.slack_room(
-                message
-                    .conversation
-                    .thread
-                    .as_deref()
-                    .filter(|_| !message.is_slack_group_dm()),
-            ),
+            key.slack_room(slack_history::room_thread(route, message)),
             Audience::SlackRoom,
         )
     } else {
@@ -3055,7 +3049,10 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let mut moved_history = if message.is_slack_group_dm() && room_journal {
+    let mut moved_history = if message.is_slack_group_dm()
+        && room_journal
+        && window.is_some_and(|window| window.level == MemoryLevel::Channel)
+    {
         slack_history::visible_at_move(&recall, window, recalled_journal.as_ref()).await
     } else {
         None

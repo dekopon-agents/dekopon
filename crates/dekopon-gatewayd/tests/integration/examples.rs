@@ -66,6 +66,7 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
         &route.memory,
         dekopon_gatewayd::MemoryConfig::Persistent {
             scope: dekopon_gatewayd::MemoryScope::PrivateConversation,
+            level: dekopon_gatewayd::MemoryLevel::Thread,
             idle_timeout_ms: 900_000,
             max_turns: 12,
             max_bytes: Some(65_536),
