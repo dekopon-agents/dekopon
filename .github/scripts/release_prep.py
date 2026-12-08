@@ -97,7 +97,8 @@ def parse_trailers(messages):
             or following.lstrip().startswith("Changelog: ")
         ):
             raise ValueError(f"expected Changelog: <category>: <text> on one line, got {line!r} then {following!r}")
-        entries[category].append(entry.strip())
+        if entry.strip() not in entries[category]:
+            entries[category].append(entry.strip())
     return entries
 
 
