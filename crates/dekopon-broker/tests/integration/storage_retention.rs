@@ -92,6 +92,7 @@ when { context.via == "gateway" && context.agent == "reviewer" };
                 risk: dekopon_core::RiskLevel::Medium,
                 constraints: ExecutionConstraints {
                     storage: Some(StorageConstraints {
+                        isolation: Default::default(),
                         interface: StorageInterface::DurableFiles,
                         access: StorageAccess::ReadWrite,
                         scope,
@@ -224,6 +225,7 @@ async fn storage_scope_is_filtered_and_refused_on_every_frame_outside_its_audien
                 dekopon_core::AttestedSubject::one(subject.parse().expect("subject")).unwrap(),
                 "reviewer".parse().unwrap(),
                 ChatScopeClaim {
+                    level: None,
                     participant: None,
                     github: None,
                     transport: "scientist-slack".parse().unwrap(),
@@ -347,6 +349,7 @@ async fn one_principal_reaches_the_same_instance_database_across_transports() {
             dekopon_core::AttestedSubject::one(subject.parse().unwrap()).unwrap(),
             "reviewer".parse().unwrap(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: transport.parse().unwrap(),
@@ -436,6 +439,7 @@ async fn revoked_agent_storage_caller_does_not_refresh_the_shared_resource() {
             subject,
             "reviewer".parse().unwrap(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: "scientist-slack".parse().unwrap(),
@@ -550,7 +554,7 @@ async fn revoked_agent_storage_caller_does_not_refresh_the_shared_resource() {
         "{admitted:?}"
     );
     assert!(fs::metadata(&path).unwrap().modified().unwrap() > aged);
-    assert_eq!(broker.storage_retention_policies().len(), 1);
+    assert_eq!(broker.storage_retention_policies().namespaces.len(), 1);
     assert_eq!(
         storage
             .sweep(&broker.storage_retention_policies())
@@ -595,6 +599,7 @@ async fn an_allowed_job_write_joins_its_job_authorization_by_invocation_id() {
             .unwrap(),
             "reviewer".parse().unwrap(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: "scientist-slack".parse().unwrap(),
@@ -701,6 +706,7 @@ async fn a_discord_thread_claim_derives_its_parent_channels_space_key() {
                 .unwrap(),
             "reviewer".parse().unwrap(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: "scientist-discord".parse().unwrap(),

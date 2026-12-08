@@ -20,7 +20,9 @@ use std::{
 };
 
 use dekopon_broker_protocol::DerivedAsset;
-use dekopon_capability::{AuthorizedInvocation, ChatSlotValues, ExecutionConstraints};
+use dekopon_capability::{
+    AuthorizedInvocation, ChatSlotValues, ExecutionConstraints, StorageInterface,
+};
 use dekopon_core::{CapabilityId, ProviderId, offload};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
@@ -87,6 +89,8 @@ pub(crate) mod bindings {
         exports: { default: async },
         with: {
             "dekopon:storage/durable-files.file": crate::storage::FileResource,
+            "dekopon:storage/workspace.file": crate::storage::WorkspaceFileResource,
+            "dekopon:storage/workspace.staged-file": crate::storage::StagedFileResource,
             "dekopon:asset/asset.handle": crate::asset::HandleResource,
             "dekopon:asset/asset.writer": crate::asset::WriterResource,
             "dekopon:stdio/streams.reader": crate::stdio::ReaderResource,
@@ -1174,7 +1178,7 @@ impl BrokerWasmProvider {
         credential: Option<BoundCredential>,
         slots: ChatSlotValues,
         request_authorizer: Option<RequestAuthorizer>,
-        storage_transaction: Option<dekopon_storage_host::StorageHandle>,
+        storage_transaction: Option<storage::Transaction>,
         mut assets: asset::AssetInputs,
         directory: Option<dekopon_http_host::asset::AssetDirectory>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
@@ -1258,10 +1262,7 @@ impl BrokerWasmProvider {
             },
             None => http,
         };
-        let storage_state = storage_transaction.map_or_else(
-            storage::StorageState::disabled,
-            storage::StorageState::active,
-        );
+        let storage_state = storage::StorageState::granted(storage_transaction);
         let fuel = self.runtime.limits.fuel_for_capability(capability);
         tracing::Span::current().record("fuel.limit", fuel);
         let mut store = self.runtime.store_with_fuel(
@@ -2130,12 +2131,20 @@ impl BrokerProviderRegistry {
                     .storage_host()
                     .ok_or(BrokerHostError::StorageDisabled)?;
                 Some(
-                    offload(move || host.begin(grant))
-                        .await
-                        .map_err(|_| BrokerHostError::Storage {
-                            source: dekopon_storage_host::StorageHostError::Io,
-                        })?
-                        .map_err(|source| BrokerHostError::Storage { source })?,
+                    offload(move || {
+                        if grant.interface() == StorageInterface::Workspace {
+                            host.begin_workspace(grant)
+                                .map(|session| storage::Transaction::Workspace(Box::new(session)))
+                        } else {
+                            host.begin(grant)
+                                .map(|handle| storage::Transaction::Namespace(Box::new(handle)))
+                        }
+                    })
+                    .await
+                    .map_err(|_| BrokerHostError::Storage {
+                        source: dekopon_storage_host::StorageHostError::Io,
+                    })?
+                    .map_err(|source| BrokerHostError::Storage { source })?,
                 )
             }
         };
@@ -2343,9 +2352,6 @@ fn validate_authorized_constraints(
             field: "timeout_ms",
         });
     }
-    if constraints.http.is_some() && constraints.storage.is_some() {
-        return Err(BrokerHostError::MixedHostAuthorization);
-    }
     if let Some(secret) = &constraints.secret_use {
         secret
             .validate()
@@ -2417,8 +2423,6 @@ pub enum BrokerHostError {
     AuthorizationExceedsHostLimit { field: &'static str },
     #[error("HTTP authorization must contain destinations, methods, and positive limits")]
     InvalidHttpAuthorization,
-    #[error("HTTP and storage authority cannot coexist in one capability")]
-    MixedHostAuthorization,
     #[error("secret-use authorization is invalid")]
     InvalidSecretAuthorization {
         #[source]

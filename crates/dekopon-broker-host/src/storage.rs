@@ -6,18 +6,39 @@ use std::{
 
 use dekopon_core::offload;
 use dekopon_storage_host::{
-    Durability, FileStat, OpenOptions, StorageEvidence, StorageHandle, StorageHostError,
+    Durability, FileStat, OpenOptions, Pool, QuotaLimit, StagedFile, StorageEvidence,
+    StorageHandle, StorageHostError, WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StoreState, bindings};
 
-use bindings::dekopon::storage::{durable_files as durable, jsonl};
+use bindings::dekopon::storage::{durable_files as durable, jsonl, workspace as ws};
 
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct FileResource {
     handle: u64,
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WorkspaceFileResource {
+    file: Arc<WorkspaceFile>,
+}
+
+/// `None` once committed, published or discarded, and while a call holds it.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct StagedFileResource {
+    staged: Option<StagedFile>,
+}
+
+/// The storage an invocation was granted: a namespace transaction, or a workspace pool.
+#[derive(Debug)]
+pub(crate) enum Transaction {
+    Namespace(Box<StorageHandle>),
+    Workspace(Box<WorkspaceSession>),
 }
 
 #[derive(Debug)]
@@ -36,11 +57,35 @@ pub(crate) enum StorageState {
         violation: Option<&'static str>,
         evidence: Option<StorageEvidence>,
     },
+    Workspace {
+        session: Option<Box<WorkspaceSession>>,
+        violation: Option<&'static str>,
+        evidence: Option<StorageEvidence>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Charge {
+    Read(u32),
+    Write(usize),
+    Mutate,
+    Call,
 }
 
 impl StorageState {
     pub(crate) const fn disabled() -> Self {
         Self::Disabled { attempted: false }
+    }
+    pub(crate) fn granted(transaction: Option<Transaction>) -> Self {
+        match transaction {
+            None => Self::disabled(),
+            Some(Transaction::Namespace(handle)) => Self::active(*handle),
+            Some(Transaction::Workspace(session)) => Self::Workspace {
+                session: Some(session),
+                violation: None,
+                evidence: None,
+            },
+        }
     }
     pub(crate) fn active(transaction: StorageHandle) -> Self {
         let finalization_budget = transaction.finalization_budget();
@@ -56,12 +101,12 @@ impl StorageState {
     pub(crate) const fn attempted(&self) -> bool {
         match self {
             Self::Disabled { attempted } => *attempted,
-            Self::Active { .. } => false,
+            Self::Active { .. } | Self::Workspace { .. } => false,
         }
     }
     pub(crate) const fn violation(&self) -> Option<&'static str> {
         match self {
-            Self::Active { violation, .. } => *violation,
+            Self::Active { violation, .. } | Self::Workspace { violation, .. } => *violation,
             Self::Disabled { attempted: true } => Some("disabled"),
             Self::Disabled { attempted: false } => None,
         }
@@ -75,6 +120,10 @@ impl StorageState {
         let active = match self {
             Self::Disabled { attempted } => {
                 *attempted = true;
+                return Err(StorageHostError::PermissionDenied);
+            }
+            Self::Workspace { violation, .. } => {
+                *violation = Some("interface");
                 return Err(StorageHostError::PermissionDenied);
             }
             Self::Active { active, .. } => active,
@@ -107,6 +156,27 @@ impl StorageState {
         &mut self,
         commit: bool,
     ) -> Result<Option<StorageEvidence>, StorageHostError> {
+        if let Self::Workspace {
+            session,
+            violation,
+            evidence,
+        } = self
+        {
+            let Some(session) = session.take() else {
+                return Err(StorageHostError::corrupt("finalized-transaction"));
+            };
+            let publish = commit && violation.is_none();
+            #[allow(
+                clippy::map_err_ignore,
+                reason = "an offload join failure distinguishes only a panic from runtime \
+                          cancellation, and the panic hook has already printed the panic"
+            )]
+            let finished = offload(move || (*session).finish(publish))
+                .await
+                .map_err(|_| StorageHostError::Io)??;
+            *evidence = Some(finished.clone());
+            return Ok(Some(finished));
+        }
         let Self::Active {
             active,
             violation,
@@ -152,9 +222,459 @@ impl StorageState {
 
     pub(crate) fn take_evidence(&mut self) -> Option<StorageEvidence> {
         match self {
-            Self::Active { evidence, .. } => evidence.take(),
+            Self::Active { evidence, .. } | Self::Workspace { evidence, .. } => evidence.take(),
             Self::Disabled { .. } => None,
         }
+    }
+
+    /// Charges one workspace call against the invocation's budget and returns the pool and, for
+    /// a read, the bytes it may take. Without a workspace grant, or past the budget, the
+    /// invocation fails, as with the other storage interfaces.
+    fn charge(&mut self, path: &str, charge: Charge) -> Result<(Arc<Pool>, u32), ws::StorageError> {
+        let (session, violation) = match self {
+            Self::Workspace {
+                session: Some(session),
+                violation,
+                ..
+            } => (session, violation),
+            Self::Disabled { attempted } => {
+                *attempted = true;
+                return Err(ws_failure(path, ws::Failure::PermissionDenied));
+            }
+            Self::Active { violation, .. } | Self::Workspace { violation, .. } => {
+                *violation = Some("interface");
+                return Err(ws_failure(path, ws::Failure::PermissionDenied));
+            }
+        };
+        if matches!(charge, Charge::Write(_) | Charge::Mutate) {
+            session.writable(path).map_err(ws_error)?;
+        }
+        let charged = match charge {
+            Charge::Read(max_bytes) => session.charge_read(max_bytes),
+            Charge::Write(bytes) => session.charge_write(bytes).map(|()| 0),
+            Charge::Mutate | Charge::Call => session.charge_call().map(|()| 0),
+        };
+        match charged {
+            Ok(allowed) => Ok((session.pool(), allowed)),
+            Err(error) => {
+                *violation = Some(error.class().label());
+                Err(ws_failure(path, ws::Failure::Io))
+            }
+        }
+    }
+
+    fn settle<T>(
+        &mut self,
+        result: Result<T, WorkspaceError>,
+        read: impl FnOnce(&T) -> usize,
+    ) -> Result<T, ws::StorageError> {
+        if let Self::Workspace {
+            session: Some(session),
+            ..
+        } = self
+        {
+            match &result {
+                Ok(value) => session.note_read(read(value)),
+                Err(error) => session.note_failure(error),
+            }
+        }
+        result.map_err(ws_error)
+    }
+}
+
+fn ws_failure(path: &str, failure: ws::Failure) -> ws::StorageError {
+    ws::StorageError {
+        path: path.to_owned(),
+        failure,
+    }
+}
+
+const fn ws_limit(limit: QuotaLimit) -> ws::QuotaLimit {
+    match limit {
+        QuotaLimit::FileBytes => ws::QuotaLimit::FileBytes,
+        QuotaLimit::PoolBytes => ws::QuotaLimit::PoolBytes,
+        QuotaLimit::PoolFiles => ws::QuotaLimit::PoolFiles,
+        QuotaLimit::TotalBytes => ws::QuotaLimit::TotalBytes,
+        QuotaLimit::FreeDisk => ws::QuotaLimit::FreeDisk,
+    }
+}
+
+fn ws_error(error: WorkspaceError) -> ws::StorageError {
+    use dekopon_storage_host::Failure;
+    ws::StorageError {
+        path: error.path,
+        failure: match error.failure {
+            Failure::NotFound => ws::Failure::NotFound,
+            Failure::AlreadyExists => ws::Failure::AlreadyExists,
+            Failure::InvalidPath => ws::Failure::InvalidPath,
+            Failure::NameTooLong => ws::Failure::NameTooLong,
+            Failure::NotADirectory => ws::Failure::NotADirectory,
+            Failure::IsADirectory => ws::Failure::IsADirectory,
+            Failure::NotEmpty => ws::Failure::NotEmpty,
+            Failure::PermissionDenied => ws::Failure::PermissionDenied,
+            Failure::QuotaExceeded(refusal) => ws::Failure::QuotaExceeded(ws::QuotaRefusal {
+                limit: ws_limit(refusal.limit),
+                used: refusal.used,
+                cap: refusal.cap,
+                requested: refusal.requested,
+            }),
+            Failure::Closed => ws::Failure::Closed,
+            Failure::Io => ws::Failure::Io,
+        },
+    }
+}
+
+fn ws_stat(stat: dekopon_storage_host::EntryStat) -> ws::EntryStat {
+    ws::EntryStat {
+        kind: match stat.kind {
+            dekopon_storage_host::EntryKind::File => ws::EntryKind::File,
+            dekopon_storage_host::EntryKind::Directory => ws::EntryKind::Directory,
+        },
+        size: stat.size,
+        modified_ms: stat.modified_ms,
+    }
+}
+
+/// Runs blocking pool I/O off the async runtime; a worker panic reads as `io`.
+async fn blocking<T: Send + 'static>(
+    path: &str,
+    work: impl FnOnce() -> Result<T, WorkspaceError> + Send + 'static,
+) -> Result<T, WorkspaceError> {
+    offload(work)
+        .await
+        .unwrap_or_else(|_| Err(WorkspaceError::at(path, dekopon_storage_host::Failure::Io)))
+}
+
+impl ws::HostFile for StoreState {
+    async fn read_at(
+        &mut self,
+        file: Resource<WorkspaceFileResource>,
+        offset: u64,
+        max_bytes: u32,
+    ) -> wasmtime::Result<Result<Vec<u8>, ws::StorageError>> {
+        let file = Arc::clone(&self.table.get(&file)?.file);
+        let allowed = match self.storage.charge("", Charge::Read(max_bytes)) {
+            Ok((_, allowed)) => allowed,
+            Err(error) => return Ok(Err(error)),
+        };
+        let read = blocking("", move || file.read_at(offset, allowed)).await;
+        Ok(self.storage.settle(read, Vec::len))
+    }
+
+    async fn stat(
+        &mut self,
+        file: Resource<WorkspaceFileResource>,
+    ) -> wasmtime::Result<Result<ws::EntryStat, ws::StorageError>> {
+        let file = Arc::clone(&self.table.get(&file)?.file);
+        if let Err(error) = self.storage.charge("", Charge::Call) {
+            return Ok(Err(error));
+        }
+        let stat = blocking("", move || file.stat()).await;
+        Ok(self.storage.settle(stat, |_| 0).map(ws_stat))
+    }
+
+    async fn drop(&mut self, file: Resource<WorkspaceFileResource>) -> wasmtime::Result<()> {
+        self.table.delete(file)?;
+        Ok(())
+    }
+}
+
+impl StoreState {
+    fn take_staged(
+        &mut self,
+        staged: &Resource<StagedFileResource>,
+    ) -> wasmtime::Result<Result<StagedFile, ws::StorageError>> {
+        Ok(self
+            .table
+            .get_mut(staged)?
+            .staged
+            .take()
+            .ok_or_else(|| ws_failure("", ws::Failure::Closed)))
+    }
+
+    fn return_staged(
+        &mut self,
+        resource: &Resource<StagedFileResource>,
+        staged: StagedFile,
+    ) -> wasmtime::Result<()> {
+        self.table.get_mut(resource)?.staged = Some(staged);
+        Ok(())
+    }
+
+    async fn with_staged<T: Send + 'static>(
+        &mut self,
+        resource: &Resource<StagedFileResource>,
+        charge: Charge,
+        work: impl FnOnce(&mut StagedFile) -> Result<T, WorkspaceError> + Send + 'static,
+    ) -> wasmtime::Result<Result<T, ws::StorageError>> {
+        let mut staged = match self.take_staged(resource)? {
+            Ok(staged) => staged,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(error) = self.storage.charge("", charge) {
+            self.return_staged(resource, staged)?;
+            return Ok(Err(error));
+        }
+        let joined = offload(move || {
+            let result = work(&mut staged);
+            (staged, result)
+        })
+        .await;
+        let Ok((staged, result)) = joined else {
+            return Ok(Err(ws_failure("", ws::Failure::Io)));
+        };
+        self.return_staged(resource, staged)?;
+        // A staged file holds the guest's own writes, so reading it back spends no read budget.
+        Ok(self.storage.settle(result, |_| 0))
+    }
+}
+
+impl ws::HostStagedFile for StoreState {
+    async fn write_at(
+        &mut self,
+        staged: Resource<StagedFileResource>,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let charge = Charge::Write(bytes.len());
+        self.with_staged(&staged, charge, move |file| file.write_at(offset, &bytes))
+            .await
+    }
+
+    async fn read_at(
+        &mut self,
+        staged: Resource<StagedFileResource>,
+        offset: u64,
+        max_bytes: u32,
+    ) -> wasmtime::Result<Result<Vec<u8>, ws::StorageError>> {
+        self.with_staged(&staged, Charge::Call, move |file| {
+            file.read_at(offset, max_bytes.min(MAX_STAGED_READ))
+        })
+        .await
+    }
+
+    async fn stat(
+        &mut self,
+        staged: Resource<StagedFileResource>,
+    ) -> wasmtime::Result<Result<ws::EntryStat, ws::StorageError>> {
+        Ok(self
+            .with_staged(&staged, Charge::Call, |file| file.stat())
+            .await?
+            .map(ws_stat))
+    }
+
+    async fn publish(
+        &mut self,
+        staged: Resource<StagedFileResource>,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let file = match self.take_staged(&staged)? {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(error) = self.storage.charge("", Charge::Mutate) {
+            drop(offload(move || drop(file)).await);
+            return Ok(Err(error));
+        }
+        let published = blocking("", move || file.publish()).await;
+        Ok(self.storage.settle(published, |()| 0))
+    }
+
+    async fn commit(
+        &mut self,
+        staged: Resource<StagedFileResource>,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let file = match self.take_staged(&staged)? {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(error) = self.storage.charge("", Charge::Mutate) {
+            drop(offload(move || drop(file)).await);
+            return Ok(Err(error));
+        }
+        if let StorageState::Workspace {
+            session: Some(session),
+            ..
+        } = &mut self.storage
+        {
+            session.commit(file);
+        }
+        Ok(Ok(()))
+    }
+
+    async fn discard(&mut self, staged: Resource<StagedFileResource>) -> wasmtime::Result<()> {
+        if let Some(file) = self.table.get_mut(&staged)?.staged.take() {
+            drop(offload(move || file.discard()).await);
+        }
+        Ok(())
+    }
+
+    async fn drop(&mut self, staged: Resource<StagedFileResource>) -> wasmtime::Result<()> {
+        if let Some(file) = self.table.delete(staged)?.staged {
+            drop(offload(move || drop(file)).await);
+        }
+        Ok(())
+    }
+}
+
+/// A staged read is bounded like a committed one.
+const MAX_STAGED_READ: u32 = 1024 * 1024;
+
+impl ws::Host for StoreState {
+    async fn open(
+        &mut self,
+        path: String,
+    ) -> wasmtime::Result<Result<Resource<WorkspaceFileResource>, ws::StorageError>> {
+        let pool = match self.storage.charge(&path, Charge::Call) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = path.clone();
+        let opened = blocking(&at, move || pool.open(&path)).await;
+        let opened = self.storage.settle(opened, |_| 0);
+        Ok(match opened {
+            Ok(file) => Ok(self.table.push(WorkspaceFileResource {
+                file: Arc::new(file),
+            })?),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn stage(
+        &mut self,
+        path: String,
+        start: ws::StageFrom,
+    ) -> wasmtime::Result<Result<Resource<StagedFileResource>, ws::StorageError>> {
+        let pool = match self.storage.charge(&path, Charge::Mutate) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let from = match start {
+            ws::StageFrom::Empty => dekopon_storage_host::StageFrom::Empty,
+            ws::StageFrom::Current => dekopon_storage_host::StageFrom::Current,
+        };
+        let at = path.clone();
+        let staged = blocking(&at, move || pool.stage(&path, from)).await;
+        Ok(match self.storage.settle(staged, |_| 0) {
+            Ok(staged) => Ok(self.table.push(StagedFileResource {
+                staged: Some(staged),
+            })?),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn stat(
+        &mut self,
+        path: String,
+    ) -> wasmtime::Result<Result<Option<ws::EntryStat>, ws::StorageError>> {
+        let pool = match self.storage.charge(&path, Charge::Call) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = path.clone();
+        let stat = blocking(&at, move || pool.stat(&path)).await;
+        Ok(self
+            .storage
+            .settle(stat, |_| 0)
+            .map(|stat| stat.map(ws_stat)))
+    }
+
+    async fn list(
+        &mut self,
+        dir: String,
+        cursor: Option<String>,
+        max_entries: u32,
+    ) -> wasmtime::Result<Result<ws::Listing, ws::StorageError>> {
+        let pool = match self.storage.charge(&dir, Charge::Call) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = dir.clone();
+        let listing = blocking(&at, move || pool.list(&dir, cursor.as_deref(), max_entries)).await;
+        Ok(self
+            .storage
+            .settle(listing, |_| 0)
+            .map(|listing| ws::Listing {
+                entries: listing
+                    .entries
+                    .into_iter()
+                    .map(|entry| ws::DirEntry {
+                        name: entry.name,
+                        stat: ws_stat(entry.stat),
+                    })
+                    .collect(),
+                next_cursor: listing.next_cursor,
+            }))
+    }
+
+    async fn create_directory(
+        &mut self,
+        path: String,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let pool = match self.storage.charge(&path, Charge::Mutate) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = path.clone();
+        let created = blocking(&at, move || pool.create_directory(&path)).await;
+        Ok(self.storage.settle(created, |()| 0))
+    }
+
+    async fn remove(&mut self, path: String) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let pool = match self.storage.charge(&path, Charge::Mutate) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = path.clone();
+        let removed = blocking(&at, move || pool.remove(&path)).await;
+        Ok(self.storage.settle(removed, |()| 0))
+    }
+
+    async fn rename(
+        &mut self,
+        from: String,
+        to: String,
+    ) -> wasmtime::Result<Result<(), ws::StorageError>> {
+        let pool = match self.storage.charge(&from, Charge::Mutate) {
+            Ok((pool, _)) => pool,
+            Err(error) => return Ok(Err(error)),
+        };
+        let at = from.clone();
+        let renamed = blocking(&at, move || pool.rename(&from, &to)).await;
+        Ok(self.storage.settle(renamed, |()| 0))
+    }
+
+    async fn usage(&mut self) -> wasmtime::Result<ws::PoolUsage> {
+        let pool = self
+            .storage
+            .charge("", Charge::Call)
+            .ok()
+            .map(|(pool, _)| pool);
+        let usage = match pool {
+            Some(pool) => offload(move || pool.usage()).await.ok(),
+            None => None,
+        };
+        Ok(usage.map_or(
+            ws::PoolUsage {
+                used_bytes: 0,
+                max_bytes: 0,
+                files: 0,
+                max_files: 0,
+                max_file_bytes: 0,
+                broker_headroom_bytes: 0,
+                headroom_bytes: 0,
+                limiting: ws::QuotaLimit::PoolBytes,
+            },
+            |usage| ws::PoolUsage {
+                used_bytes: usage.used_bytes,
+                max_bytes: usage.max_bytes,
+                files: usage.files,
+                max_files: usage.max_files,
+                max_file_bytes: usage.max_file_bytes,
+                broker_headroom_bytes: usage.broker_headroom_bytes,
+                headroom_bytes: usage.headroom_bytes,
+                limiting: ws_limit(usage.limiting),
+            },
+        ))
     }
 }
 

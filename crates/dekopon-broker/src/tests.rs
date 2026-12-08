@@ -628,6 +628,7 @@ fn capability_authority_commits_exactly_these_fields() {
 
     let mut shared = set.clone();
     shared.constraints.storage = Some(StorageConstraints {
+        isolation: Default::default(),
         interface: StorageInterface::DurableFiles,
         access: StorageAccess::ReadOnly,
         scope: StorageScope::Agent,
@@ -809,8 +810,8 @@ fn execution_authority_normalizes_sets_but_commits_every_constraint() {
     }
 
     let storage = ExecutionConstraints {
-        http: None,
         storage: Some(StorageConstraints {
+            isolation: Default::default(),
             interface: StorageInterface::Jsonl,
             access: StorageAccess::ReadOnly,
             scope: StorageScope::PrivateConversation,
@@ -1433,7 +1434,7 @@ fn a_host_failure_no_provider_reported_carries_no_detail() {
 }
 
 #[test]
-fn asset_grants_preserve_effect_classes_and_the_http_storage_exclusion() {
+fn asset_grants_preserve_effect_classes_and_admit_http_beside_storage() {
     use dekopon_capability::{
         AssetConstraints, EffectKind, StorageAccess, StorageConstraints, StorageInterface,
         StorageScope,
@@ -1456,6 +1457,7 @@ fn asset_grants_preserve_effect_classes_and_the_http_storage_exclusion() {
     };
     assert!(super::validate_set_constraints(&set).is_ok());
     set.constraints.storage = Some(StorageConstraints {
+        isolation: Default::default(),
         interface: StorageInterface::DurableFiles,
         access: StorageAccess::ReadWrite,
         scope: StorageScope::PrivateConversation,
@@ -1474,10 +1476,7 @@ fn asset_grants_preserve_effect_classes_and_the_http_storage_exclusion() {
         request_templates: Vec::new(),
         signed_download: None,
     });
-    assert!(matches!(
-        super::validate_set_constraints(&set),
-        Err(super::BrokerBuildError::InvalidPolicyConstraints)
-    ));
+    assert!(super::validate_set_constraints(&set).is_ok());
     set.constraints.storage = None;
     set.effect = EffectKind::ExternalWrite;
     set.constraints.asset.as_mut().unwrap().send = true;
@@ -1507,6 +1506,7 @@ fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
         risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface: StorageInterface::DurableFiles,
                 access: StorageAccess::ReadOnly,
                 scope: StorageScope::Agent,
@@ -1549,6 +1549,7 @@ fn chat_slots_render_the_attested_scope_in_each_transport_s_api_form() {
     let scope =
         |kind, conversation_kind, container: Option<&str>, id: &str, thread: Option<&str>| {
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: "family-chat".parse().expect("transport"),
@@ -1659,6 +1660,7 @@ fn storage_set(
         risk: dekopon_core::RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface,
                 access,
                 scope,
@@ -2320,6 +2322,7 @@ fn chat_scope(
     trigger: dekopon_broker_protocol::Trigger,
 ) -> dekopon_broker_protocol::ChatScopeClaim {
     dekopon_broker_protocol::ChatScopeClaim {
+        level: None,
         participant: None,
         github: None,
         transport: "scientist-slack".parse().expect("transport"),
@@ -2873,6 +2876,7 @@ async fn the_authority_generation_covers_exactly_the_effective_capabilities_and_
         egress_profile: None,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface: StorageInterface::Jsonl,
                 access: StorageAccess::ReadOnly,
                 scope: StorageScope::Space,
@@ -3051,6 +3055,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         ..cli_probe_set(EffectKind::ReadOnly, dekopon_core::RiskLevel::Low)
     };
     let storage = |access| StorageConstraints {
+        isolation: Default::default(),
         interface: StorageInterface::Jsonl,
         access,
         scope: StorageScope::PrivateConversation,
@@ -3093,6 +3098,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
         storage: Some(storage(StorageAccess::ReadOnly)),
         ..http_probe_set().constraints
     };
+    valid(&with(storage_and_http, EffectKind::ReadOnly)).expect("http beside storage is valid");
     let rows: Vec<(&str, ConstraintSet)> = vec![
         (
             "a zero timeout",
@@ -3113,10 +3119,6 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
                 },
                 EffectKind::ReadOnly,
             ),
-        ),
-        (
-            "http beside storage",
-            with(storage_and_http, EffectKind::ReadOnly),
         ),
         (
             "write access under a read-only effect",
@@ -4982,4 +4984,214 @@ fn records(broker: &Broker) -> Vec<AuditEvent> {
         AuditSink::InMemory(log) => log.records(),
         AuditSink::TraceOnly(_) => Vec::new(),
     }
+}
+
+#[tokio::test]
+async fn an_invocation_with_http_and_workspace_authority_runs_in_its_attested_pool() {
+    use dekopon_test_support::LoopbackServer;
+
+    let server = LoopbackServer::once(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+    );
+    let authority = server.authority().to_owned();
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut builder = SurfaceBroker::new(root.path(), &[("http-probe.fetch", "http-probe")]);
+    let set = &mut builder
+        .constraints
+        .iter_mut()
+        .find(|(capability, _)| capability.as_str() == "http-probe.fetch")
+        .expect("http route")
+        .1;
+    set.constraints.http.as_mut().expect("http").allowed_hosts = vec![authority.clone()];
+    set.constraints.storage = Some(StorageConstraints {
+        isolation: Default::default(),
+        interface: StorageInterface::Workspace,
+        access: StorageAccess::ReadOnly,
+        scope: StorageScope::SharedConversation,
+        retention: Default::default(),
+        namespace: None,
+    });
+    let broker = builder.build().await;
+    let mut scope = chat_scope(
+        dekopon_broker_protocol::ChatTransportKind::Slack,
+        dekopon_broker_protocol::ConversationKind::Thread,
+        dekopon_broker_protocol::Trigger::Message,
+    );
+    scope.conversation.thread = Some("1712345678.000100".to_owned());
+    scope.level = Some(dekopon_broker_protocol::ConversationLevel::Channel);
+    let context = attested_agent_context("drn:slack:user:t0123abc:u9xyz", scope);
+    let (assets, captured) = stdout_assets();
+    let invoked = broker
+        .invoke(
+            &context,
+            None,
+            None,
+            dekopon_broker_protocol::InvocationRequest {
+                input: serde_json::json!({"uri": format!("http://{authority}/ok"), "method": "GET"}),
+                ..invocation_with_capability(
+                    "invoke-http-workspace",
+                    "http-probe.fetch".parse().expect("capability"),
+                )
+            },
+            assets,
+        )
+        .await
+        .expect("the invocation is accounted");
+    captured.join().expect("stdout reader");
+    assert_eq!(
+        invoked.result.outcome,
+        dekopon_capability::InvocationOutcome::Succeeded,
+        "{:?}",
+        invoked.result.error
+    );
+    let pools = root
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("storage/workspace/pools/reviewer");
+    assert!(
+        pools
+            .join("channel/shared/slack/scientist-slack/c0123abc/tree")
+            .is_dir(),
+        "the pool takes the attested channel level"
+    );
+    assert!(!pools.join("thread").exists());
+}
+
+#[test]
+fn workspace_storage_takes_a_shared_conversation_scope_and_isolation_only_there() {
+    let workspace = StorageConstraints {
+        isolation: dekopon_capability::StorageIsolation::Provider,
+        interface: StorageInterface::Workspace,
+        access: StorageAccess::ReadWrite,
+        scope: StorageScope::SharedConversation,
+        retention: Default::default(),
+        namespace: None,
+    };
+    let mut cases = vec![(workspace.clone(), true)];
+    for (scope, valid) in [
+        (StorageScope::PrivateConversation, false),
+        (StorageScope::Agent, false),
+    ] {
+        cases.push((
+            StorageConstraints {
+                scope,
+                ..workspace.clone()
+            },
+            valid,
+        ));
+    }
+    cases.push((
+        StorageConstraints {
+            namespace: Some("turso".parse().expect("namespace")),
+            ..workspace.clone()
+        },
+        false,
+    ));
+    cases.push((
+        StorageConstraints {
+            interface: StorageInterface::DurableFiles,
+            ..workspace
+        },
+        false,
+    ));
+    for (storage, valid) in cases {
+        let set = ConstraintSet {
+            egress_profile: None,
+            effect: dekopon_capability::EffectKind::LocalWrite,
+            constraints: ExecutionConstraints {
+                storage: Some(storage.clone()),
+                ..ExecutionConstraints::default()
+            },
+            ..cli_probe_set(
+                dekopon_capability::EffectKind::LocalWrite,
+                dekopon_core::RiskLevel::Low,
+            )
+        };
+        let catalog = super::ConstraintCatalog::new(vec![(
+            "cli-probe.upper".parse().expect("capability"),
+            set,
+        )])
+        .expect("catalog");
+        assert_eq!(
+            catalog.validate_storage_namespaces().is_ok(),
+            valid,
+            "{storage:?}"
+        );
+    }
+}
+
+#[test]
+fn workspace_retention_is_keyed_by_pool_isolation() {
+    use super::{BrokerBuildError, ConstraintCatalog};
+    use dekopon_capability::{StorageIsolation, StorageRetention};
+    use dekopon_storage_host::PoolIsolation;
+    let make = |provider: &str, isolation, retention| ConstraintSet {
+        egress_profile: None,
+        default_secret_use: None,
+        route: CapabilityRoute::Generic,
+        provider: provider.parse().expect("provider"),
+        effect: dekopon_capability::EffectKind::ReadOnly,
+        risk: dekopon_core::RiskLevel::Low,
+        constraints: ExecutionConstraints {
+            storage: Some(StorageConstraints {
+                isolation,
+                interface: StorageInterface::Workspace,
+                access: StorageAccess::ReadOnly,
+                scope: StorageScope::SharedConversation,
+                retention,
+                namespace: None,
+            }),
+            ..Default::default()
+        },
+    };
+    let ttl = StorageRetention::IdleTtl(std::time::Duration::from_secs(60));
+    let policies = ConstraintCatalog::new([
+        (
+            "fs.cat".parse().expect("capability"),
+            make("provider-fs", StorageIsolation::Shared, ttl),
+        ),
+        (
+            "git.log".parse().expect("capability"),
+            make("provider-git", StorageIsolation::Shared, ttl),
+        ),
+        (
+            "git.index".parse().expect("capability"),
+            make(
+                "provider-git",
+                StorageIsolation::Provider,
+                StorageRetention::Keep,
+            ),
+        ),
+    ])
+    .expect("catalog")
+    .retention_policies()
+    .expect("policies");
+    assert!(policies.namespaces.is_empty());
+    assert_eq!(policies.workspace.get(&PoolIsolation::Shared), Some(&ttl));
+    assert_eq!(
+        policies.workspace.get(&PoolIsolation::Provider(
+            "provider-git".parse().expect("provider")
+        )),
+        Some(&StorageRetention::Keep)
+    );
+    let conflict = ConstraintCatalog::new([
+        (
+            "fs.cat".parse().expect("capability"),
+            make("provider-fs", StorageIsolation::Shared, ttl),
+        ),
+        (
+            "git.log".parse().expect("capability"),
+            make(
+                "provider-git",
+                StorageIsolation::Shared,
+                StorageRetention::Keep,
+            ),
+        ),
+    ])
+    .expect("catalog");
+    assert!(matches!(
+        conflict.retention_policies(),
+        Err(BrokerBuildError::ConflictingWorkspaceRetention { .. })
+    ));
 }

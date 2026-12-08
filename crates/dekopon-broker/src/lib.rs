@@ -58,7 +58,7 @@ use dekopon_capability::{
     AuthorizationError, ChatSlot, ChatSlotValues, DecisionReference, EffectKind, Evidence,
     ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
     InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
-    StorageInterface, StorageRetention, StorageScope, broker::AuthorizationGate,
+    StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
 };
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
@@ -70,7 +70,7 @@ use dekopon_policy::{
     PolicyContext, PolicyConversation, PolicyDecision, PolicyRequest, PolicyTarget, SecretSelection,
 };
 use dekopon_storage_host::{
-    ContinuityPolicy, MemoryContinuity, RetentionPolicies, StorageEvidence,
+    ContinuityPolicy, MemoryContinuity, PoolIsolation, RetentionPolicies, StorageEvidence,
     StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
 };
 use serde::{Deserialize, Serialize};
@@ -724,9 +724,21 @@ impl ConstraintCatalog {
             {
                 return Err(BrokerBuildError::InvalidStorageRetention);
             }
+            if storage.interface == StorageInterface::Workspace {
+                let key = match storage.isolation {
+                    StorageIsolation::Shared => PoolIsolation::Shared,
+                    StorageIsolation::Provider => PoolIsolation::Provider(set.provider.clone()),
+                };
+                if let Some(previous) = policies.workspace.insert(key.clone(), storage.retention)
+                    && previous != storage.retention
+                {
+                    return Err(BrokerBuildError::ConflictingWorkspaceRetention { isolation: key });
+                }
+                continue;
+            }
             let namespace = storage.namespace.as_ref().unwrap_or(&set.provider).clone();
             let key = (namespace, storage.scope);
-            if let Some(previous) = policies.insert(key.clone(), storage.retention)
+            if let Some(previous) = policies.namespaces.insert(key.clone(), storage.retention)
                 && previous != storage.retention
             {
                 return Err(BrokerBuildError::ConflictingStorageRetention {
@@ -745,6 +757,20 @@ impl ConstraintCatalog {
             let Some(storage) = &set.constraints.storage else {
                 continue;
             };
+            let workspace = storage.interface == StorageInterface::Workspace;
+            if (workspace
+                && (storage.scope != StorageScope::SharedConversation
+                    || storage.namespace.is_some()))
+                || (!workspace && storage.isolation != StorageIsolation::Shared)
+            {
+                conflicts.push(NamespaceConflict::Workspace {
+                    capability: capability.clone(),
+                });
+                continue;
+            }
+            if workspace {
+                continue;
+            }
             if !matches!(storage.scope, StorageScope::Agent | StorageScope::Instance) {
                 if let Some(namespace) = &storage.namespace {
                     conflicts.push(NamespaceConflict::UnsupportedScope {
@@ -1520,10 +1546,7 @@ fn validate_trusted_metadata(
 
 fn validate_set_constraints(set: &ConstraintSet) -> Result<(), BrokerBuildError> {
     let constraints = &set.constraints;
-    if constraints.timeout_ms == 0
-        || constraints.secret_use.is_some()
-        || (constraints.http.is_some() && constraints.storage.is_some())
-    {
+    if constraints.timeout_ms == 0 || constraints.secret_use.is_some() {
         return Err(BrokerBuildError::InvalidPolicyConstraints);
     }
     if let Some(storage) = &constraints.storage {
@@ -1571,6 +1594,9 @@ pub enum RouteConflict {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NamespaceConflict {
+    Workspace {
+        capability: CapabilityId,
+    },
     UnsupportedScope {
         capability: CapabilityId,
         namespace: ProviderId,
@@ -1589,6 +1615,11 @@ pub enum NamespaceConflict {
 impl fmt::Display for NamespaceConflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Workspace { capability } => write!(
+                formatter,
+                "capability {capability} declares workspace storage wrongly: workspace takes \
+                 scope shared-conversation and no namespace, and only workspace takes isolation"
+            ),
             Self::UnsupportedScope {
                 capability,
                 namespace,
@@ -1698,6 +1729,8 @@ pub enum BrokerBuildError {
     InvalidPolicyConstraints,
     #[error("storage idle TTL must be a positive whole number of milliseconds fitting in u64")]
     InvalidStorageRetention,
+    #[error("workspace storage retention conflicts for {isolation:?} pools")]
+    ConflictingWorkspaceRetention { isolation: PoolIsolation },
     #[error("storage retention conflicts for namespace {namespace} and scope {scope:?}")]
     ConflictingStorageRetention {
         namespace: ProviderId,
@@ -3322,6 +3355,7 @@ where
                 match interface {
                     StorageInterface::Jsonl => "jsonl@0.1.0",
                     StorageInterface::DurableFiles => "durable-files@0.1.0/rollback-journal-v1",
+                    StorageInterface::Workspace => "workspace@0.1.2",
                 }
             },
         );
@@ -3497,6 +3531,11 @@ where
             authority,
         )
         .with_shared_namespace(storage.namespace.clone())
+        .with_workspace(
+            scope.level.unwrap_or_default(),
+            storage.isolation,
+            scope.conversation.thread.clone(),
+        )
         .with_principal(context.principal().clone())
         .with_space_key(context.space_binding().map(|binding| binding.key));
         let grant_request = match memory {
@@ -4792,8 +4831,12 @@ fn encode_storage_constraints(
             match storage.interface {
                 StorageInterface::Jsonl => 0,
                 StorageInterface::DurableFiles => 1,
+                StorageInterface::Workspace => 2,
             },
         );
+        if storage.isolation == StorageIsolation::Provider {
+            encoded.byte("execution.storage.isolation", 1);
+        }
         encoded.byte(
             "execution.storage.access",
             match storage.access {
@@ -5013,6 +5056,7 @@ fn is_console_smoke_literal(scope: &ChatScopeClaim) -> bool {
         participant: _,
         github,
         trigger,
+        level: _,
     } = scope;
     *kind == ChatTransportKind::Local
         && *conversation_kind == ConversationKind::DirectMessage
@@ -5645,7 +5689,6 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::InvalidLimit { .. }
         | BrokerHostError::AuthorizationExceedsHostLimit { .. }
         | BrokerHostError::InvalidHttpAuthorization
-        | BrokerHostError::MixedHostAuthorization
         | BrokerHostError::InvalidSecretAuthorization { .. }
         | BrokerHostError::SecretAuthorizationExceedsHttp
         | BrokerHostError::SecretCredentialMismatch
@@ -5794,7 +5837,6 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         error if error.is_fuel_exhausted() => "provider-fuel-exhausted",
         BrokerHostError::AuthorizationExceedsHostLimit { .. }
         | BrokerHostError::InvalidHttpAuthorization
-        | BrokerHostError::MixedHostAuthorization
         | BrokerHostError::StorageDisabled
         | BrokerHostError::MissingStorageGrant
         | BrokerHostError::UnexpectedStorageGrant

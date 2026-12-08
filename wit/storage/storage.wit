@@ -93,3 +93,160 @@ interface durable-files {
     monotonic-time-ns: func() -> result<u64, storage-error>;
     wall-time-ms: func() -> result<u64, storage-error>;
 }
+
+/// A durable, path-addressed file tree: one pool per conversation, chosen by the route's
+/// `level` (`channel` or `thread`) and `isolation`. The pool comes from the conversation the
+/// gateway attested; nothing here names it, so a guest cannot reach another pool.
+///
+/// Paths are `/`-separated and relative to the pool root; a leading `/` is the root and one
+/// trailing `/` is ignored. Mixed case, spaces and UTF-8 are allowed. Empty components, `.`,
+/// `..` and NUL are `invalid-path`. A component is at most 255 bytes once encoded: a byte in
+/// `[a-z0-9._-]` counts one, any other byte three. A longer one is `name-too-long`.
+///
+/// Nothing here waits on a lock. Reads take none, writes stream into a private staged file,
+/// and only the final rename of a commit takes a short per-path lock. Last rename wins.
+interface workspace {
+    /// The `storage.fs` limit a write would cross. Each names its broker config key.
+    enum quota-limit {
+        /// `perPool.maxFileBytes`: this one file.
+        file-bytes,
+        /// `perPool.maxBytes`, or the agent's override: everything in this pool.
+        pool-bytes,
+        /// `perPool.maxFiles`: files and directories in this pool.
+        pool-files,
+        /// `maxTotalBytes`: every pool on this broker together.
+        total-bytes,
+        /// `minFreeDiskBytes`: the free space the broker keeps on its volume.
+        free-disk,
+    }
+
+    /// What a refused write would have needed. `used` and `cap` are bytes, or entries for
+    /// `pool-files`; for `free-disk`, `used` is the free space and `cap` the floor.
+    record quota-refusal {
+        limit: quota-limit,
+        used: u64,
+        cap: u64,
+        requested: u64,
+    }
+
+    variant failure {
+        not-found,
+        already-exists,
+        invalid-path,
+        /// A component, or the whole path, is longer than the host can store.
+        name-too-long,
+        not-a-directory,
+        is-a-directory,
+        /// `remove` of a directory that still has entries.
+        not-empty,
+        /// The grant is read-only and this call writes.
+        permission-denied,
+        /// Nothing was written past the limit; reads and other paths keep working.
+        quota-exceeded(quota-refusal),
+        /// A call on a staged file already committed, published or discarded.
+        closed,
+        io,
+    }
+
+    /// Every error names the path it is about.
+    record storage-error {
+        path: string,
+        failure: failure,
+    }
+
+    enum entry-kind {
+        file,
+        directory,
+    }
+
+    record entry-stat {
+        kind: entry-kind,
+        /// Bytes for a file, 0 for a directory.
+        size: u64,
+        /// Last modification, milliseconds since the Unix epoch.
+        modified-ms: u64,
+    }
+
+    record dir-entry {
+        name: string,
+        stat: entry-stat,
+    }
+
+    record listing {
+        /// In byte order of `name`.
+        entries: list<dir-entry>,
+        /// Pass to the next `list` call; `none` when this page is the last.
+        next-cursor: option<string>,
+    }
+
+    /// Where a staged write starts.
+    enum stage-from {
+        /// An empty file: the commit replaces whatever is at the path.
+        empty,
+        /// A copy of the committed file, for appending or patching in place. A missing file
+        /// starts empty.
+        current,
+    }
+
+    record pool-usage {
+        used-bytes: u64,
+        max-bytes: u64,
+        files: u64,
+        max-files: u64,
+        max-file-bytes: u64,
+        /// What every pool on this broker may still write together.
+        broker-headroom-bytes: u64,
+        /// What this pool may still write: the smallest of its own, the broker's and the
+        /// disk floor's headroom.
+        headroom-bytes: u64,
+        /// Which limit sets `headroom-bytes`.
+        limiting: quota-limit,
+    }
+
+    /// A committed file opened for reading. It keeps reading the bytes it opened, even if the
+    /// path is committed over, renamed or removed meanwhile.
+    resource file {
+        /// At most `max-bytes`, capped by the host; an empty list is the end of the file.
+        read-at: func(offset: u64, max-bytes: u32) -> result<list<u8>, storage-error>;
+        stat: func() -> result<entry-stat, storage-error>;
+    }
+
+    /// A write in progress. Its bytes are private until it is published, or committed and the
+    /// invocation finishes successfully; dropping it unfinished discards it.
+    resource staged-file {
+        /// Quota is reserved as the file grows. A staged file counts beside the committed one it
+        /// replaces until it publishes, so rewriting a file needs headroom for both.
+        write-at: func(offset: u64, bytes: list<u8>) -> result<_, storage-error>;
+        /// The staged bytes, this handle's writes included. Same contract as `file.read-at`.
+        read-at: func(offset: u64, max-bytes: u32) -> result<list<u8>, storage-error>;
+        /// The staged size and last write.
+        stat: func() -> result<entry-stat, storage-error>;
+        /// Replaces the path atomically now and reports failure here; later calls see the new
+        /// file. A failed invocation does not undo it.
+        publish: func() -> result<_, storage-error>;
+        /// Marks the bytes for publication. They replace the path atomically when this
+        /// invocation finishes successfully; a failed invocation publishes nothing and keeps the
+        /// old file. Reads in this invocation still see the old file. `remove` and `rename` are
+        /// not deferred with it: order a delete after a write with `publish`.
+        commit: func() -> result<_, storage-error>;
+        /// Drops the bytes now and returns their quota. The file at the path is untouched.
+        discard: func();
+    }
+
+    open: func(path: string) -> result<file, storage-error>;
+    /// The parent directory must exist.
+    stage: func(path: string, start: stage-from) -> result<staged-file, storage-error>;
+    /// `none` when nothing is at the path.
+    stat: func(path: string) -> result<option<entry-stat>, storage-error>;
+    /// At most `max-entries`, capped by the host, after `cursor`.
+    %list: func(dir: string, cursor: option<string>, max-entries: u32)
+        -> result<listing, storage-error>;
+    /// The parent must exist; one entry of quota.
+    create-directory: func(path: string) -> result<_, storage-error>;
+    /// A file, or an empty directory. Takes effect at once.
+    remove: func(path: string) -> result<_, storage-error>;
+    /// Atomic, and takes effect at once. Replaces a file at `to`, or an empty directory with a
+    /// directory. Moving a directory into itself is `invalid-path`.
+    rename: func(%from: string, to: string) -> result<_, storage-error>;
+    usage: func() -> pool-usage;
+}

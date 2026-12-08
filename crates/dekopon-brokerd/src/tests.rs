@@ -1505,6 +1505,7 @@ fn mapped_slack_channel_claim() -> dekopon_broker_protocol::Attestation {
             .parse::<dekopon_core::AgentId>()
             .expect("agent"),
         dekopon_broker_protocol::ChatScopeClaim {
+            level: None,
             participant: None,
             github: None,
             transport: "scientist-slack".parse().expect("transport"),
@@ -5087,4 +5088,60 @@ async fn an_oversized_workflow_file_is_refused_as_a_workflow_file() {
 
 fn slack_subjects() -> dekopon_core::AttestedSubject {
     dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u9xyz".parse().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn each_storage_fs_quota_conflict_fails_at_boot() {
+    let uid = current_uid();
+    let directory = tempfile::tempdir().expect("configuration fixture");
+    let path = directory.path().join("broker.yaml");
+    write_owner_only(
+        &directory.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+    write_owner_only(
+        &directory.path().join("cli-probe.wasm"),
+        b"component fixture",
+    );
+    fs::create_dir(directory.path().join("provider-storage")).expect("storage root");
+    let developer = json!([{"match": {"agent": "scientist-developer"}, "maxBytes": 8}]);
+    for (fs_config, conflict) in [
+        (
+            json!({"maxTotalBytes": 4, "perPool": {"maxBytes": 8}}),
+            "pool over total",
+        ),
+        (
+            json!({"maxTotalBytes": 64, "perPool": {"maxBytes": 8, "maxFileBytes": 16}}),
+            "file over pool",
+        ),
+        (
+            json!({"maxTotalBytes": 4, "perPool": {"maxBytes": 2, "maxFileBytes": 1}, "overrides": developer}),
+            "override over total",
+        ),
+        (
+            json!({"maxTotalBytes": 64, "perPool": {"maxBytes": 32, "maxFileBytes": 16}, "overrides": developer}),
+            "file over override",
+        ),
+    ] {
+        let mut document = attested_document(uid);
+        let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default())
+            .expect("storage limits serialize");
+        storage.as_object_mut().expect("storage object").extend([
+            ("rootPath".to_owned(), json!("provider-storage")),
+            ("fs".to_owned(), fs_config),
+        ]);
+        document["storage"] = storage;
+        write_config(&path, &document);
+        let error = config::load(&path, uid).await.expect_err(conflict);
+        assert!(
+            matches!(
+                error,
+                config::ConfigError::InvalidStorage {
+                    source: dekopon_storage_host::StorageConfigError::PoolCapOverTotal { .. }
+                        | dekopon_storage_host::StorageConfigError::FileCapOverPoolCap { .. }
+                }
+            ),
+            "{conflict}: {error}"
+        );
+    }
 }

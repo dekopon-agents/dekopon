@@ -1834,6 +1834,7 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
         let constraints = ExecutionConstraints {
             timeout_ms: 10_000,
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface: StorageInterface::DurableFiles,
                 access: StorageAccess::ReadWrite,
                 scope: StorageScope::Agent,
@@ -1957,6 +1958,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             timeout_ms: 10_000,
             http: None,
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface,
                 access,
                 scope: StorageScope::PrivateConversation,

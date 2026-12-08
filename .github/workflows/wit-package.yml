@@ -457,7 +457,7 @@ jobs:
             (.types | length == 12)
           ' target/wit-package/dekopon-spawn.json
 
-      - name: Verify namespace-bound storage interfaces
+      - name: Verify the storage interfaces
         shell: bash
         run: |
           set -euo pipefail
@@ -475,7 +475,7 @@ jobs:
             ];
             (.packages == [{
               "name": $package,
-              "interfaces": {"jsonl": 0, "durable-files": 1},
+              "interfaces": {"jsonl": 0, "durable-files": 1, "workspace": 2},
               "worlds": {}
             }]) and
             (.worlds == []) and
@@ -507,9 +507,32 @@ jobs:
                   "monotonic-time-ns":{"kind":"freestanding","params":[],"result":15},
                   "wall-time-ms":{"kind":"freestanding","params":[],"result":15}
                 }
+              },
+              {
+                "name":"workspace",
+                "types":{"quota-limit":20,"quota-refusal":21,"failure":22,"storage-error":23,"entry-kind":24,"entry-stat":25,"dir-entry":26,"listing":29,"stage-from":30,"pool-usage":31,"file":32,"staged-file":33},
+                "package":0,
+                "functions": {
+                  "[method]file.read-at":{"kind":{"method":32},"params":[{"name":"self","type":34},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":36},
+                  "[method]file.stat":{"kind":{"method":32},"params":[{"name":"self","type":34}],"result":37},
+                  "[method]staged-file.write-at":{"kind":{"method":33},"params":[{"name":"self","type":38},{"name":"offset","type":"u64"},{"name":"bytes","type":35}],"result":39},
+                  "[method]staged-file.read-at":{"kind":{"method":33},"params":[{"name":"self","type":38},{"name":"offset","type":"u64"},{"name":"max-bytes","type":"u32"}],"result":36},
+                  "[method]staged-file.stat":{"kind":{"method":33},"params":[{"name":"self","type":38}],"result":37},
+                  "[method]staged-file.publish":{"kind":{"method":33},"params":[{"name":"self","type":38}],"result":39},
+                  "[method]staged-file.commit":{"kind":{"method":33},"params":[{"name":"self","type":38}],"result":39},
+                  "[method]staged-file.discard":{"kind":{"method":33},"params":[{"name":"self","type":38}],"result":null},
+                  "open":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":41},
+                  "stage":{"kind":"freestanding","params":[{"name":"path","type":"string"},{"name":"start","type":30}],"result":43},
+                  "stat":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":45},
+                  "list":{"kind":"freestanding","params":[{"name":"dir","type":"string"},{"name":"cursor","type":28},{"name":"max-entries","type":"u32"}],"result":46},
+                  "create-directory":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":39},
+                  "remove":{"kind":"freestanding","params":[{"name":"path","type":"string"}],"result":39},
+                  "rename":{"kind":"freestanding","params":[{"name":"from","type":"string"},{"name":"to","type":"string"}],"result":39},
+                  "usage":{"kind":"freestanding","params":[],"result":31}
+                }
               }
             ]) and
-            (.types | map({name, kind, owner}) == [
+            (.types | map({name, kind, owner}) | walk(if type == "object" then del(.docs) else . end) == [
               {"name":"storage-error","kind":{"enum":{"cases":errors}},"owner":{"interface":0}},
               {"name":null,"kind":{"list":"u8"},"owner":null},
               {"name":"chunk","kind":{"record":{"fields":[{"name":"bytes","type":1},{"name":"next-offset","type":"u64"},{"name":"eof","type":"bool"}]}},"owner":{"interface":0}},
@@ -529,7 +552,34 @@ jobs:
               {"name":null,"kind":{"handle":{"own":10}},"owner":null},
               {"name":null,"kind":{"result":{"ok":16,"err":8}},"owner":null},
               {"name":null,"kind":{"option":9},"owner":null},
-              {"name":null,"kind":{"result":{"ok":18,"err":8}},"owner":null}
+              {"name":null,"kind":{"result":{"ok":18,"err":8}},"owner":null},
+              {"name":"quota-limit","kind":{"enum":{"cases":[{"name":"file-bytes"},{"name":"pool-bytes"},{"name":"pool-files"},{"name":"total-bytes"},{"name":"free-disk"}]}},"owner":{"interface":2}},
+              {"name":"quota-refusal","kind":{"record":{"fields":[{"name":"limit","type":20},{"name":"used","type":"u64"},{"name":"cap","type":"u64"},{"name":"requested","type":"u64"}]}},"owner":{"interface":2}},
+              {"name":"failure","kind":{"variant":{"cases":[{"name":"not-found","type":null},{"name":"already-exists","type":null},{"name":"invalid-path","type":null},{"name":"name-too-long","type":null},{"name":"not-a-directory","type":null},{"name":"is-a-directory","type":null},{"name":"not-empty","type":null},{"name":"permission-denied","type":null},{"name":"quota-exceeded","type":21},{"name":"closed","type":null},{"name":"io","type":null}]}},"owner":{"interface":2}},
+              {"name":"storage-error","kind":{"record":{"fields":[{"name":"path","type":"string"},{"name":"failure","type":22}]}},"owner":{"interface":2}},
+              {"name":"entry-kind","kind":{"enum":{"cases":[{"name":"file"},{"name":"directory"}]}},"owner":{"interface":2}},
+              {"name":"entry-stat","kind":{"record":{"fields":[{"name":"kind","type":24},{"name":"size","type":"u64"},{"name":"modified-ms","type":"u64"}]}},"owner":{"interface":2}},
+              {"name":"dir-entry","kind":{"record":{"fields":[{"name":"name","type":"string"},{"name":"stat","type":25}]}},"owner":{"interface":2}},
+              {"name":null,"kind":{"list":26},"owner":null},
+              {"name":null,"kind":{"option":"string"},"owner":null},
+              {"name":"listing","kind":{"record":{"fields":[{"name":"entries","type":27},{"name":"next-cursor","type":28}]}},"owner":{"interface":2}},
+              {"name":"stage-from","kind":{"enum":{"cases":[{"name":"empty"},{"name":"current"}]}},"owner":{"interface":2}},
+              {"name":"pool-usage","kind":{"record":{"fields":[{"name":"used-bytes","type":"u64"},{"name":"max-bytes","type":"u64"},{"name":"files","type":"u64"},{"name":"max-files","type":"u64"},{"name":"max-file-bytes","type":"u64"},{"name":"broker-headroom-bytes","type":"u64"},{"name":"headroom-bytes","type":"u64"},{"name":"limiting","type":20}]}},"owner":{"interface":2}},
+              {"name":"file","kind":"resource","owner":{"interface":2}},
+              {"name":"staged-file","kind":"resource","owner":{"interface":2}},
+              {"name":null,"kind":{"handle":{"borrow":32}},"owner":null},
+              {"name":null,"kind":{"list":"u8"},"owner":null},
+              {"name":null,"kind":{"result":{"ok":35,"err":23}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":25,"err":23}},"owner":null},
+              {"name":null,"kind":{"handle":{"borrow":33}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":null,"err":23}},"owner":null},
+              {"name":null,"kind":{"handle":{"own":32}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":40,"err":23}},"owner":null},
+              {"name":null,"kind":{"handle":{"own":33}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":42,"err":23}},"owner":null},
+              {"name":null,"kind":{"option":25},"owner":null},
+              {"name":null,"kind":{"result":{"ok":44,"err":23}},"owner":null},
+              {"name":null,"kind":{"result":{"ok":29,"err":23}},"owner":null}
             ])
           ' target/wit-package/dekopon-storage.json
 
