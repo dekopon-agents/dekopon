@@ -30,9 +30,9 @@ use crate::{
     CapabilityCallResult, CapabilityInvoker, JobSeed, ScriptOutcome,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Background, CaseStatement,
-        Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, IfStatement, Index, Modifier,
-        Parameter, Pattern, Pipeline, Program, Redirect, RedirectTarget, SimpleCommand, Statement,
-        Stream, WhileLoop, Word, WordPart,
+        Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument, IfStatement, Index,
+        Modifier, Parameter, Pattern, Pipeline, Program, Redirect, RedirectTarget, SimpleCommand,
+        Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
@@ -2185,7 +2185,7 @@ impl<'a> Evaluator<'a> {
 
         let mut here_doc_charges = Vec::new();
         let start = self.expansion_charges.len();
-        let input = match &command.here_doc {
+        let input = match command.here_doc.as_ref().and_then(HereDocument::body) {
             None => input,
             Some(body) => match self.expand_preserved_fields(&body.parts, ExpansionOutput::Unsplit)
             {

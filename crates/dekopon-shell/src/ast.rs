@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Program {
@@ -56,7 +56,21 @@ pub struct SimpleCommand {
     pub assignments: Vec<Assignment>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
-    pub here_doc: Option<Word>,
+    pub here_doc: Option<HereDocument>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HereDocument(Arc<OnceLock<Word>>);
+
+impl HereDocument {
+    pub(crate) fn fill(&self, body: Word) {
+        self.0.get_or_init(|| body);
+    }
+
+    #[must_use]
+    pub(crate) fn body(&self) -> Option<&Word> {
+        self.0.get()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

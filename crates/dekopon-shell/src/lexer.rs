@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, fmt, iter::Peekable, str::CharIndices};
 
 use crate::{
-    ast::{Index, Modifier, Parameter, Stream, Word, WordPart},
+    ast::{HereDocument, Index, Modifier, Parameter, Stream, Word, WordPart},
     parser::{self, ParseError},
 };
 
@@ -29,7 +29,7 @@ pub enum TokenKind {
     Redirect { source: Stream, append: bool },
     Duplicate { source: Stream, target: Stream },
     Less,
-    HereDoc(Word),
+    HereDoc(HereDocument),
     LessParen,
 }
 
@@ -189,7 +189,8 @@ struct PendingHereDoc {
     strip_tabs: bool,
     expand: bool,
     line: usize,
-    token: usize,
+    depth: parser::depth::Depth,
+    body: HereDocument,
 }
 
 #[derive(Clone, Copy)]
@@ -225,7 +226,6 @@ pub(crate) struct Lexer<'a> {
     word_offset: usize,
     token_offset: usize,
     pending_here_docs: Vec<PendingHereDoc>,
-    pending_here_doc_close: Option<usize>,
     depth: parser::depth::Depth,
 }
 
@@ -243,7 +243,6 @@ impl<'a> Lexer<'a> {
             word_offset: 0,
             token_offset: 0,
             pending_here_docs: Vec::new(),
-            pending_here_doc_close: None,
             depth,
         }
     }
@@ -260,8 +259,20 @@ impl<'a> Lexer<'a> {
         self.depth = depth;
     }
 
-    pub(crate) fn pending_here_doc_close(&self) -> Option<usize> {
-        self.pending_here_doc_close
+    pub(crate) fn bodies_pending(&self) -> bool {
+        !self.pending_here_docs.is_empty()
+    }
+
+    pub(crate) fn bodies_read(&self) -> Result<(), ParseError> {
+        match self.pending_here_docs.first() {
+            None => Ok(()),
+            Some(pending) => Err(ParseError::lexical(
+                pending.line,
+                LexError::UnterminatedHereDocument {
+                    delimiter: pending.delimiter.clone(),
+                },
+            )),
+        }
     }
 
     pub(crate) fn offset(&mut self) -> usize {
@@ -271,14 +282,21 @@ impl<'a> Lexer<'a> {
     }
 
     pub(crate) fn next_token(&mut self) -> Result<Option<Token>, ParseError> {
-        if !self.tokens.is_empty() && self.pending_here_docs.is_empty() {
-            return Ok(self.tokens.pop_front());
-        }
-        while let Some((index, character)) = self.chars.next() {
+        loop {
+            if let Some(token) = self.tokens.pop_front() {
+                return Ok(Some(token));
+            }
+            let Some(&(index, character)) = self.chars.peek() else {
+                break;
+            };
+            if character == '\n' && self.word_started {
+                self.finish_word();
+                continue;
+            }
+            self.chars.next();
             self.token_offset = index;
             match character {
                 '\n' => {
-                    self.finish_word();
                     self.push(TokenKind::Newline);
                     self.line += 1;
                     self.read_pending_here_doc_bodies()?;
@@ -303,19 +321,9 @@ impl<'a> Lexer<'a> {
                 }
                 other => self.push_literal(other),
             }
-            if !self.tokens.is_empty() && self.pending_here_docs.is_empty() {
-                return Ok(self.tokens.pop_front());
-            }
         }
         self.finish_word();
-        if let Some(pending) = self.pending_here_docs.first() {
-            return Err(ParseError::lexical(
-                pending.line,
-                LexError::UnterminatedHereDocument {
-                    delimiter: pending.delimiter.clone(),
-                },
-            ));
-        }
+        self.bodies_read()?;
         Ok(self.tokens.pop_front())
     }
 
@@ -521,20 +529,16 @@ impl<'a> Lexer<'a> {
         }
 
         let (delimiter, expand) = self.read_here_doc_delimiter()?;
-        let line = self.line;
-        let token = self.tokens.len();
-        self.tokens.push_back(Token {
-            kind: TokenKind::HereDoc(Word { parts: Vec::new() }),
-            line,
-            offset: self.token_offset,
-        });
+        let body = HereDocument::default();
         self.pending_here_docs.push(PendingHereDoc {
             delimiter,
             strip_tabs,
             expand,
-            line,
-            token,
+            line: self.line,
+            depth: self.depth,
+            body: body.clone(),
         });
+        self.push(TokenKind::HereDoc(body));
         Ok(())
     }
 
@@ -591,7 +595,6 @@ impl<'a> Lexer<'a> {
 
     fn read_pending_here_doc_bodies(&mut self) -> Result<(), ParseError> {
         let pending = std::mem::take(&mut self.pending_here_docs);
-        self.pending_here_doc_close = None;
         for specification in pending {
             let body_line = self.line;
             let mut body = self.read_here_doc_body(&specification)?;
@@ -600,13 +603,13 @@ impl<'a> Lexer<'a> {
             // produce.
             body.pop();
             let parts = if specification.expand {
-                Self::interpolate_here_doc_body(&body, body_line, self.depth)?
+                Self::interpolate_here_doc_body(&body, body_line, specification.depth)?
             } else if body.is_empty() {
                 Vec::new()
             } else {
                 vec![WordPart::Literal(body)]
             };
-            self.tokens[specification.token].kind = TokenKind::HereDoc(Word { parts });
+            specification.body.fill(Word { parts });
         }
         Ok(())
     }
@@ -1391,12 +1394,7 @@ impl<'a> Lexer<'a> {
             }
             ('<', _) => TokenKind::Less,
             ('(', _) => TokenKind::LeftParen,
-            (')', _) => {
-                if !self.pending_here_docs.is_empty() && self.pending_here_doc_close.is_none() {
-                    self.pending_here_doc_close = Some(self.token_offset);
-                }
-                TokenKind::RightParen
-            }
+            (')', _) => TokenKind::RightParen,
             _ => unreachable!("read_operator is only called for operator characters"),
         };
         self.push(kind);
@@ -1513,55 +1511,35 @@ mod tests {
         ));
     }
 
+    fn here_doc_body(source: &str) -> Word {
+        let TokenKind::HereDoc(body) = &kinds(source)[1] else {
+            panic!("expected a here-document token: {source}");
+        };
+        body.body().expect("the body is read").clone()
+    }
+
     #[test]
     fn a_here_document_body_is_literal_text() {
-        let tokens = kinds("cat <<EOF\nchat-asset:3\nEOF\n");
-        assert!(tokens.iter().any(|token| matches!(token, TokenKind::HereDoc(Word { parts }) if parts == &[WordPart::Literal("chat-asset:3".to_owned())])));
+        assert_eq!(
+            here_doc_body("cat <<EOF\nchat-asset:3\nEOF\n").parts,
+            [WordPart::Literal("chat-asset:3".to_owned())]
+        );
     }
 
     #[test]
-    fn a_pending_here_doc_records_a_case_pattern_close() {
-        let source = "cat <<EOF; case a in a) `x`";
+    fn the_word_after_a_here_document_header_arrives_before_the_body_is_read() {
+        let source = "cat <<E x\nbody\nE\n";
         let mut lexer = super::Lexer::new(source, crate::parser::depth::test_depth(), 1);
-        let error = loop {
-            match lexer.next_token() {
-                Ok(Some(_)) => {}
-                Ok(None) => panic!("must be rejected"),
-                Err(error) => break error,
-            }
-        };
-        assert_eq!(error, ParseError::lexical(1, LexError::Backtick));
-        assert_eq!(lexer.pending_here_doc_close(), source.find(')'));
-    }
-
-    #[test]
-    fn a_pending_here_doc_records_a_function_close() {
-        let source = "cat <<EOF; f() `x`";
-        let mut lexer = super::Lexer::new(source, crate::parser::depth::test_depth(), 1);
-        let error = loop {
-            match lexer.next_token() {
-                Ok(Some(_)) => {}
-                Ok(None) => panic!("must be rejected"),
-                Err(error) => break error,
-            }
-        };
-        assert_eq!(error, ParseError::lexical(1, LexError::Backtick));
-        assert_eq!(lexer.pending_here_doc_close(), source.find(')'));
-    }
-
-    #[test]
-    fn completed_here_docs_clear_a_pending_function_close() {
-        let source = "cat <<EOF; cat <<'END'; f() { true; }\nhi\nEOF\nEND\n`x`";
-        let mut lexer = super::Lexer::new(source, crate::parser::depth::test_depth(), 1);
-        let error = loop {
-            match lexer.next_token() {
-                Ok(Some(_)) => {}
-                Ok(None) => panic!("must be rejected"),
-                Err(error) => break error,
-            }
-        };
-        assert_eq!(error, ParseError::lexical(5, LexError::Backtick));
-        assert_eq!(lexer.pending_here_doc_close(), None);
+        let mut next = || lexer.next_token().expect("lexes").expect("a token").kind;
+        assert!(matches!(next(), TokenKind::Word(_)));
+        assert!(matches!(next(), TokenKind::HereDoc(_)));
+        assert_eq!(
+            next(),
+            TokenKind::Word(Word {
+                parts: vec![WordPart::Literal("x".to_owned())]
+            })
+        );
+        assert!(lexer.offset() <= source.find('\n').expect("a newline"));
     }
 
     #[test]
@@ -1909,16 +1887,12 @@ mod tests {
                 r"$'a\tb'".to_owned()
             )])]
         );
-        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let body = here_doc_body("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n");
         assert_eq!(
             body.parts,
             vec![WordPart::Literal(r#"$'a\tb' $"hello""#.to_owned())]
         );
-        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n${z:-$'a'}\nEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let body = here_doc_body("cat <<EOF\n${z:-$'a'}\nEOF\n");
         let [WordPart::Parameter(Parameter::Named { modifier, .. })] = body.parts.as_slice() else {
             panic!("expected one parameter, found {:?}", body.parts);
         };
@@ -1937,9 +1911,7 @@ mod tests {
             (r#"${x:-"${y:-$"hi"}"}"#, r#"Literal("$")"#),
         ] {
             let source = format!("cat <<EOF\n{body}\nEOF\n");
-            let TokenKind::HereDoc(parsed) = &kinds(&source)[1] else {
-                panic!("expected a here-document token: {source}");
-            };
+            let parsed = here_doc_body(&source);
             assert!(
                 format!("{parsed:?}").contains(literal),
                 "{source}: {parsed:?}"
@@ -2080,9 +2052,7 @@ mod tests {
 
     #[test]
     fn a_here_document_collects_the_lines_after_its_operator() {
-        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\nhello\nthere\nEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let body = here_doc_body("cat <<EOF\nhello\nthere\nEOF\n");
         assert_eq!(
             body.parts,
             vec![WordPart::Literal("hello\nthere".to_owned())]
@@ -2091,9 +2061,7 @@ mod tests {
 
     #[test]
     fn an_unquoted_here_document_interpolates_and_a_quoted_one_does_not() {
-        let TokenKind::HereDoc(expanded) = &kinds("cat <<EOF\nid=$id\nEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let expanded = here_doc_body("cat <<EOF\nid=$id\nEOF\n");
         assert_eq!(
             expanded.parts,
             vec![
@@ -2112,9 +2080,7 @@ mod tests {
             "cat <<\"EOF\"\nid=$id\nEOF\n",
             "cat <<\\EOF\nid=$id\nEOF\n",
         ] {
-            let TokenKind::HereDoc(literal) = &kinds(source)[1] else {
-                panic!("expected a here-document token for {source:?}");
-            };
+            let literal = here_doc_body(source);
             assert_eq!(
                 literal.parts,
                 vec![WordPart::Literal("id=$id".to_owned())],
@@ -2125,9 +2091,7 @@ mod tests {
 
     #[test]
     fn a_here_document_body_keeps_backslashes_that_json_depends_on() {
-        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n{\"a\": \"\\\"x\\\"\"}\nEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let body = here_doc_body("cat <<EOF\n{\"a\": \"\\\"x\\\"\"}\nEOF\n");
         assert_eq!(
             body.parts,
             vec![WordPart::Literal("{\"a\": \"\\\"x\\\"\"}".to_owned())]
@@ -2136,9 +2100,7 @@ mod tests {
 
     #[test]
     fn a_dash_here_document_strips_leading_tabs_from_body_and_terminator() {
-        let TokenKind::HereDoc(body) = &kinds("cat <<-EOF\n\t\tindented\n\tEOF\n")[1] else {
-            panic!("expected a here-document token");
-        };
+        let body = here_doc_body("cat <<-EOF\n\t\tindented\n\tEOF\n");
         assert_eq!(body.parts, vec![WordPart::Literal("indented".to_owned())]);
 
         assert!(tokenize("cat <<-EOF\nbody\n    EOF\n").is_err());
@@ -2161,7 +2123,7 @@ mod tests {
         let bodies = tokens
             .iter()
             .filter_map(|token| match token {
-                TokenKind::HereDoc(body) => Some(body.parts.clone()),
+                TokenKind::HereDoc(body) => body.body().map(|word| word.parts.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();

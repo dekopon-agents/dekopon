@@ -13,8 +13,8 @@ use crate::{
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assignment, Background,
         CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
-        FunctionDefinition, IfStatement, Pattern, Pipeline, Program, Redirect, RedirectTarget,
-        SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        FunctionDefinition, HereDocument, IfStatement, Pattern, Pipeline, Program, Redirect,
+        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     lexer::{Lexer, Token, TokenKind},
 };
@@ -34,17 +34,18 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
 
 fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program, ParseError> {
     let mut parser = Parser::new(source, depth, start_line);
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        return Err(error);
-    }
-    let program = result?;
-    if let Some(token) = parser.peek() {
-        let line = token.line;
-        let kind = token.kind.clone();
-        return Err(ParseError::refused(line, Refusal::UnexpectedToken { kind }));
-    }
-    Ok(program)
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| match parser.peek() {
+            None => Ok(program),
+            Some(token) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken {
+                    kind: token.kind.clone(),
+                },
+            )),
+        });
+    parser.settle(result)
 }
 
 pub(crate) fn parse_substitution(
@@ -55,50 +56,10 @@ pub(crate) fn parse_substitution(
     let depth = depth.substitution(line)?;
     let mut parser = Parser::new(source, depth, line);
     parser.substitution = true;
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        if let Some(close) = parser.lexer.pending_here_doc_close() {
-            parse_nested(&source[..close + 1], depth, line)?;
-        }
-        return Err(error);
-    }
-    let program = result?;
-    let Some(token) = parser.peek() else {
-        return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
-    };
-    let token_line = token.line;
-    let end = token.offset + 1;
-    match &token.kind {
-        TokenKind::RightParen => {
-            if parser.lexer.offset() != end {
-                // Reparse the bounded prefix to preserve the here-document's delimiter-specific refusal.
-                return parse_nested(&source[..end], depth, line).and(Err(ParseError::refused(
-                    token_line,
-                    Refusal::UnterminatedHereDocument,
-                )));
-            }
-            Ok((program, end))
-        }
-        kind @ (TokenKind::Word(_)
-        | TokenKind::Pipe
-        | TokenKind::Semicolon
-        | TokenKind::DoubleSemicolon
-        | TokenKind::Newline
-        | TokenKind::AndAnd
-        | TokenKind::OrOr
-        | TokenKind::Ampersand
-        | TokenKind::LeftParen
-        | TokenKind::LeftBrace
-        | TokenKind::RightBrace
-        | TokenKind::Redirect { .. }
-        | TokenKind::Duplicate { .. }
-        | TokenKind::Less
-        | TokenKind::HereDoc(_)
-        | TokenKind::LessParen) => Err(ParseError::refused(
-            token_line,
-            Refusal::UnexpectedToken { kind: kind.clone() },
-        )),
-    }
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| parser.close_substitution(line).map(|end| (program, end)));
+    parser.settle(result)
 }
 
 fn check_duplication_order(redirects: &[Redirect], line: usize) -> Result<(), ParseError> {
@@ -138,6 +99,7 @@ struct Parser<'a> {
     depth: Depth,
     lexer: Lexer<'a>,
     lex_error: Option<ParseError>,
+    duplicate_here_doc: Option<ParseError>,
     substitution: bool,
 }
 
@@ -151,6 +113,7 @@ impl<'a> Parser<'a> {
             depth,
             lexer: Lexer::new(source, depth, start_line),
             lex_error: None,
+            duplicate_here_doc: None,
             substitution: false,
         }
     }
@@ -163,12 +126,54 @@ impl<'a> Parser<'a> {
                 Ok(None) => break,
                 Err(error) => self.lex_error = Some(error),
             }
+            if self.lex_error.is_none() && !self.lexer.bodies_pending() {
+                self.lex_error = self.duplicate_here_doc.take();
+            }
         }
         self.tokens.get(position)
     }
 
     fn peek(&mut self) -> Option<&Token> {
         self.token_at(self.position)
+    }
+
+    fn close_substitution(&mut self, line: usize) -> Result<usize, ParseError> {
+        let Some(token) = self.peek() else {
+            return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
+        };
+        match &token.kind {
+            TokenKind::RightParen => {
+                let end = token.offset + 1;
+                self.lex_error = self.lexer.bodies_read().err();
+                Ok(end)
+            }
+            kind @ (TokenKind::Word(_)
+            | TokenKind::Pipe
+            | TokenKind::Semicolon
+            | TokenKind::DoubleSemicolon
+            | TokenKind::Newline
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Ampersand
+            | TokenKind::LeftParen
+            | TokenKind::LeftBrace
+            | TokenKind::RightBrace
+            | TokenKind::Redirect { .. }
+            | TokenKind::Duplicate { .. }
+            | TokenKind::Less
+            | TokenKind::HereDoc(_)
+            | TokenKind::LessParen) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken { kind: kind.clone() },
+            )),
+        }
+    }
+
+    fn settle<T>(&mut self, result: Result<T, ParseError>) -> Result<T, ParseError> {
+        match self.lex_error.take() {
+            Some(error) => Err(error),
+            None => result.map_err(|refusal| self.duplicate_here_doc.take().unwrap_or(refusal)),
+        }
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -740,7 +745,7 @@ impl<'a> Parser<'a> {
         let mut assignments = Vec::new();
         let mut words = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
-        let mut here_doc: Option<Word> = None;
+        let mut here_doc: Option<HereDocument> = None;
         let mut after_empty_assignment = false;
 
         loop {
@@ -787,14 +792,16 @@ impl<'a> Parser<'a> {
                     let line = self.line();
                     return Err(ParseError::refused(line, Refusal::UnexpectedRightParen));
                 }
-                Some(TokenKind::HereDoc(word)) => {
+                Some(TokenKind::HereDoc(body)) => {
                     let line = self.line();
                     self.position += 1;
-                    if here_doc.is_some() {
-                        return Err(ParseError::refused(line, Refusal::MultipleHereDocuments));
-                    }
                     after_empty_assignment = false;
-                    here_doc = Some(word);
+                    if here_doc.is_none() {
+                        here_doc = Some(body);
+                    } else if self.duplicate_here_doc.is_none() {
+                        self.duplicate_here_doc =
+                            Some(ParseError::refused(line, Refusal::MultipleHereDocuments));
+                    }
                 }
                 Some(TokenKind::LessParen) => {
                     let line = self.line();
@@ -1257,7 +1264,7 @@ mod tests {
         Stream, Word, WordPart,
     };
 
-    use super::{Construct, ParseError, Refusal, TokenKind, parse};
+    use super::{Construct, ParseError, Refusal, TokenKind, TooDeep, parse};
     use crate::{builtins::RejectedCommand, lexer::LexError};
 
     fn assert_refusal(source: &str, refusal: Refusal) {
@@ -1288,6 +1295,82 @@ mod tests {
                     delimiter: "EOF".to_owned()
                 }
             )
+        );
+    }
+
+    #[test]
+    fn a_second_header_in_a_substitution_keeps_the_unterminated_body_refusal() {
+        for source in [
+            "echo \"$(cat <<A <<B)\"\na\nA\nb\nB\n",
+            "echo $(cat <<A <<B)`x`\na\nA\nb\nB\n",
+        ] {
+            assert_eq!(
+                parse(source).expect_err(source),
+                ParseError::lexical(
+                    1,
+                    LexError::UnterminatedHereDocument {
+                        delimiter: "A".to_owned()
+                    }
+                ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_before_a_substitution_close_or_end_of_input_beats_an_unread_body() {
+        for (source, refusal) in [
+            (
+                "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
+                Refusal::MultipleHereDocuments,
+            ),
+            (
+                "echo $(cat <<A })\na\nA\n",
+                Refusal::UnexpectedToken {
+                    kind: TokenKind::RightBrace,
+                },
+            ),
+            (
+                "echo $(cat <<A <input; f() { true; })\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; echo case x in y)\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; [[ ( x ) && case == in ]])`x`\nbody\nA\n",
+                Refusal::InputRedirect,
+            ),
+            ("cat <<A <<B <input", Refusal::MultipleHereDocuments),
+        ] {
+            assert_eq!(
+                parse(source).expect_err(source),
+                ParseError::refused(1, refusal),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_here_document_body_nests_at_its_headers_depth() {
+        let after = format!(
+            "cat <<E; {}\n$(echo ok)\nE\n:{}",
+            "{ ".repeat(31),
+            "; }".repeat(31)
+        );
+        parse(&after).expect("the body nests at the top-level header's depth");
+        let inside = format!(
+            "{}cat <<E{}\n$(echo ok)\nE\n",
+            "{ ".repeat(31),
+            "; }".repeat(31)
+        );
+        assert_eq!(
+            parse(&inside).expect_err("the body nests inside the groups"),
+            ParseError::TooDeep {
+                line: 2,
+                refusal: TooDeep::CommandSubstitution
+            }
         );
     }
 
@@ -1768,7 +1851,11 @@ mod tests {
     fn a_here_document_becomes_the_command_input() {
         let command = simple_command_of("jq . <<EOF\n{\"a\": 1}\nEOF\n");
         assert_eq!(command.words.len(), 2);
-        let body = command.here_doc.as_ref().expect("a here-document");
+        let body = command
+            .here_doc
+            .as_ref()
+            .and_then(crate::ast::HereDocument::body)
+            .expect("a here-document");
         assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
     }
 
