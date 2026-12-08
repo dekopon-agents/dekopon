@@ -190,6 +190,40 @@ fn quiet_grep_drops_the_flood_reader_after_the_first_match() {
 }
 
 #[test]
+fn sed_prints_a_line_range_of_piped_input() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "printf '1\\n2\\n3\\n4\\n5\\n' | sed -n '2,4p'",
+        &Processes::default(),
+    );
+    assert_eq!(outcome.output, "2\n3\n4", "{outcome:?}");
+}
+
+#[test]
+fn sed_reads_a_named_buffer_and_refuses_a_missing_one() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "printf 'a\\nb\\nc\\n' > buf; sed -n '2p' buf",
+        &Processes::default(),
+    );
+    assert_eq!(outcome.output, "b", "{outcome:?}");
+    let missing = Interpreter::new(Limits::default(), shell_threads())
+        .run("sed -n 2p nobuf", &Processes::default());
+    assert_eq!(missing.exit_code.get(), 1, "{missing:?}");
+    assert!(missing.output.contains("no such buffer"), "{missing:?}");
+}
+
+#[test]
+fn sed_quit_drops_the_flood_reader_as_head_does() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "flood | sed 3q; echo ${PIPESTATUS[@]}",
+        &Processes::default(),
+    );
+    assert_eq!(
+        outcome.output, "line 0\nline 1\nline 2\n141 0",
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn head_bytes_closes_a_flood_after_the_exact_prefix() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         "flood | head -c 2 | base64; echo ${PIPESTATUS[@]}",

@@ -1,47 +1,392 @@
+use std::{num::NonZeroUsize, ops::Range};
+
+use clap::{Arg, ArgAction};
 use dekopon_process::pipe::CHUNK_BYTES;
 use regex_bites::Regex;
 
 use crate::{
-    builtins::{CommandFailure, unsupported_flag},
+    builtins::{Builtin, CommandFailure, parse_flags},
     limits::Budget,
 };
 
-const HELP: &str = "-e -E";
+const BLANKS: [char; 2] = [' ', '\t'];
+const SEPARATORS: [char; 4] = [' ', '\t', ';', '\n'];
+const RUNS: &str = "this sed runs one p, d, q or s command";
 
-pub(crate) fn parse_arguments(arguments: &[String]) -> Result<Substitution, CommandFailure> {
-    let mut script = None;
-    let mut extended = false;
-    for argument in arguments {
-        match argument.as_str() {
-            "-e" | "--expression" => {}
-            "-E" | "--regexp-extended" => extended = true,
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(unsupported_flag("sed", flag, HELP));
+pub(crate) fn parse_arguments(
+    arguments: &[String],
+) -> Result<(Script, Option<String>), CommandFailure> {
+    let matches = parse_flags(
+        clap::Command::new("sed")
+            .arg(
+                Arg::new("quiet")
+                    .short('n')
+                    .long("quiet")
+                    .alias("silent")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("extended")
+                    .short('E')
+                    .long("regexp-extended")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("expression")
+                    .short('e')
+                    .long("expression")
+                    .action(ArgAction::Append),
+            )
+            .arg(Arg::new("words").num_args(0..)),
+        arguments,
+        "sed",
+        Builtin::Sed.help(),
+    )?;
+    let expressions = matches
+        .get_many::<String>("expression")
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let mut words = matches.get_many::<String>("words").into_iter().flatten();
+    let script = match expressions.as_slice() {
+        [] => words.next().ok_or_else(|| {
+            CommandFailure::usage(
+                "sed: a script is required, as in sed -n '2,4p' or sed 's/old/new/'",
+            )
+        })?,
+        [script] => script,
+        [_, _, ..] => {
+            return Err(CommandFailure::usage(format!(
+                "sed: a second -e script is not supported; {RUNS}"
+            )));
+        }
+    };
+    let operand = words.next().cloned();
+    if let Some(extra) = words.next() {
+        return Err(CommandFailure::usage(format!(
+            "sed: {extra:?} is a second input; sed reads one buffer or stdin"
+        )));
+    }
+    Ok((
+        Script {
+            quiet: matches.get_flag("quiet"),
+            ..Script::parse(script, matches.get_flag("extended"))?
+        },
+        operand,
+    ))
+}
+
+#[derive(Debug)]
+pub(crate) struct Script {
+    lines: Lines,
+    command: Command,
+    quiet: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Lines {
+    All,
+    One(Address),
+    Range(Address, Address),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Address {
+    Line(NonZeroUsize),
+    Last,
+}
+
+#[derive(Debug)]
+enum Command {
+    Print,
+    Delete,
+    Quit,
+    Substitute(Substitution),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Place {
+    Earlier,
+    Last,
+}
+
+#[derive(Default)]
+pub(crate) struct SedState {
+    range_open: bool,
+    missing_newline: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Space<'a> {
+    Line,
+    Substituted(&'a Substitution),
+}
+
+fn refused(script: &str, what: &str) -> CommandFailure {
+    CommandFailure::usage(format!("sed: {script:?} {what}"))
+}
+
+impl Script {
+    fn parse(script: &str, extended: bool) -> Result<Self, CommandFailure> {
+        let (first, text) = address(script.trim_start_matches(SEPARATORS), script)?;
+        let (lines, text) = match first {
+            None => (Lines::All, text),
+            Some(first) => match text.trim_start_matches(BLANKS).strip_prefix(',') {
+                None => (Lines::One(first), text),
+                Some(rest) => {
+                    let rest = rest.trim_start_matches(BLANKS);
+                    if let Some(form) = ['+', '~'].into_iter().find(|step| rest.starts_with(*step))
+                    {
+                        return Err(refused(
+                            script,
+                            &format!(
+                                "uses an `addr,{form}N` range, which is not supported; give both line numbers"
+                            ),
+                        ));
+                    }
+                    match address(rest, script)? {
+                        (Some(second), rest) => (Lines::Range(first, second), rest),
+                        (None, _) => {
+                            return Err(refused(script, "has a `,` with no second address"));
+                        }
+                    }
+                }
+            },
+        };
+        let text = text.trim_start_matches(BLANKS);
+        let mut characters = text.chars();
+        let (command, rest) = match characters.next() {
+            None | Some(';' | '\n') => {
+                return Err(refused(script, &format!("has no command; {RUNS}")));
             }
-            literal => {
-                if script.is_some() {
-                    return Err(CommandFailure::usage(
-                        "sed: exactly one substitution script is supported",
+            Some('!') => {
+                return Err(refused(
+                    script,
+                    "negates an address with `!`, which is not supported",
+                ));
+            }
+            Some('p') => (Command::Print, characters.as_str()),
+            Some('d') => (Command::Delete, characters.as_str()),
+            Some('q') => {
+                match lines {
+                    Lines::Range(..) => {
+                        return Err(refused(script, "gives `q` a range; `q` takes one address"));
+                    }
+                    Lines::All | Lines::One(_) => {}
+                }
+                let rest = characters.as_str();
+                if rest
+                    .trim_start_matches(BLANKS)
+                    .starts_with(|character: char| character.is_ascii_digit())
+                {
+                    return Err(refused(
+                        script,
+                        "gives `q` an exit code, which is not supported",
                     ));
                 }
-                script = Some(literal.to_owned());
+                (Command::Quit, rest)
+            }
+            Some('s') => {
+                let (substitution, rest) =
+                    Substitution::parse(script, characters.as_str(), extended)?;
+                (Command::Substitute(substitution), rest)
+            }
+            Some('{') => {
+                return Err(refused(
+                    script,
+                    "opens a `{` block, which is not supported; this sed runs one command per script",
+                ));
+            }
+            Some(other) => {
+                return Err(refused(
+                    script,
+                    &format!("uses the `{other}` command, which is not supported; {RUNS}"),
+                ));
+            }
+        };
+        let trailing = rest.trim_start_matches(SEPARATORS);
+        if !trailing.is_empty() {
+            return Err(refused(
+                script,
+                if rest[..rest.len() - trailing.len()].contains([';', '\n']) {
+                    "has more than one command; this sed runs one command per script"
+                } else {
+                    "has extra characters after its command"
+                },
+            ));
+        }
+        Ok(Self {
+            lines,
+            command,
+            quiet: false,
+        })
+    }
+
+    pub(crate) fn reads_last_line(&self) -> bool {
+        match self.lines {
+            Lines::All => false,
+            Lines::One(address) => address.is_last(),
+            Lines::Range(first, second) => first.is_last() || second.is_last(),
+        }
+    }
+
+    pub(crate) fn cycle(
+        &self,
+        line: &str,
+        (number, place): (usize, Place),
+        state: &mut SedState,
+        budget: &mut Budget,
+
+        emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+    ) -> Result<bool, CommandFailure> {
+        let mut space = Space::Line;
+        if state.selects(self.lines, number, place) {
+            match &self.command {
+                Command::Print => {
+                    if !state.print(line, space, budget, emit)? {
+                        return Ok(false);
+                    }
+                }
+                Command::Delete => return Ok(true),
+                Command::Quit => {
+                    if (self.quiet || state.print(line, space, budget, emit)?)
+                        && state.missing_newline
+                    {
+                        emit_chunks(b"\n", budget, emit)?;
+                    }
+                    return Ok(false);
+                }
+                Command::Substitute(substitution) => {
+                    space = Space::Substituted(substitution);
+                    if substitution.print
+                        && substitution.found(line.strip_suffix('\n').unwrap_or(line), budget)?
+                        && !state.print(line, space, budget, emit)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(self.quiet || state.print(line, space, budget, emit)?)
+    }
+}
+
+fn address<'a>(text: &'a str, script: &str) -> Result<(Option<Address>, &'a str), CommandFailure> {
+    if let Some(rest) = text.strip_prefix('$') {
+        return Ok((Some(Address::Last), rest));
+    }
+    if text.starts_with(['/', '\\']) {
+        let form = if text.starts_with('/') {
+            "/re/"
+        } else {
+            "\\%re%"
+        };
+        return Err(refused(
+            script,
+            &format!(
+                "uses a regular-expression address (`{form}`), which is not supported; address lines by number or `$`, or select them with grep"
+            ),
+        ));
+    }
+    let digits = text
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(text.len());
+    if digits == 0 {
+        return Ok((None, text));
+    }
+    let (number, rest) = text.split_at(digits);
+    if rest.starts_with('~') {
+        return Err(refused(
+            script,
+            "uses a `first~step` address, which is not supported",
+        ));
+    }
+    let line = number.bytes().fold(0_usize, |line, digit| {
+        line.saturating_mul(10)
+            .saturating_add(usize::from(digit - b'0'))
+    });
+    match NonZeroUsize::new(line) {
+        Some(line) => Ok((Some(Address::Line(line)), rest)),
+        None if rest
+            .trim_start_matches(BLANKS)
+            .strip_prefix(',')
+            .is_some_and(|second| second.trim_start_matches(BLANKS).starts_with(['/', '\\'])) =>
+        {
+            Err(refused(
+                script,
+                "uses `0,/re/`, which is not supported; address lines by number or `$`, or select them with grep",
+            ))
+        }
+        None => Err(refused(script, "uses line address 0; lines count from 1")),
+    }
+}
+
+impl Address {
+    fn matches(self, number: usize, place: Place) -> bool {
+        match (self, place) {
+            (Self::Line(line), Place::Earlier | Place::Last) => line.get() == number,
+            (Self::Last, Place::Last) => true,
+            (Self::Last, Place::Earlier) => false,
+        }
+    }
+
+    fn is_last(self) -> bool {
+        match self {
+            Self::Line(_) => false,
+            Self::Last => true,
+        }
+    }
+}
+
+impl SedState {
+    fn selects(&mut self, lines: Lines, number: usize, place: Place) -> bool {
+        match lines {
+            Lines::All => true,
+            Lines::One(address) => address.matches(number, place),
+            Lines::Range(first, second) => {
+                if self.range_open {
+                    self.range_open = !second.matches(number, place);
+                    true
+                } else if first.matches(number, place) {
+                    self.range_open = match second {
+                        Address::Line(last) => last.get() > number,
+                        Address::Last => true,
+                    };
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
-    let Some(script) = script else {
-        return Err(CommandFailure::usage(
-            "sed: a substitution script is required, formatted as s/pattern/replacement/flags",
-        ));
-    };
 
-    Substitution::parse(&script, extended)
+    fn print(
+        &mut self,
+        line: &str,
+        space: Space<'_>,
+        budget: &mut Budget,
+
+        emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+    ) -> Result<bool, CommandFailure> {
+        if std::mem::take(&mut self.missing_newline) && !emit_chunks(b"\n", budget, emit)? {
+            return Ok(false);
+        }
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let open = match space {
+            Space::Line => emit_chunks(text.as_bytes(), budget, emit)?,
+            Space::Substituted(substitution) => substitution.emit(text, budget, emit)?,
+        };
+        self.missing_newline = text.len() == line.len();
+        Ok(open && emit_chunks(&line.as_bytes()[text.len()..], budget, emit)?)
+    }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Substitution {
+struct Substitution {
     matcher: Matcher,
     replacement: String,
     global: bool,
+    print: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -51,13 +396,12 @@ enum Matcher {
 }
 
 impl Substitution {
-    pub(crate) fn parse(script: &str, extended: bool) -> Result<Self, CommandFailure> {
-        let mut characters = script.chars();
-        if characters.next() != Some('s') {
-            return Err(CommandFailure::usage(format!(
-                "sed: only the `s` command is supported; found {script:?}"
-            )));
-        }
+    fn parse<'a>(
+        script: &str,
+        body: &'a str,
+        extended: bool,
+    ) -> Result<(Self, &'a str), CommandFailure> {
+        let mut characters = body.chars();
         let Some(delimiter) = characters.next() else {
             return Err(CommandFailure::usage(
                 "sed: the `s` command needs a delimiter, as in s/pattern/replacement/",
@@ -69,28 +413,35 @@ impl Substitution {
             )));
         }
 
-        let body = &script[('s'.len_utf8() + delimiter.len_utf8())..];
-        let fields = split_unescaped(body, delimiter);
-        if fields.len() != 3 {
+        let Some((pattern, replacement, flags)) = split_unescaped(characters.as_str(), delimiter)
+        else {
             return Err(CommandFailure::usage(format!(
                 "sed: {script:?} must be formatted as s{delimiter}pattern{delimiter}replacement{delimiter}flags"
             )));
-        }
+        };
 
         let mut global = false;
         let mut ignore_case = false;
-        for flag in fields[2].chars() {
+        let mut print = false;
+        let mut rest = "";
+        for (at, flag) in flags.char_indices() {
             match flag {
                 'g' => global = true,
                 'i' | 'I' => ignore_case = true,
+                'p' => print = true,
+                ' ' | '\t' => {}
+                ';' | '\n' => {
+                    rest = &flags[at..];
+                    break;
+                }
                 other => {
                     return Err(CommandFailure::usage(format!(
-                        "sed: substitution flag {other:?} is not supported; only `g` and `i` are"
+                        "sed: substitution flag {other:?} is not supported; only `g`, `i` and `p` are"
                     )));
                 }
             }
         }
-        if fields[0].is_empty() {
+        if pattern.is_empty() {
             return Err(CommandFailure::usage(
                 "sed: an empty substitution pattern matches nothing useful",
             ));
@@ -100,19 +451,18 @@ impl Substitution {
         // error instead of matched literally, because real sed reads them as anchors and a silent
         // literal match would leave input unchanged with no warning.
         let matcher = if extended {
-            Matcher::Extended(super::extended_pattern("sed", &fields[0], ignore_case)?)
+            Matcher::Extended(super::extended_pattern("sed", &pattern, ignore_case)?)
         } else {
-            if fields[0].starts_with('^') || super::ends_with_anchor(&fields[0]) {
+            if pattern.starts_with('^') || super::ends_with_anchor(&pattern) {
                 return Err(CommandFailure::usage(format!(
-                    "sed: {:?} anchors with `^`/`$`, which this substitution does not support without `-E`; match the literal text, use `-E` for a real regular expression, or use `grep` for anchored selection",
-                    fields[0]
+                    "sed: {pattern:?} anchors with `^`/`$`, which this substitution does not support without `-E`; match the literal text, use `-E` for a real regular expression, or use `grep` for anchored selection"
                 )));
             }
             Matcher::Literal {
                 needle: if ignore_case {
-                    super::literal_pattern("sed", &fields[0])?.to_lowercase()
+                    super::literal_pattern("sed", &pattern)?.to_lowercase()
                 } else {
-                    super::literal_pattern("sed", &fields[0])?
+                    super::literal_pattern("sed", &pattern)?
                 },
                 ignore_case,
             }
@@ -120,50 +470,78 @@ impl Substitution {
         // An ampersand in the replacement text is rejected rather than treated as a literal
         // character, because real sed uses it to mean the matched text, and treating it as literal
         // would silently rewrite lines the script never intended.
-        if has_unescaped_ampersand(&fields[1]) {
+        if has_unescaped_ampersand(&replacement) {
             return Err(CommandFailure::usage(
                 "sed: `&` in a replacement means the matched text in real sed and is not supported here; write `\\&` for a literal ampersand",
             ));
         }
-        if let Some(digit) = group_reference(&fields[1]) {
+        if let Some(digit) = group_reference(&replacement) {
             return Err(CommandFailure::usage(format!(
                 "sed: `\\{digit}` in a replacement is a capture-group reference in real sed and is not supported here; write `\\\\{digit}` for a literal backslash"
             )));
         }
-        let replacement = unescape_replacement(&fields[1]);
+        let replacement = unescape_replacement(&replacement);
 
-        Ok(Self {
-            matcher,
-            replacement,
-            global,
-        })
+        Ok((
+            Self {
+                matcher,
+                replacement,
+                global,
+                print,
+            },
+            rest,
+        ))
     }
 
-    pub(crate) fn emit(
+    fn found(&self, line: &str, budget: &mut Budget) -> Result<bool, CommandFailure> {
+        let mut found = false;
+        self.each_match(line, budget, |_, _| {
+            found = true;
+            Ok(false)
+        })?;
+        Ok(found)
+    }
+
+    fn emit(
         &self,
         line: &str,
         budget: &mut Budget,
 
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<bool, CommandFailure> {
+        let mut cursor = 0;
+        let mut open = true;
+        self.each_match(line, budget, |found, budget| {
+            open = emit_chunks(&line.as_bytes()[cursor..found.start], budget, emit)?
+                && emit_chunks(self.replacement.as_bytes(), budget, emit)?;
+            cursor = found.end;
+            Ok(open && self.global)
+        })?;
+        Ok(open && emit_chunks(&line.as_bytes()[cursor..], budget, emit)?)
+    }
+
+    fn each_match(
+        &self,
+        line: &str,
+        budget: &mut Budget,
+        visit: impl FnMut(Range<usize>, &mut Budget) -> Result<bool, CommandFailure>,
+    ) -> Result<(), CommandFailure> {
         match &self.matcher {
-            Matcher::Extended(regex) => self.emit_matches(
-                line,
+            Matcher::Extended(regex) => visit_each(
                 regex
                     .find_iter(line)
                     .map(|found| found.start()..found.end()),
                 budget,
-                emit,
+                visit,
             ),
             Matcher::Literal {
                 needle,
                 ignore_case: false,
-            } => self.emit_matches(
-                line,
-                line.match_indices(needle)
+            } => visit_each(
+                line.match_indices(needle.as_str())
                     .map(|(start, _)| start..start + needle.len()),
                 budget,
-                emit,
+                visit,
             ),
             Matcher::Literal {
                 needle,
@@ -191,40 +569,31 @@ impl Substitution {
                         .ok()
                         .map(|index| map[index].1)
                 };
-                self.emit_matches(
-                    line,
-                    folded.match_indices(needle).filter_map(|(start, _)| {
-                        Some(original_at(start)?..original_at(start + needle.len())?)
-                    }),
+                visit_each(
+                    folded
+                        .match_indices(needle.as_str())
+                        .filter_map(|(start, _)| {
+                            Some(original_at(start)?..original_at(start + needle.len())?)
+                        }),
                     budget,
-                    emit,
+                    visit,
                 )
             }
         }
     }
+}
 
-    fn emit_matches(
-        &self,
-        line: &str,
-        matches: impl Iterator<Item = std::ops::Range<usize>>,
-        budget: &mut Budget,
-
-        emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
-    ) -> Result<bool, CommandFailure> {
-        let mut cursor = 0;
-        for found in matches {
-            if !emit_chunks(&line.as_bytes()[cursor..found.start], budget, emit)?
-                || !emit_chunks(self.replacement.as_bytes(), budget, emit)?
-            {
-                return Ok(false);
-            }
-            cursor = found.end;
-            if !self.global {
-                break;
-            }
+fn visit_each(
+    matches: impl Iterator<Item = Range<usize>>,
+    budget: &mut Budget,
+    mut visit: impl FnMut(Range<usize>, &mut Budget) -> Result<bool, CommandFailure>,
+) -> Result<(), CommandFailure> {
+    for found in matches {
+        if !visit(found, budget)? {
+            break;
         }
-        emit_chunks(&line.as_bytes()[cursor..], budget, emit)
     }
+    Ok(())
 }
 
 pub(crate) fn emit_chunks(
@@ -288,66 +657,243 @@ fn has_unescaped_ampersand(replacement: &str) -> bool {
     false
 }
 
-fn split_unescaped(body: &str, delimiter: char) -> Vec<String> {
-    let mut fields = vec![String::new()];
-    let mut characters = body.chars();
-    while let Some(character) = characters.next() {
-        if character == '\\' {
-            match characters.next() {
-                Some(escaped) if escaped == delimiter => {
-                    let in_pattern = fields.len() == 1;
-                    if let Some(last) = fields.last_mut() {
-                        if !in_pattern {
-                            last.push('\\');
-                        }
-                        last.push(escaped);
-                    }
-                }
-                Some('n') => {
-                    if let Some(last) = fields.last_mut() {
-                        last.push('\n');
-                    }
-                }
-                Some('t') => {
-                    if let Some(last) = fields.last_mut() {
-                        last.push('\t');
-                    }
-                }
-                Some(other) => {
-                    if let Some(last) = fields.last_mut() {
-                        last.push('\\');
-                        last.push(other);
-                    }
-                }
-                None => {
-                    if let Some(last) = fields.last_mut() {
-                        last.push('\\');
-                    }
-                }
-            }
-            continue;
-        }
+fn split_unescaped(body: &str, delimiter: char) -> Option<(String, String, &str)> {
+    let mut pattern = String::new();
+    let mut replacement = String::new();
+    let mut in_pattern = true;
+    let mut characters = body.char_indices();
+    while let Some((at, character)) = characters.next() {
         if character == delimiter {
-            fields.push(String::new());
+            if !in_pattern {
+                return Some((pattern, replacement, &body[at + delimiter.len_utf8()..]));
+            }
+            in_pattern = false;
             continue;
         }
-        if let Some(last) = fields.last_mut() {
-            last.push(character);
+        let field = if in_pattern {
+            &mut pattern
+        } else {
+            &mut replacement
+        };
+        if character != '\\' {
+            field.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some((_, escaped)) if escaped == delimiter => {
+                if !in_pattern {
+                    field.push('\\');
+                }
+                field.push(escaped);
+            }
+            Some((_, 'n')) => field.push('\n'),
+            Some((_, 't')) => field.push('\t'),
+            Some((_, other)) => {
+                field.push('\\');
+                field.push(other);
+            }
+            None => field.push('\\'),
         }
     }
-    fields
+    None
 }
 
 #[cfg(test)]
 mod tests {
+    use dekopon_process::{ExitCode, Limits, ThreadName, pipe::CHUNK_BYTES};
     use serde_json::{Value, json};
 
-    use crate::builtins::{Builtin, CommandResult, text::stream::run_test};
+    use crate::{
+        builtins::{
+            Builtin, CommandFailure, CommandResult,
+            text::stream::{run_bytes, run_test},
+        },
+        limits::Budget,
+        pipe,
+    };
 
-    use super::Substitution;
+    use super::Script;
 
     fn sed(arguments: &[&str], input: Value) -> CommandResult {
         run_test(Builtin::Sed, arguments, input).expect("sed runs")
+    }
+
+    fn sed_bytes(arguments: &[&str], input: &[u8]) -> Vec<u8> {
+        let (output, status) = run_bytes(Builtin::Sed, arguments, input).expect("sed runs");
+        assert_eq!(status, ExitCode::SUCCESS, "{arguments:?}");
+        output
+    }
+
+    fn assert_refused(arguments: &[&str], named: &str) {
+        match run_bytes(Builtin::Sed, arguments, b"a\n") {
+            Err(CommandFailure::Status { message, status }) => {
+                assert_eq!(status, ExitCode::SYNTAX, "{arguments:?}: {message}");
+                assert!(message.contains(named), "{arguments:?}: {message}");
+            }
+            other => panic!("{arguments:?} must be refused, got {other:?}"),
+        }
+    }
+
+    const FIVE: &[u8] = b"1\n2\n3\n4\n5\n";
+    const UNTERMINATED: &[u8] = b"1\n2\n3";
+
+    const GNU_SED_4_10: &[(&[&str], &[u8], &[u8])] = &[
+        (&["-n", "2,4p"], FIVE, b"2\n3\n4\n"),
+        (&["-n", "4,2p"], FIVE, b"4\n"),
+        (&["-n", "$p"], FIVE, b"5\n"),
+        (&["-n", "3,$p"], FIVE, b"3\n4\n5\n"),
+        (&["-n", "$,2p"], FIVE, b"5\n"),
+        (&["-n", "4,9p"], FIVE, b"4\n5\n"),
+        (&["-n", "7,9p"], FIVE, b""),
+        (&["-n", "02p"], FIVE, b"2\n"),
+        (&["2p"], FIVE, b"1\n2\n2\n3\n4\n5\n"),
+        (&["2,4d"], FIVE, b"1\n5\n"),
+        (&["$d"], FIVE, b"1\n2\n3\n4\n"),
+        (&["3q"], FIVE, b"1\n2\n3\n"),
+        (&["-n", "3q"], FIVE, b""),
+        (&["-n", "s/3/x/p"], FIVE, b"x\n"),
+        (&["2,3s/2/x/"], FIVE, b"1\nx\n3\n4\n5\n"),
+        (&["-E", "2,3s/[0-9]/x/"], FIVE, b"1\nx\nx\n4\n5\n"),
+        (&["-n", "1,5 p"], FIVE, b"1\n2\n3\n4\n5\n"),
+        (&["-n", " 2p"], FIVE, b"2\n"),
+        (&["-n", "2p;"], FIVE, b"2\n"),
+        (&["-n", "2 , 3p"], FIVE, b"2\n3\n"),
+        (&["-n", "2p ; "], FIVE, b"2\n"),
+        (&["-ne", "2p"], FIVE, b"2\n"),
+        (&["-nE", "2p"], FIVE, b"2\n"),
+        (&["-En", "2p"], FIVE, b"2\n"),
+        (&["--quiet", "2p"], FIVE, b"2\n"),
+        (&["--silent", "2p"], FIVE, b"2\n"),
+        (&["-n", "-e2p"], FIVE, b"2\n"),
+        (&["-n", "--expression=2p"], FIVE, b"2\n"),
+        (&["-e", "2p", "-n"], FIVE, b"2\n"),
+        (&["-n", "2,99999999999999999999999p"], FIVE, b"2\n3\n4\n5\n"),
+        (&["-n", "$p"], UNTERMINATED, b"3"),
+        (&["-n", "2,3p"], UNTERMINATED, b"2\n3"),
+        (&["1d"], UNTERMINATED, b"2\n3"),
+        (&["$p"], UNTERMINATED, b"1\n2\n3\n3"),
+        (&["3q"], UNTERMINATED, b"1\n2\n3\n"),
+        (&["$q"], UNTERMINATED, b"1\n2\n3\n"),
+        (&["p"], b"x", b"x\nx"),
+        (&["s/a/b/p"], b"a", b"b\nb"),
+        (&["-n", "$p"], b"", b""),
+        (&["1q"], b"", b""),
+        (&["s/a/x/p"], b"a\nb\n", b"x\nx\nb\n"),
+        (&["-n", "s/a/x/gp"], b"a\nb\n", b"x\n"),
+        (&["-n", "s/a/x/pg"], b"a\nb\n", b"x\n"),
+        (&["$s/b/y/"], b"a\nb\n", b"a\ny\n"),
+        (&["s/a/b/ g"], b"aa\n", b"bb\n"),
+    ];
+
+    #[test]
+    fn line_addresses_and_commands_match_gnu_sed_byte_for_byte() {
+        for (arguments, input, expected) in GNU_SED_4_10 {
+            assert_eq!(
+                std::str::from_utf8(&sed_bytes(arguments, input)),
+                std::str::from_utf8(expected),
+                "{arguments:?} over {:?}",
+                std::str::from_utf8(input)
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_line_is_known_across_a_chunk_boundary() {
+        let lines = b"x\n".repeat(CHUNK_BYTES / 2);
+        let mut input = lines.clone();
+        input.extend_from_slice(b"last\n");
+        assert_eq!(sed_bytes(&["-n", "$p"], &input), b"last\n");
+        assert_eq!(sed_bytes(&["$d"], &input), lines);
+    }
+
+    fn first_output_before_stdin_closes(arguments: &[&str], writes: &[&[u8]]) -> Vec<u8> {
+        let (mut writer, mut reader) = pipe::pipe(
+            None,
+            None,
+            crate::interp::telemetry::stage_read,
+            crate::interp::telemetry::stage_write,
+        );
+        let (sent, received) = std::sync::mpsc::sync_channel(16);
+        let mut budget = Budget::start(Limits::default());
+        let [permit] = budget.tree().shell_threads().reserve().unwrap();
+        let arguments = arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            let worker = permit
+                .spawn(scope, ThreadName::new("sh-sed-test"), || {
+                    Builtin::Sed.run_text(&arguments, &mut reader, &mut budget, |bytes| {
+                        sent.send(bytes.to_vec()).expect("the consumer is alive");
+                        Ok(true)
+                    })
+                })
+                .unwrap();
+            for bytes in writes {
+                assert_eq!(writer.write(bytes), pipe::WriteOutcome::Accepted);
+            }
+            let first = received
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("output arrives before stdin closes");
+            drop(writer);
+            assert_eq!(
+                worker.join().expect("stage joins").expect("sed completes"),
+                ExitCode::SUCCESS
+            );
+            first
+        })
+    }
+
+    #[test]
+    fn a_line_leaves_before_stdin_closes_and_only_a_last_line_address_waits_for_the_next_byte() {
+        assert_eq!(
+            first_output_before_stdin_closes(&["-n", "1p"], &[b"1\n"]),
+            b"1"
+        );
+        assert_eq!(
+            first_output_before_stdin_closes(&["$d"], &[b"1\n", b"2"]),
+            b"1"
+        );
+    }
+
+    #[test]
+    fn unsupported_forms_are_refused_by_name_with_the_usage_status() {
+        let forms: &[(&[&str], &str)] = &[
+            (&["-n", "0p"], "line address 0"),
+            (&["-n", "/re/p"], "`/re/`"),
+            (&["-n", r"\%re%p"], r"`\%re%`"),
+            (&["-n", "0,/re/p"], "`0,/re/`"),
+            (&["-n", "1~2p"], "`first~step`"),
+            (&["-n", "1,+2p"], "`addr,+N`"),
+            (&["-n", "1,~2p"], "`addr,~N`"),
+            (&["-n", "2!p"], "`!`"),
+            (&["-n", "1p;3p"], "more than one command"),
+            (&["-n", "1p\n3p"], "more than one command"),
+            (&["-n", "2,3{p}"], "`{` block"),
+            (&["-n", "-e", "1p", "-e", "3p"], "second -e"),
+            (&["2q5"], "exit code"),
+            (&["2q 5"], "exit code"),
+            (&["2Q5"], "`Q`"),
+            (&["1,2q"], "one address"),
+            (&["s/a/b/2"], "'2'"),
+            (&["s/a/b/w out"], "'w'"),
+            (&["s/a/b/e"], "'e'"),
+            (&["s/a/b/m"], "'m'"),
+            (&["s/a/b/M"], "'M'"),
+            (&["-n", "1p", "one", "two"], "\"two\" is a second input"),
+            (&["2,3"], "no command"),
+            (&["2pp"], "extra characters"),
+            (&["p x"], "extra characters"),
+        ];
+        for (arguments, named) in forms {
+            assert_refused(arguments, named);
+        }
+        for command in "aicy=lnNPDhHgGxbtTrRwWeFzQv".chars() {
+            assert_refused(
+                &["-n", &format!("2{command}")],
+                &format!("`{command}` command"),
+            );
+        }
     }
 
     #[test]
@@ -420,13 +966,13 @@ mod tests {
 
     #[test]
     fn malformed_scripts_are_rejected() {
-        for script in ["d", "s/a", "s/a/b/z", "s//x/", "sxaxbx"] {
+        for script in ["s/a", "s/a/b/z", "s//x/", "sxaxbx"] {
             assert!(
-                Substitution::parse(script, false).is_err(),
+                Script::parse(script, false).is_err(),
                 "{script:?} must be rejected"
             );
             assert!(
-                Substitution::parse(script, true).is_err(),
+                Script::parse(script, true).is_err(),
                 "{script:?} must be rejected under -E too"
             );
         }
@@ -442,7 +988,7 @@ mod tests {
             "s/a|b/x/",
             "s/x/[&]/",
         ] {
-            let failure = Substitution::parse(script, false).expect_err(script);
+            let failure = Script::parse(script, false).expect_err(script);
             let message = format!("{failure:?}");
             assert!(
                 message.contains("literal text")
@@ -464,14 +1010,17 @@ mod tests {
             sed(&[r"s/price\$/cost/"], json!("the price$ line")).value,
             json!("the cost line")
         );
-        assert!(Substitution::parse(r"s/price\\$/x/", false).is_err());
+        assert!(Script::parse(r"s/price\\$/x/", false).is_err());
     }
 
     #[test]
     fn unsupported_flags_are_rejected_by_name() {
-        let failure =
-            run_test(Builtin::Sed, &["-n", "s/a/b/"], json!("a")).expect_err("-n is not supported");
-        assert!(format!("{failure:?}").contains("-n"), "{failure:?}");
+        for flag in [
+            "-i", "-r", "-s", "-z", "-u", "-l", "-f", "--posix", "--debug",
+        ] {
+            assert_refused(&[flag, "p"], &format!("option not yet supported: {flag} "));
+        }
+        assert_refused(&["-ni", "p"], "option not yet supported: -i ");
     }
 
     #[test]
@@ -502,13 +1051,13 @@ mod tests {
     fn an_e_replacement_stays_literal_text() {
         assert_eq!(sed(&["-E", "s/(a)(b)/$2/"], json!("ab")).value, json!("$2"));
         for script in [r"s/(a)/\1/", r"s/a/\1/"] {
-            let failure = Substitution::parse(script, true).expect_err(script);
+            let failure = Script::parse(script, true).expect_err(script);
             assert!(
                 format!("{failure:?}").contains("capture-group reference"),
                 "{script}: {failure:?}"
             );
         }
-        assert!(Substitution::parse(r"s/a/\\1/", true).is_ok());
+        assert!(Script::parse(r"s/a/\\1/", true).is_ok());
     }
 
     #[test]
