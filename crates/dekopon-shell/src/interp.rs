@@ -4282,6 +4282,11 @@ impl<'a> Evaluator<'a> {
                 modifier,
                 length,
             } => {
+                let output = if *length {
+                    ExpansionOutput::Fields
+                } else {
+                    output
+                };
                 let value = self.nested(|this| {
                     this.named_parameter_value(name, indices, modifier, None, output)
                 })?;

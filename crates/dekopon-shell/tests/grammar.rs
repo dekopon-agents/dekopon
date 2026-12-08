@@ -2694,6 +2694,10 @@ fn pipestatus_reports_every_stage() {
         output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[@]}"),
         "1\n3"
     );
+    assert_eq!(
+        output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[*]}"),
+        "1\n3"
+    );
 }
 
 #[test]
