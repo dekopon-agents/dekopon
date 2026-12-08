@@ -19,6 +19,7 @@ pub(crate) fn stream(
     for argument in arguments {
         match argument.as_str() {
             "-d" | "-D" | "--decode" => decode = true,
+            "-" => {}
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(unsupported_flag("base64", flag, HELP));
             }
@@ -85,4 +86,38 @@ pub(crate) fn stream(
         emit(STANDARD.encode(&pending).as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use dekopon_process::{Limits, pipe::PipeReader};
+
+    use crate::limits::Budget;
+
+    fn encoded(arguments: &[&str], input: &[u8]) -> String {
+        let mut reader =
+            PipeReader::from_bytes(input.to_vec(), None, crate::interp::telemetry::stage_read);
+        let mut budget = Budget::start(Limits::default());
+        let mut output = Vec::new();
+        super::stream(
+            &arguments
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect::<Vec<_>>(),
+            &mut reader,
+            &mut budget,
+            |part| {
+                output.extend_from_slice(part);
+                Ok(true)
+            },
+        )
+        .expect("base64 encodes");
+        String::from_utf8(output).expect("base64 emits text")
+    }
+
+    #[test]
+    fn a_dash_operand_reads_standard_input() {
+        assert_eq!(encoded(&["-"], b"x"), "eA==");
+        assert_eq!(encoded(&["hi"], b"x"), "aGk=");
+    }
 }

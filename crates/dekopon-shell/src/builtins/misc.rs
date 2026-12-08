@@ -32,7 +32,9 @@ pub(crate) fn echo(
     }
     let joined = words.join(" ");
     let text = if escapes {
-        interpret_escapes(&joined)
+        let (text, stopped) = interpret_escapes(&joined)?;
+        suppress_newline |= stopped;
+        text
     } else {
         joined
     };
@@ -53,27 +55,119 @@ fn is_echo_flags(argument: &str) -> bool {
             .all(|flag| matches!(flag, 'n' | 'e' | 'E'))
 }
 
-fn interpret_escapes(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            output.push(character);
-            continue;
+fn interpret_escapes(text: &str) -> Result<(String, bool), CommandFailure> {
+    let mut decoded = Decoded::default();
+    let mut at = 0;
+    while let Some(offset) = text[at..].find('\\') {
+        decoded.push(&text[at..at + offset]);
+        let Some(next) = escape(text, at + offset + 1, Escapes::Echo, &mut decoded) else {
+            return Ok((decoded.finish("echo")?, true));
+        };
+        at = next;
+    }
+    decoded.push(&text[at..]);
+    Ok((decoded.finish("echo")?, false))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    Format,
+    Echo,
+}
+
+// Bytes, not chars: `\302\240` is one character.
+#[derive(Default)]
+struct Decoded<'a> {
+    bytes: Vec<u8>,
+    raw: Vec<(usize, &'a str)>,
+}
+
+impl Decoded<'_> {
+    fn push(&mut self, text: &str) {
+        self.bytes.extend_from_slice(text.as_bytes());
+    }
+
+    fn finish(self, command: &str) -> Result<String, CommandFailure> {
+        String::from_utf8(self.bytes).map_err(|error| {
+            let at = error.utf8_error().valid_up_to();
+            let escape = self
+                .raw
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= at)
+                .map_or("", |(_, escape)| *escape);
+            CommandFailure::usage(format!(
+                "{command}: the escape `{escape}` decodes to bytes that are not UTF-8; {command} \
+                 prints UTF-8 text"
+            ))
+        })
+    }
+}
+
+fn escape<'a>(
+    source: &'a str,
+    at: usize,
+    dialect: Escapes,
+    decoded: &mut Decoded<'a>,
+) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let Some(&letter) = bytes.get(at) else {
+        decoded.bytes.push(b'\\');
+        return Some(at);
+    };
+    let control = match letter {
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'r' => Some(b'\r'),
+        b'\\' => Some(b'\\'),
+        b'a' => Some(0x07),
+        b'b' => Some(0x08),
+        b'e' | b'E' => Some(0x1b),
+        b'f' => Some(0x0c),
+        b'v' => Some(0x0b),
+        b'"' | b'\'' | b'?' if dialect == Escapes::Format => Some(letter),
+        _ => None,
+    };
+    if let Some(byte) = control {
+        decoded.bytes.push(byte);
+        return Some(at + 1);
+    }
+    let (start, digits, radix, byte) = match (letter, dialect) {
+        (b'c', Escapes::Echo) => return None,
+        (b'0'..=b'7', Escapes::Format) => (at, 3, 8, true),
+        (b'0', Escapes::Echo) => (at + 1, 3, 8, true),
+        (b'x', _) => (at + 1, 2, 16, true),
+        (b'u', _) => (at + 1, 4, 16, false),
+        (b'U', _) => (at + 1, 8, 16, false),
+        _ => {
+            decoded.bytes.push(b'\\');
+            return Some(at);
         }
-        match characters.next() {
-            Some('n') => output.push('\n'),
-            Some('t') => output.push('\t'),
-            Some('r') => output.push('\r'),
-            Some('\\') => output.push('\\'),
-            Some(other) => {
-                output.push('\\');
-                output.push(other);
-            }
-            None => output.push('\\'),
+    };
+    let end = bytes[start..]
+        .iter()
+        .take(digits)
+        .take_while(|digit| char::from(**digit).is_digit(radix))
+        .count()
+        + start;
+    let value = u32::from_str_radix(&source[start..end], radix).unwrap_or_default();
+    if byte && (end > start || radix == 8) {
+        decoded
+            .raw
+            .push((decoded.bytes.len(), &source[at - 1..end]));
+        decoded.bytes.push(value.to_le_bytes()[0]);
+        return Some(end);
+    }
+    match char::from_u32(value) {
+        Some(character) if !byte && end > start => {
+            decoded.push(character.encode_utf8(&mut [0; 4]));
+            Some(end)
+        }
+        _ => {
+            decoded.bytes.push(b'\\');
+            Some(at)
         }
     }
-    output
 }
 
 pub(crate) fn printf(
@@ -81,6 +175,10 @@ pub(crate) fn printf(
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
+    let arguments = match arguments.split_first() {
+        Some((first, rest)) if first == "--" => rest,
+        _ => arguments,
+    };
     let Some((format, values)) = arguments.split_first() else {
         return Err(CommandFailure::usage(
             "printf: a format argument is required",
@@ -111,55 +209,53 @@ pub(crate) fn printf(
               that was not a number"
 )]
 fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), CommandFailure> {
-    let mut output = String::new();
+    let mut output = Decoded::default();
     let mut next = values.iter();
-    let mut characters = format.chars().peekable();
+    let mut at = 0;
 
-    while let Some(character) = characters.next() {
-        match character {
-            '\\' => match characters.next() {
-                Some('n') => output.push('\n'),
-                Some('t') => output.push('\t'),
-                Some('r') => output.push('\r'),
-                Some('\\') => output.push('\\'),
-                Some(other) => {
-                    output.push('\\');
-                    output.push(other);
-                }
-                None => output.push('\\'),
-            },
-            '%' => match characters.next() {
-                Some('%') => output.push('%'),
-                Some('s') => output.push_str(next.next().map_or("", String::as_str)),
-                Some('d') => {
-                    let argument = next.next().map_or("0", String::as_str);
-                    if let Ok(integer) = argument.trim().parse::<i64>() {
-                        output.push_str(&integer.to_string());
-                    } else {
-                        let number = argument.trim().parse::<f64>().map_err(|_| {
-                            CommandFailure::usage(format!("printf: {argument:?} is not a number"))
-                        })?;
-                        output.push_str(&format!("{}", number.trunc() as i64));
-                    }
-                }
-                Some('f') => {
-                    let argument = next.next().map_or("0", String::as_str);
+    while let Some(offset) = format[at..].find(['\\', '%']) {
+        output.push(&format[at..at + offset]);
+        at += offset;
+        if format.as_bytes()[at] == b'\\' {
+            let Some(resume) = escape(format, at + 1, Escapes::Format, &mut output) else {
+                break;
+            };
+            at = resume;
+            continue;
+        }
+        let conversion = format[at + 1..].chars().next();
+        at += 1 + conversion.map_or(0, char::len_utf8);
+        match conversion {
+            Some('%') => output.push("%"),
+            Some('s') => output.push(next.next().map_or("", String::as_str)),
+            Some('d') => {
+                let argument = next.next().map_or("0", String::as_str);
+                if let Ok(integer) = argument.trim().parse::<i64>() {
+                    output.push(&integer.to_string());
+                } else {
                     let number = argument.trim().parse::<f64>().map_err(|_| {
                         CommandFailure::usage(format!("printf: {argument:?} is not a number"))
                     })?;
-                    output.push_str(&format!("{number:.6}"));
+                    output.push(&format!("{}", number.trunc() as i64));
                 }
-                Some(other) => {
-                    return Err(CommandFailure::usage(format!(
-                        "printf: conversion %{other} is not supported; use %s, %d, %f, or %%"
-                    )));
-                }
-                None => output.push('%'),
-            },
-            other => output.push(other),
+            }
+            Some('f') => {
+                let argument = next.next().map_or("0", String::as_str);
+                let number = argument.trim().parse::<f64>().map_err(|_| {
+                    CommandFailure::usage(format!("printf: {argument:?} is not a number"))
+                })?;
+                output.push(&format!("{number:.6}"));
+            }
+            Some(other) => {
+                return Err(CommandFailure::usage(format!(
+                    "printf: conversion %{other} is not supported; use %s, %d, %f, or %%"
+                )));
+            }
+            None => output.push("%"),
         }
     }
-    Ok((output, values.len() - next.len()))
+    output.push(&format[at..]);
+    Ok((output.finish("printf")?, values.len() - next.len()))
 }
 
 pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
@@ -563,6 +659,45 @@ mod tests {
             json!("100%")
         );
         assert!(run_builtin(Printf, &["%q", "x"], None).is_err());
+    }
+
+    #[test]
+    fn printf_takes_a_leading_double_dash_as_the_end_of_options() {
+        assert_eq!(
+            run_builtin(Printf, &["--", "- %s\\n", "a", "b"], None)
+                .expect("printf runs")
+                .value,
+            json!("- a\n- b\n")
+        );
+        let failure = run_builtin(Printf, &["--"], None).expect_err("a format is required");
+        assert!(
+            matches!(failure, CommandFailure::Status { ref message, .. } if message == "printf: a format argument is required"),
+            "{failure:?}"
+        );
+    }
+
+    #[test]
+    fn printf_and_echo_decode_octal_hex_and_unicode_escapes() {
+        let printed = |arguments: &[&str]| {
+            run_builtin(Printf, arguments, None)
+                .expect("printf runs")
+                .value
+        };
+        assert_eq!(
+            printed(&["it\\047s \\x41 \\u2713 \\302\\240|\\n"]),
+            json!("it's A \u{2713} \u{a0}|\n")
+        );
+        assert_eq!(printed(&["\\\"k\\\""]), json!("\"k\""));
+        assert_eq!(printed(&["\\0101\\c\\q"]), json!("\u{8}1\\c\\q"));
+        assert_eq!(printed(&["%s", "\\101"]), json!("\\101"));
+        let echoed = run_builtin(Echo, &["-e", "a\\x41\\0101\\cb"], None).expect("echo runs");
+        assert_eq!(echoed.value, json!("aAA"));
+        assert!(echoed.suppress_newline);
+        let failure = run_builtin(Printf, &["ok\\377"], None).expect_err("\\377 is not UTF-8");
+        assert!(
+            matches!(failure, CommandFailure::Status { ref message, .. } if message.contains("`\\377`")),
+            "{failure:?}"
+        );
     }
 
     #[test]

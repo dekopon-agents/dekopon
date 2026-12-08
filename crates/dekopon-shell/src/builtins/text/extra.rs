@@ -358,6 +358,9 @@ impl State {
         else {
             return Ok(true);
         };
+        if self.run == 0 {
+            return Ok(true);
+        }
         if (!duplicates || self.run > 1) && (!unique || self.run == 1) {
             if count && !super::sed::emit_chunks(format!("{} ", self.run).as_bytes(), budget, emit)?
             {

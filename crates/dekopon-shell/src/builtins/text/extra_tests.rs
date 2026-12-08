@@ -301,3 +301,18 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
         );
     }
 }
+
+#[test]
+fn uniq_count_of_empty_input_prints_nothing() {
+    let mut reader = PipeReader::from_bytes(Vec::new(), None, crate::interp::telemetry::stage_read);
+    let mut budget = Budget::start(Limits::default());
+    let mut output = Vec::new();
+    let status = Builtin::Uniq
+        .run_text(&["-c".to_owned()], &mut reader, &mut budget, |part| {
+            output.extend_from_slice(part);
+            Ok(true)
+        })
+        .expect("uniq runs");
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert!(output.is_empty(), "{output:?}");
+}
