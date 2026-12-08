@@ -133,7 +133,7 @@ builtins! {
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N";
     Grep => "grep", "-v -i -c -n -E -q -A N -B N -C N";
-    Sed => "sed", "-e -E";
+    Sed => "sed", "-n -e -E";
     Cut => "cut", "-d -f -c";
     Uniq => "uniq", "-c -d -u";
     Wc => "wc", "-l -w -c";
