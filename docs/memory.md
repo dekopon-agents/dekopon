@@ -83,9 +83,8 @@ cross-agent or cross-conversation memory.
 `level` decides how a shared-journal Slack group DM splits that history. `thread`, the default,
 keeps one history per thread; a top-level post starts its own. `channel` shares one recall window
 across the group DM's threads, so one thread's turn can shift what every other thread's next request
-recalls and make that prefix ineligible for the provider's prompt cache. Only under `channel` does a
-group DM recall what Slack showed before a membership change. Other threads already keep one history
-each, and a `kind: [directMessage]` route refuses `level: channel` at load.
+recalls and make that prefix ineligible for the provider's prompt cache. Other threads already keep
+one history each, and a `kind: [directMessage]` route refuses `level: channel` at load.
 
 ## Durable memory
 
