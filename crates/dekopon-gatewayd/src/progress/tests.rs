@@ -2757,7 +2757,7 @@ async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_byte_deltas_copy_the_answer_per_render_not_per_delta() {
+async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and_terminal() {
     let offers = Offers {
         stream: true,
         ..Offers::default()
@@ -2766,6 +2766,7 @@ async fn one_byte_deltas_copy_the_answer_per_render_not_per_delta() {
     harness.sink.emit(started());
     let byte = recorded_delta().truncated(1);
     assert_eq!(byte.len(), 1, "the fixture has to be one byte per delta");
+    super::policy::CUMULATIVE_COPIES.with(|copies| copies.set(0));
     let mut whole = ModelText::default();
     let mut expected = Vec::new();
     for delta in 1..=8192 {
@@ -2807,5 +2808,10 @@ async fn one_byte_deltas_copy_the_answer_per_render_not_per_delta() {
             whole.as_str()
         ))),
         "the terminal edit carries the whole answer"
+    );
+    assert_eq!(
+        super::policy::CUMULATIVE_COPIES.with(std::cell::Cell::get),
+        expected.len() + 1,
+        "8,192 observed deltas copy the cumulative text once per render and once at the terminal"
     );
 }

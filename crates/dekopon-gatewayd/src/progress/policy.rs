@@ -7,6 +7,7 @@ use std::{
 };
 
 use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent};
+use dekopon_model::ModelText;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
@@ -1082,8 +1083,11 @@ impl Live {
             }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
-                    self.finalize(OutboundReply::text(ended(&partial, &line)), generation)
-                        .await
+                    self.finalize(
+                        OutboundReply::text(ended(partial.as_str(), &line)),
+                        generation,
+                    )
+                    .await
                 }
                 None => {
                     self.discard().await;
@@ -1095,8 +1099,11 @@ impl Live {
                     crate::transport::bound_outbound(cause.line(&self.liveness.templates));
                 match (cause, streamed) {
                     (StopCause::Cancelled(_), Some(partial)) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (StopCause::Cancelled(_), None) => {
                         self.finalize(OutboundReply::text(stopped), generation)
@@ -1109,8 +1116,11 @@ impl Live {
                         | StopCause::SessionTask,
                         Some(partial),
                     ) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (
                         StopCause::Model(_)
@@ -1131,7 +1141,7 @@ impl Live {
             Terminal::Silent => {
                 match streamed.filter(|partial| !partial.is_empty()) {
                     Some(partial) => {
-                        self.finalize_in_place(OutboundReply::text(partial), generation)
+                        self.finalize_in_place(OutboundReply::text(partial.as_str()), generation)
                             .await;
                     }
                     None => self.discard().await,
@@ -1146,9 +1156,9 @@ impl Live {
         delivered
     }
 
-    fn streamed_text(&self) -> Option<String> {
+    fn streamed_text(&self) -> Option<ModelText> {
         self.streaming
-            .then(|| self.text.borrow().text.as_str().to_owned())
+            .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
     async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
@@ -1328,16 +1338,22 @@ fn streamed_render(latest: &StreamedText, max_chars: usize) -> Option<StreamedTe
     if latest.text.is_empty() {
         return None;
     }
-    let truncated = latest.text.as_str().chars().count() > max_chars;
     Some(StreamedText {
         generation: latest.generation,
-        text: if truncated {
-            latest.text.truncated(max_chars)
-        } else {
-            latest.text.clone()
-        },
-        truncated,
+        text: copy_cumulative(&latest.text, max_chars),
+        truncated: latest.text.as_str().chars().count() > max_chars,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CUMULATIVE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn copy_cumulative(text: &ModelText, max_chars: usize) -> ModelText {
+    #[cfg(test)]
+    CUMULATIVE_COPIES.with(|copies| copies.set(copies.get() + 1));
+    text.truncated(max_chars)
 }
 
 fn ended(partial: &str, ending: &str) -> String {
