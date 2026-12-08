@@ -375,9 +375,17 @@ fn signed_event_family(root: &Value) -> Option<GithubEvent> {
         "check_suite",
         "release",
     ];
+    let object = |key: &str| root.get(key).is_some_and(Value::is_object);
+    let companions: &[&str] = if object("deployment") && object("deployment_status") {
+        &["workflow_run", "check_run"]
+    } else if object("workflow_job") {
+        &["deployment"]
+    } else {
+        &[]
+    };
     let mut present = markers
         .iter()
-        .filter(|key| root.get(**key).is_some_and(Value::is_object));
+        .filter(|key| object(key) && !companions.contains(key));
     let marker = *present.next()?;
     if present.next().is_some() {
         return None;
