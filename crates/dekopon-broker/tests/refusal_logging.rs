@@ -1,12 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
-
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditEvent, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet,
-    Conversation, ConversationKind, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
-    PolicyEngine, PolicyWorld,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
+    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
+    ConversationKind, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
@@ -78,7 +75,7 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
     )
 }
 
-async fn broker() -> (Broker, Arc<InMemoryAuditLog>) {
+async fn broker() -> Broker {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -95,19 +92,16 @@ async fn broker() -> (Broker, Arc<InMemoryAuditLog>) {
         )],
     )
     .expect("the refusal world builds");
-    let audit = Arc::new(InMemoryAuditLog::new(64).expect("valid audit bound"));
-    let broker = Broker::new(
+    Broker::new(
         registry,
         principal("broker-test"),
         PolicyEngine::new(POLICIES, &world).expect("the refusal policy set validates"),
         ConstraintCatalog::new([constraint_set()]).expect("one capability builds a catalog"),
         IdentityDirectory::new([(subject(MAPPED_SUBJECT), principal("cpetersen"))])
             .expect("one mapping builds a directory"),
-        Arc::new(AuditSink::InMemory(Arc::clone(&audit))),
         BrokerLimits::default(),
     )
-    .expect("the broker starts");
-    (broker, audit)
+    .expect("the broker starts")
 }
 
 fn gateway() -> AuthenticatedContext {
@@ -163,16 +157,12 @@ fn chat_claim(canonical: &str, agent_id: &str) -> Attestation {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    clippy::wildcard_enum_match_arm,
-    reason = "one long test scenario"
-)]
+#[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn every_inspection_refusal_names_its_class_and_its_subject() {
     let captured = CaptureLayer::workspace();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
-    let (broker, audit) = broker().await;
+    let broker = broker().await;
 
     let narrow = AttestorGrant {
         namespaces: Some(vec!["drn:slack:*:tother:*".parse().unwrap()]),
@@ -349,21 +339,27 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
             "the wire answer is the same literal for every class ({agent_id})"
         );
 
-        let records = audit.records();
-        let decision = records
-            .iter()
-            .find_map(|record| match record {
-                AuditEvent::Decision {
-                    invocation,
-                    reason,
-                    policy_ids,
-                    ..
-                } if *invocation == identifier => Some((reason.clone(), policy_ids.clone())),
-                _ => None,
-            })
-            .expect("the refusal is durably recorded");
-        assert_eq!(decision.0.as_deref(), Some(reason), "{agent_id}");
-        assert_eq!(decision.1, policies, "{agent_id}");
+        let invocation = identifier.to_string();
+        let records = captured.events_where(
+            "dekopon_broker::audit",
+            &[
+                ("audit.event", "broker.decision"),
+                ("invocation.id", &invocation),
+            ],
+        );
+        let decision = records.first().expect("the refusal is recorded");
+        assert_eq!(
+            decision.field("decision.reason"),
+            Some(reason),
+            "{agent_id}"
+        );
+        assert_eq!(
+            decision
+                .field("policy.ids")
+                .map_or_else(Vec::new, |ids| ids.split(',').collect()),
+            policies,
+            "{agent_id}"
+        );
     }
     captured.clear();
 
@@ -389,7 +385,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
 
 #[tokio::test]
 async fn out_of_namespace_subjects_keep_the_same_opaque_refusal_whether_mapped_or_not() {
-    let (broker, _) = broker().await;
+    let broker = broker().await;
     let outside = AttestorGrant {
         namespaces: Some(vec!["drn:slack:*:tother:*".parse().unwrap()]),
     };
@@ -423,7 +419,7 @@ async fn out_of_namespace_subjects_keep_the_same_opaque_refusal_whether_mapped_o
 
 #[tokio::test]
 async fn omitted_namespaces_allow_the_unmapped_refusal_cause() {
-    let (broker, _) = broker().await;
+    let broker = broker().await;
     let grant = AttestorGrant { namespaces: None };
     let refusal = broker
         .session_surface(

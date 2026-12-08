@@ -2,10 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_broker::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker,
-    BrokerLimits, CapabilityRoute, ChatScopeClaim, ChatTransportKind, ConstraintCatalog,
-    ConstraintSet, Conversation, ConversationKind, IdentityDirectory, InMemoryAuditLog,
-    InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
+    AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
+    CapabilityRoute, ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet,
+    Conversation, ConversationKind, IdentityDirectory, InvocationRequest, PolicyEngine,
+    PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
@@ -18,7 +18,6 @@ use dekopon_test_support::provider_fixture;
 use serde_json::json;
 use std::{
     fs::{self, File, FileTimes},
-    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -125,9 +124,6 @@ when { context.via == "gateway" && context.agent == "reviewer" };
             ),
         ])
         .unwrap(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(12).unwrap(),
-        ))),
         BrokerLimits::default(),
     )
     .unwrap();

@@ -63,7 +63,7 @@ use dekopon_capability::{
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, PrincipalKind,
     ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn, SecretSinkKind,
-    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId, error_chain, offload,
+    SecretUseProposal, Subject, SubjectKind, SubjectScope, TraceId, offload,
 };
 pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
 use dekopon_policy::{
@@ -1805,182 +1805,60 @@ pub enum BrokerBuildError {
     DuplicateSubjectMapping { subject: String },
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-pub enum AuditEvent {
+pub(crate) enum AuditEvent {
     Decision {
         authority: Box<DecisionAuthority>,
         invocation: InvocationId,
-        trace: TraceId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         principal: Option<PrincipalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<Actor>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<PrincipalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         attested_subject: Option<Subject>,
         capability: CapabilityId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         secret: Option<SecretDrn>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_sink: Option<SecretSinkKind>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         provider: Option<ProviderId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         authorized_by: Option<PrincipalId>,
         decision_id: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         policy_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         policy_error_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_errors_present: Option<bool>,
-        #[serde(default)]
         decision_point: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_digest: Option<String>,
         allowed: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
-        decision_digest: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         storage_scope_commitment: Option<StorageScopeCommitment>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         storage: Option<StorageEvidence>,
     },
     Execution {
         invocation: InvocationId,
-        trace: TraceId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         principal: Option<PrincipalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<Actor>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<PrincipalId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         attested_subject: Option<Subject>,
         capability: CapabilityId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         secret: Option<SecretDrn>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         secret_sink: Option<SecretSinkKind>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<ProviderId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         authorized_by: Option<PrincipalId>,
         decision_id: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         policy_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_artifact_sha256: Option<String>,
         effect: EffectKind,
         risk: RiskLevel,
         outcome: InvocationOutcome,
-        #[serde(skip_serializing_if = "Option::is_none")]
         exit_status: Option<std::num::NonZeroU8>,
         duration_ms: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         error_detail: Option<ProviderFailureDetail>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         http_calls: Vec<HttpCallEvidence>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         storage_scope_commitment: Option<StorageScopeCommitment>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         storage: Option<StorageEvidence>,
     },
 }
 
-pub trait AuditLog: Send + Sync + 'static {
-    fn append(&self, event: AuditEvent) -> impl Future<Output = Result<(), AuditError>> + Send;
-}
-
 #[derive(Debug)]
-pub struct InMemoryAuditLog {
-    maximum: usize,
-    state: parking_lot::Mutex<Vec<AuditEvent>>,
-}
-
-impl InMemoryAuditLog {
-    pub fn new(maximum: usize) -> Result<Self, AuditConfigurationError> {
-        if maximum == 0 {
-            return Err(AuditConfigurationError::ZeroMaximum);
-        }
-        Ok(Self {
-            maximum,
-            state: parking_lot::Mutex::new(Vec::new()),
-        })
-    }
-
-    pub fn records(&self) -> Vec<AuditEvent> {
-        self.state.lock().clone()
-    }
-}
-
-impl AuditLog for InMemoryAuditLog {
-    async fn append(&self, event: AuditEvent) -> Result<(), AuditError> {
-        let mut records = self.state.lock();
-        if records.len() >= self.maximum {
-            return Err(AuditError::Full {
-                maximum: self.maximum,
-            });
-        }
-        records.push(event);
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TraceOnlyAuditLog;
-
-impl AuditLog for TraceOnlyAuditLog {
-    async fn append(&self, _event: AuditEvent) -> Result<(), AuditError> {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum AuditSink {
-    TraceOnly(TraceOnlyAuditLog),
-    InMemory(Arc<InMemoryAuditLog>),
-}
-
-impl AuditLog for AuditSink {
-    async fn append(&self, event: AuditEvent) -> Result<(), AuditError> {
-        match self {
-            Self::TraceOnly(log) => log.append(event).await,
-            Self::InMemory(log) => log.append(event).await,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub enum AuditConfigurationError {
-    #[error("audit record maximum must be greater than zero")]
-    ZeroMaximum,
-}
-
-#[derive(Debug, Error)]
-pub enum AuditError {
-    #[error("audit log reached its {maximum}-record bound")]
-    Full { maximum: usize },
-}
-
-impl AuditError {
-    #[must_use]
-    pub const fn category(&self) -> &'static str {
-        match self {
-            Self::Full { .. } => "full",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Broker<A = AuditSink> {
+pub struct Broker {
     registry: BrokerProviderRegistry,
     policy: Arc<PolicyEngine>,
     policy_digest: String,
@@ -1989,29 +1867,18 @@ pub struct Broker<A = AuditSink> {
     identities: IdentityDirectory,
     broker_principal: PrincipalId,
     gate: AuthorizationGate,
-    audit: Arc<A>,
     chat_memory: Option<ChatMemoryConfig>,
     continuity: Option<ContinuityState>,
     console_smoke_nonce: [u8; 16],
 }
 
-impl<A> Broker<A>
-where
-    A: AuditLog,
-{
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each trusted input is a separate owner-controlled store; bundling them into one \
-                  struct would let a caller assemble policy, constraints and identity \
-                  mapping from mismatched sources without the type system noticing"
-    )]
+impl Broker {
     pub fn new(
         registry: BrokerProviderRegistry,
         broker_principal: PrincipalId,
         policy: PolicyEngine,
         constraints: ConstraintCatalog,
         identities: IdentityDirectory,
-        audit: Arc<A>,
         limits: BrokerLimits,
     ) -> Result<Self, BrokerBuildError> {
         Self::start(
@@ -2020,7 +1887,6 @@ where
             policy,
             constraints,
             identities,
-            audit,
             limits,
             Leniency::Strict,
         )
@@ -2039,7 +1905,6 @@ where
         policy: PolicyEngine,
         constraints: ConstraintCatalog,
         identities: IdentityDirectory,
-        audit: Arc<A>,
         limits: BrokerLimits,
         leniency: Leniency,
     ) -> Result<(Self, Vec<StartupWarning>), BrokerBuildError> {
@@ -2097,7 +1962,6 @@ where
                 identities,
                 broker_principal,
                 gate: AuthorizationGate::new(),
-                audit,
                 chat_memory: None,
                 continuity: None,
                 console_smoke_nonce,
@@ -3629,15 +3493,11 @@ where
         let input = dekopon_core::bounded_display(&request.input);
         authorize.record("input", tracing::field::display(input.text()));
         authorize.record("input.bytes", input.bytes());
-        // Instrumented rather than entered with a guard, since a guard held across the audit-append
-        // await would stay entered on the worker thread while suspended, misattributing another
-        // connection's spans to this request's authorization.
-        let authorized = async {
+        let authorized = authorize.in_scope(|| {
             if let Some(refusal) = refusal {
                 authorize.record("outcome", refusal.reason);
                 return self
                     .deny(context, &request, refusal)
-                    .await
                     .map(ControlFlow::Break);
             }
             // Before the decision: a denial still records the defaulted secret it refused.
@@ -3651,7 +3511,6 @@ where
                     authorize.record("outcome", refusal.reason);
                     return self
                         .deny(context, &request, refusal)
-                        .await
                         .map(ControlFlow::Break);
                 }
             }
@@ -3686,7 +3545,6 @@ where
                     authorize.record("outcome", refusal.reason);
                     return self
                         .deny(context, &request, refusal)
-                        .await
                         .map(ControlFlow::Break);
                 }
             };
@@ -3713,14 +3571,11 @@ where
                 }
                 return self
                     .deny(context, &request, refusal)
-                    .await
                     .map(ControlFlow::Break);
             }
             authorize.record("outcome", "allowed");
             Ok(ControlFlow::Continue(decision))
-        }
-        .instrument(authorize.clone())
-        .await?;
+        })?;
         let decision = match authorized {
             ControlFlow::Break(denied) => return Ok(denied),
             ControlFlow::Continue(allowed) => allowed,
@@ -3755,7 +3610,7 @@ where
         .await
     }
 
-    async fn deny(
+    fn deny(
         &self,
         context: &AuthenticatedContext,
         request: &InvocationRequest,
@@ -3812,10 +3667,9 @@ where
         } else {
             decision_evidence_digest("policy-decision", &material)?
         };
-        self.record_audit(AuditEvent::Decision {
+        emit_audit_event(&AuditEvent::Decision {
             authority,
             invocation: request.id.clone(),
-            trace,
             principal: Some(context.principal().clone()),
             actor: Some(context.actor().clone()),
             via: context.via().cloned(),
@@ -3838,15 +3692,9 @@ where
             policy_digest: Some(self.policy_digest.clone()),
             allowed: false,
             reason: Some(reason.to_owned()),
-            decision_digest: digest.clone(),
             storage_scope_commitment: None,
             storage: None,
-        })
-        .await
-        .map_err(|source| {
-            report_audit_failure("decision", &request.id, &source);
-            BrokerError::DecisionAudit { source }
-        })?;
+        });
         Ok(InvocationResult {
             invocation: request.id.clone(),
             decision,
@@ -3939,11 +3787,10 @@ where
         reason = "the terminal record takes the exact authorization identity and policy material \
                   already in scope; bundling it would create a second partial invocation type"
     )]
-    async fn fail_authorized_before_provider(
+    fn fail_authorized_before_provider(
         &self,
         context: &AuthenticatedContext,
         invocation: &InvocationId,
-        trace: TraceId,
         capability: &CapabilityId,
         decision_id: &str,
         decision: DecisionReference,
@@ -3952,7 +3799,7 @@ where
         policy_evidence: Evidence,
         reason: &'static str,
         detail: Option<ProviderFailureDetail>,
-    ) -> Result<InvocationResult, BrokerError> {
+    ) -> InvocationResult {
         let artifact = self
             .registry
             .loaded_provider_metadata()
@@ -3961,7 +3808,6 @@ where
         let event = execution_event(
             context,
             invocation,
-            trace,
             capability,
             decision_id,
             policy_ids,
@@ -3982,13 +3828,8 @@ where
         execution.record("outcome", "failed");
         execution.record("otel.status_description", reason);
         execution.record("error", reason);
-        self.record_audit(event).await.map_err(|source| {
-            execution.record("outcome", "authorized-failure-unaudited");
-            execution.record("error", source.category());
-            report_audit_failure("authorized-failure", invocation, &source);
-            BrokerError::AuthorizedFailureAudit { source }
-        })?;
-        Ok(InvocationResult {
+        emit_audit_event(&event);
+        InvocationResult {
             invocation: invocation.clone(),
             decision,
             outcome: InvocationOutcome::Failed,
@@ -3996,7 +3837,7 @@ where
             error: Some(reason.to_owned()),
             detail,
             evidence: vec![policy_evidence],
-        })
+        }
     }
 
     #[expect(
@@ -4101,7 +3942,6 @@ where
         .with_secret_use(secret_use);
         let request_authorizer = set.constraints.http.as_ref().map(|_| {
             let policy = Arc::clone(&self.policy);
-            let audit = Arc::clone(&self.audit);
             let principal = context.principal().clone();
             let actor = context.actor().clone();
             let via = context.via().cloned();
@@ -4155,25 +3995,6 @@ where
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
                 authority.github_denial = result.github_denial.clone();
-                let material = DecisionMaterial {
-                    invocation: &invocation,
-                    trace,
-                    principal: &principal,
-                    actor: &actor,
-                    via: via.as_ref(),
-                    attested_subject: subject.as_ref(),
-                    capability: &capability,
-                    secret_use: None,
-                    provider: Some(&provider),
-                    authorized_by: &broker_principal,
-                    policy_ids: &result.policy.determining_policy_ids,
-                    policy_digest: &policy_digest,
-                    constraints: None,
-                    allowed: result.allowed,
-                    reason: (!result.allowed).then(|| denial_reason(&result, "policy-denied")),
-                    space: authority.space.as_ref(),
-                };
-                let digest = decision_evidence_digest("policy-decision", &material);
                 let ordinal = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let decision_id = format!("http-{invocation}-{ordinal}");
                 if result.errors_present
@@ -4193,24 +4014,9 @@ where
                 }
                 let reason =
                     (!result.allowed).then(|| denial_reason(&result, "policy-denied").to_owned());
-                let decision_digest = match digest {
-                    Ok(digest) => digest,
-                    Err(source) => {
-                        tracing::error!(
-                            event = "broker_decision_evidence_failed",
-                            invocation = %invocation,
-                            point = "http.request",
-                            cause_type = std::any::type_name_of_val(&source),
-                            "broker.decision.evidence.failed"
-                        );
-                        return Box::pin(async { false })
-                            as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>;
-                    }
-                };
-                let event = AuditEvent::Decision {
+                emit_audit_event(&AuditEvent::Decision {
                     authority,
                     invocation: invocation.clone(),
-                    trace,
                     principal: Some(principal.clone()),
                     actor: Some(actor.clone()),
                     via: via.clone(),
@@ -4228,22 +4034,11 @@ where
                     policy_digest: Some(policy_digest.clone()),
                     allowed: result.policy.allowed,
                     reason,
-                    decision_digest,
                     storage_scope_commitment: None,
                     storage: None,
-                };
-                let audit = Arc::clone(&audit);
-                let invocation = invocation.clone();
-                Box::pin(async move {
-                    emit_audit_event(&event);
-                    match audit.append(event).await {
-                        Ok(()) => result.policy.allowed,
-                        Err(source) => {
-                            report_audit_failure("decision", &invocation, &source);
-                            false
-                        }
-                    }
-                }) as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
+                });
+                Box::pin(std::future::ready(result.policy.allowed))
+                    as std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
             }) as dekopon_broker_host::RequestAuthorizer
         });
         let authorized = self
@@ -4257,7 +4052,7 @@ where
                 set.constraints.clone(),
             )
             .map_err(|source| BrokerError::Authorization { source })?;
-        let decision_digest = if authority.space.is_some() {
+        let digest = if authority.space.is_some() {
             let material = DecisionMaterial {
                 invocation: &invocation_id,
                 trace,
@@ -4293,15 +4088,14 @@ where
         };
         let policy_evidence = Evidence {
             kind: "policy-decision".to_owned(),
-            digest: decision_digest.clone(),
+            digest,
             media_type: POLICY_EVIDENCE_MEDIA_TYPE.to_owned(),
             uri: None,
         };
 
-        self.record_audit(AuditEvent::Decision {
+        emit_audit_event(&AuditEvent::Decision {
             authority,
             invocation: invocation_id.clone(),
-            trace,
             principal: Some(context.principal().clone()),
             actor: Some(context.actor().clone()),
             via: context.via().cloned(),
@@ -4327,44 +4121,32 @@ where
             policy_digest: Some(self.policy_digest.clone()),
             allowed: true,
             reason: None,
-            decision_digest,
             storage_scope_commitment: storage_scope_commitment.clone(),
             storage: None,
-        })
-        .await
-        .map_err(|source| {
-            tracing::Span::current().record("outcome", "decision-unaudited");
-            tracing::Span::current().record("error", source.category());
-            report_audit_failure("decision", &invocation_id, &source);
-            BrokerError::DecisionAudit { source }
-        })?;
+        });
 
         let egress = self.egress_decision(context, &capability, &set);
         if let Some(egress) = &egress {
-            self.record_egress_decision(context, &invocation_id, trace, &capability, egress)
-                .await?;
+            self.record_egress_decision(context, &invocation_id, &capability, egress);
             if !egress.decision.allowed {
-                return self
-                    .fail_authorized_before_provider(
-                        context,
-                        &invocation_id,
-                        trace,
-                        &capability,
-                        &decision_id,
-                        decision,
-                        &set,
-                        &egress.decision.determining_policy_ids,
-                        policy_evidence,
+                return Ok(self.fail_authorized_before_provider(
+                    context,
+                    &invocation_id,
+                    &capability,
+                    &decision_id,
+                    decision,
+                    &set,
+                    &egress.decision.determining_policy_ids,
+                    policy_evidence,
+                    egress.denial(),
+                    Some(ProviderFailureDetail::new(
                         egress.denial(),
-                        Some(ProviderFailureDetail::new(
-                            egress.denial(),
-                            &format!(
-                                "policy does not permit pushing egress profile {}",
-                                egress.profile
-                            ),
-                        )),
-                    )
-                    .await;
+                        &format!(
+                            "policy does not permit pushing egress profile {}",
+                            egress.profile
+                        ),
+                    )),
+                ));
             }
         }
 
@@ -4447,21 +4229,18 @@ where
                         )
                     }
                 };
-                return self
-                    .fail_authorized_before_provider(
-                        context,
-                        &invocation_id,
-                        trace,
-                        &capability,
-                        &decision_id,
-                        decision,
-                        &set,
-                        &policy_ids,
-                        policy_evidence,
-                        code,
-                        detail,
-                    )
-                    .await;
+                return Ok(self.fail_authorized_before_provider(
+                    context,
+                    &invocation_id,
+                    &capability,
+                    &decision_id,
+                    decision,
+                    &set,
+                    &policy_ids,
+                    policy_evidence,
+                    code,
+                    detail,
+                ));
             }
         };
         let provider_artifact_sha256 = self
@@ -4511,7 +4290,6 @@ where
                 let event = execution_event(
                     context,
                     &invocation_id,
-                    trace,
                     &capability,
                     &decision_id,
                     &policy_ids,
@@ -4569,7 +4347,6 @@ where
                 let event = execution_event(
                     context,
                     &invocation_id,
-                    trace,
                     &capability,
                     &decision_id,
                     &policy_ids,
@@ -4620,21 +4397,8 @@ where
             execution.record("error.message", detail.message.as_str());
         }
 
-        self.record_audit(audit_event).await.map_err(|source| {
-            execution.record("outcome", "outcome-unaudited");
-            execution.record("error", source.category());
-            report_audit_failure("outcome", &invocation_id, &source);
-            BrokerError::OutcomeAudit {
-                invocation: invocation_id.clone(),
-                source,
-            }
-        })?;
+        emit_audit_event(&audit_event);
         Ok(result)
-    }
-
-    async fn record_audit(&self, event: AuditEvent) -> Result<(), AuditError> {
-        emit_audit_event(&event);
-        self.audit.append(event).await
     }
 
     fn policy_hex_digest(&self) -> &str {
@@ -5126,8 +4890,7 @@ pub struct SpaceDecision {
     denied_by: Option<DenyingPrincipal>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GithubDenier {
     Facts,
     AuthorSet,
@@ -5140,8 +4903,7 @@ impl GithubDenier {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GithubDenial {
     phase: GithubDenier,
     delivery: dekopon_core::github::GithubDeliveryId,
@@ -5204,10 +4966,8 @@ fn merge_space_decision(previous: &mut Option<SpaceDecision>, next: Option<Space
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecisionAuthority {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecisionAuthority {
     github_denial: Option<GithubDenial>,
     principal_kind: PrincipalKind,
     started_by: Option<TurnStartedBy>,
@@ -5403,8 +5163,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
             reason,
             storage_scope_commitment,
             storage,
-            decision_digest: _,
-            trace: _,
         } => tracing::info!(
             target: "dekopon_broker::audit",
             {
@@ -5478,7 +5236,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
             http_calls,
             storage_scope_commitment,
             storage,
-            trace: _,
         } => tracing::info!(
             target: "dekopon_broker::audit",
             {
@@ -5574,17 +5331,6 @@ fn joined(ids: &[String]) -> Option<String> {
     (!ids.is_empty()).then(|| ids.join(","))
 }
 
-fn report_audit_failure(stage: &'static str, invocation: &InvocationId, source: &AuditError) {
-    tracing::error!(
-        event = "broker_audit_append_failed",
-        audit.stage = stage,
-        category = source.category(),
-        invocation = %invocation,
-        error = %error_chain(source),
-        "broker.audit.append.failed"
-    );
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "audit construction keeps every trusted correlation field explicit"
@@ -5592,7 +5338,6 @@ fn report_audit_failure(stage: &'static str, invocation: &InvocationId, source: 
 fn execution_event(
     context: &AuthenticatedContext,
     invocation: &InvocationId,
-    trace: TraceId,
     capability: &CapabilityId,
     decision_id: &str,
     policy_ids: &[String],
@@ -5611,7 +5356,6 @@ fn execution_event(
 ) -> AuditEvent {
     AuditEvent::Execution {
         invocation: invocation.clone(),
-        trace,
         principal: Some(context.principal().clone()),
         actor: Some(context.actor().clone()),
         via: context.via().cloned(),
@@ -5949,27 +5693,11 @@ pub enum BrokerError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("broker could not audit its authorization decision")]
-    DecisionAudit {
-        #[source]
-        source: AuditError,
-    },
-    #[error("broker could not audit an authorized pre-provider failure")]
-    AuthorizedFailureAudit {
-        #[source]
-        source: AuditError,
-    },
     #[error("broker could not serialize terminal evidence for {invocation}")]
     OutcomeEvidence {
         invocation: InvocationId,
         #[source]
         source: serde_json::Error,
-    },
-    #[error("broker could not audit terminal execution for {invocation}")]
-    OutcomeAudit {
-        invocation: InvocationId,
-        #[source]
-        source: AuditError,
     },
 }
 
@@ -6002,39 +5730,15 @@ impl BrokerError {
     }
 
     #[must_use]
-    pub const fn capacity_failure_code(&self) -> Option<&'static str> {
-        match self {
-            Self::DecisionAudit {
-                source: AuditError::Full { .. },
-            }
-            | Self::AuthorizedFailureAudit {
-                source: AuditError::Full { .. },
-            } => Some("capacity-exhausted"),
-            Self::MemoryUnavailable
-            | Self::InvalidMemoryInput
-            | Self::Storage { .. }
-            | Self::StorageTask { .. }
-            | Self::Authorization { .. }
-            | Self::DecisionEvidence { .. }
-            | Self::OutcomeEvidence { .. }
-            | Self::OutcomeAudit { .. } => None,
-        }
-    }
-
-    #[must_use]
     pub const fn unaudited_outcome(&self) -> Option<&InvocationId> {
         match self {
-            Self::OutcomeEvidence { invocation, .. } | Self::OutcomeAudit { invocation, .. } => {
-                Some(invocation)
-            }
+            Self::OutcomeEvidence { invocation, .. } => Some(invocation),
             Self::MemoryUnavailable
             | Self::InvalidMemoryInput
             | Self::Storage { .. }
             | Self::StorageTask { .. }
             | Self::Authorization { .. }
-            | Self::DecisionEvidence { .. }
-            | Self::DecisionAudit { .. }
-            | Self::AuthorizedFailureAudit { .. } => None,
+            | Self::DecisionEvidence { .. } => None,
         }
     }
 }

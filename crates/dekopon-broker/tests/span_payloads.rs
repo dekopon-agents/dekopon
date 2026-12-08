@@ -1,11 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
-
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog,
-    InvocationRequest, PolicyEngine, PolicyWorld,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine,
+    PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
@@ -79,9 +77,6 @@ async fn broker() -> Broker {
             principal("caller"),
         )])
         .expect("one mapping builds a directory"),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(8).expect("valid audit bound"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("the broker starts")

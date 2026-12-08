@@ -4,11 +4,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuditEvent, AuditSink, AuthenticatedContext,
-    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InMemoryAuditLog, InvocationRequest, Leniency, PolicyEngine,
-    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, StartupWarning,
+    AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker,
+    BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, InvocationRequest, Leniency, PolicyEngine, PolicyWorld, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
@@ -18,6 +17,8 @@ use dekopon_core::{
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use serde_json::json;
+
+use super::{audit_capture, audit_records};
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
@@ -353,30 +354,35 @@ async fn probe_registry(limits: BrokerHostLimits) -> BrokerProviderRegistry {
 }
 
 struct TestBroker {
+    broker: PrincipalId,
     registry: BrokerProviderRegistry,
     policy: PolicyEngine,
     constraints: ConstraintCatalog,
     identities: IdentityDirectory,
-    audit: Arc<InMemoryAuditLog>,
 }
 
 impl TestBroker {
     fn new(
+        broker: &str,
         registry: BrokerProviderRegistry,
         policy: PolicyEngine,
         constraints: ConstraintCatalog,
     ) -> Self {
         Self {
+            broker: principal(broker),
             registry,
             policy,
             constraints,
             identities: callers(["caller"]),
-            audit: Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
         }
     }
 
-    async fn cli_probe_upper<'a>(principals: impl IntoIterator<Item = &'a str>) -> Self {
+    async fn cli_probe_upper<'a>(
+        broker: &str,
+        principals: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         Self::new(
+            broker,
             probe_registry(BrokerHostLimits::default()).await,
             probe_engine(
                 &probe_policy("caller", "provider-test", "cli-probe.upper"),
@@ -394,24 +400,13 @@ impl TestBroker {
         self
     }
 
-    fn with_audit(mut self, audit: &Arc<InMemoryAuditLog>) -> Self {
-        self.audit = Arc::clone(audit);
-        self
-    }
-
-    fn with_audit_capacity(mut self, capacity: usize) -> Self {
-        self.audit = Arc::new(InMemoryAuditLog::new(capacity).expect("valid audit bound"));
-        self
-    }
-
     fn build(self) -> Result<Broker, BrokerBuildError> {
         Broker::new(
             self.registry,
-            principal("broker-test"),
+            self.broker,
             self.policy,
             self.constraints,
             self.identities,
-            Arc::new(AuditSink::InMemory(self.audit)),
             BrokerLimits::default(),
         )
     }
@@ -419,19 +414,19 @@ impl TestBroker {
     fn start(self, leniency: Leniency) -> Result<(Broker, Vec<StartupWarning>), BrokerBuildError> {
         Broker::start(
             self.registry,
-            principal("broker-test"),
+            self.broker,
             self.policy,
             self.constraints,
             self.identities,
-            Arc::new(AuditSink::InMemory(self.audit)),
             BrokerLimits::default(),
             leniency,
         )
     }
 }
 
-async fn attested_broker(identities: IdentityDirectory, audit: Arc<InMemoryAuditLog>) -> Broker {
+async fn attested_broker(broker: &str, identities: IdentityDirectory) -> Broker {
     TestBroker::new(
+        broker,
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &format!(
@@ -457,17 +452,15 @@ async fn attested_broker(identities: IdentityDirectory, audit: Arc<InMemoryAudit
         )]),
     )
     .with_identities(identities)
-    .with_audit(&audit)
     .build()
     .expect("attested policy is coherent")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn policy_authorizes_and_audits_no_payloads() {
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-    let broker = TestBroker::cli_probe_upper(["caller"])
+    let (capture, _guard) = audit_capture();
+    let broker = TestBroker::cli_probe_upper("broker-no-payloads", ["caller"])
         .await
-        .with_audit(&audit)
         .build()
         .expect("the policy matches loaded provider metadata");
 
@@ -491,14 +484,12 @@ async fn policy_authorizes_and_audits_no_payloads() {
     assert_eq!(result.result.decision.policy_digest.len(), 64);
     assert_eq!(result.result.evidence.len(), 1);
 
-    let records = audit.records();
+    let records = audit_records(&capture, ("invocation.id", "invoke-once"));
     assert_eq!(records.len(), 2);
-    assert!(matches!(
-        records[0],
-        AuditEvent::Decision { allowed: true, .. }
-    ));
-    assert!(matches!(records[1], AuditEvent::Execution { .. }));
-    let serialized = serde_json::to_string(&records).expect("audit serializes");
+    assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
+    assert_eq!(records[0].field("decision.allowed"), Some("true"));
+    assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
+    let serialized = format!("{records:?}");
     assert!(!serialized.contains("top-secret-payload"));
     assert!(!serialized.contains("TOP-SECRET-PAYLOAD"));
 }
@@ -506,8 +497,9 @@ async fn policy_authorizes_and_audits_no_payloads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unmatched_identity_is_denied_before_provider_execution() {
     let registry = probe_registry(BrokerHostLimits::default()).await;
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let (capture, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-unmatched-identity",
         registry,
         probe_engine(
             &format!(
@@ -523,7 +515,6 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
         )]),
     )
     .with_identities(callers(["allowed-caller", "other-caller"]))
-    .with_audit(&audit)
     .build()
     .expect("policy is coherent");
 
@@ -555,12 +546,10 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
     );
     assert_eq!(result.result.decision.decision_id, "deny-invoke-denied");
     assert_eq!(result.result.error.as_deref(), Some("policy-denied"));
-    let records = audit.records();
+    let records = audit_records(&capture, ("invocation.id", "invoke-denied"));
     assert_eq!(records.len(), 1);
-    assert!(matches!(
-        records[0],
-        AuditEvent::Decision { allowed: false, .. }
-    ));
+    assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
+    assert_eq!(records[0].field("decision.allowed"), Some("false"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -568,6 +557,7 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     dekopon_broker_host::enable_test_component_memoization();
     let registry = probe_registry(BrokerHostLimits::default()).await;
     let error = TestBroker::new(
+        "broker-startup-ceilings",
         registry,
         probe_engine("", ["caller"]),
         catalog([(
@@ -585,6 +575,7 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     })
     .await;
     let error = TestBroker::new(
+        "broker-startup-ceilings",
         registry,
         probe_engine("", ["caller"]),
         catalog([(
@@ -609,6 +600,7 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     .await
     .expect("checked HTTP provider loads");
     let error = TestBroker::new(
+        "broker-startup-ceilings",
         registry,
         engine(
             "",
@@ -701,11 +693,11 @@ async fn broker_request_policy_narrows_untemplated_post_and_admits_json_reply() 
                 && context.request.body.thread_ts == "1" };"#
     );
     let broker = TestBroker::new(
+        "broker-untemplated-post",
         registry,
         http_probe_engine(&policies),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
     )
-    .with_audit_capacity(32)
     .build()
     .expect("request forbid loads");
     let capture = CaptureLayer::new();
@@ -1011,11 +1003,11 @@ async fn request_body_fences_read_decide_and_canvas_bodies_and_deny_an_opaque_on
             when { context.request.url.path == "/api/blocked" };"#
     );
     let broker = TestBroker::new(
+        "broker-request-body-fences",
         registry,
         http_probe_engine(&policies),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
     )
-    .with_audit_capacity(64)
     .build()
     .expect("body fences load");
     let capture = CaptureLayer::new();
@@ -1177,84 +1169,6 @@ async fn request_body_fences_read_decide_and_canvas_bodies_and_deny_an_opaque_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn request_audit_sink_failure_is_reported_and_denied_before_dns() {
-    dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_test_support::CaptureLayer;
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
-    let broker = TestBroker::new(
-        registry,
-        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
-        catalog([(
-            "http-probe.fetch",
-            set("http-probe", loopback_constraints("no-such-egress.invalid")),
-        )]),
-    )
-    .with_audit_capacity(1)
-    .build()
-    .expect("broker loads");
-    let capture = CaptureLayer::new();
-    let result = invoke_as(
-        &broker,
-        "caller",
-        "provider-test",
-        request(
-            "audit-full",
-            "http-probe.fetch",
-            json!({
-                "uri": "https://no-such-egress.invalid/reply", "method": "GET"
-            }),
-        ),
-    )
-    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-    .await;
-    assert!(
-        matches!(result, Err(BrokerError::OutcomeAudit { .. })),
-        "the full sink also refuses the terminal outcome"
-    );
-    let spans = capture.records();
-    assert!(
-        spans.iter().any(|record| matches!(
-            record,
-            dekopon_test_support::Record::Span {
-                name: "http.request",
-                ..
-            }
-        ) && record.field("error.code") == Some("Denied")),
-        "request must not reach DNS"
-    );
-    assert!(spans.iter().any(|record| matches!(
-        record,
-        dekopon_test_support::Record::Span {
-            name: "http.request",
-            ..
-        }
-    ) && record.field("error.message")
-        == Some("HTTP request denied by policy")));
-    let decisions = capture.events_where(
-        "dekopon_broker::audit",
-        &[("decision.point", "http.request")],
-    );
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].field("decision.allowed"), Some("true"));
-    let failures = capture.events_where(
-        "dekopon_broker",
-        &[
-            ("event", "broker_audit_append_failed"),
-            ("audit.stage", "decision"),
-        ],
-    );
-    assert_eq!(failures.len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
@@ -1277,6 +1191,7 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
         .expect("HTTP grant")
         .max_response_bytes = 128;
     let broker = TestBroker::new(
+        "broker-response-byte-limit",
         registry,
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
@@ -1343,13 +1258,13 @@ async fn http_audit_contains_only_sanitized_call_metadata() {
         storage: None,
         secret_use: None,
     };
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-sanitized-http-audit",
         registry,
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
     )
-    .with_audit(&audit)
     .build()
     .expect("the HTTP constraint set matches trusted metadata and host ceilings");
 
@@ -1386,9 +1301,9 @@ async fn http_audit_contains_only_sanitized_call_metadata() {
     assert!(wire.ends_with(b"\r\n\r\nbody-secret"));
     server.join();
 
-    let records = audit.records();
+    let records = audit_records(&audit, ("invocation.id", "invoke-http"));
     assert_eq!(records.len(), 3);
-    let serialized = serde_json::to_string(&records).expect("audit serializes");
+    let serialized = format!("{records:?}");
     assert!(serialized.contains(&authority));
     assert!(serialized.contains("POST"));
     for secret in [
@@ -1427,13 +1342,13 @@ async fn a_request_template_pins_the_attested_conversation_and_needs_a_chat_scop
         }))
         .expect("template fixture"),
     ];
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-request-template",
         registry,
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
     )
-    .with_audit(&audit)
     .build()
     .expect("a templated HTTP constraint set is coherent");
     let fetch = |id: &str| {
@@ -1514,12 +1429,16 @@ async fn a_request_template_pins_the_attested_conversation_and_needs_a_chat_scop
             "GET /api/conversations.replies?limit=5&channel=C0123ABC&ts=1712345678.000100 HTTP/1.1"
         )
     );
-    let records = serde_json::to_string(&audit.records()).expect("audit serializes");
+    let records = audit_records(&audit, ("authorized.by", "broker-request-template"));
+    assert!(records.iter().any(
+        |record| record.field("invocation.id") == Some("invoke-scoped")
+            && record.field("audit.event") == Some("broker.decision")
+    ));
+    let records = format!("{records:?}");
     assert!(!records.contains("C0123ABC"), "{records}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails() {
     dekopon_broker_host::enable_test_component_memoization();
     use dekopon_capability::InvocationOutcome::{Failed, Succeeded};
@@ -1545,8 +1464,9 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
             .as_mut()
             .expect("HTTP constraints")
             .allowed_methods = vec!["DELETE".to_owned()];
-        let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+        let (audit, _guard) = audit_capture();
         let broker = TestBroker::new(
+            "broker-external-writes",
             registry,
             engine(
                 &provider_policy("caller", "provider-test", "http-probe", "http-probe.purge"),
@@ -1572,7 +1492,6 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                 ),
             ]),
         )
-        .with_audit(&audit)
         .build()
         .expect("the external-write constraint set exactly matches trusted provider metadata");
         if expected == Succeeded {
@@ -1618,7 +1537,7 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
         );
         assert!(wire.ends_with(b"\r\n\r\n"), "DELETE has no body");
         server.join();
-        let records = audit.records();
+        let records = audit_records(&audit, ("authorized.by", "broker-external-writes"));
         if expected == Succeeded {
             assert_eq!(records.len(), 4);
         } else {
@@ -1640,36 +1559,33 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                 "a failure that dispatched HTTP must return http-call evidence"
             );
             assert_eq!(records.len(), 3);
-            let AuditEvent::Execution {
-                outcome,
-                error,
-                error_detail,
-                http_calls,
-                ..
-            } = &records[2]
-            else {
-                panic!("the terminal record is an execution event");
-            };
-            assert_eq!(*outcome, Failed);
-            assert_eq!(error.as_deref(), Some("provider-failure"));
+            let execution = &records[2];
+            assert_eq!(execution.field("audit.event"), Some("broker.execution"));
             assert_eq!(
-                error_detail
-                    .as_ref()
-                    .map(|detail| (detail.code.as_str(), detail.message.as_str())),
-                Some(("provider-exit", "protocol: HTTP transport failed\n"))
+                execution.field("outcome"),
+                Some(format!("{Failed:?}").as_str())
             );
+            assert_eq!(execution.field("error"), Some("provider-failure"));
+            assert_eq!(execution.field("error.code"), Some("provider-exit"));
             assert_eq!(
-                http_calls.len(),
-                1,
+                execution.field("error.message"),
+                Some("protocol: HTTP transport failed\n")
+            );
+            let http_calls: serde_json::Value =
+                serde_json::from_str(execution.field("http.calls").expect("http calls"))
+                    .expect("http calls are JSON");
+            assert_eq!(
+                http_calls.as_array().map(Vec::len),
+                Some(1),
                 "the completed call must survive into the failed execution record"
             );
-            assert_eq!(http_calls[0].method, "DELETE");
-            assert_eq!(http_calls[0].authority, authority);
-            assert_eq!(http_calls[0].status, None);
+            assert_eq!(http_calls[0]["method"], "DELETE");
+            assert_eq!(http_calls[0]["authority"], authority);
+            assert_eq!(http_calls[0].get("status"), None);
         }
-        let serialized = serde_json::to_string(&records).expect("audit serializes");
+        let serialized = format!("{records:?}");
         assert!(serialized.contains(&authority));
-        assert!(serialized.contains("external-write"));
+        assert!(serialized.contains(&format!("{:?}", EffectKind::ExternalWrite)));
         assert!(serialized.contains("DELETE"));
         assert!(!serialized.contains("private-path"));
         assert!(!serialized.contains("query-secret"));
@@ -1735,8 +1651,9 @@ async fn a_chatgpt_default_carries_its_account_header_once_per_invocation_outsid
     );
     let authority = server.authority().to_owned();
     let resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-chatgpt-default",
         registry,
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([(
@@ -1744,7 +1661,6 @@ async fn a_chatgpt_default_carries_its_account_header_once_per_invocation_outsid
             defaulted(&authority, "drn:secret:chatgpt/gpt-image"),
         )]),
     )
-    .with_audit(&audit)
     .build()
     .expect("broker")
     .with_secret_catalog(
@@ -1789,20 +1705,19 @@ async fn a_chatgpt_default_carries_its_account_header_once_per_invocation_outsid
     assert!(wire.contains("chatgpt-account-id: acct-fixture"), "{wire}");
     server.join();
 
-    let records = audit.records();
-    let AuditEvent::Execution {
-        secret, http_calls, ..
-    } = &records[2]
-    else {
-        panic!("the terminal record is an execution event");
-    };
+    let records = audit_records(&audit, ("invocation.id", "invoke-chatgpt"));
+    let execution = &records[2];
+    assert_eq!(execution.field("audit.event"), Some("broker.execution"));
     assert_eq!(
-        secret.as_ref().map(SecretDrn::as_str),
+        execution.field("secret"),
         Some("drn:secret:chatgpt/gpt-image")
     );
-    assert_eq!(http_calls.len(), 1);
-    assert!(http_calls[0].credential_injected);
-    let serialized = serde_json::to_string(&records).expect("audit serializes");
+    let http_calls: serde_json::Value =
+        serde_json::from_str(execution.field("http.calls").expect("http calls"))
+            .expect("http calls are JSON");
+    assert_eq!(http_calls.as_array().map(Vec::len), Some(1));
+    assert_eq!(http_calls[0]["credentialInjected"], true);
+    let serialized = format!("{records:?}");
     assert!(
         !serialized.contains(CHATGPT_ACCESS),
         "audit leaked the token"
@@ -1826,6 +1741,7 @@ async fn an_http_bot_default_injects_a_bot_authorization_header() {
         default.sink = dekopon_broker::DefaultSecretSink::HttpBot;
     }
     let broker = TestBroker::new(
+        "broker-http-bot-default",
         BrokerProviderRegistry::load(
             [provider_fixture("http-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -1886,6 +1802,7 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
     let authority = server.authority().to_owned();
     let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
     let broker = TestBroker::new(
+        "broker-non-default-drn",
         BrokerProviderRegistry::load(
             [provider_fixture("http-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -1904,7 +1821,6 @@ async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
             )]),
         ),
     )
-    .with_audit_capacity(16)
     .build()
     .expect("broker")
     .with_secret_catalog(
@@ -2017,6 +1933,7 @@ async fn a_default_or_swap_target_without_exactly_one_binding_refuses_the_catalo
             )]));
         }
         let error = TestBroker::new(
+            "broker-default-binding-count",
             BrokerProviderRegistry::load(
                 [provider_fixture("http-probe-provider.wasm")],
                 BrokerHostLimits::default(),
@@ -2089,6 +2006,7 @@ async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_
             });
         }
         let broker = TestBroker::new(
+            "broker-default-proposal",
             registry,
             http_probe_secret_engine(&format!("{capability_policy}\n{secret_policy}")),
             catalog([("http-probe.fetch", set)]),
@@ -2201,8 +2119,9 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
                && context.provider == "http-probe"
                && context.sink == "httpBearer" };"#,
     );
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-model-selected-drn",
         registry,
         http_probe_secret_engine(&policy),
         catalog([(
@@ -2210,7 +2129,6 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
             set("http-probe", loopback_constraints(&authority)),
         )]),
     )
-    .with_audit(&audit)
     .build()
     .expect("broker")
     .with_secret_catalog(
@@ -2260,13 +2178,16 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
     );
     server.join();
 
-    let serialized = serde_json::to_string(&audit.records()).expect("audit serializes");
+    let records = audit_records(&audit, ("invocation.id", "invoke-drn-secret"));
     assert!(
-        serialized.contains(secret_drn().as_str()),
+        records.iter().any(
+            |record| record.field("audit.event") == Some("broker.decision")
+                && record.field("secret") == Some(secret_drn().as_str())
+        ),
         "DRN is attributable"
     );
     assert!(
-        !serialized.contains("drn-secret-never-visible"),
+        !audit.text().contains("drn-secret-never-visible"),
         "secret leaked"
     );
 }
@@ -2299,8 +2220,9 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
         )
         .await
         .expect("HTTP provider fixture loads");
-        let audit = Arc::new(InMemoryAuditLog::new(4).expect("audit"));
+        let (audit, _guard) = audit_capture();
         let broker = TestBroker::new(
+            "broker-secret-outcomes",
             registry,
             http_probe_secret_engine(&format!(
                 "{}\n{policy}",
@@ -2311,7 +2233,6 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                 set("http-probe", loopback_constraints("127.0.0.1:9")),
             )]),
         )
-        .with_audit(&audit)
         .build()
         .expect("broker")
         .with_secret_catalog(
@@ -2350,22 +2271,21 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             .expect("refusal audited");
         assert_eq!(result.result.outcome, outcome);
         assert_eq!(result.result.error.as_deref(), Some(error));
-        let records = audit.records();
+        let records = audit_records(&audit, ("invocation.id", "invoke-secret-refused"));
         if outcome == Denied {
-            let encoded = serde_json::to_string(&records).expect("audit serializes");
-            assert!(encoded.contains(secret_drn().as_str()), "{encoded}");
-            assert!(encoded.contains("secret_sink"), "{encoded}");
-            assert!(!encoded.contains("never-resolved"), "{encoded}");
+            assert!(
+                records.iter().any(
+                    |record| record.field("secret") == Some(secret_drn().as_str())
+                        && record.field("secret.sink").is_some()
+                ),
+                "{records:?}"
+            );
+            assert!(!audit.text().contains("never-resolved"), "{records:?}");
         } else {
             assert_eq!(records.len(), 2, "decision plus terminal failed execution");
-            let AuditEvent::Execution {
-                error, http_calls, ..
-            } = &records[1]
-            else {
-                panic!("terminal record is execution");
-            };
-            assert_eq!(error.as_deref(), Some("secret-resolution"));
-            assert!(http_calls.is_empty());
+            assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
+            assert_eq!(records[1].field("error"), Some("secret-resolution"));
+            assert_eq!(records[1].field("http.calls"), None);
         }
     }
 }
@@ -2380,10 +2300,10 @@ fn basic_fetch_argv(uri: &str) -> Vec<String> {
 }
 
 fn basic_secret_broker(
+    broker: &str,
     registry: BrokerProviderRegistry,
     authority: &str,
     username: &str,
-    audit: &Arc<InMemoryAuditLog>,
 ) -> Broker {
     let policy = format!(
         "{}\n{}",
@@ -2397,6 +2317,7 @@ fn basic_secret_broker(
                && context.sink == "httpBasic" };"#,
     );
     TestBroker::new(
+        broker,
         registry,
         http_probe_secret_engine(&policy),
         catalog([(
@@ -2404,7 +2325,6 @@ fn basic_secret_broker(
             set("http-probe", loopback_constraints(authority)),
         )]),
     )
-    .with_audit(audit)
     .build()
     .expect("broker")
     .with_secret_catalog(
@@ -2438,8 +2358,9 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
     );
     let authority = server.authority().to_owned();
     let uri = format!("http://{authority}/api/v1/thing");
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let other_user = basic_secret_broker(
+        "broker-basic-proposal",
         BrokerProviderRegistry::load(
             [provider_fixture("http-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -2448,9 +2369,9 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
         .expect("HTTP provider fixture loads"),
         &authority,
         "user-b",
-        &audit,
     );
     let bound_user = basic_secret_broker(
+        "broker-basic-proposal",
         BrokerProviderRegistry::load(
             [provider_fixture("http-probe-provider.wasm")],
             BrokerHostLimits::default(),
@@ -2459,7 +2380,6 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
         .expect("HTTP provider fixture loads"),
         &authority,
         "user-a",
-        &audit,
     );
 
     let proposed = bound_user
@@ -2484,7 +2404,10 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
             }),
         }
     );
-    assert!(audit.records().is_empty(), "running a word decides nothing");
+    assert!(
+        audit_records(&audit, ("authorized.by", "broker-basic-proposal")).is_empty(),
+        "running a word decides nothing"
+    );
     let CommandRunOutcome::Proposed {
         capability,
         input,
@@ -2537,27 +2460,29 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
     );
     server.join();
 
-    let serialized = serde_json::to_string(&audit.records()).expect("audit serializes");
     assert!(
-        serialized.contains(secret_drn().as_str()),
+        audit_records(&audit, ("invocation.id", "invoke-basic-bound-user"))
+            .iter()
+            .any(
+                |record| record.field("audit.event") == Some("broker.decision")
+                    && record.field("secret") == Some(secret_drn().as_str())
+            ),
         "DRN is attributable"
     );
+    let text = audit.text();
     for leaked in [
         "drn-secret-never-visible",
         "dXNlci1hOmRybi1zZWNyZXQtbmV2ZXItdmlzaWJsZQ",
     ] {
-        assert!(!serialized.contains(leaked), "secret leaked: {leaked}");
+        assert!(!text.contains(leaked), "secret leaked: {leaked}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_policy() {
-    use dekopon_test_support::CaptureLayer;
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let audit = Arc::new(InMemoryAuditLog::new(16).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-direct-peer",
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &format!(
@@ -2580,7 +2505,6 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
         ]),
     )
     .with_identities(directory([(SLACK_SUBJECT, "cpetersen")]))
-    .with_audit(&audit)
     .build()
     .expect("an unconditional grant and an attested grant coexist in one policy set");
 
@@ -2668,7 +2592,6 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
             direct_peer("cpetersen", "some-agent"),
         ),
     ] {
-        let capture = CaptureLayer::new();
         let direct = broker
             .invoke(
                 &peer,
@@ -2677,10 +2600,9 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
                 request(id, "cli-probe.upper", json!({"text": "direct"})),
                 Default::default(),
             )
-            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
             .await
             .expect("direct proposal is accounted");
-        let decisions = capture.events_where(
+        let decisions = audit.events_where(
             "dekopon_broker::audit",
             &[("audit.event", "broker.decision"), ("invocation.id", id)],
         );
@@ -2704,7 +2626,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
         "attestor authority is not capability: the gateway holds nothing of its own"
     );
 
-    let records = audit.records();
+    let records = audit_records(&audit, ("authorized.by", "broker-direct-peer"));
     assert_eq!(records.len(), 6, "one allow plus execution, four denials");
 }
 
@@ -2713,10 +2635,10 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
     let gateway = service_context("gateway");
     let subject = subject(SLACK_SUBJECT);
 
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = attested_broker(
+        "broker-attestation-refusals",
         directory([(SLACK_SUBJECT, "cpetersen")]),
-        Arc::clone(&audit),
     )
     .await;
 
@@ -2744,42 +2666,27 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
         assert_eq!(result.result.error.as_deref(), Some("attestation-denied"));
     }
 
-    let records = audit.records();
+    let records = ["invoke-no-grant", "invoke-out-of-scope"]
+        .into_iter()
+        .flat_map(|id| audit_records(&audit, ("invocation.id", id)))
+        .collect::<Vec<_>>();
     assert_eq!(records.len(), 2);
     for record in &records {
-        let AuditEvent::Decision {
-            principal,
-            actor,
-            via,
-            attested_subject,
-            allowed,
-            reason,
-            ..
-        } = record
-        else {
-            panic!("a refusal records a decision event");
-        };
-        assert_eq!(principal.as_ref().map(PrincipalId::as_str), Some("gateway"));
+        assert_eq!(record.field("audit.event"), Some("broker.decision"));
+        assert_eq!(record.field("principal"), Some("gateway"));
+        assert_eq!(record.field("actor.kind"), Some("service"));
+        assert_eq!(record.field("actor.id"), Some("gateway"));
         assert_eq!(
-            actor,
-            &Some(Actor::Service {
-                principal: self::principal("gateway")
-            })
-        );
-        assert!(
-            via.is_none(),
+            record.field("via"),
+            None,
             "a refusal derived no attested context, so there is no `via` to record"
         );
-        assert_eq!(
-            attested_subject.as_ref().map(Subject::canonical),
-            Some(SLACK_SUBJECT.to_owned())
-        );
-        assert!(!allowed);
-        assert_eq!(reason.as_deref(), Some("attestation-denied"));
+        assert_eq!(record.field("subject"), Some(SLACK_SUBJECT));
+        assert_eq!(record.field("decision.allowed"), Some("false"));
+        assert_eq!(record.field("decision.reason"), Some("attestation-denied"));
     }
 
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let broker = attested_broker(IdentityDirectory::empty(), Arc::clone(&audit)).await;
+    let broker = attested_broker("broker-attestation-refusals", IdentityDirectory::empty()).await;
     let unmapped = broker
         .invoke(
             &gateway,
@@ -2799,23 +2706,15 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
         dekopon_capability::InvocationOutcome::Denied
     );
     assert_eq!(unmapped.result.error.as_deref(), Some("unmapped-subject"));
-    let records = audit.records();
+    let records = audit_records(&audit, ("invocation.id", "invoke-unmapped"));
     assert_eq!(records.len(), 1);
-    let AuditEvent::Decision {
-        principal,
-        attested_subject,
-        reason,
-        ..
-    } = &records[0]
-    else {
-        panic!("a refusal records a decision event");
-    };
-    assert_eq!(principal.as_ref().map(PrincipalId::as_str), Some("gateway"));
+    assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
+    assert_eq!(records[0].field("principal"), Some("gateway"));
+    assert_eq!(records[0].field("subject"), Some(SLACK_SUBJECT));
     assert_eq!(
-        attested_subject.as_ref().map(Subject::canonical),
-        Some(SLACK_SUBJECT.to_owned())
+        records[0].field("decision.reason"),
+        Some("unmapped-subject")
     );
-    assert_eq!(reason.as_deref(), Some("unmapped-subject"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2826,10 +2725,10 @@ async fn attested_success_audits_via_and_subject() {
         std::io::Read::read_to_end(&mut stdout, &mut bytes).unwrap();
         bytes
     });
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = attested_broker(
+        "broker-attested-success",
         directory([(SLACK_SUBJECT, "cpetersen")]),
-        Arc::clone(&audit),
     )
     .await;
     let result = broker
@@ -2865,23 +2764,19 @@ async fn attested_success_audits_via_and_subject() {
         dekopon_capability::InvocationOutcome::Succeeded
     );
 
-    let records = audit.records();
+    let records = audit_records(&audit, ("invocation.id", "invoke-attested-audit"));
     assert_eq!(records.len(), 2);
-    let encoded = serde_json::to_value(&records).expect("audit serializes");
-    for (index, kind) in [(0, "decision"), (1, "execution")] {
-        let event = &encoded[index];
-        assert_eq!(event["type"], kind);
-        assert_eq!(event["principal"], "cpetersen");
-        assert_eq!(event["via"], "gateway");
-        assert_eq!(event["attested_subject"], SLACK_SUBJECT);
-        assert_eq!(
-            event["actor"],
-            json!({"type": "agent", "agent": "some-agent"})
-        );
+    for (record, kind) in records.iter().zip(["broker.decision", "broker.execution"]) {
+        assert_eq!(record.field("audit.event"), Some(kind));
+        assert_eq!(record.field("principal"), Some("cpetersen"));
+        assert_eq!(record.field("via"), Some("gateway"));
+        assert_eq!(record.field("subject"), Some(SLACK_SUBJECT));
+        assert_eq!(record.field("actor.kind"), Some("agent"));
+        assert_eq!(record.field("actor.id"), Some("some-agent"));
     }
-    assert_eq!(encoded[0]["allowed"], true);
+    assert_eq!(records[0].field("decision.allowed"), Some("true"));
 
-    let serialized = serde_json::to_string(&records).expect("audit serializes");
+    let serialized = format!("{records:?}");
     assert!(
         !serialized.contains("top-secret-payload"),
         "a subject is routing metadata; the message it arrived with is not audited"
@@ -2913,10 +2808,10 @@ fn smoke_claim() -> Attestation {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() {
-    let audit = Arc::new(InMemoryAuditLog::new(64).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = attested_broker(
+        "broker-smoke-claim",
         directory([(SLACK_SUBJECT, "cpetersen")]),
-        Arc::clone(&audit),
     )
     .await;
     let peer = service_context("gateway");
@@ -3020,9 +2915,10 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
         );
     }
     assert_eq!(
-        audit.records().iter().filter(|event| matches!(event,
-            AuditEvent::Decision { reason: Some(reason), .. } if reason == "console-smoke-claim-denied"
-        )).count(),
+        audit_records(&audit, ("authorized.by", "broker-smoke-claim"))
+            .iter()
+            .filter(|record| record.field("decision.reason") == Some("console-smoke-claim-denied"))
+            .count(),
         deviations.len()
     );
 }
@@ -3033,10 +2929,10 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     reason = "one peer exercises four refusal routes and mapped/unmapped subjects"
 )]
 async fn authenticated_console_cannot_attest_a_real_scope() {
-    let audit = Arc::new(InMemoryAuditLog::new(64).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = attested_broker(
+        "broker-console-attest",
         directory([(SLACK_SUBJECT, "cpetersen")]),
-        Arc::clone(&audit),
     )
     .await;
     let console = service_context("dekopon-console");
@@ -3077,7 +2973,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
             .is_some()
     );
     assert!(
-        audit.records().is_empty(),
+        audit_records(&audit, ("authorized.by", "broker-console-attest")).is_empty(),
         "inspection must not evaluate a capability"
     );
 
@@ -3198,28 +3094,33 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
         "console boundary (capabilities, run-command, invoke, record): \
          {refused_capabilities}, {refused_run_command}, {refused_invoke}, {refused_record}"
     );
+    let records = audit_records(&audit, ("authorized.by", "broker-console-attest"));
     assert_eq!(
-        audit.records().len(),
+        records.len(),
         4,
         "denials audit decisions but never execute"
     );
-    for event in audit.records() {
-        let AuditEvent::Decision { reason, .. } = event else {
-            panic!("denial only audits a decision");
-        };
-        assert_eq!(reason.as_deref(), Some("console-real-scope-denied"));
+    for record in records {
+        assert_eq!(
+            record.field("audit.event"),
+            Some("broker.decision"),
+            "denial only audits a decision"
+        );
+        assert_eq!(
+            record.field("decision.reason"),
+            Some("console-real-scope-denied")
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn attested_capabilities_distinguishes_refusal_from_empty() {
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
     let broker = attested_broker(
+        "broker-refusal-or-empty",
         directory([
             (SLACK_SUBJECT, "cpetersen"),
             ("drn:tel:number::16034700182", "oncall"),
         ]),
-        audit,
     )
     .await;
     let gateway = service_context("gateway");
@@ -3301,10 +3202,9 @@ fn an_attestation_is_refused_unless_the_grant_covers_every_form() {
 #[tokio::test]
 async fn a_twin_whose_forms_map_to_different_principals_is_refused_as_split() {
     const WEBSITE: &str = "drn:github:repo:dekopon-agents:dekopon-agents.github.io";
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
     let broker = attested_broker(
+        "broker-split-twin",
         directory([(WEBSITE, "cpetersen"), ("drn:github:repo-id::42", "oncall")]),
-        audit,
     )
     .await;
     let grant = attestor_grant(["drn:github:repo:dekopon-agents:*", "drn:github:repo-id::*"]);
@@ -3324,11 +3224,11 @@ async fn a_twin_whose_forms_map_to_different_principals_is_refused_as_split() {
     );
 
     let one_principal = attested_broker(
+        "broker-split-twin",
         directory([
             (WEBSITE, "cpetersen"),
             ("drn:github:repo-id::42", "cpetersen"),
         ]),
-        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
     )
     .await;
     let (context, _) =
@@ -3369,6 +3269,7 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
     let error = TestBroker::new(
+        "broker-unconstrained-capability",
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.reverse"),
@@ -3395,8 +3296,8 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
             probe_policy("caller", "provider-test", "cli-probe.reverse"),
         ),
     ] {
-        let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
         let (broker, warnings) = TestBroker::new(
+            "broker-unconstrained-capability",
             probe_registry(BrokerHostLimits::default()).await,
             probe_engine(&policy, ["caller"]),
             catalog([(
@@ -3404,7 +3305,6 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
                 set("cli-probe", ExecutionConstraints::default()),
             )]),
         )
-        .with_audit(&audit)
         .start(leniency)
         .expect("an unnamed or tolerated unexecutable grant starts");
         if leniency == Leniency::Tolerant {
@@ -3452,8 +3352,9 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-policy-ids",
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &format!(
@@ -3469,7 +3370,6 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
         )]),
     )
     .with_identities(callers(["caller", "other-caller"]))
-    .with_audit(&audit)
     .build()
     .expect("the named policy validates");
     let digest = broker.policy_digest().to_owned();
@@ -3509,18 +3409,23 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
         digest["sha256:".len()..]
     );
 
-    let records = audit.records();
-    let encoded = serde_json::to_value(&records).expect("audit serializes");
-    for index in [0, 1] {
+    let explained = audit_records(&audit, ("invocation.id", "invoke-explained"));
+    assert_eq!(explained.len(), 2);
+    for record in &explained {
         assert_eq!(
-            encoded[index]["policy_ids"],
-            json!(["caller-cli-probe.upper-via-provider-test"])
+            record.field("policy.ids"),
+            Some("caller-cli-probe.upper-via-provider-test")
         );
-        assert_eq!(encoded[index]["policy_digest"], json!(digest));
+        assert_eq!(record.field("policy.digest"), Some(&digest[..]));
     }
-    assert_eq!(encoded[2]["reason"], "policy-denied");
-    assert!(encoded[2].get("policy_ids").is_none());
-    assert_eq!(encoded[2]["policy_digest"], json!(digest));
+    let unexplained = audit_records(&audit, ("invocation.id", "invoke-unexplained"));
+    assert_eq!(unexplained.len(), 1);
+    assert_eq!(
+        unexplained[0].field("decision.reason"),
+        Some("policy-denied")
+    );
+    assert_eq!(unexplained[0].field("policy.ids"), None);
+    assert_eq!(unexplained[0].field("policy.digest"), Some(&digest[..]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3537,6 +3442,7 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
     ];
 
     let error = TestBroker::new(
+        "broker-routeless-set",
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.upper"),
@@ -3553,6 +3459,7 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
     ));
 
     let (broker, warnings) = TestBroker::new(
+        "broker-routeless-set",
         probe_registry(BrokerHostLimits::default()).await,
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.upper"),
@@ -3587,10 +3494,8 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn command_words_are_filtered_by_policy_and_unknown_words_are_refused() {
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = TestBroker::cli_probe_upper(["caller", "stranger"])
+    let (broker, _) = TestBroker::cli_probe_upper("broker-filtered-words", ["caller", "stranger"])
         .await
-        .with_audit(&audit)
         .start(Leniency::Strict)
         .expect("broker starts");
 
@@ -3631,10 +3536,9 @@ async fn command_words_are_filtered_by_policy_and_unknown_words_are_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_installed_but_ungranted_word_renders_only_its_word_at_exit_127() {
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = TestBroker::cli_probe_upper(["caller", "stranger"])
+    let (audit, _guard) = audit_capture();
+    let (broker, _) = TestBroker::cli_probe_upper("broker-ungranted-word", ["caller", "stranger"])
         .await
-        .with_audit(&audit)
         .start(Leniency::Strict)
         .expect("broker starts");
     let stranger = session("stranger", "provider-test");
@@ -3658,15 +3562,13 @@ async fn an_installed_but_ungranted_word_renders_only_its_word_at_exit_127() {
     }
     assert!(broker.command_words(&stranger).is_empty());
     assert!(broker.command_word_help(&stranger).is_empty());
-    assert!(audit.records().is_empty());
+    assert!(audit_records(&audit, ("authorized.by", "broker-ungranted-word")).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_command_word_is_refused_without_running_anything() {
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = TestBroker::cli_probe_upper(["caller"])
+    let (broker, _) = TestBroker::cli_probe_upper("broker-unknown-word", ["caller"])
         .await
-        .with_audit(&audit)
         .start(Leniency::Strict)
         .expect("broker starts");
 
@@ -3700,8 +3602,9 @@ async fn a_command_word_renders_help_and_reads_the_piped_value_through_the_broke
     )
     .await
     .expect("cli-probe fixture loads");
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let (audit, _guard) = audit_capture();
     let (broker, _) = TestBroker::new(
+        "broker-word-help",
         registry,
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.upper"),
@@ -3712,7 +3615,6 @@ async fn a_command_word_renders_help_and_reads_the_piped_value_through_the_broke
             set("cli-probe", ExecutionConstraints::default()),
         )]),
     )
-    .with_audit(&audit)
     .start(Leniency::Strict)
     .expect("broker starts");
     let caller = session("caller", "provider-test");
@@ -3773,7 +3675,10 @@ async fn a_command_word_renders_help_and_reads_the_piped_value_through_the_broke
         }
         other => panic!("expected a rendered usage error, got {other:?}"),
     }
-    assert!(audit.records().is_empty(), "running a word decides nothing");
+    assert!(
+        audit_records(&audit, ("authorized.by", "broker-word-help")).is_empty(),
+        "running a word decides nothing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3804,8 +3709,9 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
     .with_subjects(mappings.clone());
     let policy = r#"@id("both") permit(principal, action, resource);
         @id("space-request") forbid(principal == Dekopon::Principal::"space", action == Dekopon::Action::"http-probe.fetch", resource) when { context has request };"#;
-    let audit = Arc::new(InMemoryAuditLog::new(32).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-space-forbid",
         registry,
         PolicyEngine::new(policy, &world).expect("policy"),
         catalog([(
@@ -3814,7 +3720,6 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
         )]),
     )
     .with_identities(IdentityDirectory::new(mappings).expect("directory"))
-    .with_audit(&audit)
     .build()
     .expect("broker");
     let claim = Attestation::for_chat(
@@ -3837,7 +3742,7 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
         },
     );
     let request = request(
-        "space-request",
+        "space-forbid-request",
         "http-probe.fetch",
         json!({"uri": format!("http://{}/reply", server.authority()), "method": "GET"}),
     );
@@ -3862,7 +3767,15 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert!(audit.records().iter().any(|event| matches!(event, AuditEvent::Decision { decision_point, allowed: false, policy_ids, .. } if decision_point == "http.request" && policy_ids == &["both".to_owned()])));
+    assert!(
+        audit_records(&audit, ("invocation.id", "space-forbid-request"))
+            .iter()
+            .any(
+                |record| record.field("decision.point") == Some("http.request")
+                    && record.field("decision.allowed") == Some("false")
+                    && record.field("policy.ids") == Some("both")
+            )
+    );
     assert!(server.recorded().is_empty());
 }
 
@@ -3894,8 +3807,9 @@ async fn a_space_only_policy_error_records_its_id() {
     .with_subjects(mappings.clone());
     let policy = r#"@id("both") permit(principal, action, resource);
         @id("space-error") forbid(principal == Dekopon::Principal::"space", action == Dekopon::Action::"http-probe.fetch", resource) when { context has request } when { 9223372036854775807 + 1 > 0 };"#;
-    let audit = Arc::new(InMemoryAuditLog::new(32).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = TestBroker::new(
+        "broker-space-error",
         registry,
         PolicyEngine::new(policy, &world).expect("policy"),
         catalog([(
@@ -3904,7 +3818,6 @@ async fn a_space_only_policy_error_records_its_id() {
         )]),
     )
     .with_identities(IdentityDirectory::new(mappings).expect("directory"))
-    .with_audit(&audit)
     .build()
     .expect("broker");
     let claim = Attestation::for_chat(
@@ -3927,7 +3840,7 @@ async fn a_space_only_policy_error_records_its_id() {
         },
     );
     let request = request(
-        "space-request",
+        "space-error-request",
         "http-probe.fetch",
         json!({"uri": format!("http://{}/reply", server.authority()), "method": "GET"}),
     );
@@ -3948,17 +3861,10 @@ async fn a_space_only_policy_error_records_its_id() {
         )
         .await
         .expect("accounted invocation");
-    let error_ids = audit
-        .records()
+    let error_ids = audit_records(&audit, ("invocation.id", "space-error-request"))
         .into_iter()
-        .filter_map(|event| match event {
-            AuditEvent::Decision {
-                decision_point,
-                policy_error_ids,
-                ..
-            } if decision_point == "http.request" => Some(policy_error_ids),
-            AuditEvent::Decision { .. } | AuditEvent::Execution { .. } => None,
-        })
+        .filter(|record| record.field("decision.point") == Some("http.request"))
+        .map(|record| record.field("policy.error_ids").map(str::to_owned))
         .collect::<Vec<_>>();
-    assert_eq!(error_ids, [vec!["space-error".to_owned()]]);
+    assert_eq!(error_ids, [Some("space-error".to_owned())]);
 }
