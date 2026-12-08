@@ -25,7 +25,7 @@ fn only(captured: &CaptureLayer, id: &str) -> Record {
     record
 }
 
-async fn broker_fixture() -> Broker {
+async fn broker_fixture(broker: &str) -> Broker {
     let mappings = [
         ("drn:fauxlack:user:team:uasker", "asker"),
         ("drn:fauxlack:channel:team:cchannel", "space"),
@@ -62,7 +62,7 @@ async fn broker_fixture() -> Broker {
     .expect("provider");
     Broker::new(
         registry,
-        principal("broker-test"),
+        principal(broker),
         PolicyEngine::new(policies, &world).expect("policy"),
         ConstraintCatalog::new([(
             "cli-probe.reverse".parse().expect("capability"),
@@ -179,7 +179,7 @@ async fn assert_refused(
 async fn decisions_record_both_principals_and_attested_coordinates() {
     let captured = CaptureLayer::workspace();
     tracing_subscriber::registry().with(captured.clone()).init();
-    let broker = broker_fixture().await;
+    let broker = broker_fixture("broker-attested-coordinates").await;
     let github = ChatScopeClaim {
         level: None,
         participant: None,
@@ -279,7 +279,7 @@ async fn a_delivery_for_another_transport_is_refused() {
     let captured = CaptureLayer::workspace();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
-    let broker = broker_fixture().await;
+    let broker = broker_fixture("broker-foreign-delivery").await;
     for (id, subject, mut scope, delivery) in [
         (
             "invalid-delivery",
@@ -317,7 +317,7 @@ async fn a_space_subject_cannot_be_an_attested_sender() {
     let captured = CaptureLayer::workspace();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
-    let broker = broker_fixture().await;
+    let broker = broker_fixture("broker-space-sender").await;
     for (id, form, reason) in [
         (
             "attested-space",
@@ -352,7 +352,7 @@ async fn a_space_subject_cannot_be_an_attested_sender() {
 async fn participant_capability_lookups_do_not_record_effect_decisions() {
     use tracing::instrument::WithSubscriber as _;
 
-    let broker = broker_fixture().await;
+    let broker = broker_fixture("broker-participant-lookups").await;
     let captured = CaptureLayer::workspace();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
     let gateway = AuthenticatedContext::new(
@@ -384,7 +384,7 @@ async fn participant_capability_lookups_do_not_record_effect_decisions() {
         captured
             .events_where(
                 "dekopon_broker::audit",
-                &[("audit.event", "broker.decision")]
+                &[("authorized.by", "broker-participant-lookups")]
             )
             .is_empty()
     );
@@ -405,7 +405,10 @@ async fn participant_capability_lookups_do_not_record_effect_decisions() {
     .await;
     assert_eq!(
         captured
-            .events_where("dekopon_broker::audit", &[("authorized.by", "broker-test")])
+            .events_where(
+                "dekopon_broker::audit",
+                &[("authorized.by", "broker-participant-lookups")]
+            )
             .len(),
         1
     );
@@ -418,7 +421,7 @@ async fn participant_capability_lookups_do_not_record_effect_decisions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn participant_handles_are_recorded_without_selecting_the_authorizing_principal() {
     use tracing::instrument::WithSubscriber as _;
-    let broker = broker_fixture().await;
+    let broker = broker_fixture("broker-participant-handles").await;
     let captured = CaptureLayer::workspace();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(captured.clone()));
     for (id, subject, handle, expected_principal) in [

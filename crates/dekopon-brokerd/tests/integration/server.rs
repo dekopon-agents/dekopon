@@ -2500,7 +2500,7 @@ async fn single_run(
         .unwrap();
     let mut output = Vec::new();
     reader.read_to_end(&mut output).await.unwrap();
-    let audits = audit_records(("invocation.id", id)).len();
+    let audits = harness.audit_records().len();
     harness.stop().await;
     SingleRun {
         outcome: response.outcome,

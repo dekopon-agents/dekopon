@@ -4890,8 +4890,7 @@ pub struct SpaceDecision {
     denied_by: Option<DenyingPrincipal>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GithubDenier {
     Facts,
     AuthorSet,
@@ -4904,8 +4903,7 @@ impl GithubDenier {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GithubDenial {
     phase: GithubDenier,
     delivery: dekopon_core::github::GithubDeliveryId,
@@ -4968,10 +4966,8 @@ fn merge_space_decision(previous: &mut Option<SpaceDecision>, next: Option<Space
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DecisionAuthority {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DecisionAuthority {
     github_denial: Option<GithubDenial>,
     principal_kind: PrincipalKind,
     started_by: Option<TurnStartedBy>,

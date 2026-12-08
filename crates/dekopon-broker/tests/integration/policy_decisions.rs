@@ -481,7 +481,7 @@ async fn a_space_must_allow_the_session_gate() {
         Some("chat-attestation-denied")
     );
     assert!(
-        audit_records(&audit, ("authorized.by", "broker-test"))
+        audit_records(&audit, ("invocation.id", "invoke-table-300"))
             .iter()
             .any(|record| record.field("decision.reason") == Some("agent-denied"))
     );
