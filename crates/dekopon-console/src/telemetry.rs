@@ -5,6 +5,7 @@ use dekopon_telemetry::{
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde::Deserialize;
 use std::{
+    env::VarError,
     io::{self, IsTerminal as _},
     path::Path,
     time::Duration,
@@ -77,31 +78,32 @@ fn exporter_settings(config: Config) -> Result<ExporterSettings, TelemetryError>
     })
 }
 
-/// The file wins; otherwise `endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`) with the file defaults.
 fn configured(
     path: Option<&Path>,
-    endpoint: Option<&str>,
+    endpoint: Result<String, VarError>,
 ) -> Result<Option<ExporterSettings>, TelemetryError> {
-    match (path, endpoint) {
-        (Some(path), _) => {
-            let text =
-                std::fs::read_to_string(path).map_err(|_sensitive_error| TelemetryError::Read)?;
-            settings(&text).map(Some)
-        }
-        (None, Some(endpoint)) => exporter_settings(Config {
-            endpoint: endpoint.to_owned(),
-            transport: Transport::default(),
-            service_name: service_name(),
-            export_timeout_ms: timeout_ms(),
-        })
-        .map(Some),
-        (None, None) => Ok(None),
+    if let Some(path) = path {
+        let text =
+            std::fs::read_to_string(path).map_err(|_sensitive_error| TelemetryError::Read)?;
+        return settings(&text).map(Some);
     }
+    let endpoint = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(VarError::NotPresent) => return Ok(None),
+        Err(VarError::NotUnicode(_)) => return Err(TelemetryError::Settings),
+    };
+    exporter_settings(Config {
+        endpoint,
+        transport: Transport::default(),
+        service_name: service_name(),
+        export_timeout_ms: timeout_ms(),
+    })
+    .map(Some)
 }
 
 pub fn initialize(
     path: Option<&Path>,
-    endpoint: Option<&str>,
+    endpoint: Result<String, VarError>,
     verbosity: u8,
     no_color: bool,
 ) -> Result<TelemetryGuard, TelemetryError> {
@@ -167,7 +169,7 @@ mod tests {
     }
     #[test]
     fn endpoint_without_a_file_uses_the_file_defaults() {
-        let settings = configured(None, Some("http://127.0.0.1:4318"))
+        let settings = configured(None, Ok("http://127.0.0.1:4318".into()))
             .unwrap()
             .unwrap();
         assert_eq!(settings.endpoint(), "http://127.0.0.1:4318");
@@ -182,23 +184,48 @@ mod tests {
             "endpoint: http://file:4318\nserviceName: fixture",
         )
         .unwrap();
-        let settings = configured(Some(file.path()), Some("http://variable:4318"))
-            .unwrap()
-            .unwrap();
+        let settings = configured(
+            Some(file.path()),
+            Err(VarError::NotUnicode("\u{fffd}".into())),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(settings.endpoint(), "http://file:4318");
         assert_eq!(settings.service_name(), "fixture");
     }
     #[test]
     fn neither_file_nor_endpoint_configures_no_exporter() {
-        assert!(configured(None, None).unwrap().is_none());
+        assert!(
+            configured(None, Err(VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
-    fn endpoint_with_userinfo_is_refused_without_echoing_it() {
-        let error = configured(None, Some("http://user:synthetic-secret@localhost"))
-            .err()
-            .unwrap();
-        assert!(matches!(error, TelemetryError::Settings));
-        assert!(!error.to_string().contains("synthetic-secret"));
+    fn malformed_endpoints_are_refused_without_echoing_them() {
+        for endpoint in [
+            "http://user:synthetic-secret@localhost",
+            "",
+            "/synthetic-secret",
+            "synthetic-secret:4318",
+            "ftp://synthetic-secret",
+            "http:///synthetic-secret",
+            "http://:4318/synthetic-secret",
+        ] {
+            let error = configured(None, Ok(endpoint.into())).err().unwrap();
+            assert!(matches!(error, TelemetryError::Settings), "{endpoint:?}");
+            assert!(!error.to_string().contains("synthetic-secret"));
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_endpoint_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let endpoint = std::ffi::OsString::from_vec(vec![0x68, 0xff]);
+        assert!(matches!(
+            configured(None, Err(VarError::NotUnicode(endpoint))),
+            Err(TelemetryError::Settings)
+        ));
     }
     #[test]
     fn telemetry_refuses_grpc_by_name() {
@@ -235,7 +262,7 @@ mod local_context_tests {
     fn no_exporter_still_correlates_async_and_blocking_work() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let guard = initialize(None, None, 0, true).unwrap();
+        let guard = initialize(None, Err(VarError::NotPresent), 0, true).unwrap();
         runtime.block_on(async {
             let root = dekopon_tui::run::console_turn_span("model");
             async {

@@ -71,12 +71,16 @@ impl ExporterSettings {
                 &endpoint[index..index + 1]
             )));
         }
-        let endpoint_authority = endpoint
-            .split_once("://")
-            .map_or(endpoint, |(_, rest)| rest)
-            .split('/')
-            .next()
-            .unwrap_or_default();
+        let (scheme, rest) = endpoint.split_once("://").unwrap_or_default();
+        let endpoint_authority = rest.split('/').next().unwrap_or_default();
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || endpoint_authority.is_empty()
+            || endpoint_authority.starts_with(':')
+        {
+            return Err(TelemetryError::Configuration(
+                "OTLP endpoint must be an absolute http:// or https:// URL with a host".to_owned(),
+            ));
+        }
         if endpoint_authority.contains('@') {
             return Err(TelemetryError::Configuration(
                 "OTLP endpoint must not contain username/password userinfo; use OTEL_EXPORTER_OTLP_HEADERS"
@@ -573,6 +577,28 @@ mod tests {
                     .is_err(),
                 "accepted endpoint userinfo in {endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_reject_endpoints_the_http_transport_cannot_use() {
+        let timeout = Duration::from_secs(5);
+        for endpoint in [
+            "/collector",
+            "collector:4318",
+            "ftp://collector",
+            "http:///collector",
+            "http://:4318",
+        ] {
+            assert!(
+                ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                    .is_err(),
+                "accepted {endpoint}"
+            );
+        }
+        for endpoint in ["http://collector", "HTTPS://collector:4318/base/"] {
+            ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                .expect(endpoint);
         }
     }
 

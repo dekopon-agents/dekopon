@@ -600,12 +600,9 @@ fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
 fn run_console(cli: &Cli, mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
     let _entered = runtime.enter();
-    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .ok()
-        .filter(|endpoint| !endpoint.is_empty());
     let telemetry = telemetry::initialize(
         cli.telemetry.as_deref(),
-        endpoint.as_deref(),
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"),
         cli.verbose,
         cli.no_color,
     )?;
