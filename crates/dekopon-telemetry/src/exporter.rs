@@ -73,9 +73,11 @@ impl ExporterSettings {
         }
         let (scheme, rest) = endpoint.split_once("://").unwrap_or_default();
         let endpoint_authority = rest.split('/').next().unwrap_or_default();
+        let transport_url = reqwest::Url::parse(&signal_endpoint(endpoint, "traces")).ok();
         if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
             || endpoint_authority.is_empty()
             || endpoint_authority.starts_with(':')
+            || transport_url.is_none_or(|url| url.host_str().is_none_or(str::is_empty))
         {
             return Err(TelemetryError::Configuration(
                 "OTLP endpoint must be an absolute http:// or https:// URL with a host".to_owned(),
@@ -589,6 +591,11 @@ mod tests {
             "ftp://collector",
             "http:///collector",
             "http://:4318",
+            "http://collector:65536",
+            "http://collector:abc",
+            "http://collector:-1",
+            "http://[::1/base",
+            "http://coll ector",
         ] {
             assert!(
                 ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
@@ -596,7 +603,11 @@ mod tests {
                 "accepted {endpoint}"
             );
         }
-        for endpoint in ["http://collector", "HTTPS://collector:4318/base/"] {
+        for endpoint in [
+            "http://collector",
+            "HTTPS://collector:4318/base/",
+            "http://[::1]:65535",
+        ] {
             ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
                 .expect(endpoint);
         }

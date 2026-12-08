@@ -211,6 +211,8 @@ mod tests {
             "ftp://synthetic-secret",
             "http:///synthetic-secret",
             "http://:4318/synthetic-secret",
+            "http://synthetic-secret:65536",
+            "http://synthetic-secret:abc",
         ] {
             let error = configured(None, Ok(endpoint.into())).err().unwrap();
             assert!(matches!(error, TelemetryError::Settings), "{endpoint:?}");
