@@ -867,7 +867,6 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
-                    candidate_pins: Vec::new(),
                     derivation_guard: None,
                 })
             }
@@ -912,7 +911,6 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
-                candidate_pins,
                 derivation_guard: _derivation_guard,
             },
             output,
@@ -942,7 +940,6 @@ impl BrokerLeg {
             stdin: streams.stdin,
             stdout: streams.stdout,
         });
-        let candidate_pins = parking_lot::Mutex::new(candidate_pins);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
                 tokio::select! {
@@ -951,19 +948,13 @@ impl BrokerLeg {
                         self.attestation.clone(),
                         RunRequest { invocation, trace_parent: self.identifiers.trace_parent(), word: call.word, argv },
                         assets,
-                        async |upcall| {
-                            // An upcall means the provider runs rather than replays, and a nested call may register outputs.
-                            candidate_pins.lock().clear();
-                            self.answer(scope, upcall, tree, &dispatcher).await
-                        },
+                        async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
                     ) => Some(outcome),
                     () = cancel.cancelled() => None,
                     () = tokio::time::sleep(tree.remaining()) => None,
                 }
             })
         });
-        // Unused candidates must not hold retention space the outputs about to register need.
-        drop(candidate_pins);
         match submitted {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
@@ -2608,85 +2599,6 @@ mod tests {
                 tokio::task::spawn_blocking(move || call(&leg, &tree(&CallBudget::new(64))))
                     .await
                     .expect("blocking dispatch completes")
-            }
-
-            struct OfferingSource {
-                source: dekopon_model::asset::DiskBlob,
-                candidate: dekopon_model::asset::DiskBlob,
-                lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-            }
-            impl crate::attachment::ChatAssetSource for OfferingSource {
-                fn resolve_input(&self, id: u64) -> crate::attachment::ResolveFuture<'_> {
-                    let blob = self.source.clone();
-                    Box::pin(async move {
-                        Ok(crate::attachment::ResolvedInput {
-                            row: dekopon_broker_protocol::AssetRow {
-                                id,
-                                content_type: "text/plain".to_owned(),
-                                encoding: dekopon_broker_protocol::AssetEncoding::Identity,
-                                bytes: Some(blob.len() as u64),
-                                origin: "chat".to_owned(),
-                                sent: false,
-                                derived: None,
-                            },
-                            blob,
-                        })
-                    })
-                }
-                fn derivation_lock(
-                    &self,
-                    _source: u64,
-                ) -> Option<std::sync::Arc<tokio::sync::Mutex<()>>> {
-                    Some(std::sync::Arc::clone(&self.lock))
-                }
-                fn derived_assets(
-                    &self,
-                    source: u64,
-                ) -> Vec<(
-                    dekopon_broker_protocol::DerivedAsset,
-                    dekopon_model::asset::DiskBlob,
-                )> {
-                    let derivation = dekopon_broker_protocol::Derivation {
-                        source,
-                        key: "a".repeat(64),
-                        stdout: String::new(),
-                    };
-                    vec![(
-                        dekopon_broker_protocol::DerivedAsset { id: 2, derivation },
-                        self.candidate.clone(),
-                    )]
-                }
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            async fn a_running_provider_releases_its_offered_candidates_before_a_nested_call() {
-                let directory = private_broker_directory();
-                let (listener, socket) = listen(directory.path());
-                let source = std::sync::Arc::new(OfferingSource {
-                    source: dekopon_model::asset::DiskBlob::from_bytes(b"source").unwrap(),
-                    candidate: dekopon_model::asset::DiskBlob::from_bytes(b"converted").unwrap(),
-                    lock: std::sync::Arc::default(),
-                });
-                let mut leg = probe_leg(&socket, None).with_chat_asset_inputs(
-                    crate::attachment::ChatAssetInputs::new(std::sync::Arc::clone(&source) as _),
-                );
-                leg.reuse = dekopon_broker_protocol::Reuse::Derived;
-                let calls = CallBudget::new(8);
-                let run = tokio::task::spawn_blocking(move || {
-                    dekopon_shell::Interpreter::new(
-                        Limits::default(),
-                        dekopon_test_support::shell_threads(),
-                    )
-                    .run_with_tree("probe chat-asset:1", &leg, &tree(&calls))
-                });
-                let mut parent = accept(&listener).await;
-                assert!(source.candidate.is_pinned());
-                let child_stdout = parent.upcall("echo nested", None).await;
-                let (text, _) = parent.child_exit(child_stdout).await;
-                assert_eq!(text, "nested\n");
-                assert!(!source.candidate.is_pinned());
-                parent.answer(InvocationOutcome::Succeeded, "").await;
-                assert_eq!(run.await.unwrap().exit_code, 0.into());
             }
 
             #[tokio::test(flavor = "multi_thread")]

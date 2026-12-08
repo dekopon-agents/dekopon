@@ -1269,11 +1269,11 @@ impl ChatAssetSource for SessionAssets {
             .flatten()
     }
 
-    fn derived_assets(&self, source: u64) -> Vec<(DerivedAsset, DiskBlob)> {
+    fn derived_assets(&self, source: u64) -> Vec<DerivedAsset> {
         self.access
             .with_active(|key| {
                 let entries = self.store.entries.lock();
-                let mut retention = self.store.retention.lock();
+                let retention = self.store.retention.lock();
                 let Some(entry) = entries.get(key) else {
                     return Vec::new();
                 };
@@ -1307,12 +1307,10 @@ impl ChatAssetSource for SessionAssets {
                         {
                             return None;
                         }
-                        let blob = retention.pin(digest, Recency::Keep).ok()?;
-                        let candidate = DerivedAsset {
+                        Some(DerivedAsset {
                             id: row.asset.id,
                             derivation: derived.derivation.clone(),
-                        };
-                        Some((candidate, blob))
+                        })
                     })
                     .take(4)
                     .collect()
@@ -4785,7 +4783,7 @@ pub(crate) mod retention_tests {
         let offered = |turn: &SessionAssets| {
             turn.derived_assets(source)
                 .into_iter()
-                .map(|(candidate, _)| candidate.id)
+                .map(|candidate| candidate.id)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -4860,12 +4858,11 @@ pub(crate) mod retention_tests {
         assert!(next_turn.derived_assets(different).is_empty());
         for input in [source, reimport] {
             let candidates = next_turn.derived_assets(input);
-            let [(candidate, blob)] = candidates.as_slice() else {
+            let [candidate] = candidates.as_slice() else {
                 panic!("expected one derived asset, got {}", candidates.len());
             };
             assert_eq!(candidate.id, output);
             assert_eq!(candidate.derivation.source, source);
-            assert_eq!(blob.read().unwrap(), b"\xff\xd8\xff transformed");
         }
 
         let changed_grant = AssetAccess::persistent(
@@ -4896,9 +4893,88 @@ pub(crate) mod retention_tests {
         let rebuilt = next_turn
             .register(fd, &metadata, "image.convert", "rebuild")
             .unwrap();
-        assert_eq!(next_turn.derived_assets(reimport)[0].0.id, rebuilt);
+        assert_eq!(next_turn.derived_assets(reimport)[0].id, rebuilt);
         reclaim(&store, &conversation, rebuilt);
         assert!(next_turn.derived_assets(reimport).is_empty());
+    }
+
+    async fn single_asset_call_in_flight(
+        store: &Arc<AssetStore>,
+        conversation: &AssetAccess,
+    ) -> (
+        Arc<SessionAssets>,
+        u64,
+        dekopon_agent::attachment::PreparedRun,
+    ) {
+        let source = register(store, conversation);
+        drop(
+            store
+                .admit(conversation, source, b"original photo")
+                .unwrap(),
+        );
+        let turn = session(Arc::clone(store), conversation.clone());
+        let (fd, mut metadata) = received(
+            b"\xff\xd8\xff transformed",
+            "image/jpeg",
+            AssetEncoding::Identity,
+        );
+        metadata.derivation = Some(Derivation {
+            source,
+            key: "a".repeat(64),
+            stdout: "{}\n".to_owned(),
+        });
+        let derived = turn
+            .register(fd, &metadata, "image.convert", "convert")
+            .unwrap();
+        let argv = [dekopon_shell::Arg::Asset(
+            dekopon_core::AssetNumber::parse(&format!("chat-asset:{source}")).unwrap(),
+        )];
+        let in_flight = dekopon_agent::attachment::ChatAssetInputs::new(Arc::clone(&turn) as _)
+            .prepare_run_offering(&argv, 4, dekopon_broker_protocol::Reuse::Derived)
+            .await
+            .unwrap();
+        let offered = in_flight.assets.rows[0].derived.as_deref().unwrap();
+        assert_eq!(
+            offered.iter().map(|asset| asset.id).collect::<Vec<_>>(),
+            [derived]
+        );
+        (turn, derived, in_flight)
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_an_offer_evicted_by_a_sibling_output_is_refused_as_evicted() {
+        let store = store(40);
+        let conversation = access("sibling");
+        let (turn, derived, in_flight) = single_asset_call_in_flight(&store, &conversation).await;
+        let (fd, plain) = received(
+            &[7; 20],
+            "application/octet-stream",
+            AssetEncoding::Identity,
+        );
+        let sibling = turn.register(fd, &plain, "other.tool", "sibling").unwrap();
+        assert!(
+            store
+                .pin(&conversation, sibling, Recency::Keep)
+                .unwrap()
+                .is_some()
+        );
+        let source = in_flight.assets.rows[0].id;
+        drop(in_flight);
+        assert!(matches!(
+            turn.resolve_input(derived).await,
+            Err(ChatAssetRefusal::Evicted)
+        ));
+        assert!(turn.derived_assets(source).is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_conversations_upload_is_admitted_while_a_single_asset_call_is_in_flight() {
+        let store = store(40);
+        let (_turn, _, in_flight) = single_asset_call_in_flight(&store, &access("busy")).await;
+        let other = access("bystander");
+        let upload = register(&store, &other);
+        assert!(store.admit(&other, upload, &[9; 20]).is_ok());
+        drop(in_flight);
     }
 
     #[tokio::test]

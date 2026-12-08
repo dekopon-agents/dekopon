@@ -497,10 +497,7 @@ pub trait ChatAssetSource: Send + Sync {
         None
     }
 
-    fn derived_assets(
-        &self,
-        _source: u64,
-    ) -> Vec<(dekopon_broker_protocol::DerivedAsset, DiskBlob)> {
+    fn derived_assets(&self, _source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
         Vec::new()
     }
 }
@@ -519,7 +516,6 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
-    pub(crate) candidate_pins: Vec<DiskBlob>,
     pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -540,7 +536,7 @@ impl ChatAssetInputs {
             .await
     }
 
-    pub(crate) async fn prepare_run_offering(
+    pub async fn prepare_run_offering(
         &self,
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
@@ -558,7 +554,6 @@ impl ChatAssetInputs {
             Reuse::Never => false,
         };
         let mut derivation_guard = None;
-        let mut candidate_pins = Vec::new();
         for id in ids {
             let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
@@ -575,15 +570,7 @@ impl ChatAssetInputs {
                 && let Ok(guard) = lock.try_lock_owned()
             {
                 derivation_guard = Some(guard);
-                let candidates =
-                    self.source
-                        .derived_assets(id)
-                        .into_iter()
-                        .map(|(candidate, retained)| {
-                            candidate_pins.push(retained);
-                            candidate
-                        });
-                row.derived = Some(candidates.collect());
+                row.derived = Some(self.source.derived_assets(id));
             }
             assets.rows.push(row);
             pins.push(blob);
@@ -592,7 +579,6 @@ impl ChatAssetInputs {
             argv,
             assets,
             pins,
-            candidate_pins,
             derivation_guard,
         })
     }
@@ -741,7 +727,6 @@ mod tests {
     struct Deriving {
         source: Source,
         lock: Arc<tokio::sync::Mutex<()>>,
-        candidate: DiskBlob,
     }
     impl ChatAssetSource for Deriving {
         fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
@@ -750,19 +735,13 @@ mod tests {
         fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
             Some(Arc::clone(&self.lock))
         }
-        fn derived_assets(
-            &self,
-            source: u64,
-        ) -> Vec<(dekopon_broker_protocol::DerivedAsset, DiskBlob)> {
+        fn derived_assets(&self, source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
             let derivation = dekopon_broker_protocol::Derivation {
                 source,
                 key: "a".repeat(64),
                 stdout: String::new(),
             };
-            vec![(
-                dekopon_broker_protocol::DerivedAsset { id: 9, derivation },
-                self.candidate.clone(),
-            )]
+            vec![dekopon_broker_protocol::DerivedAsset { id: 9, derivation }]
         }
     }
 
@@ -773,7 +752,6 @@ mod tests {
                 blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
             },
             lock: Arc::default(),
-            candidate: DiskBlob::from_bytes(b"converted").unwrap(),
         }));
         let first = inputs
             .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
@@ -781,7 +759,7 @@ mod tests {
             .unwrap();
         assert!(first.derivation_guard.is_some());
         assert_eq!(first.assets.rows[0].derived.as_ref().map(Vec::len), Some(1));
-        assert_eq!((first.pins.len(), first.candidate_pins.len()), (1, 1));
+        assert_eq!(first.pins.len(), 1);
         let second = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             inputs.prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived),
@@ -791,7 +769,6 @@ mod tests {
         .unwrap();
         assert!(second.derivation_guard.is_none());
         assert_eq!(second.assets.rows[0].derived, None);
-        assert!(second.candidate_pins.is_empty());
         drop(first);
         let third = inputs
             .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
