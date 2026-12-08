@@ -2758,6 +2758,7 @@ mod tests {
                     let directory = private_broker_directory();
                     let (listener, socket) = listen(directory.path());
                     let scope = ChatScopeClaim {
+                        level: None,
                         participant: None,
                         github: None,
                         transport: "scientist-slack".parse().expect("transport"),
@@ -2826,6 +2827,7 @@ mod tests {
                     let directory = private_broker_directory();
                     let (listener, socket) = listen(directory.path());
                     let scope = ChatScopeClaim {
+                        level: None,
                         participant: None,
                         github: None,
                         transport: "scientist-slack".parse().expect("transport"),

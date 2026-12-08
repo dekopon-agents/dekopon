@@ -1077,6 +1077,7 @@ impl Gateway {
                         subject,
                         agent,
                         ChatScopeClaim {
+                            level: None,
                             transport: transport
                                 .parse()
                                 .map_err(session::SessionError::TransportId)?,

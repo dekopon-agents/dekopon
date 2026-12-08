@@ -1448,6 +1448,7 @@ mod typed_fact_tests {
             dekopon_core::AttestedSubject::github_repository("owner", "repo", 1).unwrap(),
             "reviewer".parse().unwrap(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 transport: "github".parse().unwrap(),
                 kind: ChatTransportKind::Github,

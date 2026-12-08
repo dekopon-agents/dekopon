@@ -244,6 +244,7 @@ impl Anchor {
             self.subject.clone(),
             self.agent.clone(),
             ChatScopeClaim {
+                level: None,
                 participant: None,
                 github: None,
                 transport: self.transport.clone(),

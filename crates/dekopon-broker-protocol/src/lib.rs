@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use dekopon_capability::{InvocationOutcome, InvocationResult};
+pub use dekopon_capability::{ConversationLevel, InvocationOutcome, InvocationResult};
 pub use dekopon_core::ProviderFailureDetail;
 
 mod conversation;
@@ -315,6 +315,10 @@ pub struct ChatScopeClaim {
     pub participant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<dekopon_core::github::GithubBatch>,
+    /// The route's `memory.level`; a `workspace` pool spans this much of the conversation.
+    /// Absent means `thread`, the gateway's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<ConversationLevel>,
 }
 
 impl fmt::Debug for ChatScopeClaim {

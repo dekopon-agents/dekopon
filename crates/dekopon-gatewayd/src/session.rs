@@ -4733,6 +4733,10 @@ fn chat_claim_for(
         subject,
         route.agent.clone(),
         ChatScopeClaim {
+            level: route.memory.window().map(|window| match window.level {
+                MemoryLevel::Thread => dekopon_broker_protocol::ConversationLevel::Thread,
+                MemoryLevel::Channel => dekopon_broker_protocol::ConversationLevel::Channel,
+            }),
             participant: None,
             transport,
             kind: message.transport_kind,

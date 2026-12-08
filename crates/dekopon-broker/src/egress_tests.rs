@@ -572,6 +572,7 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     )
     .await;
     let scope = dekopon_broker_protocol::ChatScopeClaim {
+        level: None,
         participant: None,
         github: None,
         transport: "chat".parse().expect("transport"),
