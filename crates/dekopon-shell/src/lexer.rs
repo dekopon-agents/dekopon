@@ -199,6 +199,15 @@ enum Enclosure {
     HereDocument,
 }
 
+impl Enclosure {
+    fn inside_double_quotes(self) -> Self {
+        match self {
+            Self::Bare | Self::DoubleQuoted => Self::DoubleQuoted,
+            Self::HereDocument => Self::HereDocument,
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     Lexer::new(source, crate::parser::depth::test_depth(), 1).run()
@@ -278,7 +287,7 @@ impl<'a> Lexer<'a> {
                 '#' if !self.word_started => self.skip_comment(),
                 '\\' => self.read_escape()?,
                 '\'' => self.read_single_quoted()?,
-                '"' => self.read_double_quoted()?,
+                '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 // Backticks are rejected by name rather than falling through as literal text, since
                 // silently treating them as text would make a script look like its command had run.
@@ -422,12 +431,9 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_double_quoted(&mut self) -> Result<(), ParseError> {
-        let parts = self.read_interpolated(
-            Some('"'),
-            LexError::UnterminatedDoubleQuoted,
-            Enclosure::DoubleQuoted,
-        )?;
+    fn read_double_quoted(&mut self, enclosure: Enclosure) -> Result<(), ParseError> {
+        let parts =
+            self.read_interpolated(Some('"'), LexError::UnterminatedDoubleQuoted, enclosure)?;
         self.push_part(WordPart::DoubleQuoted(parts));
         Ok(())
     }
@@ -1049,7 +1055,7 @@ impl<'a> Lexer<'a> {
                         self.read_double_quoted_parameter_quote(enclosure)?;
                     }
                 },
-                '"' => self.read_double_quoted()?,
+                '"' => self.read_double_quoted(enclosure.inside_double_quotes())?,
                 '\\' => match enclosure {
                     Enclosure::Bare => self.read_escape()?,
                     Enclosure::DoubleQuoted | Enclosure::HereDocument => {
@@ -1057,8 +1063,8 @@ impl<'a> Lexer<'a> {
                     }
                 },
                 '$' => {
-                    if let Enclosure::DoubleQuoted = enclosure {
-                        match self.chars.peek().map(|(_, next)| *next) {
+                    match enclosure {
+                        Enclosure::DoubleQuoted => match self.chars.peek().map(|(_, next)| *next) {
                             Some('\'') => {
                                 return Err(ParseError::lexical(self.line, LexError::AnsiCQuoted));
                             }
@@ -1066,7 +1072,8 @@ impl<'a> Lexer<'a> {
                                 return Err(ParseError::lexical(self.line, LexError::LocaleQuoted));
                             }
                             _ => {}
-                        }
+                        },
+                        Enclosure::Bare | Enclosure::HereDocument => {}
                     }
                     self.read_dollar(index, enclosure)?;
                 }
@@ -1119,7 +1126,7 @@ impl<'a> Lexer<'a> {
                     self.push_literal('\\');
                 }
                 '\\' => self.read_double_quoted_parameter_escape()?,
-                '"' => self.read_double_quoted()?,
+                '"' => self.read_double_quoted(enclosure.inside_double_quotes())?,
                 '$' => self.read_dollar(index, enclosure)?,
                 '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
                 other => {
@@ -1924,6 +1931,27 @@ mod tests {
                 },
             }
         );
+        for (body, literal) in [
+            (r#"${x:-"${y:-$'a'}"}"#, r#"Literal("$'a'")"#),
+            (r#"${x:-'"${y:-$'a'}"'}"#, r#"Literal("$'a'")"#),
+            (r#"${x:-"${y:-$"hi"}"}"#, r#"Literal("$")"#),
+        ] {
+            let source = format!("cat <<EOF\n{body}\nEOF\n");
+            let TokenKind::HereDoc(parsed) = &kinds(&source)[1] else {
+                panic!("expected a here-document token: {source}");
+            };
+            assert!(
+                format!("{parsed:?}").contains(literal),
+                "{source}: {parsed:?}"
+            );
+        }
+        for (source, expected) in [
+            (r#"echo "${x:-"${y:-$'a'}"}""#, LexError::AnsiCQuoted),
+            (r#"echo "${x:-'"${y:-$"hi"}"'}""#, LexError::LocaleQuoted),
+        ] {
+            let error = tokenize(source).expect_err(source);
+            assert_eq!(error, ParseError::lexical(1, expected), "{source}");
+        }
         let global = single_word("${x//#ab/X}");
         let [WordPart::Parameter(Parameter::Named { modifier, .. })] = global.as_slice() else {
             panic!("expected one parameter");
