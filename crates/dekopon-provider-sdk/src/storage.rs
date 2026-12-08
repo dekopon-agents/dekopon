@@ -6,14 +6,6 @@ mod jsonl_bindings {
     });
 }
 
-mod workspace_bindings {
-    wit_bindgen::generate!({
-        path: "wit",
-        world: "workspace-client",
-        generate_all,
-    });
-}
-
 mod durable_bindings {
     wit_bindgen::generate!({
         path: "wit",
@@ -396,82 +388,5 @@ pub mod durable_files {
                 assert_eq!(map_error(wire), expected, "{wire:?} must not be remapped");
             }
         }
-    }
-}
-
-/// `dekopon:storage/workspace`: the conversation's path-addressed file tree.
-pub mod workspace {
-    use super::workspace_bindings::dekopon::storage::workspace as wit;
-
-    pub use wit::{
-        DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
-        StageFrom, StorageError,
-    };
-
-    /// A committed file opened for reading; it keeps the bytes it opened.
-    pub struct File(wit::File);
-
-    impl File {
-        pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
-            self.0.read_at(offset, max_bytes)
-        }
-        pub fn stat(&self) -> Result<EntryStat, StorageError> {
-            self.0.stat()
-        }
-    }
-
-    /// A write in progress; dropping it unfinished discards it.
-    pub struct StagedFile(wit::StagedFile);
-
-    impl StagedFile {
-        pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
-            self.0.write_at(offset, bytes)
-        }
-        pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
-            self.0.read_at(offset, max_bytes)
-        }
-        pub fn stat(&self) -> Result<EntryStat, StorageError> {
-            self.0.stat()
-        }
-        /// Replaces the path now; a failed invocation does not undo it.
-        pub fn publish(self) -> Result<(), StorageError> {
-            self.0.publish()
-        }
-        /// Replaces the path when the invocation finishes successfully.
-        pub fn commit(self) -> Result<(), StorageError> {
-            self.0.commit()
-        }
-        pub fn discard(self) {
-            self.0.discard();
-        }
-    }
-
-    pub(crate) fn open(path: &str) -> Result<File, StorageError> {
-        wit::open(path).map(File)
-    }
-    pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
-        wit::stage(path, start).map(StagedFile)
-    }
-    pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
-        wit::stat(path)
-    }
-    pub(crate) fn list(
-        dir: &str,
-        cursor: Option<&str>,
-        max_entries: u32,
-    ) -> Result<Listing, StorageError> {
-        wit::list(dir, cursor, max_entries)
-    }
-    pub(crate) fn create_directory(path: &str) -> Result<(), StorageError> {
-        wit::create_directory(path)
-    }
-    pub(crate) fn remove(path: &str) -> Result<(), StorageError> {
-        wit::remove(path)
-    }
-    pub(crate) fn rename(from: &str, to: &str) -> Result<(), StorageError> {
-        wit::rename(from, to)
-    }
-    pub(crate) fn usage() -> PoolUsage {
-        wit::usage()
     }
 }

@@ -348,10 +348,9 @@ impl Workspace {
     pub(crate) fn flush(&self) {
         #[cfg(target_os = "linux")]
         let flushed = File::open(&self.pools_root)
-            .map_err(rustix::io::Errno::from_io_error)
-            .and_then(|root| rustix::fs::syncfs(&root).map_err(Some));
+            .and_then(|root| rustix::fs::syncfs(&root).map_err(std::io::Error::from));
         #[cfg(not(target_os = "linux"))]
-        let flushed: Result<(), Option<rustix::io::Errno>> = {
+        let flushed: std::io::Result<()> = {
             rustix::fs::sync();
             Ok(())
         };
@@ -366,7 +365,7 @@ impl Workspace {
             Err(error) => tracing::warn!(
                 event = "storage_fs_flush_failed",
                 storage.fs.used_bytes = used,
-                error = ?error,
+                error = %error,
                 "storage.fs.flush.failed"
             ),
         }

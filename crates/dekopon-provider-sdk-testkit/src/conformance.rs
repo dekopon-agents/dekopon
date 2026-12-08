@@ -105,7 +105,6 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
             ImportSet::DURABLE_FILES,
             "dekopon:storage/durable-files@0.1.1",
         ),
-        (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.1.1"),
         (ImportSet::ASSETS, ASSET_IMPORT),
         (ImportSet::SPAWN, "dekopon:spawn/run@0.1.0"),
     ]
