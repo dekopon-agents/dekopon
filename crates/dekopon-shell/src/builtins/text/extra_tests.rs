@@ -203,8 +203,9 @@ fn streaming_sort_refuses_unsupported_flags() {
 
 #[test]
 fn sorted_lines_hold_their_charges_until_the_command_finishes() {
+    let entry = 2 + size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
     let mut budget = Budget::start(Limits {
-        max_value_bytes: 3,
+        max_value_bytes: 2 * entry - 1,
         ..Limits::default()
     });
     let mut reader = PipeReader::from_bytes(
@@ -214,7 +215,7 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
     );
     let failure = Builtin::Sort
         .run_text(&[], &mut reader, &mut budget, |_| Ok(true))
-        .expect_err("two retained two-byte lines do not fit in three bytes");
+        .expect_err("two retained two-byte entries do not fit one byte short of their charge");
     assert!(matches!(
         failure,
         CommandFailure::Fatal(FatalError::Limit(LimitExceeded::ValueBytes { .. }))
@@ -225,7 +226,7 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
         crate::interp::telemetry::stage_read,
     );
     let mut budget = Budget::start(Limits {
-        max_value_bytes: 4,
+        max_value_bytes: 2 * entry,
         ..Limits::default()
     });
     for _ in 0..2 {

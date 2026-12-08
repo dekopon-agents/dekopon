@@ -47,6 +47,18 @@ impl Budget {
         self.tree.retain(bytes)
     }
 
+    pub fn charge_entry<T>(
+        &self,
+        charge: Option<RetainedBytes>,
+        bytes: u64,
+    ) -> Result<RetainedBytes, LimitExceeded> {
+        let bytes = bytes.saturating_add(size_of::<T>() as u64);
+        match charge {
+            Some(mut charge) => charge.grow(bytes).map(|()| charge),
+            None => self.charge_value_bytes(bytes),
+        }
+    }
+
     pub fn check_deadline(&self) -> Result<(), LimitExceeded> {
         self.tree.check_deadline()
     }
