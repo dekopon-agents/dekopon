@@ -1016,10 +1016,11 @@ impl<'a> Evaluator<'a> {
     }
 
     fn assignment(&mut self, assignment: &Assignment) -> Result<(), CommandFailure> {
-        if assignment.append && self.lookup(&assignment.name).is_some() {
-            return self.append(&assignment.name, &assignment.value);
+        let result = self.expanded_assignment(&assignment.value)?;
+        if assignment.append {
+            return self.append(&assignment.name, &assignment.value, result);
         }
-        let value = self.assignment_value(&assignment.value)?;
+        let value = self.captured(&assignment.value, result)?;
         Ok(self.assign(&assignment.name, value)?)
     }
 
@@ -1028,30 +1029,23 @@ impl<'a> Evaluator<'a> {
         assignment: &Assignment,
         restore: &mut Option<usize>,
     ) -> Result<(), CommandFailure> {
-        let current = match self.lookup(&assignment.name) {
-            Some(current) if assignment.append => Some(appendable(&assignment.name, current)?),
-            Some(_) | None => None,
-        };
-        let value = match current {
-            Some(mut text) => {
-                text.push_str(&self.appended_text(&assignment.value)?);
-                CommandResult::value(Value::String(text))
+        let appends = assignment.append && self.lookup(&assignment.name).is_some();
+        let result = self.expanded_assignment(&assignment.value)?;
+        let value = match self.lookup(&assignment.name) {
+            Some(current) if appends => {
+                prefix_append(&self.budget, &assignment.name, current, result)?
             }
-            None => self.assignment_value(&assignment.value)?,
+            Some(_) | None => self.captured(&assignment.value, result)?,
         };
         Ok(self.assign_prefix(&assignment.name, value, restore)?)
     }
 
-    fn appended_text(&mut self, word: &Word) -> Result<String, CommandFailure> {
-        let start = self.expansion_charges.len();
-        let expanded = self.expand_preserved_fields(&word.parts, ExpansionOutput::Unsplit)?;
-        let (text, _charge) = self.joined(expanded)?;
-        self.expansion_charges.truncate(start);
-        Ok(text)
-    }
-
-    fn append(&mut self, name: &str, word: &Word) -> Result<(), CommandFailure> {
-        let text = self.appended_text(word)?;
+    fn append(
+        &mut self,
+        name: &str,
+        word: &Word,
+        mut result: CommandResult,
+    ) -> Result<(), CommandFailure> {
         let local = self
             .frames
             .iter()
@@ -1073,13 +1067,15 @@ impl<'a> Evaluator<'a> {
             ),
         };
         let Some(slot) = slot else {
-            return Ok(self.assign(name, CommandResult::value(Value::String(text)))?);
+            let value = self.captured(word, result)?;
+            return Ok(self.assign(name, value)?);
         };
         let rendered = match &*slot {
             Value::String(_) => None,
             Value::Null | Value::Bool(_) | Value::Number(_) => Some(display(slot)),
             Value::Array(_) | Value::Object(_) => return Err(json_append(name)),
         };
+        let text = appended_text(&self.budget, &mut result)?;
         let added = (text.len() + rendered.as_ref().map_or(0, String::len)) as u64;
         match charges.last_mut() {
             Some(charge) => charge.grow(added)?,
@@ -3250,18 +3246,32 @@ impl<'a> Evaluator<'a> {
     }
 
     fn assignment_value(&mut self, word: &Word) -> Result<CommandResult, CommandFailure> {
-        if let [WordPart::CommandSubstitution(program)] = word.parts.as_slice() {
-            let mut result = self.run_substitution(program)?;
-            if let Value::String(text) = &result.value {
-                let trimmed = text.trim();
-                if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                    && let Ok(parsed) = serde_json::from_str(trimmed)
-                {
-                    result.value = parsed;
-                    retain_value(&self.budget, &result.value, &mut result.retained)?;
-                }
+        let result = self.expanded_assignment(word)?;
+        Ok(self.captured(word, result)?)
+    }
+
+    fn captured(
+        &self,
+        word: &Word,
+        mut result: CommandResult,
+    ) -> Result<CommandResult, LimitExceeded> {
+        if let [WordPart::CommandSubstitution(_)] = word.parts.as_slice()
+            && let Value::String(text) = &result.value
+        {
+            let trimmed = text.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str(trimmed)
+            {
+                result.value = parsed;
+                retain_value(&self.budget, &result.value, &mut result.retained)?;
             }
-            return Ok(result);
+        }
+        Ok(result)
+    }
+
+    fn expanded_assignment(&mut self, word: &Word) -> Result<CommandResult, CommandFailure> {
+        if let [WordPart::CommandSubstitution(program)] = word.parts.as_slice() {
+            return self.run_substitution(program);
         }
         let start = self.expansion_charges.len();
         let value = match word.parts.as_slice() {
@@ -4906,11 +4916,42 @@ fn append_charged_buffer(
     Ok(())
 }
 
-fn appendable(name: &str, value: &Value) -> Result<String, CommandFailure> {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Ok(display(value)),
-        Value::Array(_) | Value::Object(_) => Err(json_append(name)),
+fn appended_text(budget: &Budget, result: &mut CommandResult) -> Result<String, LimitExceeded> {
+    match std::mem::take(&mut result.value) {
+        Value::String(text) => Ok(text),
+        value @ (Value::Null
+        | Value::Bool(_)
+        | Value::Number(_)
+        | Value::Array(_)
+        | Value::Object(_)) => {
+            let bytes = quoted_bytes(&value, budget.max_value_bytes())?;
+            result.retained.push(budget.charge_value_bytes(bytes)?);
+            let mut text = String::with_capacity(usize::try_from(bytes).unwrap_or_default());
+            push_quoted(&mut text, &value);
+            Ok(text)
+        }
     }
+}
+
+fn prefix_append(
+    budget: &Budget,
+    name: &str,
+    current: &Value,
+    mut result: CommandResult,
+) -> Result<CommandResult, CommandFailure> {
+    let bytes = match current {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            rendered_bytes(current, budget.max_value_bytes())?
+        }
+        Value::Array(_) | Value::Object(_) => return Err(json_append(name)),
+    };
+    let text = appended_text(budget, &mut result)?;
+    result.retained.push(budget.charge_value_bytes(bytes)?);
+    let mut joined = String::with_capacity(usize::try_from(bytes).unwrap_or_default() + text.len());
+    push_display(&mut joined, current);
+    joined.push_str(&text);
+    result.value = Value::String(joined);
+    Ok(result)
 }
 
 fn json_append(name: &str) -> CommandFailure {

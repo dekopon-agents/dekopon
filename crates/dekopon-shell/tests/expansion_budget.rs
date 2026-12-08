@@ -226,3 +226,12 @@ fn an_append_loop_grows_in_place_until_the_value_limit() {
     );
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
 }
+
+#[test]
+fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
+    let nested = (0..20).fold(":".to_owned(), |inner, _| format!("s+=$({inner}) :"));
+    let (outcome, growth) = peak_growth(&format!("{}; {nested}; echo reached", doubled(18)));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "reached");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}

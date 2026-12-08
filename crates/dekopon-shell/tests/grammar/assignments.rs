@@ -17,6 +17,18 @@ fn appends_and_assignments_after_redirections_match_bash() {
 }
 
 #[test]
+fn an_append_reads_the_variable_after_its_word_is_expanded_as_in_bash() {
+    for script in [
+        r#"unset x; x+=${x:=a}; probe args "$x""#,
+        r#"x=; x+=${x:=a}; probe args "$x""#,
+        r#"f() { probe args "$x"; }; x=; x+=${x:=a} f; probe args "$x""#,
+        r#"f() { probe args "$x"; }; unset x; x+=${x:=a} f; probe args "$x""#,
+    ] {
+        compare(script);
+    }
+}
+
+#[test]
 fn braces_outside_command_position_are_words_as_in_bash() {
     for script in [
         "probe args {",
