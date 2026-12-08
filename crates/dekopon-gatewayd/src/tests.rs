@@ -804,6 +804,54 @@ fn a_projected_skill_directory_snapshots_the_listing_of_its_data_generation() {
 }
 
 #[tokio::test]
+async fn a_whole_configmap_skill_root_snapshots_its_data_generation_and_sees_the_next() {
+    let root = temporary();
+    let skill = root.path().join("pull-request-review");
+    let publish = |generation: &str, names: &[&str]| {
+        let directory = skill.join(generation);
+        fs::create_dir_all(&directory).unwrap();
+        for name in names {
+            fs::write(directory.join(name), name.as_bytes()).unwrap();
+        }
+        std::os::unix::fs::symlink(generation, skill.join("..next")).unwrap();
+        fs::rename(skill.join("..next"), skill.join("..data")).unwrap();
+    };
+    let listing = |names: &[&str]| {
+        let mut bytes = Vec::new();
+        for name in names {
+            bytes.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes
+    };
+    publish("..2026_10_16", &["SKILL.md"]);
+    std::os::unix::fs::symlink("..data/SKILL.md", skill.join("SKILL.md")).unwrap();
+    let verify = || dekopon_config::Projection::verify_root(&skill, crate::current_uid(), true);
+
+    let first = verify().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            config::read_projected_listing(&skill, &first).unwrap(),
+            listing(&["SKILL.md"])
+        );
+    }
+
+    publish("..2026_10_17", &["SKILL.md", "notes.md"]);
+    assert!(matches!(
+        config::read_projected_listing(&skill, &first),
+        Err(ConfigError::ChangedDuringLoad)
+    ));
+    assert_eq!(
+        config::read_projected_listing(&skill, &verify().unwrap()).unwrap(),
+        listing(&["SKILL.md", "notes.md"])
+    );
+    assert!(matches!(
+        config::read_source_entry(skill.clone(), crate::current_uid()).await,
+        Err(ConfigError::InsecureProjection { path }) if path == skill
+    ));
+}
+
+#[tokio::test]
 async fn a_writable_projection_is_refused_even_when_its_target_is_valid() {
     let root = temporary();
     let generation = root.path().join("..2026_10_15");

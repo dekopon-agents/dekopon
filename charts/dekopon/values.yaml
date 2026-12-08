@@ -383,16 +383,20 @@ gateway:
     # Filename the catalog is mounted as, and therefore the leaf your catalogPath must name.
     fileName: dekopon.yaml
 
-  # Project nested skill paths directly at paths.skillsDir. The gateway accepts only trusted
-  # read-only AtomicWriter links under that root; do not enable fsGroup or group/world write.
-  # These are public model text, never credentials; gateway and console mount them, not broker.
-  skills:
-    configMap: ""
-    items: []
-    # - key: review-skill
-    #   path: pull-request-review/SKILL.md
-    # - key: review-reference
-    #   path: pull-request-review/references/review.md
+  # One ConfigMap per skill, keyed by skill name and mounted whole at paths.skillsDir/<skill>.
+  # items is only for nested files, since ConfigMap keys can't hold "/". An override that sets only
+  # a skill's configMap keeps the items it inherits: Helm merges maps by key and replaces lists.
+  # The gateway accepts only trusted read-only AtomicWriter volumes; do not enable fsGroup or
+  # group/world write. These are public model text, never credentials; gateway and console mount
+  # them, not broker.
+  skills: {}
+    # gh:
+    #   configMap: dekopon-skill-gh
+    # pull-request-review:
+    #   configMap: dekopon-skill-pull-request-review
+    #   items:
+    #     - { key: SKILL.md, path: SKILL.md }
+    #     - { key: review-reference, path: references/review.md }
 
   resources:
     requests:
@@ -531,9 +535,9 @@ configCheck:
     # Candidate agent catalog, every key a file of the directory passed as --catalog. Required with
     # gateway.configMap.
     catalogConfigMap: ""
-    # Candidate skills, projected with gateway.skills.items into paths.skillsDir. Required when an
-    # agent in the catalog mounts skills: the catalog check reads them.
-    skillsConfigMap: ""
+    # Candidate skills, the same shape as gateway.skills, mounted at paths.skillsDir/<skill>.
+    # Required when an agent in the catalog mounts skills: the catalog check reads them.
+    skills: {}
     # Live gatewayd.d passed as --against. Empty probes every API-key model.
     againstConfigMap: ""
   # Environment for the gateway check: the apiKeyEnv variable of each model it probes.
