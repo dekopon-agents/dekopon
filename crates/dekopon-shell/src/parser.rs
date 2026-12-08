@@ -91,81 +91,6 @@ fn too_deep(line: usize, construct: Construct) -> ParseError {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Enclosure {
-    Paren,
-    CaseHead,
-    CasePatterns,
-    CaseBody,
-}
-
-#[derive(Default)]
-struct Enclosing {
-    open: Vec<Enclosure>,
-    mid_command: bool,
-}
-
-impl Enclosing {
-    fn closes_substitution(&mut self, kind: &TokenKind) -> bool {
-        let start = !std::mem::replace(&mut self.mid_command, true);
-        let top = self.open.last().copied();
-        match kind {
-            TokenKind::RightParen => match top {
-                Some(Enclosure::Paren) => {
-                    self.open.pop();
-                }
-                Some(Enclosure::CasePatterns) => self.enter(Enclosure::CaseBody),
-                Some(Enclosure::CaseHead | Enclosure::CaseBody) | None => return true,
-            },
-            TokenKind::LeftParen | TokenKind::LessParen => {
-                if !matches!(top, Some(Enclosure::CasePatterns)) {
-                    self.open.push(Enclosure::Paren);
-                }
-                self.mid_command = !start && matches!(kind, TokenKind::LeftParen);
-            }
-            TokenKind::DoubleSemicolon if matches!(top, Some(Enclosure::CaseBody)) => {
-                self.enter(Enclosure::CasePatterns);
-            }
-            TokenKind::Word(word) => self.word(word, start, top),
-            TokenKind::Newline
-            | TokenKind::Semicolon
-            | TokenKind::DoubleSemicolon
-            | TokenKind::Ampersand
-            | TokenKind::AndAnd
-            | TokenKind::OrOr
-            | TokenKind::Pipe
-            | TokenKind::LeftBrace => self.mid_command = false,
-            TokenKind::RightBrace
-            | TokenKind::Redirect { .. }
-            | TokenKind::Duplicate { .. }
-            | TokenKind::Less
-            | TokenKind::HereDoc(_) => {}
-        }
-        false
-    }
-
-    fn enter(&mut self, enclosure: Enclosure) {
-        self.open.pop();
-        self.open.push(enclosure);
-        self.mid_command = false;
-    }
-
-    fn word(&mut self, word: &Word, start: bool, top: Option<Enclosure>) {
-        match (top, word.as_literal()) {
-            (Some(Enclosure::CaseHead), Some("in")) => self.enter(Enclosure::CasePatterns),
-            (Some(Enclosure::CasePatterns | Enclosure::CaseBody), Some("esac")) if start => {
-                self.open.pop();
-            }
-            (Some(Enclosure::CaseHead | Enclosure::CasePatterns), _) => {}
-            (_, Some("case")) if start => self.open.push(Enclosure::CaseHead),
-            (_, Some("if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!")) => {
-                self.mid_command = !start;
-            }
-            _ => self.mid_command = !start || split_assignment(word).is_none(),
-        }
-    }
-}
-
 struct Parser<'a> {
     source: &'a str,
     start_line: usize,
@@ -217,7 +142,11 @@ impl<'a> Parser<'a> {
             return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
         };
         match &token.kind {
-            TokenKind::RightParen => Ok(token.offset + 1),
+            TokenKind::RightParen => {
+                let end = token.offset + 1;
+                self.lex_error = self.lexer.bodies_read().err();
+                Ok(end)
+            }
             kind @ (TokenKind::Word(_)
             | TokenKind::Pipe
             | TokenKind::Semicolon
@@ -241,21 +170,10 @@ impl<'a> Parser<'a> {
     }
 
     fn settle<T>(&mut self, result: Result<T, ParseError>) -> Result<T, ParseError> {
-        let substitution = self.substitution;
-        let parsed = self.position;
-        let mut index = if result.is_ok() { parsed } else { 0 };
-        let mut enclosing = Enclosing::default();
-        while self.lexer.bodies_pending() && self.lex_error.is_none() {
-            let Some(token) = self.token_at(index) else {
-                break;
-            };
-            if enclosing.closes_substitution(&token.kind) && substitution && index >= parsed {
-                self.lex_error = self.lexer.bodies_read().err();
-                break;
-            }
-            index += 1;
+        match self.lex_error.take() {
+            Some(error) => Err(error),
+            None => result.map_err(|refusal| self.duplicate_here_doc.take().unwrap_or(refusal)),
         }
-        self.lex_error.take().map_or(result, Err)
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -1381,15 +1299,10 @@ mod tests {
     }
 
     #[test]
-    fn a_body_unread_at_end_of_input_or_a_substitution_close_beats_a_refusal() {
+    fn a_second_header_in_a_substitution_keeps_the_unterminated_body_refusal() {
         for source in [
             "echo \"$(cat <<A <<B)\"\na\nA\nb\nB\n",
             "echo $(cat <<A <<B)`x`\na\nA\nb\nB\n",
-            "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
-            "echo $(cat <<A })\na\nA\n",
-            "echo $(cat <<A <input; f() { true; })\na\nA\n",
-            "echo $(cat <<A <input; echo case x in y)\na\nA\n",
-            "cat <<A <<B <input",
         ] {
             assert_eq!(
                 parse(source).expect_err(source),
@@ -1399,6 +1312,41 @@ mod tests {
                         delimiter: "A".to_owned()
                     }
                 ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_before_a_substitution_close_or_end_of_input_beats_an_unread_body() {
+        for (source, refusal) in [
+            (
+                "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
+                Refusal::MultipleHereDocuments,
+            ),
+            (
+                "echo $(cat <<A })\na\nA\n",
+                Refusal::UnexpectedToken {
+                    kind: TokenKind::RightBrace,
+                },
+            ),
+            (
+                "echo $(cat <<A <input; f() { true; })\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; echo case x in y)\na\nA\n",
+                Refusal::InputRedirect,
+            ),
+            (
+                "echo $(cat <<A <input; [[ ( x ) && case == in ]])`x`\nbody\nA\n",
+                Refusal::InputRedirect,
+            ),
+            ("cat <<A <<B <input", Refusal::MultipleHereDocuments),
+        ] {
+            assert_eq!(
+                parse(source).expect_err(source),
+                ParseError::refused(1, refusal),
                 "{source}"
             );
         }

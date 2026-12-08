@@ -1,5 +1,5 @@
 use super::{Construct, ParseError, Refusal, parse};
-use crate::lexer::LexError;
+use crate::lexer::{LexError, TokenKind};
 
 const MISSING_THEN: Refusal = Refusal::ExpectedReserved {
     expected: "then",
@@ -87,23 +87,41 @@ fn a_backtick_after_completed_here_documents_is_refused_on_its_own_line() {
 }
 
 #[test]
-fn a_body_error_beats_a_refusal_later_on_its_header_line() {
-    for (script, line) in [
-        ("cat <<A <<B <input\nx\nA\n\n$(if true)\nB\n", 5),
-        ("cat <<A }\nx\n$(if true)\nA\n", 3),
-        ("cat <<A ;;\nx\n$(if true)\nA\n", 3),
-        ("echo $(cat <<A ;;\nx\n$(if true)\nA\n)", 3),
+fn a_refusal_later_on_a_header_line_beats_a_body_error() {
+    for (script, refusal) in [
+        (
+            "cat <<A <<B <input\nx\nA\n\n$(if true)\nB\n",
+            Refusal::MultipleHereDocuments,
+        ),
+        (
+            "cat <<A }\nx\n$(if true)\nA\n",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::RightBrace,
+            },
+        ),
+        (
+            "cat <<A ;;\nx\n$(if true)\nA\n",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::DoubleSemicolon,
+            },
+        ),
+        (
+            "echo $(cat <<A ;;\nx\n$(if true)\nA\n)",
+            Refusal::UnexpectedToken {
+                kind: TokenKind::DoubleSemicolon,
+            },
+        ),
     ] {
         assert_eq!(
             parse(script).expect_err(script),
-            ParseError::refused(line, MISSING_THEN),
+            ParseError::refused(1, refusal),
             "{script}"
         );
     }
 }
 
 #[test]
-fn a_body_error_beats_a_substitution_refusal_followed_by_an_inner_close() {
+fn a_second_header_refused_in_a_substitution_beats_a_body_error_after_an_inner_close() {
     let refusals = [
         "cat <<A <<B <input; ",
         "cat <<A <<B }; ",
@@ -121,7 +139,7 @@ fn a_body_error_beats_a_substitution_refusal_followed_by_an_inner_close() {
         let script = format!("echo $({header_line}\nx\nA\n$(if true)\nB\n)");
         assert_eq!(
             parse(&script).expect_err(&script),
-            ParseError::refused(4, MISSING_THEN),
+            ParseError::refused(1, Refusal::MultipleHereDocuments),
             "{script}"
         );
     }
