@@ -983,6 +983,13 @@ impl<'a> Evaluator<'a> {
         Ok(Executed::Result(result))
     }
 
+    fn declared(&self, name: &str) -> bool {
+        self.frames
+            .iter()
+            .any(|frame| frame.locals.contains_key(name))
+            || self.globals.contains_key(name)
+    }
+
     fn lookup(&self, name: &str) -> Option<&Value> {
         for frame in self.frames.iter().rev() {
             if let Some(value) = frame.locals.get(name) {
@@ -1029,7 +1036,7 @@ impl<'a> Evaluator<'a> {
         assignment: &Assignment,
         restore: &mut Option<usize>,
     ) -> Result<(), CommandFailure> {
-        let appends = assignment.append && self.lookup(&assignment.name).is_some();
+        let appends = assignment.append && self.declared(&assignment.name);
         let result = self.expanded_assignment(&assignment.value)?;
         let value = match self.lookup(&assignment.name) {
             Some(current) if appends => {
@@ -1076,6 +1083,7 @@ impl<'a> Evaluator<'a> {
             Value::Array(_) | Value::Object(_) => return Err(json_append(name)),
         };
         let text = appended_text(&self.budget, &mut result)?;
+        result.retained.clear();
         let added = (text.len() + rendered.as_ref().map_or(0, String::len)) as u64;
         match charges.last_mut() {
             Some(charge) => charge.grow(added)?,
@@ -3276,7 +3284,10 @@ impl<'a> Evaluator<'a> {
         let start = self.expansion_charges.len();
         let value = match word.parts.as_slice() {
             [WordPart::Parameter(parameter)] => {
-                self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?
+                let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
+                let charge = self.charge_uncovered(&value, start)?;
+                self.expansion_charges.push(charge);
+                value
             }
             _ => {
                 let expanded =

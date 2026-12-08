@@ -228,6 +228,25 @@ fn an_append_loop_grows_in_place_until_the_value_limit() {
 }
 
 #[test]
+fn a_prefix_append_charges_a_parameter_before_copying_it() {
+    let (outcome, growth) = peak_growth(&format!(
+        "{}; u=$s; v=$s; x=; mark; x+=$s :; echo reached",
+        doubled(18)
+    ));
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+    assert!(growth < 384 * 1024, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn an_append_charges_its_word_once() {
+    let literal = "x".repeat(640 * 1024);
+    let (outcome, _) = peak_growth(&format!("s=; s+={literal}; echo reached"));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "reached");
+}
+
+#[test]
 fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
     let nested = (0..20).fold(":".to_owned(), |inner, _| format!("s+=$({inner}) :"));
     let (outcome, growth) = peak_growth(&format!("{}; {nested}; echo reached", doubled(18)));

@@ -23,6 +23,9 @@ fn an_append_reads_the_variable_after_its_word_is_expanded_as_in_bash() {
         r#"x=; x+=${x:=a}; probe args "$x""#,
         r#"f() { probe args "$x"; }; x=; x+=${x:=a} f; probe args "$x""#,
         r#"f() { probe args "$x"; }; unset x; x+=${x:=a} f; probe args "$x""#,
+        r#"g() { probe args "$x"; }; f() { local x; x+=${x:=a} g; }; f"#,
+        r#"g() { probe args "$x"; }; f() { local x; x+=p${x:=a}q g; }; f"#,
+        r#"g() { probe args "$x"; }; f() { local x=1; unset x; x+=${x:=a} g; }; f"#,
     ] {
         compare(script);
     }

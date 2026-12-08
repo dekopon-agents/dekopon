@@ -422,6 +422,18 @@ fn an_append_reads_the_variable_after_its_word_is_expanded() {
             "f() { echo \"$x\"; }; unset x; x+=${x:=a} f; echo \"$x\"",
             "a\na",
         ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x; x+=${x:=a} g; }; f",
+            "<aa>",
+        ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x; x+=p${x:=a}q g; }; f",
+            "<apaq>",
+        ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x=1; unset x; x+=${x:=a} g; }; f",
+            "<aa>",
+        ),
     ] {
         assert_eq!(output(script), expected, "{script}");
     }
