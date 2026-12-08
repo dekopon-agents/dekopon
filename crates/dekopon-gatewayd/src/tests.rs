@@ -11309,6 +11309,140 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const UPDATED: &str = "Use the current authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let open_store = || {
+        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+            .unwrap()
+            .store
+    };
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let patch = |store: &crate::store::DurableStore, value| {
+        store
+            .patch_settings(&owner, &agent, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    {
+        let store = open_store();
+        patch(&store, json!({"set": {"promptInstructions": PRIVATE}}));
+    }
+    let store = open_store();
+
+    let (broker, _) = stub_broker(
+        directory.path(),
+        principal_listings(&[
+            "alice", "bob", "alice", "alice", "alice", "alice", "alice", "alice", "alice",
+        ]),
+    )
+    .await;
+    let models = ModelScript::new((0..9).map(|_| answer("Done.")));
+    let driver = Arc::new(RecordingDriver::default());
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let mut route = route(model_config());
+    route.instructions = Some(AUTHORED.to_owned());
+
+    let (dm, group, thread) = (
+        Some(ConversationKind::DirectMessage),
+        Some(ConversationKind::GroupDirectMessage),
+        None,
+    );
+    let cases = [
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u7abc", dm, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", thread, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", group, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "writer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", None, AUTHORED),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
+    ];
+    for (index, (user, kind, bound, expected, excluded)) in cases.into_iter().enumerate() {
+        match index {
+            5 => {
+                let value = json!({"set":{"promptInstructions":false,"progressDetail":"off"}});
+                assert!(serde_json::from_value::<crate::settings::Patch>(value).is_err());
+                assert!(
+                    store
+                        .settings(&owner, &agent)
+                        .unwrap()
+                        .progress_detail()
+                        .is_none()
+                );
+            }
+            6 => {
+                patch(&store, json!({"set": {"promptInstructions":""}}));
+            }
+            7 => {
+                route.instructions = Some(UPDATED.to_owned());
+                patch(&store, json!({"reset": ["promptInstructions"]}));
+            }
+            8 => {
+                store
+                    .hold_for_test()
+                    .execute(
+                        "INSERT INTO personal_settings VALUES ('alice','reviewer',?1)",
+                        [r#"{"promptInstructions":true}"#],
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut message = owned_slack_message("Handle this.", false);
+        message.subject = dekopon_core::AttestedSubject::one(
+            format!("drn:slack:user:t0123abc:{user}").parse().unwrap(),
+        )
+        .unwrap();
+        if let Some(kind) = kind {
+            message.conversation.kind = kind;
+            message.conversation.id = format!(
+                "{}0123abc",
+                if kind == ConversationKind::DirectMessage {
+                    "d"
+                } else {
+                    "g"
+                }
+            );
+            message.reply = ReplyTarget::Slack {
+                channel: message.conversation.id.clone(),
+                thread_ts: message.conversation.thread.clone(),
+            };
+            message.thread_continuation = None;
+        }
+        let mut bound_route = route.clone();
+        bound_route.agent = bound.parse().unwrap();
+        run_session(
+            Arc::clone(&runner),
+            bound_route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = models.prompt(index);
+        let (role, content) = &prompt[0];
+        assert_eq!(role, "system");
+        if let Some(expected) = expected {
+            assert!(content.contains(expected), "request {index}: {content}");
+        }
+        assert!(!content.contains(excluded), "request {index}: {content}");
+        assert!(
+            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
+            "runtime guidance missing from {content}"
+        );
+    }
+}
+
 fn spawn_mute_socket_mock() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("socket mock binds");
     let address = listener.local_addr().expect("socket mock address");
