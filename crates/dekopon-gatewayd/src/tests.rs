@@ -7035,6 +7035,80 @@ fn inspection_responses(outcome: InvocationOutcome) -> Vec<ResponseEnvelope> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    for (enabled, expected) in [(true, PRIVATE), (false, AUTHORED)] {
+        let directory = temporary();
+        let store = crate::store::DurableStore::acquire(
+            &crate::store::DurableSettings {
+                path: directory.path().join("settings.sqlite"),
+                sync: crate::store::SyncMode::Normal,
+            },
+            &crate::store::LegacyInputs::default(),
+        )
+        .unwrap()
+        .store;
+        store
+            .patch_settings(
+                &"alice".parse().unwrap(),
+                &"reviewer".parse().unwrap(),
+                serde_json::from_value(json!({"set": {"promptInstructions": PRIVATE}})).unwrap(),
+            )
+            .unwrap();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            vec![
+                ResponseEnvelope::chat_capabilities(
+                    vec![
+                        capability("cli-probe.upper"),
+                        capability(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY),
+                    ],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    None,
+                    Some("alice".parse().unwrap()),
+                ),
+                ResponseEnvelope::invocation(
+                    record_result(InvocationOutcome::Succeeded, None),
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([inspect_agent_config(), answer("Done.")]);
+        let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+        runner.durable = Some(store);
+        let mut route = route(model_config());
+        route.instructions = Some(AUTHORED.to_owned());
+        route.private_prompt_overrides = enabled;
+        let mut message = owned_slack_message("inspect", false);
+        message.conversation.kind = ConversationKind::DirectMessage;
+        message.conversation.id = "d0123abc".to_owned();
+        message.conversation.thread = None;
+        message.reply = ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        };
+        message.thread_continuation = None;
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&tool_message(&models, 1)).unwrap();
+        assert_eq!(
+            result["prompt"]["instructions"], expected,
+            "enabled {enabled}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn broker_refusal_prevents_config_disclosure_even_after_a_positive_listing() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(

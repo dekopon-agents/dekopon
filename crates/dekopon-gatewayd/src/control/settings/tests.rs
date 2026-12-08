@@ -393,12 +393,7 @@ fn saved_row(store: &DurableStore) -> rusqlite::types::Value {
         .unwrap()
 }
 
-async fn patch_status(
-    router: &Router,
-    signer: &Signer,
-    owner: &Scope,
-    body: &'static [u8],
-) -> StatusCode {
+async fn patch(router: &Router, signer: &Signer, owner: &Scope, body: &'static [u8]) -> Response {
     let token = signed(signer, SETTINGS_PATCH_OPERATION, owner.clone(), Some(body));
     send(
         router,
@@ -408,7 +403,6 @@ async fn patch_status(
         body,
     )
     .await
-    .status()
 }
 
 #[tokio::test]
@@ -503,14 +497,15 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
         br#"{"set":{"progressDetail":"off"},"reset":["promptInstructions"]}"#.as_slice(),
     ] {
         assert_eq!(
-            patch_status(&router, &signer, &owner, refused).await,
+            patch(&router, &signer, &owner, refused).await.status(),
             StatusCode::CONFLICT
         );
         assert_eq!(saved_row(&store), before);
     }
+    let patched = json(patch(&router, &signer, &owner, SET_DETAILED).await).await;
     assert_eq!(
-        patch_status(&router, &signer, &owner, SET_DETAILED).await,
-        StatusCode::OK
+        patched["overrides"]["promptInstructions"]["status"],
+        "dormant"
     );
     let view = read("authored", "dormant").await;
     assert_eq!(view["effective"]["progressDetail"], "detailed");
@@ -557,7 +552,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
         .leak();
     assert!(multibyte.len() > MAX_SETTINGS_BODY_BYTES);
     assert_eq!(
-        patch_status(&router, &signer, &owner, &*multibyte).await,
+        patch(&router, &signer, &owner, &*multibyte).await.status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(saved_row(&store), before);
