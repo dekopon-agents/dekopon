@@ -567,7 +567,11 @@ impl BufferedHttpClient {
         ) {
             (None, _) => None,
             (Some(_), _) if bodyless => None,
-            (Some(coding), None) if coding.eq_ignore_ascii_case(b"gzip") => {
+            (Some(coding), None) if coding.eq_ignore_ascii_case(b"identity") => None,
+            (Some(coding), None)
+                if coding.eq_ignore_ascii_case(b"gzip")
+                    || coding.eq_ignore_ascii_case(b"x-gzip") =>
+            {
                 Some(Decoder::Gzip(GzDecoder::new(Pending::default())))
             }
             (Some(coding), None) if coding.eq_ignore_ascii_case(b"deflate") => {
@@ -1442,6 +1446,8 @@ mod tests {
             for (response, expected) in [
                 (encoded("gzip", &gzip(plain)), Ok(plain.to_vec())),
                 (encoded("deflate", &zlib(plain)), Ok(plain.to_vec())),
+                (encoded("identity", plain), Ok(plain.to_vec())),
+                (encoded("x-gzip", &gzip(plain)), Ok(plain.to_vec())),
                 (encoded("br", plain), Err(ErrorCode::Protocol)),
                 (
                     encoded("gzip\r\nContent-Encoding: gzip", &gzip(&gzip(plain))),
@@ -1454,11 +1460,17 @@ mod tests {
             ] {
                 let result = fetch(path, "POST", &response, 1024, None).await;
                 if let Ok((headers, _)) = &result {
-                    assert!(
-                        headers
-                            .iter()
-                            .all(|header| header.name != "content-encoding")
-                    );
+                    let codings = headers
+                        .iter()
+                        .filter(|header| header.name == "content-encoding")
+                        .map(|header| header.value.as_slice())
+                        .collect::<Vec<_>>();
+                    let forwarded: &[&[u8]] = if response == encoded("identity", plain) {
+                        &[b"identity"]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(codings, forwarded);
                 }
                 assert_eq!(result.map(|(_, body)| body), expected);
             }
