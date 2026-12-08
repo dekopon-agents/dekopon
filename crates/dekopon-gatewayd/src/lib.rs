@@ -1083,14 +1083,12 @@ fn credentials(
             for spec in &config.transports {
                 report
                     .warnings
-                    .extend(
-                        transport_credential_variables(spec)
-                            .into_iter()
-                            .map(|variable| CheckWarning::TransportCredential {
-                                transport: spec.name().to_owned(),
-                                variable: variable.to_owned(),
-                            }),
-                    );
+                    .extend(spec.env_names().into_iter().map(|variable| {
+                        CheckWarning::TransportCredential {
+                            transport: spec.name().to_owned(),
+                            variable: variable.to_owned(),
+                        }
+                    }));
             }
             for model in routes.bound_models() {
                 let mut required = None;
@@ -1109,26 +1107,6 @@ fn credentials(
         }
     }
     None
-}
-
-fn transport_credential_variables(spec: &TransportConfig) -> Vec<&str> {
-    match spec {
-        TransportConfig::SlackSocketMode {
-            app_token_env,
-            bot_token_env,
-            ..
-        } => vec![app_token_env, bot_token_env],
-        TransportConfig::DiscordGateway { bot_token_env, .. }
-        | TransportConfig::TelegramLongPoll { bot_token_env, .. } => vec![bot_token_env],
-        TransportConfig::WhatsappCloudApi {
-            app_secret_env,
-            verify_token_env,
-            access_token_env,
-            ..
-        } => vec![app_secret_env, verify_token_env, access_token_env],
-        TransportConfig::GithubWebhook { secret_env, .. } => vec![secret_env],
-        TransportConfig::Fauxlack { .. } | TransportConfig::Local { .. } => Vec::new(),
-    }
 }
 
 #[derive(Debug)]

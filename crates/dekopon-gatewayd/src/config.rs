@@ -560,6 +560,87 @@ impl TransportConfig {
             Self::Local { .. } => "local",
         }
     }
+
+    pub(crate) fn env_names(&self) -> Vec<&str> {
+        match self {
+            Self::Fauxlack {
+                name: _,
+                server: _,
+                bot: _,
+                liveness: _,
+            } => Vec::new(),
+            Self::SlackSocketMode {
+                name: _,
+                app_token_env,
+                bot_token_env,
+                experience: _,
+                liveness: _,
+                endpoint: _,
+            } => vec![app_token_env, bot_token_env],
+            Self::DiscordGateway {
+                name: _,
+                bot_token_env,
+                message_content: _,
+                liveness: _,
+                endpoint: _,
+            } => vec![bot_token_env],
+            Self::WhatsappCloudApi {
+                name: _,
+                app_secret_env,
+                verify_token_env,
+                access_token_env,
+                bind: _,
+                callback_path: _,
+                waba_id: _,
+                phone_number_id: _,
+                graph_api_version: _,
+                debounce_ms: _,
+                debounce_max_wait_ms: _,
+                liveness: _,
+                graph_endpoint: _,
+            } => vec![app_secret_env, verify_token_env, access_token_env],
+            Self::GithubWebhook {
+                name: _,
+                bind: _,
+                secret_env,
+            } => vec![secret_env],
+            Self::TelegramLongPoll {
+                name: _,
+                bot_token_env,
+                liveness: _,
+                endpoint: _,
+            } => vec![bot_token_env],
+            Self::Local {
+                name: _,
+                socket_path: _,
+                liveness: _,
+            } => Vec::new(),
+        }
+    }
+
+    const fn liveness(&self) -> Option<&LivenessConfig> {
+        match self {
+            Self::Fauxlack { liveness, .. }
+            | Self::SlackSocketMode { liveness, .. }
+            | Self::DiscordGateway { liveness, .. }
+            | Self::TelegramLongPoll { liveness, .. }
+            | Self::WhatsappCloudApi { liveness, .. }
+            | Self::Local { liveness, .. } => Some(liveness),
+            Self::GithubWebhook { .. } => None,
+        }
+    }
+
+    const fn endpoint_mut(&mut self) -> Option<(&mut Option<String>, &'static str)> {
+        match self {
+            Self::SlackSocketMode { endpoint, .. } => Some((endpoint, SLACK_ENDPOINT)),
+            Self::DiscordGateway { endpoint, .. } => Some((endpoint, DISCORD_ENDPOINT)),
+            Self::TelegramLongPoll { endpoint, .. } => Some((endpoint, TELEGRAM_ENDPOINT)),
+            Self::WhatsappCloudApi { graph_endpoint, .. } => {
+                Some((graph_endpoint, WHATSAPP_GRAPH_ENDPOINT))
+            }
+            Self::Fauxlack { .. } | Self::GithubWebhook { .. } | Self::Local { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -2398,7 +2479,7 @@ fn resolve_with_service(
     let mut webhook_mounts = BTreeSet::new();
     let mut whatsapp_binds: BTreeMap<SocketAddr, Vec<String>> = BTreeMap::new();
     let mut github_binds = Vec::new();
-    for transport in config.transports {
+    for mut transport in config.transports {
         let name = transport.name().to_owned();
         if name.trim().is_empty() {
             problems.push(ConfigProblem::UnnamedTransport);
@@ -2434,16 +2515,8 @@ fn resolve_with_service(
         {
             problems.push(ConfigProblem::ConflictingWebhookMount { name: name.clone() });
         }
-        let indicators = match &transport {
-            TransportConfig::Fauxlack { liveness, .. }
-            | TransportConfig::SlackSocketMode { liveness, .. }
-            | TransportConfig::DiscordGateway { liveness, .. }
-            | TransportConfig::TelegramLongPoll { liveness, .. }
-            | TransportConfig::WhatsappCloudApi { liveness, .. }
-            | TransportConfig::Local { liveness, .. } => Some(liveness),
-            TransportConfig::GithubWebhook { .. } => None,
-        };
-        for kind in indicators
+        for kind in transport
+            .liveness()
             .into_iter()
             .flat_map(|liveness| liveness.conversations.keys())
             .filter(|kind| !transport.chat_kind().produces(**kind))
@@ -2453,75 +2526,16 @@ fn resolve_with_service(
                 kind: kind.as_str(),
             });
         }
-        transports.push(match transport {
-            TransportConfig::Fauxlack {
-                name,
-                server,
-                bot,
-                liveness,
-            } => TransportConfig::Fauxlack {
-                name,
-                server,
-                bot,
-                liveness,
-            },
-            TransportConfig::GithubWebhook {
-                name,
-                bind,
-                secret_env,
-            } => {
-                check_env_name(&secret_env, &mut problems);
+        for variable in transport.env_names() {
+            check_env_name(variable, &mut problems);
+        }
+        match &mut transport {
+            TransportConfig::GithubWebhook { bind, .. } => {
                 if bind.port() == 0 {
                     problems.push(ConfigProblem::InvalidGithubBind { name: name.clone() });
                 }
-                TransportConfig::GithubWebhook {
-                    name,
-                    bind,
-                    secret_env,
-                }
-            }
-            TransportConfig::SlackSocketMode {
-                name,
-                app_token_env,
-                bot_token_env,
-                experience,
-                liveness,
-                endpoint,
-            } => {
-                check_env_name(&app_token_env, &mut problems);
-                check_env_name(&bot_token_env, &mut problems);
-                let endpoint = checked_endpoint(endpoint, SLACK_ENDPOINT, &mut problems);
-                TransportConfig::SlackSocketMode {
-                    name,
-                    app_token_env,
-                    bot_token_env,
-                    experience,
-                    liveness,
-                    endpoint: Some(endpoint),
-                }
-            }
-            TransportConfig::DiscordGateway {
-                name,
-                bot_token_env,
-                message_content,
-                liveness,
-                endpoint,
-            } => {
-                check_env_name(&bot_token_env, &mut problems);
-                let endpoint = checked_endpoint(endpoint, DISCORD_ENDPOINT, &mut problems);
-                TransportConfig::DiscordGateway {
-                    name,
-                    bot_token_env,
-                    message_content,
-                    liveness,
-                    endpoint: Some(endpoint),
-                }
             }
             TransportConfig::WhatsappCloudApi {
-                name,
-                app_secret_env,
-                verify_token_env,
-                access_token_env,
                 bind,
                 callback_path,
                 waba_id,
@@ -2529,73 +2543,39 @@ fn resolve_with_service(
                 graph_api_version,
                 debounce_ms,
                 debounce_max_wait_ms,
-                liveness,
-                graph_endpoint,
+                ..
             } => {
-                check_env_name(&app_secret_env, &mut problems);
-                check_env_name(&verify_token_env, &mut problems);
-                check_env_name(&access_token_env, &mut problems);
-                if debounce_ms > 0 && debounce_max_wait_ms < debounce_ms {
+                if *debounce_ms > 0 && *debounce_max_wait_ms < *debounce_ms {
                     problems.push(ConfigProblem::InvalidWhatsappDebounce { name: name.clone() });
                 }
-                if !canonical_positive_decimal(&waba_id)
-                    || !canonical_positive_decimal(&phone_number_id)
+                if !canonical_positive_decimal(waba_id)
+                    || !canonical_positive_decimal(phone_number_id)
                 {
                     problems.push(ConfigProblem::InvalidWhatsappScope { name: name.clone() });
                 }
                 if bind.port() == 0 {
                     problems.push(ConfigProblem::InvalidWhatsappBind { name: name.clone() });
                 }
-                if !valid_whatsapp_callback_path(&callback_path) {
+                if !valid_whatsapp_callback_path(callback_path) {
                     problems.push(ConfigProblem::InvalidWhatsappCallback { name: name.clone() });
                 }
-                if !valid_graph_version(&graph_api_version) {
+                if !valid_graph_version(graph_api_version) {
                     problems
                         .push(ConfigProblem::InvalidWhatsappGraphVersion { name: name.clone() });
                 }
-                let graph_endpoint =
-                    checked_endpoint(graph_endpoint, WHATSAPP_GRAPH_ENDPOINT, &mut problems);
-                TransportConfig::WhatsappCloudApi {
-                    name,
-                    app_secret_env,
-                    verify_token_env,
-                    access_token_env,
-                    bind,
-                    callback_path,
-                    waba_id,
-                    phone_number_id,
-                    graph_api_version,
-                    debounce_ms,
-                    debounce_max_wait_ms,
-                    liveness,
-                    graph_endpoint: Some(graph_endpoint),
-                }
             }
-            TransportConfig::TelegramLongPoll {
-                name,
-                bot_token_env,
-                liveness,
-                endpoint,
-            } => {
-                check_env_name(&bot_token_env, &mut problems);
-                let endpoint = checked_endpoint(endpoint, TELEGRAM_ENDPOINT, &mut problems);
-                TransportConfig::TelegramLongPoll {
-                    name,
-                    bot_token_env,
-                    liveness,
-                    endpoint: Some(endpoint),
-                }
+            TransportConfig::Local { socket_path, .. } => {
+                *socket_path = resolve_path(std::mem::take(socket_path));
             }
-            TransportConfig::Local {
-                name,
-                socket_path,
-                liveness,
-            } => TransportConfig::Local {
-                name,
-                socket_path: resolve_path(socket_path),
-                liveness,
-            },
-        });
+            TransportConfig::Fauxlack { .. }
+            | TransportConfig::SlackSocketMode { .. }
+            | TransportConfig::DiscordGateway { .. }
+            | TransportConfig::TelegramLongPoll { .. } => {}
+        }
+        if let Some((slot, production)) = transport.endpoint_mut() {
+            *slot = Some(checked_endpoint(slot.take(), production, &mut problems));
+        }
+        transports.push(transport);
     }
     for (bind, transports) in &whatsapp_binds {
         if transports.len() > 1 {
@@ -3253,14 +3233,8 @@ fn resolve_liveness(
     problems: &mut Vec<ConfigProblem>,
     index: usize,
 ) -> ResolvedLiveness {
-    let config = match transport {
-        TransportConfig::Fauxlack { liveness, .. }
-        | TransportConfig::SlackSocketMode { liveness, .. }
-        | TransportConfig::DiscordGateway { liveness, .. }
-        | TransportConfig::TelegramLongPoll { liveness, .. }
-        | TransportConfig::WhatsappCloudApi { liveness, .. }
-        | TransportConfig::Local { liveness, .. } => liveness,
-        TransportConfig::GithubWebhook { .. } => return ResolvedLiveness::default(),
+    let Some(config) = transport.liveness() else {
+        return ResolvedLiveness::default();
     };
     let mut settings = LivenessSettings::default();
     let mut keep_alive = KeepAliveConfig::default();
@@ -4632,6 +4606,151 @@ routes:
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn every_transport_env_name_and_endpoint_is_checked_in_a_fixed_order() {
+        use super::{
+            ConfigProblem, DISCORD_ENDPOINT, SLACK_ENDPOINT, TELEGRAM_ENDPOINT, TransportConfig,
+            WHATSAPP_GRAPH_ENDPOINT,
+        };
+        const TRANSPORTS: &str = "transports:
+  - name: dev
+    kind: local
+    socketPath: dev.sock
+  - name: slack
+    kind: slackSocketMode
+    appTokenEnv: SLACK_APP
+    botTokenEnv: SLACK_BOT
+  - name: discord
+    kind: discordGateway
+    botTokenEnv: DISCORD_BOT
+  - name: telegram
+    kind: telegramLongPoll
+    botTokenEnv: TELEGRAM_BOT
+  - name: wa
+    kind: whatsappCloudApi
+    appSecretEnv: WA_APP
+    verifyTokenEnv: WA_VERIFY
+    accessTokenEnv: WA_ACCESS
+    bind: 127.0.0.1:9080
+    callbackPath: /wa
+    wabaId: '1'
+    phoneNumberId: '2'
+    graphApiVersion: v23.0
+  - name: github
+    kind: githubWebhook
+    bind: 127.0.0.1:9080
+    secretEnv: GITHUB_SECRET
+routes:
+  - transport: dev
+    conversation: { kind: [directMessage] }
+    agent: reviewer
+";
+        let config = resolved(TRANSPORTS).expect("every transport resolves");
+        assert!(matches!(
+            config.transports.as_slice(),
+            [
+                TransportConfig::Local { socket_path, .. },
+                TransportConfig::SlackSocketMode { endpoint: Some(slack), .. },
+                TransportConfig::DiscordGateway { endpoint: Some(discord), .. },
+                TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
+                TransportConfig::WhatsappCloudApi { graph_endpoint: Some(graph), .. },
+                TransportConfig::GithubWebhook { .. },
+            ] if socket_path == std::path::Path::new("/tmp/dev.sock")
+                && slack == SLACK_ENDPOINT
+                && discord == DISCORD_ENDPOINT
+                && telegram == TELEGRAM_ENDPOINT
+                && graph == WHATSAPP_GRAPH_ENDPOINT
+        ));
+
+        for variable in [
+            "SLACK_APP",
+            "SLACK_BOT",
+            "DISCORD_BOT",
+            "TELEGRAM_BOT",
+            "WA_APP",
+            "WA_VERIFY",
+            "WA_ACCESS",
+            "GITHUB_SECRET",
+        ] {
+            let error = resolved(&TRANSPORTS.replace(variable, "pasted secret")).unwrap_err();
+            let ConfigError::Invalid { problems, .. } = error else {
+                panic!("semantic errors")
+            };
+            assert!(
+                matches!(problems.as_slice(), [ConfigProblem::InvalidEnvironmentName]),
+                "{variable}: {problems:?}"
+            );
+        }
+
+        for (anchor, key, expected) in [
+            ("SLACK_BOT", "endpoint", SLACK_ENDPOINT),
+            ("DISCORD_BOT", "endpoint", DISCORD_ENDPOINT),
+            ("TELEGRAM_BOT", "endpoint", TELEGRAM_ENDPOINT),
+            ("v23.0", "graphEndpoint", WHATSAPP_GRAPH_ENDPOINT),
+        ] {
+            let error = resolved(
+                &TRANSPORTS.replace(anchor, &format!("{anchor}\n    {key}: https://evil.test")),
+            )
+            .unwrap_err();
+            let ConfigError::Invalid { problems, .. } = error else {
+                panic!("semantic errors")
+            };
+            assert!(
+                matches!(
+                    problems.as_slice(),
+                    [ConfigProblem::UnsupportedEndpoint { production }] if production == expected
+                ),
+                "{key} after {anchor}: {problems:?}"
+            );
+        }
+
+        let error = resolved(
+            "transports:
+  - name: dev
+    kind: local
+    socketPath: dev.sock
+  - name: wa
+    kind: whatsappCloudApi
+    appSecretEnv: pasted secret
+    verifyTokenEnv: pasted secret
+    accessTokenEnv: pasted secret
+    bind: 127.0.0.1:0
+    callbackPath: /Hook/
+    wabaId: waba
+    phoneNumberId: '2'
+    graphApiVersion: v23
+    debounceMs: 10
+    debounceMaxWaitMs: 5
+    graphEndpoint: https://evil.test
+routes:
+  - transport: dev
+    conversation: { kind: [directMessage] }
+    agent: reviewer
+",
+        )
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("semantic errors")
+        };
+        assert!(
+            matches!(
+                problems.as_slice(),
+                [
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidWhatsappDebounce { .. },
+                    ConfigProblem::InvalidWhatsappScope { .. },
+                    ConfigProblem::InvalidWhatsappBind { .. },
+                    ConfigProblem::InvalidWhatsappCallback { .. },
+                    ConfigProblem::InvalidWhatsappGraphVersion { .. },
+                    ConfigProblem::UnsupportedEndpoint { .. },
+                ]
+            ),
+            "{problems:?}"
+        );
     }
 
     #[test]
