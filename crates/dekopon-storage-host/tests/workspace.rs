@@ -149,6 +149,11 @@ fn text(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+fn held(pool: &Pool) -> (u64, u64) {
+    let usage = pool.usage();
+    (usage.used_bytes, usage.files)
+}
+
 fn refusal(error: WorkspaceError) -> QuotaRefusal {
     let Failure::QuotaExceeded(refusal) = error.failure else {
         panic!("expected a quota refusal, got {error:?}");
@@ -351,13 +356,13 @@ fn an_explicit_discard_keeps_the_old_file_and_a_failed_invocation_commits_nothin
     let host = fixture.open(FsConfig::default());
     let pool = pool_of(&host);
     put(&pool, "f", b"old").unwrap();
-    let baseline = pool.usage();
+    let baseline = held(&pool);
 
     let mut staged = pool.stage("f", StageFrom::Empty).unwrap();
     staged.write_at(0, b"discarded").unwrap();
     staged.discard();
     assert_eq!(read_all(&pool, "f").unwrap(), b"old");
-    assert_eq!(pool.usage(), baseline);
+    assert_eq!(held(&pool), baseline);
 
     let mut failed = session(&host, AT);
     let mut staged = failed.pool().stage("f", StageFrom::Current).unwrap();
@@ -371,7 +376,7 @@ fn an_explicit_discard_keeps_the_old_file_and_a_failed_invocation_commits_nothin
     );
     failed.finish(false).unwrap();
     assert_eq!(read_all(&pool, "f").unwrap(), b"old");
-    assert_eq!(pool.usage(), baseline);
+    assert_eq!(held(&pool), baseline);
 
     let mut succeeded = session(&host, AT);
     let mut staged = succeeded.pool().stage("f", StageFrom::Current).unwrap();
@@ -826,7 +831,7 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     put(&pool, "a", b"old a").unwrap();
     put(&pool, "b", b"old b").unwrap();
     pool.create_directory("d").unwrap();
-    let baseline = pool.usage();
+    let baseline = held(&pool);
 
     let mut invocation = session(&host, AT);
     commit(&mut invocation, "a", b"new a");
@@ -839,7 +844,7 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     assert_eq!(read_all(&pool, "b").unwrap(), b"old b");
     assert!(pool.stat("c").unwrap().is_none());
     pool.create_directory("d").unwrap();
-    assert_eq!(pool.usage(), baseline);
+    assert_eq!(held(&pool), baseline);
     assert_eq!(stage_files(&fixture), 0);
 
     let mut invocation = session(&host, AT);
@@ -850,7 +855,7 @@ fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writ
     assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
     assert_eq!(read_all(&pool, "d/f").unwrap(), b"f");
     assert_eq!(pool.usage().used_bytes, 8 + 5 + 1);
-    assert_eq!(pool.usage().files, baseline.files + 1);
+    assert_eq!(pool.usage().files, baseline.1 + 1);
     assert_eq!(stage_files(&fixture), 0);
 }
 
@@ -885,4 +890,18 @@ fn staging_the_current_file_is_refused_before_it_is_copied() {
     assert_eq!(stage_files(&fixture), 0);
     assert_eq!(pool.usage().used_bytes, 2 * MIB);
     assert_eq!(pool.usage().files, 1);
+}
+
+#[test]
+fn staging_onto_a_directory_is_refused_at_stage() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(64 * MIB, 4 * MIB, 4 * MIB, 50));
+    let pool = pool_of(&host);
+    pool.create_directory("d").unwrap();
+    for from in [StageFrom::Empty, StageFrom::Current] {
+        let error = pool.stage("d", from).unwrap_err();
+        assert_eq!(error.failure, Failure::IsADirectory);
+    }
+    assert_eq!(held(&pool), (0, 1));
+    assert_eq!(stage_files(&fixture), 0);
 }

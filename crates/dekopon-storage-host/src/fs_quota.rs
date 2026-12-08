@@ -64,7 +64,6 @@ impl Default for PoolLimits {
 }
 
 impl FsConfig {
-    /// Reports every conflict together: one alone as itself, several as `Conflicts`.
     pub fn validate(&self) -> Result<(), StorageConfigError> {
         let pool = self.per_pool;
         let mut conflicts = [
@@ -137,7 +136,7 @@ pub enum QuotaLimit {
 }
 
 impl QuotaLimit {
-    /// These strings reach agents and logs: each names its `storage.fs` key.
+    // These strings reach agents and logs, so each names its `storage.fs` key.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -150,8 +149,7 @@ impl QuotaLimit {
     }
 }
 
-/// `used` and `cap` are bytes, or entries for `PoolFiles`; for `FreeDisk`, `used` is the free
-/// space and `cap` the floor.
+// For `FreeDisk`, `used` is the free space and `cap` the floor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuotaRefusal {
     pub limit: QuotaLimit,
@@ -163,11 +161,13 @@ pub struct QuotaRefusal {
 #[derive(Debug)]
 pub(crate) struct BrokerLedger {
     used: AtomicU64,
-    /// Bytes reserved whose writes have not landed: the free-disk check can't see them yet.
+    // Bytes admitted whose writes have not landed: statvfs can't see them yet.
     in_flight: AtomicU64,
     max_total_bytes: u64,
     min_free_disk_bytes: u64,
     volume: PathBuf,
+    #[cfg(test)]
+    pub(crate) fake_free: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -217,6 +217,8 @@ impl BrokerLedger {
             max_total_bytes: config.max_total_bytes,
             min_free_disk_bytes: config.min_free_disk_bytes,
             volume,
+            #[cfg(test)]
+            fake_free: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -225,6 +227,13 @@ impl BrokerLedger {
     }
 
     fn free_disk(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let fake = self.fake_free.load(Ordering::Acquire);
+            if fake != u64::MAX {
+                return fake;
+            }
+        }
         rustix::fs::statvfs(&self.volume)
             .map(|stat| stat.f_bavail.saturating_mul(stat.f_frsize))
             .unwrap_or(0)
@@ -246,6 +255,14 @@ impl BrokerLedger {
             pool.used.fetch_sub(bytes, Ordering::AcqRel);
             return Err(refusal(QuotaLimit::TotalBytes, used, self.max_total_bytes));
         }
+        Ok(())
+    }
+
+    // Every successful hold must be settled once its write has landed or failed.
+    pub(crate) fn hold_disk(&self, bytes: u64) -> Result<(), QuotaRefusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let pending = self
             .in_flight
             .fetch_add(bytes, Ordering::AcqRel)
@@ -253,17 +270,16 @@ impl BrokerLedger {
         let free = self.free_disk();
         if free.saturating_sub(pending) < self.min_free_disk_bytes {
             self.settle_disk(bytes);
-            self.release_bytes(pool, bytes);
-            return Err(refusal(
-                QuotaLimit::FreeDisk,
-                free.saturating_sub(pending - bytes),
-                self.min_free_disk_bytes,
-            ));
+            return Err(QuotaRefusal {
+                limit: QuotaLimit::FreeDisk,
+                used: free.saturating_sub(pending - bytes),
+                cap: self.min_free_disk_bytes,
+                requested: bytes,
+            });
         }
         Ok(())
     }
 
-    /// The write a successful `reserve_bytes` admitted has landed, or failed.
     pub(crate) fn settle_disk(&self, bytes: u64) {
         self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
     }
@@ -339,32 +355,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn concurrent_reservations_cannot_spend_the_same_disk_headroom() {
-        let volume = std::env::temp_dir();
-        let probe = BrokerLedger::new(&FsConfig::default(), volume.clone(), 0);
-        let free = probe.free_disk();
+    fn concurrent_holds_cannot_spend_the_same_disk_headroom() {
         let chunk = 64 * MIB;
-        assert!(free > 4 * chunk, "the test volume has room");
         let config = FsConfig {
-            min_free_disk_bytes: free - chunk - chunk / 2,
-            max_total_bytes: u64::MAX,
+            min_free_disk_bytes: GIB,
             ..FsConfig::default()
         };
-        let ledger = BrokerLedger::new(&config, volume, 0);
-        let pool = PoolLedger::new(
-            PoolLimits {
-                max_bytes: u64::MAX,
-                ..PoolLimits::default()
-            },
-            0,
-            0,
+        let ledger = BrokerLedger::new(&config, PathBuf::new(), 0);
+        ledger
+            .fake_free
+            .store(GIB + chunk + chunk / 2, Ordering::Release);
+        ledger.hold_disk(chunk).unwrap();
+        let refused = ledger.hold_disk(chunk).unwrap_err();
+        assert_eq!(
+            (refused.limit, refused.used, refused.requested),
+            (QuotaLimit::FreeDisk, GIB + chunk / 2, chunk)
         );
-        ledger.reserve_bytes(&pool, chunk).unwrap();
-        let refused = ledger.reserve_bytes(&pool, chunk).unwrap_err();
-        assert_eq!(refused.limit, QuotaLimit::FreeDisk);
+        let pool = PoolLedger::new(PoolLimits::default(), 0, 0);
         assert_eq!(ledger.usage(&pool).limiting, QuotaLimit::FreeDisk);
         ledger.settle_disk(chunk);
-        ledger.release_bytes(&pool, chunk);
-        ledger.reserve_bytes(&pool, chunk).unwrap();
+        ledger.hold_disk(chunk).unwrap();
     }
 }

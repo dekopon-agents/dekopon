@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
+const BLOCK: u64 = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
@@ -154,8 +155,7 @@ struct Shared {
     stage_seq: AtomicU64,
 }
 
-/// The map's lock never covers I/O on a pool's files: only creating a new pool's directories,
-/// and the sweeper's rename of an idle pool, which must exclude a concurrent lookup.
+// The map's lock never covers pool file I/O: only pool creation and the sweeper's rename.
 #[derive(Debug)]
 pub(crate) struct Workspace {
     pools_root: PathBuf,
@@ -177,9 +177,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 impl Workspace {
-    /// Stage files were never committed, so boot deletes them with any swept pool left in the
-    /// trash. The directory is made by the first pool, so a broker that never grants `workspace`
-    /// leaves the storage root as an older broker expects it.
+    // Stage files were never committed, so boot deletes them.
     pub(crate) fn boot(root: &Path, config: FsConfig) -> Result<Self, StorageHostError> {
         let io_error = |path: &Path| {
             let path = path.to_owned();
@@ -253,6 +251,8 @@ impl Workspace {
         if let Some(pool) = pools.get(identity) {
             return Ok(Arc::clone(pool));
         }
+        // Made here, not at boot, so a broker that never grants `workspace` leaves the root as an
+        // older broker expects it.
         let dir = self.pools_root.join(identity.key_path());
         for sub in ["tree", "stage"] {
             let path = dir.join(sub);
@@ -300,9 +300,8 @@ impl Workspace {
                 .join(self.trash_seq.fetch_add(1, Ordering::AcqRel).to_string());
             let moved = {
                 let mut pools = self.pools.lock();
-                // The map and our `pool` are the only holders, so no invocation is inside it, and
-                // none can start until the lock drops, by when the pool is gone from the map. One
-                // may have used it since the first idle check, so that check runs again here.
+                // No session can take the pool while this lock is held, but one may have used it since the
+                // first check.
                 if Arc::strong_count(&pool) != 2 || !pool.idle_for(*ttl, now) {
                     continue;
                 }
@@ -333,8 +332,11 @@ impl Workspace {
         summary
     }
 
-    /// Best effort: publishes already flushed their data, so this reaches the renames.
+    // Publishes already flushed their data, so this reaches only the renames.
     pub(crate) fn flush(&self) {
+        if !self.pools_root.is_dir() {
+            return;
+        }
         #[cfg(target_os = "linux")]
         let flushed = File::open(&self.pools_root)
             .and_then(|root| rustix::fs::syncfs(&root).map_err(std::io::Error::from));
@@ -487,8 +489,8 @@ impl Pool {
         error
     }
 
-    /// Takes no lock: the handle pins the file it opened, so a later commit, rename or remove of
-    /// the path changes nothing it reads.
+    // Lock-free: the handle pins the opened file, so later commits, renames and removes don't
+    // change what it reads.
     pub fn open(&self, raw: &str) -> Result<WorkspaceFile, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         let file = File::open(self.host_path(&path)).map_err(host_failure(&path))?;
@@ -507,7 +509,6 @@ impl Pool {
         }
     }
 
-    /// Names in byte order after `cursor`, the last name of the previous page.
     pub fn list(
         &self,
         raw: &str,
@@ -557,7 +558,6 @@ impl Pool {
         })
     }
 
-    /// Nothing at `path` changes until the write is published.
     pub fn stage(
         self: &Arc<Self>,
         raw: &str,
@@ -573,6 +573,9 @@ impl Pool {
             Some(Ok(_)) => return Err(WorkspaceError::new(&path, Failure::NotADirectory)),
             Some(Err(error)) => return Err(WorkspaceError::io(&path, &error)),
             None => return Err(WorkspaceError::new(&path, Failure::InvalidPath)),
+        }
+        if dest.is_dir() {
+            return Err(WorkspaceError::new(&path, Failure::IsADirectory));
         }
         BrokerLedger::reserve_entry(&self.ledger).map_err(|refusal| self.refuse(&path, refusal))?;
         let temp = self.stage_name();
@@ -642,7 +645,6 @@ impl Pool {
         Ok(())
     }
 
-    /// Atomic, at once. Replaces a file at `to`, or an empty directory with a directory.
     pub fn rename(&self, from_raw: &str, to_raw: &str) -> Result<(), WorkspaceError> {
         let from =
             WsPath::parse(from_raw).map_err(|failure| WorkspaceError::at(from_raw, failure))?;
@@ -747,8 +749,8 @@ impl WorkspaceFile {
     }
 }
 
-/// The private file behind a staged write. Dropping it unpublished deletes the file and returns
-/// its quota, which is how discard, a failed invocation and an abandoned handle all end.
+// Dropping it unpublished deletes the file and returns its quota: discard, a failed invocation
+// and an abandoned handle all end here.
 #[derive(Debug)]
 struct Staging {
     pool: Arc<Pool>,
@@ -760,12 +762,9 @@ struct Staging {
 }
 
 impl Staging {
-    /// The returned hold keeps the new bytes counted against the free-disk floor until the
-    /// write that needs them has landed.
-    fn grow_to(&mut self, end: u64) -> Result<DiskHold, WorkspaceError> {
-        let shared = Arc::clone(&self.pool.shared);
+    fn grow_to(&mut self, end: u64) -> Result<(), WorkspaceError> {
         if end <= self.reserved {
-            return Ok(DiskHold { shared, bytes: 0 });
+            return Ok(());
         }
         let limits = self.pool.ledger.limits;
         if end > limits.max_file_bytes {
@@ -779,16 +778,29 @@ impl Staging {
                 },
             ));
         }
-        let bytes = end - self.reserved;
-        shared
+        self.pool
+            .shared
             .ledger
-            .reserve_bytes(&self.pool.ledger, bytes)
+            .reserve_bytes(&self.pool.ledger, end - self.reserved)
             .map_err(|refusal| self.pool.refuse(&self.path, refusal))?;
         self.reserved = end;
+        Ok(())
+    }
+
+    // Admission counts allocation, not length: filling a hole allocates without growing the file,
+    // and the filesystem allocates whole blocks.
+    fn reserve_write(&mut self, offset: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
+        let start = offset.min(self.reserved) / BLOCK * BLOCK;
+        self.grow_to(end)?;
+        let bytes = end.div_ceil(BLOCK) * BLOCK - start;
+        let shared = Arc::clone(&self.pool.shared);
+        if let Err(refusal) = shared.ledger.hold_disk(bytes) {
+            self.reconcile()?;
+            return Err(self.pool.refuse(&self.path, refusal));
+        }
         Ok(DiskHold { shared, bytes })
     }
 
-    /// Returns any reservation the file did not grow into, after a short or failed write.
     fn reconcile(&mut self) -> Result<(), WorkspaceError> {
         let len = self
             .file
@@ -805,8 +817,8 @@ impl Staging {
         Ok(())
     }
 
-    /// Reserves the committed file's length before copying it. Committed files are only ever
-    /// replaced, never written in place, so the open handle's bytes can't change underneath.
+    // Committed files are only ever replaced, never written in place, so the open handle's
+    // bytes can't change after its length is reserved.
     fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
         let mut source = match File::open(dest) {
             Ok(source) => source,
@@ -817,15 +829,13 @@ impl Staging {
         if meta.is_dir() {
             return Err(WorkspaceError::new(&self.path, Failure::IsADirectory));
         }
-        let _hold = self.grow_to(meta.len())?;
+        let _hold = self.reserve_write(0, meta.len())?;
         let copied = io::copy(&mut source, &mut self.file);
         self.reconcile()?;
         copied.map(drop).map_err(host_failure(&self.path))
     }
 }
 
-/// A reservation not yet on disk. While it lives, the free-disk check counts it, so two writers
-/// can't both spend the same headroom above the floor.
 struct DiskHold {
     shared: Arc<Shared>,
     bytes: u64,
@@ -837,7 +847,6 @@ impl Drop for DiskHold {
     }
 }
 
-/// One committed write moved into place, and what undoes it.
 struct Swap {
     dest: PathBuf,
     backup: Option<(PathBuf, u64)>,
@@ -855,10 +864,8 @@ impl Swap {
     }
 }
 
-/// Publishes every write or none. All bytes are flushed before anything moves; then, under the
-/// per-path lock, each replaced file is hard-linked aside before the rename, so a later failure
-/// renames every earlier one back. The lock covers the old files' sizes, the renames and the
-/// ledger update, so two publishes to one path can't both credit the same replaced bytes.
+// Each replaced file is hard-linked aside under the per-path lock before its rename, so an
+// error renames earlier swaps back and two publishes can't both credit the same replaced bytes.
 fn publish_all(pool: &Pool, mut writes: Vec<Staging>) -> Result<(), WorkspaceError> {
     for staging in &mut writes {
         staging.reconcile()?;
@@ -939,14 +946,12 @@ fn remove_stage_file(path: &Path) {
     }
 }
 
-/// A write in progress; private until published, or committed and its invocation succeeds.
 #[derive(Debug)]
 pub struct StagedFile {
     staging: Staging,
 }
 
 impl StagedFile {
-    /// Reserves quota as the file grows; takes no lock. An empty write grows nothing.
     pub fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WorkspaceError> {
         if bytes.is_empty() {
             return Ok(());
@@ -954,7 +959,7 @@ impl StagedFile {
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| WorkspaceError::new(&self.staging.path, Failure::Io))?;
-        let _hold = self.staging.grow_to(end)?;
+        let _hold = self.staging.reserve_write(offset, end)?;
         if let Err(error) = self.staging.file.write_all_at(bytes, offset) {
             self.staging.reconcile()?;
             return Err(WorkspaceError::io(&self.staging.path, &error));
@@ -976,7 +981,6 @@ impl StagedFile {
         ))
     }
 
-    /// Replaces the path now; a failed invocation does not undo it.
     pub fn publish(self) -> Result<(), WorkspaceError> {
         let pool = Arc::clone(&self.staging.pool);
         publish_all(&pool, vec![self.staging])
@@ -1031,8 +1035,6 @@ impl WorkspaceSession {
         }
     }
 
-    /// Counts one host call and returns how many bytes a read may take; past the
-    /// per-invocation budget the invocation fails, as with the other storage interfaces.
     pub fn charge_read(&mut self, max_bytes: u32) -> Result<u32, StorageHostError> {
         self.charge_call()?;
         let left = self
@@ -1079,13 +1081,11 @@ impl WorkspaceSession {
         }
     }
 
-    /// Publishes at this invocation's successful finish.
     pub fn commit(&mut self, staged: StagedFile) {
         self.committed.push(staged.staging);
     }
 
-    /// On success, publishes every committed write, in commit order, or none of them; a
-    /// publish that fails fails the invocation. Otherwise drops them all, keeping the old files.
+    // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         let committed = self.committed.len() as u64;
         let published = succeeded.then(|| publish_all(&self.pool, self.committed));
@@ -1118,5 +1118,91 @@ impl WorkspaceSession {
             return Err(StorageHostError::Io);
         }
         Ok(evidence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dekopon_capability::ConversationLevel;
+
+    use super::*;
+    use crate::pool_identity::{AttestedConversation, PoolIsolation};
+
+    const MIB: u64 = 1024 * 1024;
+    const FLOOR: u64 = 1024 * MIB;
+
+    fn pool(workspace: &Workspace) -> Arc<Pool> {
+        let identity = PoolIdentity::new(
+            "ergo",
+            ConversationLevel::Thread,
+            PoolIsolation::Shared,
+            &AttestedConversation {
+                transport_kind: "local".to_owned(),
+                transport: "local".to_owned(),
+                channel: "c".to_owned(),
+                thread: None,
+            },
+        );
+        workspace.pool(&identity).unwrap()
+    }
+
+    fn refused(error: WorkspaceError) -> QuotaRefusal {
+        let Failure::QuotaExceeded(refusal) = error.failure else {
+            panic!("expected a quota refusal, got {error:?}");
+        };
+        refusal
+    }
+
+    #[test]
+    fn a_write_into_a_hole_is_admitted_against_the_disk_it_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = FsConfig {
+            min_free_disk_bytes: FLOOR,
+            ..FsConfig::default()
+        };
+        let workspace = Workspace::boot(dir.path(), config).unwrap();
+        let headroom = |bytes| {
+            workspace
+                .shared
+                .ledger
+                .fake_free
+                .store(FLOOR + bytes, Ordering::Release);
+        };
+        headroom(64 * MIB);
+        let pool = pool(&workspace);
+        let mut sparse = pool.stage("sparse", StageFrom::Empty).unwrap();
+        sparse.write_at(8 * MIB - 1, b"x").unwrap();
+        let mut other = pool.stage("other", StageFrom::Empty).unwrap();
+        other.write_at(0, &vec![1; 16 * MIB as usize]).unwrap();
+        headroom(4 * MIB);
+
+        let fill = refused(
+            sparse
+                .write_at(0, &vec![2; 8 * MIB as usize - 1])
+                .unwrap_err(),
+        );
+        assert_eq!(
+            (fill.limit, fill.used, fill.requested),
+            (QuotaLimit::FreeDisk, FLOOR + 4 * MIB, 8 * MIB)
+        );
+        let extend = refused(
+            sparse
+                .write_at(5 * MIB, &vec![3; 5 * MIB as usize])
+                .unwrap_err(),
+        );
+        assert_eq!(
+            (extend.limit, extend.requested),
+            (QuotaLimit::FreeDisk, 5 * MIB)
+        );
+
+        let usage = pool.usage();
+        assert_eq!(usage.used_bytes, 24 * MIB, "logical lengths are unchanged");
+        assert_eq!(
+            (usage.limiting, usage.headroom_bytes),
+            (QuotaLimit::FreeDisk, 4 * MIB),
+            "refused holds are settled"
+        );
+        sparse.write_at(0, &vec![4; 4 * MIB as usize]).unwrap();
+        assert_eq!(pool.usage().headroom_bytes, 4 * MIB);
     }
 }
