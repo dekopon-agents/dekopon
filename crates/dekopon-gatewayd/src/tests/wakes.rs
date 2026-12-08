@@ -744,9 +744,9 @@ async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
 
     assert!(driver.replies().is_empty(), "{:?}", driver.replies());
     assert_eq!(models.requests(), 0);
-    let refused = SystemTime::now();
-    assert!(due(refused + Duration::from_secs(29)).is_empty());
-    let mut reoffered = due(refused + Duration::from_secs(31));
+    let deadline = store.next_at().expect("the refused wake is scheduled");
+    assert!(due(deadline - Duration::from_millis(1)).is_empty());
+    let mut reoffered = due(deadline);
     assert_eq!(reoffered.len(), 1);
     drop(held);
 
@@ -754,7 +754,7 @@ async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
 
     assert_eq!(driver.replies(), ["it merged"]);
     assert_eq!(triggers(&mut observed), [Trigger::Wake]);
-    assert!(due(refused + Duration::from_secs(120)).is_empty());
+    assert!(due(deadline + Duration::from_secs(120)).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
