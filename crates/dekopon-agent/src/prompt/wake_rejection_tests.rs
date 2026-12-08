@@ -3,10 +3,13 @@ use std::time::Duration;
 use dekopon_test_support::{CaptureLayer, Record};
 use tracing_subscriber::layer::SubscriberExt as _;
 
+use dekopon_shell::ScriptOutcome;
+use serde_json::{Value, json};
+
 use super::{
-    AssistantTurn, ModelFunctionCall, ModelMessage, ModelToolCall, Mutex, PromptError,
-    PromptOutcome, RecordingRuntime, ScriptedModel, SessionInputs, answer, limits,
-    run_prompt_session,
+    AssistantTurn, DECLINE_AFTER_WORK_RESULT, ModelFunctionCall, ModelMessage, ModelToolCall,
+    Mutex, PromptError, PromptOutcome, RecordingRuntime, ReplyDisposition, ScriptRuntime,
+    ScriptedModel, SessionInputs, answer, decline, limits, run_prompt_session,
 };
 use crate::wake::{WAKE_TOOL_NAME, WakeId, WakeRefusal, WakeRegistrar, WakeRequest, WakeSummary};
 
@@ -279,4 +282,104 @@ fn wake_rejections(records: &[Record]) -> Vec<(&str, &str)> {
             Record::Event { .. } | Record::Span { .. } => None,
         })
         .collect()
+}
+
+#[derive(Default)]
+struct AuthorizingRuntime(Mutex<u32>);
+
+impl ScriptRuntime for AuthorizingRuntime {
+    fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
+        *self.0.lock() += 1;
+        true
+    }
+
+    fn run_script(&self, _script: &str, _participant: Option<&str>) -> ScriptOutcome {
+        panic!("no script runs in a wake-only session");
+    }
+
+    fn capability_calls_used(&self) -> u32 {
+        *self.0.lock()
+    }
+}
+
+#[test]
+fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
+    let registrar = PendingWake::default();
+    let runtime = AuthorizingRuntime::default();
+    let model = ScriptedModel::new([
+        wake_call("wake", OBSERVED),
+        decline(json!({})),
+        answer("Scheduled a reminder."),
+    ]);
+
+    let outcome = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("maybe remind me", limits(4, 4))
+            .with_optional_reply()
+            .with_authorized_wakes(&registrar),
+        &[],
+    )
+    .0
+    .expect("the model reports the wake instead of hiding it");
+
+    assert_eq!(outcome.disposition, ReplyDisposition::Send);
+    assert_eq!(outcome.answer, "Scheduled a reminder.");
+    assert_eq!(outcome.capability_invocations, 1);
+    assert_eq!(registrar.list().len(), 1);
+    assert!(
+        model
+            .tool_messages()
+            .iter()
+            .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+    );
+}
+
+#[test]
+fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
+    let runtime = AuthorizingRuntime(Mutex::new(1));
+    let model = ScriptedModel::new([decline(json!({}))]);
+
+    let outcome = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("side talk", limits(4, 4)).with_optional_reply(),
+        &[],
+    )
+    .0
+    .expect("a turn that ran nothing may decline");
+
+    assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
+    assert_eq!(outcome.capability_invocations, 1);
+}
+
+#[test]
+fn a_wake_after_calls_spent_before_the_session_still_forces_a_reply_reporting_the_live_count() {
+    let registrar = PendingWake::default();
+    let runtime = AuthorizingRuntime(Mutex::new(1));
+    let model = ScriptedModel::new([
+        wake_call("wake", OBSERVED),
+        decline(json!({})),
+        answer("Scheduled a reminder."),
+    ]);
+
+    let outcome = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("maybe remind me", limits(4, 4))
+            .with_optional_reply()
+            .with_authorized_wakes(&registrar),
+        &[],
+    )
+    .0
+    .expect("the model reports the wake instead of hiding it");
+
+    assert_eq!(outcome.disposition, ReplyDisposition::Send);
+    assert_eq!(outcome.capability_invocations, 2);
+    assert!(
+        model
+            .tool_messages()
+            .iter()
+            .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+    );
 }
