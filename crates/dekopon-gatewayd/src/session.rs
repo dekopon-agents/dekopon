@@ -2579,6 +2579,11 @@ async fn session_turn(
         &message.conversation,
         (!shared_state && !room_journal).then(|| message.subject.name()),
     );
+    let mut seal_key = if room_journal && message.is_slack_group_dm() {
+        key.slack_room(slack_history::room_thread(route, message))
+    } else {
+        key.clone()
+    };
     if room_journal {
         key = key.slack_room_participant(message.subject.name());
     }
@@ -2619,7 +2624,7 @@ async fn session_turn(
     };
     let mut sealed = sealed_conversation(
         runner,
-        &key,
+        &seal_key,
         route
             .memory
             .window()
@@ -2813,9 +2818,10 @@ async fn session_turn(
             },
             message.conversation.thread.clone(),
         );
+        seal_key = key.clone();
         sealed = sealed_conversation(
             runner,
-            &key,
+            &seal_key,
             route
                 .memory
                 .window()
@@ -3840,6 +3846,7 @@ async fn session_turn(
                         StoppedTurn {
                             cancellation: &cancellation,
                             principal: principal.as_ref(),
+                            seal_key: &seal_key,
                             deferred,
                         },
                     )
@@ -3988,6 +3995,7 @@ async fn session_turn(
             StoppedTurn {
                 cancellation: &cancellation,
                 principal: principal.as_ref(),
+                seal_key: &seal_key,
                 deferred,
             },
         )
@@ -4449,6 +4457,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
 struct StoppedTurn<'a> {
     cancellation: &'a SessionCancellation,
     principal: Option<&'a PrincipalId>,
+    seal_key: &'a ConversationKey,
     deferred: Deferred,
 }
 
@@ -4463,6 +4472,7 @@ async fn stopped(
     let StoppedTurn {
         cancellation,
         principal,
+        seal_key,
         mut deferred,
     } = turn;
     tracing::info!(
@@ -4499,7 +4509,7 @@ async fn stopped(
     .await;
     crate::memory::generation::drain(runner, deferred).await;
     if seals {
-        if !seal_conversation(runner, route, message, key).await {
+        if !seal_conversation(runner, route, message, seal_key).await {
             remember_stop(runner, key, StopCause::Cancelled(by));
         }
         runner.conversations.remove(key, EvictionReason::Sealed);

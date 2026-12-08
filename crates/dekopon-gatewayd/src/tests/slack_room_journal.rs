@@ -1904,3 +1904,117 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
         "{files:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn another_group_speaker_recalls_nothing_from_before_a_room_timeout() {
+    let root = "1700000000.000001";
+    for (level, bob_root) in [
+        (MemoryLevel::Thread, root),
+        (MemoryLevel::Channel, "1700000000.000009"),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                mapped("alice", "cli-probe.upper"),
+                mapped("bob", "cli-probe.upper"),
+            ],
+        )
+        .await;
+        let mut runner = journaled_runner(
+            broker,
+            Arc::new(ModelScript::new([answer("FIRST-ANSWER")])),
+            journal.path(),
+        );
+        let mut route = level_route(level);
+        route.max_duration = Some(Duration::from_secs(30));
+        let driver = Arc::new(RoomDriver::default());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            room_message("u1", root, root, "FIRST-QUESTION"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let (model, session) = begin_parked_turn(
+            &mut runner,
+            route.clone(),
+            room_message("u1", "1700000000.000002", root, "LONG-QUESTION"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        finish_wall_clock_turn(&model, session).await;
+        let next = ModelScript::new([answer("fresh")]);
+        Arc::get_mut(&mut runner).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        run_session(
+            runner,
+            route,
+            room_message("u2", "1700000000.000003", bob_root, "BOB-QUESTION"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = joined(&next.prompt(0));
+        assert!(prompt.contains("BOB-QUESTION"), "{level:?}: {prompt}");
+        assert!(
+            ["FIRST-QUESTION", "FIRST-ANSWER", "LONG-QUESTION"]
+                .iter()
+                .all(|text| !prompt.contains(text)),
+            "{level:?}: {prompt}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_speaker_in_a_timed_out_private_thread_hits_the_seal() {
+    for still_followed in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                mapped("bob", "cli-probe.upper"),
+            ],
+        )
+        .await;
+        let mut runner =
+            journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
+        let mut route = room_route();
+        route.conversation.kind = ConversationKindMatch::Kinds(vec![ConversationKind::Thread]);
+        route.max_duration = Some(Duration::from_secs(30));
+        let root = "1700000000.000001";
+        let in_thread = |user: &str, id: &str, followed: bool| {
+            let mut inbound = room_message(user, id, root, "question");
+            inbound.conversation.kind = ConversationKind::Thread;
+            inbound.slack_private_follow = followed;
+            inbound
+        };
+        let driver = Arc::new(RoomDriver::default());
+        let (model, session) = begin_parked_turn(
+            &mut runner,
+            route.clone(),
+            in_thread("u1", root, true),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        finish_wall_clock_turn(&model, session).await;
+        let next = ModelScript::new([answer("LEAKED")]);
+        Arc::get_mut(&mut runner).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
+        run_session(
+            runner,
+            route,
+            in_thread("u2", "1700000000.000002", still_followed),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(next.requests(), 0, "still followed: {still_followed}");
+        assert_eq!(
+            driver.0.lock().last().unwrap().1,
+            crate::session::SEALED_THREAD_REPLY
+        );
+    }
+}
