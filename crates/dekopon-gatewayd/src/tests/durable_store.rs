@@ -784,6 +784,62 @@ fn an_interrupted_job_is_reported_with_its_deadline_within_one_boot() {
     assert_eq!(store.reserved_job_ids(), Some(JobId::new(4)));
 }
 
+fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    {
+        let acquired = acquire(&path);
+        let jobs = Arc::new(
+            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4))
+                .with_durable(Some(Arc::clone(&acquired.store)), None),
+        );
+        let message = wakes::slack_message("anchor");
+        let admitted = jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&message),
+                    message.received_at.into_std(),
+                ),
+                anchor(),
+                None,
+                Arc::from("sleep 600"),
+                &dekopon_test_support::shell_threads(),
+            )
+            .expect("the job is admitted");
+        acquired
+            .store
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 1, crate::store::millis(now) + 60_000)),
+            )])
+            .unwrap();
+        if owner_stops_first {
+            assert!(jobs.cancel_owner(&crate::transport::CancelRequest {
+                transport: message.transport.clone(),
+                conversation_id: message.conversation.key(),
+                subject: message.subject.name().canonical(),
+                via: dekopon_agent::CancelVia::StopReply,
+            }));
+        }
+        jobs.seal();
+        drop(admitted);
+    }
+    let acquired = acquire(&path);
+    let (_store, replay) = restored(&acquired, now);
+    replay.jobs.len()
+}
+
+#[test]
+fn a_job_stopped_by_shutdown_is_reported_at_the_next_boot() {
+    assert_eq!(surviving_jobs_after_shutdown(false), 1);
+}
+
+#[test]
+fn a_job_cancelled_by_its_owner_leaves_no_row() {
+    assert_eq!(surviving_jobs_after_shutdown(true), 0);
+}
+
 #[test]
 fn a_leave_drops_the_follow_and_the_thread_ownership_in_one_transaction() {
     let directory = temporary();
