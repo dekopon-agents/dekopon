@@ -130,7 +130,7 @@ impl Substitution {
                 "sed: `\\{digit}` in a replacement is a capture-group reference in real sed and is not supported here; write `\\\\{digit}` for a literal backslash"
             )));
         }
-        let replacement = fields[1].replace("\\&", "&");
+        let replacement = unescape_replacement(&fields[1]);
 
         Ok(Self {
             matcher,
@@ -176,14 +176,26 @@ impl Substitution {
                     .sum::<usize>();
                 let _charge = budget.charge_value_bytes(folded_len as u64)?;
                 let folded = line.to_lowercase();
+                let boundaries = line.chars().count() + 1;
+                let _map_charge =
+                    budget.charge_value_bytes((boundaries * size_of::<(usize, usize)>()) as u64)?;
+                let mut map = Vec::with_capacity(boundaries);
+                let mut folded_at = 0;
+                for (original_at, character) in line.char_indices() {
+                    map.push((folded_at, original_at));
+                    folded_at += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+                }
+                map.push((folded.len(), line.len()));
+                let original_at = |folded_at: usize| {
+                    map.binary_search_by_key(&folded_at, |&(folded, _)| folded)
+                        .ok()
+                        .map(|index| map[index].1)
+                };
                 self.emit_matches(
                     line,
-                    folded
-                        .match_indices(needle)
-                        .map(|(start, _)| start..start + needle.len())
-                        .take_while(|range| {
-                            line.is_char_boundary(range.start) && line.is_char_boundary(range.end)
-                        }),
+                    folded.match_indices(needle).filter_map(|(start, _)| {
+                        Some(original_at(start)?..original_at(start + needle.len())?)
+                    }),
                     budget,
                     emit,
                 )
@@ -228,6 +240,26 @@ pub(crate) fn emit_chunks(
         }
     }
     Ok(true)
+}
+
+fn unescape_replacement(replacement: &str) -> String {
+    let mut unescaped = String::with_capacity(replacement.len());
+    let mut characters = replacement.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            unescaped.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some(escaped @ ('\\' | '&')) => unescaped.push(escaped),
+            Some(other) => {
+                unescaped.push('\\');
+                unescaped.push(other);
+            }
+            None => unescaped.push('\\'),
+        }
+    }
+    unescaped
 }
 
 fn group_reference(replacement: &str) -> Option<char> {
@@ -330,6 +362,22 @@ mod tests {
     #[test]
     fn the_i_flag_folds_case() {
         assert_eq!(sed(&["s/A/X/gi"], json!("Banana")).value, json!("BXnXnX"));
+    }
+
+    #[test]
+    fn the_i_flag_edits_the_matched_bytes_when_folding_changes_a_length() {
+        assert_eq!(
+            sed(&["s/tan/X/i"], json!("İstanbul")).value,
+            json!("İsXbul")
+        );
+        assert_eq!(sed(&["s/ος/X/i"], json!("ΟΣ")).value, json!("X"));
+        assert_eq!(sed(&["s/i/y/gi"], json!("İi")).value, json!("İy"));
+    }
+
+    #[test]
+    fn a_doubled_backslash_in_a_replacement_writes_one_backslash() {
+        assert_eq!(sed(&[r"s/a/\\1/"], json!("a")).value, json!(r"\1"));
+        assert_eq!(sed(&[r"s/a/\\\\1/"], json!("a")).value, json!(r"\\1"));
     }
 
     #[test]
