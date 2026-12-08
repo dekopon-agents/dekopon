@@ -17,6 +17,15 @@ from release_prep import (
 
 
 class ReleasePrepTests(unittest.TestCase):
+    def test_repeated_trailers_land_once_in_first_seen_order(self):
+        messages = (
+            "a\n\nChangelog: Fixed: X\nChangelog: Fixed: X\n\nb\n\n"
+            "Changelog: Added: X\nChangelog: Fixed: X\n"
+        )
+        entries = parse_trailers(messages)
+        self.assertEqual(entries["Fixed"], ["X"])
+        self.assertEqual(entries["Added"], ["X"])
+
     def test_squashed_commit_bodies_keep_all_changelog_entries_in_order(self):
         messages = (
             "A squashed change\n\n"
