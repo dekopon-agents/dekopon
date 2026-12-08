@@ -530,6 +530,10 @@ spec:
             - name: DEKOPON_CONSOLE_SUBJECT
               value: {{ . | quote }}
 {{- end }}
+{{- if .Values.otlp.caBundle.configMap }}
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/dekopon-otlp/ca.pem
+{{- end }}
             {{- with .Values.console.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -549,6 +553,11 @@ spec:
 {{- end }}
             - name: console-tmp
               mountPath: /tmp
+{{- if .Values.otlp.caBundle.configMap }}
+            - name: otlp-ca
+              mountPath: /etc/dekopon-otlp
+              readOnly: true
+{{- end }}
 {{- end }}
         {{- else }}
         # No gateway, so the broker is the pod's only regular container. A pod needs at least one,
