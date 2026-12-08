@@ -643,17 +643,14 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
     }
     let certified = rcgen::generate_simple_self_signed(vec![script.hostname.clone()])
         .map_err(|_error| HarnessError::Fixture("certificate generation"))?;
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_error| HarnessError::Fixture("TLS versions"))?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certified.cert.der().clone()],
-        rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-    )
-    .map_err(|_error| HarnessError::Fixture("TLS certificate"))?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .map_err(|_error| HarnessError::Fixture("TLS certificate"))?;
     let listener = runtime().block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address: SocketAddr = listener.local_addr()?;
     let authority = format!("{}:{}", script.hostname, address.port());
