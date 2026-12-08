@@ -31,30 +31,25 @@ pub(crate) fn run_parsed(
         }
     } else {
         let mut pending = Vec::new();
-        let mut charges = Vec::new();
+        let mut pending_charge = None;
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
             budget.charge_step()?;
             let mut rest = chunk.as_slice();
             while !rest.is_empty() {
                 let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
                 let part = &rest[..end.unwrap_or(rest.len())];
-                charges.push(budget.charge_value_bytes(part.len() as u64)?);
+                let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
                 pending.extend_from_slice(part);
                 rest = &rest[part.len()..];
-                if end.is_some()
-                    && !state.line(
-                        std::mem::take(&mut pending),
-                        std::mem::take(&mut charges),
-                        budget,
-                        &mut emit,
-                    )?
-                {
+                if end.is_none() {
+                    pending_charge = Some(charge);
+                } else if !state.line(std::mem::take(&mut pending), charge, budget, &mut emit)? {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
         }
-        if !pending.is_empty() {
-            state.line(pending, charges, budget, &mut emit)?;
+        if let Some(charge) = pending_charge {
+            state.line(pending, charge, budget, &mut emit)?;
         }
     }
     state.finish(budget, &mut emit)?;
@@ -222,12 +217,14 @@ fn flags(
     )
 }
 
+type SortedLine = (Vec<u8>, RetainedBytes);
+
 struct State {
     operation: Operation,
     previous: Vec<u8>,
-    previous_charges: Vec<RetainedBytes>,
+    previous_charge: Option<RetainedBytes>,
     run: usize,
-    sorted: Vec<(Vec<u8>, Vec<RetainedBytes>)>,
+    sorted: Vec<SortedLine>,
     lines: usize,
     words: usize,
     bytes: usize,
@@ -241,7 +238,7 @@ impl State {
         Self {
             operation,
             previous: Vec::new(),
-            previous_charges: Vec::new(),
+            previous_charge: None,
             run: 0,
             sorted: Vec::new(),
             lines: 0,
@@ -303,7 +300,7 @@ impl State {
     fn line(
         &mut self,
         bytes: Vec<u8>,
-        charges: Vec<RetainedBytes>,
+        charge: RetainedBytes,
         budget: &mut Budget,
 
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
@@ -332,14 +329,15 @@ impl State {
                 }
                 if self.run == 0 {
                     self.previous = bytes;
-                    self.previous_charges = charges;
+                    self.previous_charge = Some(charge);
                 }
                 self.run = self.run.saturating_add(1);
                 Ok(true)
             }
             Operation::Sort { .. } => {
                 self.ended = bytes.ends_with(b"\n");
-                self.sorted.push((bytes, charges));
+                let charge = budget.charge_entry::<SortedLine>(Some(charge), 0)?;
+                self.sorted.push((bytes, charge));
                 Ok(true)
             }
             Operation::Wc { .. } => unreachable!(),
@@ -370,7 +368,7 @@ impl State {
             }
         }
         drop(std::mem::take(&mut self.previous));
-        self.previous_charges.clear();
+        self.previous_charge = None;
         self.run = 0;
         Ok(true)
     }
@@ -540,7 +538,7 @@ mod tests {
         });
         let charge = budget.charge_value_bytes(3).expect("one line fits");
         state.previous = b"aa\n".to_vec();
-        state.previous_charges.push(charge);
+        state.previous_charge = Some(charge);
         state.run = 1;
         assert!(
             state

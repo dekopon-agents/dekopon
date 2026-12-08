@@ -943,22 +943,13 @@ fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
         limits,
     );
     assert_eq!(sorted.exit_code, ExitCode::SUCCESS, "{sorted:?}");
-    let long = format!(
-        "printf '%s' '{}' | sort",
-        "x".repeat(2 * 1024 * 1024 + 2048)
-    );
+    let long = format!("echo -n '{}' | sort", "x".repeat(2 * 1024 * 1024 + 2048));
     let refused = run_with(&long, limits);
     assert_ne!(refused.exit_code, ExitCode::SUCCESS, "{refused:?}");
     assert!(refused.output.contains("bytes of values"), "{refused:?}");
     let counted = run_with(
-        &format!(
-            "printf '%s' '{}' | wc -c",
-            "x".repeat(2 * 1024 * 1024 + 2048)
-        ),
-        Limits {
-            max_value_bytes: limits.max_value_bytes + 2 * 1024 * 1024 + 2048,
-            ..limits
-        },
+        &format!("echo -n '{}' | wc -c", "x".repeat(2 * 1024 * 1024 + 2048)),
+        limits,
     );
     assert_eq!(counted.exit_code, ExitCode::SUCCESS, "{counted:?}");
     assert_eq!(counted.output, (2 * 1024 * 1024 + 2048).to_string());
@@ -1170,9 +1161,9 @@ fn line_selections_honor_named_buffer_redirection() {
 #[test]
 fn a_tail_replaces_an_affordable_line_before_charging_the_next() {
     let outcome = run_with(
-        "printf '12345678\\nabcdefgh\\n' | tail -n 1",
+        "echo -ne '12345678\\nabcdefgh\\n' | tail -n 1",
         Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 16 + 18,
+            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
             ..Limits::default()
         },
     );
@@ -1196,9 +1187,9 @@ fn line_selection_capture_is_charged_before_retaining_output() {
 #[test]
 fn tail_refuses_to_retain_lines_past_the_shared_value_budget() {
     let outcome = run_with(
-        "printf 'abcdefghij\\nabcdefghij\\n' | tail -n 2",
+        "echo -ne 'abcdefghij\\nabcdefghij\\n' | tail -n 2",
         Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 16,
+            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
             ..Limits::default()
         },
     );
@@ -3720,6 +3711,7 @@ fn cat_passes_an_unending_stream_through_until_its_reader_closes() {
 }
 
 const STAGE_STACK: u64 = 2 * 1024 * 1024;
+const TAIL_ENTRY: u64 = size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
 
 #[test]
 fn a_stage_writing_pipestatus_is_charged_for_its_copy_of_the_globals() {
