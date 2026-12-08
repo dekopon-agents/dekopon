@@ -38,6 +38,23 @@ class ReleasePrepTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, "expected Changelog"):
                 parse_trailers(line)
 
+    def test_wrapped_changelog_trailer_is_reported(self):
+        messages = "Changelog: Fixed: Keep retries bounded when the broker\nrestarts mid-request.\n"
+        with self.assertRaisesRegex(ValueError, r"expected Changelog.*'restarts mid-request\.'"):
+            parse_trailers(messages)
+
+    def test_lines_after_a_trailer_that_are_not_wrapped_prose_still_parse(self):
+        for following in (
+            "    Changelog: Changed: Quoted text is not a trailer.",
+            "Co-authored-by: Another contributor <another@example.invalid>",
+            "",
+            "* Next squashed change",
+        ):
+            with self.subTest(following=following):
+                entries = parse_trailers(f"Changelog: Fixed: Keep retries bounded.\n{following}\n")
+                self.assertEqual(entries["Fixed"], ["Keep retries bounded."])
+                self.assertEqual(entries["Changed"], [])
+
     def test_workspace_bump_only_moves_its_version_and_exact_internal_pins(self):
         manifest = '''[workspace]
 members = ["crates/a", "crates/b"]
