@@ -521,7 +521,7 @@ fn inputs(
         liveness,
         cancellation,
         max_duration,
-        silent_until_success: false,
+        visibility: crate::progress::Visibility::Normal,
     }
 }
 
@@ -2590,4 +2590,168 @@ fn a_finished_audit_record_carries_a_scoped_structured_model_list() {
     super::adapter::record(&finished());
     super::adapter::record(&started());
     assert_eq!(*arrays.0.lock(), [Some(vec!["model-a".to_owned()]), None]);
+}
+
+#[tokio::test]
+async fn a_follow_activity_surface_stays_quiet_until_a_tool_or_three_seconds() {
+    let tool_start = producer_events("note", None, Some("probe"))
+        .await
+        .into_iter()
+        .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+        .expect("tool-start event from the real producer");
+    tokio::time::pause();
+    for tool in [true, false] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        let delta = recorded_delta();
+        sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: delta.as_str().chars().count(),
+            text: delta,
+        });
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        advance(Duration::from_secs(2)).await;
+        assert!(recorder.calls().is_empty());
+        if tool {
+            sink.emit(tool_start.clone());
+            settle().await;
+            assert_eq!(recorder.texts(), ["Running probe…"]);
+        } else {
+            // Tokio's timer wheel rounds a non-aligned start up to the next millisecond.
+            advance(Duration::from_millis(1_001)).await;
+            assert_eq!(recorder.texts(), ["Working on it…"]);
+        }
+        policy.seal();
+        assert!(
+            policy
+                .terminal(Terminal::Failed("Couldn't finish.".into()))
+                .await
+                .accepted()
+        );
+        assert_eq!(
+            recorder.writes().last(),
+            Some(&Call::Finalize("Couldn't finish.".into()))
+        );
+        assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_activity_timer_does_not_post_after_an_earlier_terminal_event() {
+    for budget in [None, Some(Duration::from_secs(3))] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            budget,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let cancellation = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        if budget.is_some() {
+            advance(Duration::from_millis(3_001)).await;
+            assert_eq!(
+                cancellation.source(),
+                Some(CancelSource::Budget {
+                    limit: BudgetLimit::WallClock
+                })
+            );
+            assert!(
+                recorder.calls().is_empty(),
+                "a timeout before activity is silent"
+            );
+        }
+        assert!(!policy.terminal(Terminal::Silent).await.accepted());
+        assert_eq!(recorder.posts.load(Ordering::Relaxed), 0);
+        assert!(recorder.calls().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_follow_declines_clear_activity_and_visible_stops_end_it() {
+    for stop in [false, true] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        advance(Duration::from_millis(3_001)).await;
+        assert_eq!(recorder.texts(), ["Working on it…"]);
+        let terminal = if stop {
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::User {
+                via: CancelVia::NativeStop,
+            }))
+        } else {
+            Terminal::Silent
+        };
+        assert_eq!(policy.terminal(terminal).await.accepted(), stop);
+        assert_eq!(
+            policy.accepted_text().as_deref(),
+            stop.then_some(STOPPED_REPLY)
+        );
+        let expected = if stop {
+            Call::Finalize(STOPPED_REPLY.into())
+        } else {
+            Call::Delete
+        };
+        assert_eq!(recorder.writes().last(), Some(&expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.visibility = crate::progress::Visibility::FollowActivity;
+    let cancellation = input.cancellation.clone();
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    settle().await;
+    advance(Duration::from_millis(3_001)).await;
+    assert_eq!(recorder.texts(), ["Working on it…"]);
+    assert!(cancellation.cancel(CancelSource::User {
+        via: CancelVia::NativeStop,
+    }));
+    settle().await;
+    let requested = policy
+        .terminal(Terminal::Stopped(StopCause::Cancelled(
+            CancelSource::User {
+                via: CancelVia::NativeStop,
+            },
+        )))
+        .await;
+    assert!(!requested.accepted(), "the worker already sent the stop");
+    assert_eq!(policy.accepted_text().as_deref(), Some(STOPPED_REPLY));
+    assert_eq!(
+        recorder.writes().last(),
+        Some(&Call::Finalize(STOPPED_REPLY.into()))
+    );
+    assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
 }

@@ -147,6 +147,9 @@ pub struct ProviderSyncReport {
     pub fetched: usize,
     pub lock_changed: bool,
     pub restart_required: bool,
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    pub removal_failures: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -160,12 +163,6 @@ pub struct ProviderStatus {
     pub local_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderVerifyReport {
-    pub providers: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -205,16 +202,30 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_for_check(NonZeroUsize::MIN, None).await
+        let mut synced = self.sync_desired(NonZeroUsize::MIN, None).await?;
+        synced
+            .store
+            .remove_unreferenced(&synced.lock, &mut synced.report);
+        Ok(synced.report)
     }
 
     pub(crate) async fn sync_for_check(
         &self,
         concurrency: NonZeroUsize,
-        mut timings: Option<&mut CheckTimings>,
+        timings: Option<&mut CheckTimings>,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
+        self.sync_desired(concurrency, timings)
+            .await
+            .map(|synced| synced.report)
+    }
+
+    async fn sync_desired(
+        &self,
+        concurrency: NonZeroUsize,
+        mut timings: Option<&mut CheckTimings>,
+    ) -> Result<SyncedStore, ProviderManagerError> {
         let uid = socket::current_uid();
-        let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
+        let activation_operation = lock_activation(&self.paths.lock_file, uid)?;
         let desired = load_provider_set(
             self.paths.provider_set.as_deref().ok_or_else(|| {
                 ProviderManagerError::config("provider sync requires a provider-set path")
@@ -223,7 +234,7 @@ impl ProviderManager {
         )
         .await?;
         let store = ProviderStore::open(&self.paths.store, uid, true)?;
-        let _store_operation = store.lock()?;
+        let store_operation = store.lock()?;
         let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
         let old_by_source = old_lock
             .as_ref()
@@ -307,11 +318,20 @@ impl ProviderManager {
         if lock_changed {
             atomic_write(&self.paths.lock_file, &encoded, uid)?;
         }
-        Ok(ProviderSyncReport {
-            providers: lock.providers.len(),
-            fetched,
-            lock_changed,
-            restart_required: lock_changed,
+        Ok(SyncedStore {
+            report: ProviderSyncReport {
+                providers: lock.providers.len(),
+                fetched,
+                lock_changed,
+                restart_required: lock_changed,
+                removed_files: 0,
+                removed_bytes: 0,
+                removal_failures: 0,
+            },
+            lock,
+            store,
+            _store_operation: store_operation,
+            _activation_operation: activation_operation,
         })
     }
 
@@ -336,12 +356,17 @@ impl ProviderManager {
             }
         }
         validate_lock(&lock, &store, store.cache_options()).await?;
-        Ok(ProviderSyncReport {
+        let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
             fetched,
             lock_changed: false,
             restart_required: false,
-        })
+            removed_files: 0,
+            removed_bytes: 0,
+            removal_failures: 0,
+        };
+        store.remove_unreferenced(&lock, &mut report);
+        Ok(report)
     }
 
     pub async fn list(&self) -> Result<Vec<ProviderStatus>, ProviderManagerError> {
@@ -407,9 +432,19 @@ impl ProviderManager {
             let sources =
                 load_locked_sources(&self.paths.lock_file, &self.paths.store, uid).await?;
             tracing::Span::current().record("providers", sources.len());
-            let report = dekopon_broker_host::precompile(sources, store.root.join("cwasm"))
+            let report = dekopon_broker_host::precompile(sources.clone(), store.root.join("cwasm"))
                 .await
                 .map_err(ProviderManagerError::Host)?;
+            // Loading describes each component, which is what compares its declared provider ID
+            // with the lock; the cache just written spares a second compile.
+            BrokerProviderRegistry::load_locked_with_options(
+                sources,
+                BrokerHostLimits::default(),
+                None,
+                &store.cache_options(),
+            )
+            .await
+            .map_err(ProviderManagerError::Host)?;
             Ok(ProviderPrecompileReport {
                 providers: report.providers,
                 compiled: report.compiled,
@@ -453,16 +488,14 @@ impl ProviderManager {
                 source: dekopon_core::TaskOutcome::from(source),
             })?
     }
+}
 
-    pub async fn verify(&self) -> Result<ProviderVerifyReport, ProviderManagerError> {
-        let uid = socket::current_uid();
-        let lock = load_lock(&self.paths.lock_file, uid).await?;
-        let store = ProviderStore::open(&self.paths.store, uid, false)?;
-        validate_lock(&lock, &store, BrokerHostOptions::default()).await?;
-        Ok(ProviderVerifyReport {
-            providers: lock.providers.len(),
-        })
-    }
+struct SyncedStore {
+    report: ProviderSyncReport,
+    lock: ProviderLock,
+    store: ProviderStore,
+    _store_operation: ProviderOperationLock,
+    _activation_operation: ProviderOperationLock,
 }
 
 pub(crate) async fn probe_provider_set(
@@ -2070,6 +2103,61 @@ impl ProviderStore {
         }))
     }
 
+    fn remove_unreferenced(&self, lock: &ProviderLock, report: &mut ProviderSyncReport) {
+        let locked = lock
+            .providers
+            .iter()
+            .filter_map(|provider| digest_hex(&provider.component_digest).ok())
+            .collect::<BTreeSet<_>>();
+        let entries = match fs::read_dir(&self.sha256) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report.removal_failures += 1;
+                warn_blob_not_removed(&self.sha256, &error);
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.removal_failures += 1;
+                    warn_blob_not_removed(&self.sha256, &error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some(hex) = name.to_str().and_then(|name| name.strip_suffix(".wasm")) else {
+                continue;
+            };
+            if !is_sha256_hex(hex) || locked.contains(hex) {
+                continue;
+            }
+            let path = entry.path();
+            let removed = socket::validate_owned_file(&path, self.uid)
+                .map_err(|error| ProviderManagerError::file_security(&path, error))
+                .and_then(|()| {
+                    fs::symlink_metadata(&path)
+                        .map_err(|source| ProviderManagerError::io_at(REMOVE_BLOB, &path, source))
+                })
+                .and_then(|metadata| {
+                    fs::remove_file(&path)
+                        .map(|()| metadata.len())
+                        .map_err(|source| ProviderManagerError::io_at(REMOVE_BLOB, &path, source))
+                });
+            match removed {
+                Ok(bytes) => {
+                    report.removed_files += 1;
+                    report.removed_bytes = report.removed_bytes.saturating_add(bytes);
+                }
+                Err(error) => {
+                    report.removal_failures += 1;
+                    warn_blob_not_removed(&path, &error);
+                }
+            }
+        }
+    }
+
     fn scan_usage(&self, requested: u64) -> Result<(usize, u64), ProviderManagerError> {
         let mut blobs = 0_usize;
         let mut bytes = 0_u64;
@@ -2113,6 +2201,15 @@ impl ProviderStore {
         }
         Ok((blobs, bytes))
     }
+}
+
+fn warn_blob_not_removed(path: &Path, error: &dyn std::error::Error) {
+    tracing::warn!(
+        event = "provider_blob_not_removed",
+        path = %path.display(),
+        error = %dekopon_core::error_chain(error),
+        "provider.blob.not_removed"
+    );
 }
 
 struct ProviderOperationLock {
@@ -2441,17 +2538,17 @@ fn validate_digest(digest: &str) -> Result<(), ProviderManagerError> {
 }
 
 fn digest_hex(digest: &str) -> Result<&str, ProviderManagerError> {
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest));
-    };
-    if hex.len() != 64
-        || !hex
+    match digest.strip_prefix("sha256:") {
+        Some(hex) if is_sha256_hex(hex) => Ok(hex),
+        Some(_) | None => Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest)),
+    }
+}
+
+fn is_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest));
-    }
-    Ok(hex)
 }
 
 fn prefixed_sha256(bytes: &[u8]) -> String {
@@ -2532,6 +2629,7 @@ fn url_authority(url: &Url) -> Result<String, ProviderManagerError> {
 const READ_PROVIDER_STATE: &str = "could not read provider state";
 const INSPECT_STORE_PATH: &str = "could not inspect provider store path";
 const SCAN_STORE_DIRECTORY: &str = "could not inspect provider store directory";
+const REMOVE_BLOB: &str = "could not remove unreferenced provider blob";
 const LOCK_STORE_OPERATION: &str = "could not lock provider store operation";
 const SYNC_PROVIDER_DIRECTORY: &str = "could not synchronize provider directory";
 const STATE_TOO_LARGE: &str = "provider state exceeds its hard byte ceiling";
@@ -3362,12 +3460,41 @@ mod tests {
     }
 
     fn cli_probe_component() -> Vec<u8> {
+        example_component("cli-probe")
+    }
+
+    fn example_component(name: &str) -> Vec<u8> {
         fs::read(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
-                .join("examples/providers/cli-probe-provider.wasm"),
+                .join(format!("examples/providers/{name}-provider.wasm")),
         )
-        .expect("checked cli-probe component")
+        .expect("checked example component")
+    }
+
+    fn plant_blob(store: &Path, bytes: &[u8]) -> PathBuf {
+        let path = store.join("blobs/sha256").join(format!(
+            "{}.wasm",
+            hex_digest(Sha256::digest(bytes).as_slice())
+        ));
+        fs::write(&path, bytes).expect("plant blob");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure blob");
+        path
+    }
+
+    fn blob_names(store: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(store.join("blobs/sha256"))
+            .expect("blob directory")
+            .map(|entry| {
+                entry
+                    .expect("blob entry")
+                    .file_name()
+                    .into_string()
+                    .expect("UTF-8 blob name")
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     fn write_set(path: &Path, sources: &[String]) {
@@ -4164,6 +4291,7 @@ mod tests {
                 }))
                 .expect("encode broker config"),
             );
+            let orphan = plant_blob(&paths.store, b"orphan");
             let probe = sync_compile_probe();
             for source in &sources {
                 probe.lock().stages.insert(source.path().to_owned(), 0);
@@ -4194,6 +4322,7 @@ mod tests {
                 counts, expected,
                 "seeded: {seeded}, compileOnLoad: {compile_on_load}"
             );
+            assert!(orphan.exists(), "check never removes a blob");
         }
     }
 
@@ -4264,6 +4393,22 @@ mod tests {
         let report = manager.precompile().await.expect("repair short object");
         assert_eq!((report.compiled, report.repaired), (1, 1));
         boot_locked(&paths).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn precompile_refuses_a_component_whose_declared_id_differs_from_its_lock() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let (manager, _) = local_locked_fixture(
+            directory.path(),
+            &[("clock-probe", example_component("cli-probe"))],
+        )
+        .await;
+        assert!(matches!(
+            manager.precompile().await,
+            Err(ProviderManagerError::Host(
+                BrokerHostError::ProviderIdentityMismatch { .. }
+            ))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4700,12 +4845,6 @@ providers:
             "locked sync must not fetch a tag manifest"
         );
         assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 2);
-        manager
-            .verify()
-            .await
-            .expect("offline complete verification");
-        assert_eq!(registry.state.manifests.load(Ordering::Relaxed), 1);
-        assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 2);
 
         registry.stop().await;
     }
@@ -4732,7 +4871,7 @@ providers:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn offline_verification_rejects_missing_insecure_linked_and_symlinked_blobs() {
+    async fn precompile_rejects_missing_insecure_linked_and_symlinked_blobs() {
         use std::os::unix::fs::symlink;
 
         let registry = TestRegistry::start(cli_probe_component()).await;
@@ -4749,7 +4888,7 @@ providers:
         assert_eq!(status[0].local_status, "invalid");
         assert_eq!(status[0].local_reason.as_deref(), Some("insecure-metadata"));
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).expect("restore blob");
@@ -4757,7 +4896,7 @@ providers:
         let hard_link = blob.with_extension("hard-link");
         fs::hard_link(&blob, &hard_link).expect("hard-link blob");
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::remove_file(&hard_link).expect("remove hard link");
@@ -4768,7 +4907,7 @@ providers:
         fs::remove_file(&blob).expect("remove blob for symlink");
         symlink(&target, &blob).expect("symlink blob");
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::remove_file(&blob).expect("remove symlink");
@@ -4781,9 +4920,8 @@ providers:
         assert_eq!(status[0].local_status, "missing");
         assert_eq!(status[0].local_reason.as_deref(), Some("not-installed"));
         assert!(matches!(
-            manager.verify().await,
-            Err(ProviderManagerError::Io { reason, source, .. })
-                if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound
+            manager.precompile().await,
+            Err(ProviderManagerError::FileSecurity { .. })
         ));
 
         registry.stop().await;
@@ -4825,6 +4963,127 @@ providers:
             "validation must finish before the activation lock is replaced"
         );
 
+        registry.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_replaces_a_provider_leaves_only_the_locked_blobs() {
+        let first = TestRegistry::start(cli_probe_component()).await;
+        let second = TestRegistry::start(example_component("clock-probe")).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let (manager, _) = test_manager(
+            directory.path(),
+            &first.authority,
+            &[format!("{}/test/cli:1.0.0", first.authority)],
+        )
+        .await;
+        manager.sync().await.expect("first provider activates");
+        let (manager, paths) = test_manager(
+            directory.path(),
+            &second.authority,
+            &[format!("{}/test/clock:1.0.0", second.authority)],
+        )
+        .await;
+        let report = manager.sync().await.expect("replacement activates");
+        assert!(report.lock_changed);
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, cli_probe_component().len() as u64, 0)
+        );
+        let lock = load_lock(&paths.lock_file, socket::current_uid())
+            .await
+            .expect("lock");
+        assert_eq!(
+            blob_names(&paths.store),
+            [format!(
+                "{}.wasm",
+                digest_hex(&lock.providers[0].component_digest).expect("digest")
+            )]
+        );
+        first.stop().await;
+        second.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreferenced_blob_goes_on_the_next_sync_and_other_files_stay() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
+        manager.sync().await.expect("provider activates");
+        let sha256 = paths.store.join("blobs/sha256");
+        let temporary = sha256.join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
+        let other = sha256.join("notes.txt");
+        for path in [&temporary, &other] {
+            fs::write(path, b"kept").expect("plant file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure file");
+        }
+
+        let orphan = plant_blob(&paths.store, b"orphan");
+        let report = manager.sync().await.expect("unchanged sync");
+        assert!(!report.lock_changed);
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 6, 0)
+        );
+        assert!(!orphan.exists());
+
+        let orphan = plant_blob(&paths.store, b"locked orphan");
+        let report = manager.sync_locked().await.expect("locked sync");
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 13, 0)
+        );
+        assert!(!orphan.exists());
+        assert!(temporary.exists());
+        assert!(other.exists());
+        registry.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_cannot_be_removed_is_reported_and_the_new_lock_stays_active() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let replacement = format!("{}/test/two:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(
+            directory.path(),
+            &registry.authority,
+            &[format!("{}/test/one:1.0.0", registry.authority)],
+        )
+        .await;
+        manager.sync().await.expect("first provider activates");
+        let linked = plant_blob(&paths.store, b"hard-linked orphan");
+        fs::hard_link(&linked, directory.path().join("second-link")).expect("hard-link orphan");
+        let orphan = plant_blob(&paths.store, b"orphan");
+
+        write_set(
+            paths.provider_set.as_deref().expect("provider set path"),
+            std::slice::from_ref(&replacement),
+        );
+        let report = manager
+            .sync()
+            .await
+            .expect("a refused removal does not fail the sync");
+        assert!(report.lock_changed);
+        assert_eq!((report.removed_files, report.removal_failures), (1, 1));
+        assert!(linked.exists());
+        assert!(!orphan.exists());
+        let lock = load_lock(&paths.lock_file, socket::current_uid())
+            .await
+            .expect("lock");
+        assert_eq!(lock.providers[0].source, replacement);
         registry.stop().await;
     }
 

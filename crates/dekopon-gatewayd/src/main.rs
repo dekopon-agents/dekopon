@@ -369,17 +369,6 @@ fn catalog_diff_problem(error: &dekopon_config::ConfigError) -> String {
         ConfigError::Parse { path, origin, .. } => {
             format!("{path}: {origin}: invalid YAML or JSON")
         }
-        ConfigError::Decode {
-            path,
-            origin,
-            source,
-            ..
-        } => {
-            format!(
-                "{path}: {origin}: invalid catalog resource{}",
-                yaml_location(source)
-            )
-        }
         ConfigError::Invalid { path, problems } => {
             let details = problems
                 .iter()
@@ -425,23 +414,16 @@ fn catalog_validation_problem(problem: &dekopon_config::CatalogProblem) -> Strin
         CatalogProblem::UnsupportedApiVersion { origin, .. } => {
             format!("{origin}: unsupported API version")
         }
-        CatalogProblem::Decode {
-            origin,
-            kind,
-            source,
-        } => {
-            format!("{origin}: invalid {kind} resource{}", yaml_location(source))
+        CatalogProblem::Decode { origin, source } => {
+            format!("{origin}: invalid Agent resource{}", yaml_location(source))
         }
-        CatalogProblem::InvalidName { origin, kind, .. } => {
-            format!("{origin}: invalid {kind} name")
+        CatalogProblem::InvalidName { origin, .. } => {
+            format!("{origin}: invalid Agent name")
         }
         CatalogProblem::DuplicateResource {
-            kind,
-            first,
-            duplicate,
-            ..
+            first, duplicate, ..
         } => {
-            format!("{duplicate}: duplicate {kind} name, first declared at {first}")
+            format!("{duplicate}: duplicate Agent name, first declared at {first}")
         }
         CatalogProblem::Skill { source, .. } => catalog_skill_problem(source),
         CatalogProblem::DuplicateSkill {

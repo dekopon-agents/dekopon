@@ -758,8 +758,13 @@ async fn load_directory(
     expected_uid: u32,
     mode: LoadMode<'_>,
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
-    let fragments = fragments::scan_directory(&directory, expected_uid, FRAGMENT_EXTENSION)?;
-    let policy_files = fragments::scan_directory(&directory, expected_uid, POLICY_EXTENSION)?;
+    let [fragments, policy_files]: [Vec<PathBuf>; 2] = fragments::scan_recognised(
+        &directory,
+        expected_uid,
+        &[FRAGMENT_EXTENSION, POLICY_EXTENSION],
+    )?
+    .try_into()
+    .expect("one group per requested extension");
     let first = fragments
         .first()
         .cloned()

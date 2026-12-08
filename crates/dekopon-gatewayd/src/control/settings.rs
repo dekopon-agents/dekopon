@@ -18,7 +18,7 @@ use dekopon_core::{PrincipalId, offload, strict_json};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    settings::{Patch, PatchError, Table},
+    settings::{Defaults, Patch, PatchError},
     store::{DurableStore, SettingsWriteError, StoreFailed},
 };
 
@@ -28,7 +28,7 @@ struct Target {
     store: Arc<DurableStore>,
     principal: PrincipalId,
     agent: dekopon_core::AgentId,
-    defaults: Table,
+    defaults: Defaults,
 }
 
 fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
@@ -55,8 +55,13 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
         store,
         principal: scope.principal,
         agent: scope.agent,
-        defaults: Table {
+        defaults: Defaults {
             progress_detail: route.progress_detail,
+            has_authored_prompt: route
+                .instructions
+                .as_ref()
+                .is_some_and(|text| !text.is_empty()),
+            private_prompt_overrides: route.private_prompt_overrides,
         },
     })
 }
@@ -140,6 +145,9 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if !target.defaults.private_prompt_overrides && patch.touches_prompt() {
+        return StatusCode::CONFLICT.into_response();
+    }
     match offload(move || {
         target
             .store
@@ -148,7 +156,7 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     .await
     {
         Ok(Ok(overrides)) => Json(overrides.view(target.defaults)).into_response(),
-        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndResetProgressDetail))) => {
+        Ok(Err(SettingsWriteError::Patch(PatchError::SetAndReset(_)))) => {
             StatusCode::BAD_REQUEST.into_response()
         }
         Ok(Err(SettingsWriteError::Store | SettingsWriteError::Patch(PatchError::Encode(_)))) => {

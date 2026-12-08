@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use crate::{
     control::{
         router,
-        tests::{ISSUER, routes, scope},
+        tests::{ISSUER, routes_with_authored_prompt, scope},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -113,10 +113,12 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let calls = Arc::clone(&count);
     let last_status = Arc::new(AtomicU16::new(0));
     let seen_status = Arc::clone(&last_status);
+    const OPERATOR_TEXT: &str = "Operator-authored fixture content ";
+    let long_authored = format!("{}end.", OPERATOR_TEXT.repeat(400));
     let app = router(
-        routes().await,
+        routes_with_authored_prompt(&long_authored, true).await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
-        Some(store),
+        Some(Arc::clone(&store)),
     )
     .layer(axum::middleware::from_fn(
         move |request, next: axum::middleware::Next| {
@@ -133,14 +135,18 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let server = tokio::spawn(listener.serve(app, 1, pending()));
     let pin = LoopbackHttpsPin::new(&authority, address, certificate.into_bytes()).unwrap();
     let broker = broker(authority, origin, pin, signer).await;
+    let authored = "authored";
+    let long_private = "private".repeat(285) + " text";
+    assert_eq!(long_private.len(), 2_000);
+    let set_prompt = json!({"set":{"promptInstructions": long_private}}).to_string();
     for (ordinal, (patch, expected, reaches_gateway)) in [
-        (None, Some("plain"), true),
+        (None, Some(("plain", authored)), true),
         (
             Some(r#"{"set":{"progressDetail":"detailed"}}"#),
-            Some("detailed"),
+            Some(("detailed", authored)),
             true,
         ),
-        (None, Some("detailed"), true),
+        (None, Some(("detailed", authored)), true),
         (Some(r#"{"set":{"progressDetail":"off"}}"#), None, false),
         (
             Some(r#"{"set":{"progressDetail":"off"},"set":{}}"#),
@@ -148,19 +154,50 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
             false,
         ),
         (Some(r#"{"set":["off"]}"#), None, true),
-        (None, Some("detailed"), true),
-        (Some(r#"{"reset":["progressDetail"]}"#), Some("plain"), true),
+        (None, Some(("detailed", authored)), true),
+        (
+            Some(set_prompt.as_str()),
+            Some(("detailed", "override")),
+            true,
+        ),
+        (None, Some(("detailed", "override")), true),
+        (
+            Some(r#"{"set":{"promptInstructions":true,"progressDetail":"plain"}}"#),
+            None,
+            true,
+        ),
+        (None, Some(("detailed", "override")), true),
+        (
+            Some(r#"{"reset":["progressDetail","promptInstructions"]}"#),
+            Some(("plain", authored)),
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let before = count.load(Ordering::Relaxed);
         let (result, bytes) = invoke(&broker, patch, ordinal).await;
-        if let Some(expected) = expected {
-            assert_eq!(result.outcome, InvocationOutcome::Succeeded);
-            let view: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(view["effective"]["progressDetail"], expected);
-            assert!(view["schema"]["description"].is_string());
+        if let Some((progress_detail, prompt_instructions)) = expected {
+            assert_eq!(
+                result.outcome,
+                InvocationOutcome::Succeeded,
+                "case {ordinal}: {result:?}, gateway status {} and count {}",
+                last_status.load(Ordering::Relaxed),
+                count.load(Ordering::Relaxed)
+            );
+            assert_private_view(
+                &bytes,
+                progress_detail,
+                prompt_instructions,
+                &[OPERATOR_TEXT, &long_private],
+            );
+            if prompt_instructions == "override" {
+                let owned = store
+                    .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
+                    .unwrap();
+                assert_eq!(owned.prompt_instructions(), Some(long_private.as_str()));
+            }
         } else {
             assert_eq!(result.outcome, InvocationOutcome::Failed);
             if reaches_gateway {
@@ -178,6 +215,26 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     }
     server.abort();
     let _stopped = server.await;
+}
+
+fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden: &[&str]) {
+    let view: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(view["effective"]["progressDetail"], progress_detail);
+    assert_eq!(view["effective"]["promptInstructionsSource"], source);
+    assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
+    assert_eq!(view["defaults"]["privatePromptOverrides"], true);
+    assert!(view["defaults"].get("promptInstructions").is_none());
+    assert!(view["effective"].get("promptInstructions").is_none());
+    assert!(
+        view["overrides"]["promptInstructions"]
+            .get("value")
+            .is_none()
+    );
+    assert!(view["schema"]["description"].is_string());
+    let response = String::from_utf8_lossy(bytes);
+    for text in hidden {
+        assert!(!response.contains(text));
+    }
 }
 
 async fn invoke(

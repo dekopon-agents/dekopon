@@ -358,6 +358,8 @@ pub struct GatewaydConfig {
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
     #[serde(default)]
+    pub private_prompt_overrides: bool,
+    #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -1253,6 +1255,7 @@ pub struct ResolvedConfig {
     pub source: PathBuf,
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
+    pub private_prompt_overrides: bool,
     pub broker: ResolvedBroker,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -1678,6 +1681,7 @@ impl GatewaySources {
             ("extraCABundles", "extraCABundles"),
             ("routes", "routes"),
             ("systemInstructions", "routes"),
+            ("privatePromptOverrides", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -1784,6 +1788,27 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
         native.changes(&other).unwrap().restart_required,
         ["sessions"]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn the_private_prompt_switch_reloads_without_a_restart() {
+    let snapshot = |yaml: &str| GatewaySources {
+        config: SourceSnapshot(BTreeMap::from([(
+            PathBuf::from("gateway.yaml"),
+            yaml.as_bytes().to_owned(),
+        )])),
+        catalog: SourceSnapshot(BTreeMap::new()),
+        ca_bundles: BTreeMap::new(),
+    };
+    let omitted = snapshot("systemInstructions: Shared.");
+    let enabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: true");
+    let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
+    for (before, after) in [(&omitted, &enabled), (&enabled, &disabled)] {
+        let changes = before.changes(after).unwrap();
+        assert_eq!(changes.swap, ["routes"]);
+        assert!(changes.restart_required.is_empty());
+    }
 }
 
 fn effective_value<'a>(
@@ -3142,6 +3167,7 @@ fn resolve_with_service(
                 source,
                 catalog_path: resolve_path(config.catalog_path),
                 system_instructions: config.system_instructions,
+                private_prompt_overrides: config.private_prompt_overrides,
                 broker: ResolvedBroker {
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),

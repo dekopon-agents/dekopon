@@ -35,20 +35,115 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) {
+    let room = Room {
+        key,
+        message,
+        principal,
+    };
+    record_message(runner, route, room, "", None).await;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Room<'a> {
+    pub(super) key: &'a ConversationKey,
+    pub(super) message: &'a InboundMessage,
+    pub(super) principal: Option<&'a PrincipalId>,
+}
+
+pub(super) async fn keep_reply(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    room: Room<'_>,
+    deferred: &mut Deferred,
+    reply: Option<String>,
+) {
+    let Some(reply) = reply else {
+        return;
+    };
+    match deferred.record.as_mut() {
+        Some(PostReply {
+            keep: journal::Keep::SlackRoom {
+                delivered_reply, ..
+            },
+            ..
+        }) => {
+            *delivered_reply = Some(dekopon_agent::memory::Kept::new(&reply, capture_cap(route)));
+        }
+        Some(_) => {}
+        None if enabled(route, room.message) && room.principal.is_some() => {
+            // The drain resets a corrupt journal; resetting it later would delete this record.
+            if let (Some(corrupt), Some(journal)) =
+                (deferred.corrupt.take(), runner.journal.clone())
+                && offload(move || journal.reset(corrupt)).await.is_err()
+            {
+                tracing::warn!(
+                    event = "gateway_journal_reset_failed",
+                    "gateway.journal.reset.failed"
+                );
+            }
+            record_message(runner, route, room, "", Some(&reply)).await;
+        }
+        None => {}
+    }
+}
+
+fn capture_cap(route: &BoundRoute) -> usize {
+    route
+        .memory_knobs
+        .as_ref()
+        .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
+            knobs.capture_max_item_bytes.get() as usize
+        })
+}
+
+pub(super) async fn record_context(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> bool {
+    let room = Room {
+        key,
+        message,
+        principal,
+    };
+    record_message(
+        runner,
+        route,
+        room,
+        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
+        None,
+    )
+    .await
+}
+
+async fn record_message(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    room: Room<'_>,
+    prefix: &str,
+    delivered_reply: Option<&str>,
+) -> bool {
+    let Room {
+        key,
+        message,
+        principal,
+    } = room;
     use dekopon_model::model::{Backend, ModelKey};
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
         route.memory.window(),
         source(message),
     ) else {
-        return;
+        return false;
     };
     let text = match principal {
         Some(principal) => {
             let Some(authored) = &message.slack_room_text else {
-                return;
+                return false;
             };
-            attributed_prompt(Some(principal), authored)
+            format!("{prefix}{}", attributed_prompt(Some(principal), authored))
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
@@ -56,7 +151,7 @@ pub(super) async fn record_refusal(
         ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
         ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
         ModelConfig::Openrouter { .. } => Backend::OpenRouter,
-        ModelConfig::Anthropic { .. } => return, // proxy-only models cannot serve a chat route
+        ModelConfig::Anthropic { .. } => return false, // proxy-only models cannot serve a chat route
     };
     let model = ModelKey::new(backend, route.model.vendor_model());
     let stem = key
@@ -68,12 +163,8 @@ pub(super) async fn record_refusal(
                 .filter(|_| !message.is_slack_group_dm()),
         )
         .journal_stem();
-    let cap = route
-        .memory_knobs
-        .as_ref()
-        .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
-            knobs.capture_max_item_bytes.get() as usize
-        });
+    let cap = capture_cap(route);
+    let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
     let result = offload(move || {
         let at = SystemTime::now();
         let prior = journal
@@ -102,7 +193,7 @@ pub(super) async fn record_refusal(
                         message: source,
                         text: dekopon_agent::memory::Kept::new(&text, cap),
                         steers: Vec::new(),
-                        delivered_reply: None,
+                        delivered_reply,
                     },
                     plan: None,
                     attachments: Default::default(),
@@ -116,12 +207,15 @@ pub(super) async fn record_refusal(
         Ok::<_, &'static str>(())
     })
     .await;
-    if !matches!(result, Ok(Ok(()))) {
+    if matches!(result, Ok(Ok(()))) {
+        true
+    } else {
         tracing::warn!(
             event = "gateway_room_message_write_failed",
             ?result,
             "gateway.room.message.write.failed"
         );
+        false
     }
 }
 

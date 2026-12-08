@@ -1,0 +1,31 @@
+# Slack. Create the app from examples/slack/manifest.yaml, generate an app-level token with the
+# connections:write scope (no manifest can declare it) as SLACK_APP_TOKEN, and install the app for
+# its bot token as SLACK_BOT_TOKEN.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: slack
+    kind: slackSocketMode
+    appTokenEnv: SLACK_APP_TOKEN
+    botTokenEnv: SLACK_BOT_TOKEN
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: slack
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000
