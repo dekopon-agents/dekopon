@@ -23,6 +23,7 @@ use dekopon_core::{
     CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind, offload,
     projection::{Projection as MountedFile, ProjectionError},
     read_trusted_file,
+    yaml::{self, YamlError},
 };
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
@@ -2171,21 +2172,41 @@ async fn read_map_resolving<T: serde::de::DeserializeOwned>(
                 source,
             })?,
     };
-    decode_map(bytes)
+    decode_map(path, bytes)
 }
 
 fn decode_map<T: serde::de::DeserializeOwned>(
+    path: &Path,
     bytes: Vec<u8>,
 ) -> Result<(T, Vec<u8>), SecretMapError> {
-    let file = serde_yaml::from_slice::<T>(&bytes).map_err(|source| SecretMapError::Decode {
-        diagnostic: sanitized_yaml_diagnostic(&source, &bytes),
-    });
-    let file = file.map_err(|error| removed_signed_jwt_field_error(&bytes).unwrap_or(error))?;
+    let file = match yaml::from_slice::<T>(&bytes) {
+        Ok(file) => Ok(file),
+        Err(YamlError::Expansion { budget }) => {
+            return Err(SecretMapError::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            });
+        }
+        Err(YamlError::Syntax(source)) => Err(SecretMapError::Decode {
+            diagnostic: sanitized_yaml_diagnostic(&source, &bytes),
+        }),
+    };
+    let file =
+        file.map_err(|error| removed_signed_jwt_field_error(path, &bytes).unwrap_or(error))?;
     Ok((file, bytes))
 }
 
-fn removed_signed_jwt_field_error(bytes: &[u8]) -> Option<SecretMapError> {
-    let document: serde_yaml::Value = serde_yaml::from_slice(bytes).ok()?;
+fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMapError> {
+    let document = match yaml::from_slice::<serde_yaml::Value>(bytes) {
+        Ok(document) => document,
+        Err(YamlError::Expansion { budget }) => {
+            return Some(SecretMapError::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            });
+        }
+        Err(YamlError::Syntax(_)) => return None,
+    };
     let jwt_problems: Vec<_> = document
         .get("secrets")?
         .as_sequence()?
@@ -3141,9 +3162,7 @@ fn project(bytes: Vec<u8>, projection: &Projection) -> Result<Vec<u8>, SourceErr
             if bytes.iter().any(|byte| matches!(byte, b'&' | b'*' | b'!')) {
                 return Err(SourceError::Malformed);
             }
-            let value = serde_yaml::from_slice::<StrictDocument>(&bytes)
-                .map_err(|source| classified(SourceError::Malformed, &source))?
-                .0;
+            let value = source_yaml::<StrictDocument>(&bytes)?.0;
             validate_document(&value)?;
             selected_document_scalar(&value, projection.pointer.as_deref())?
         }
@@ -3233,8 +3252,7 @@ struct AwsCredentialsFile {
 
 async fn read_aws_credentials(path: &Path, uid: u32) -> Result<AwsCredentialsFile, SourceError> {
     let bytes = read_private_file(path, uid, 64 * 1024).await?;
-    let credentials: AwsCredentialsFile = serde_yaml::from_slice(&bytes)
-        .map_err(|source| classified(SourceError::Malformed, &source))?;
+    let credentials = source_yaml::<AwsCredentialsFile>(&bytes)?;
     if credentials.access_key_id.is_empty()
         || credentials.access_key_id.len() > 256
         || credentials.secret_access_key.expose().is_empty()
@@ -3352,6 +3370,13 @@ fn classify_http_failure(source: &reqwest::Error) -> SourceError {
     classified(error, source)
 }
 
+fn source_yaml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, SourceError> {
+    yaml::from_slice(bytes).map_err(|error| match error {
+        YamlError::Syntax(source) => classified(SourceError::Malformed, &source),
+        YamlError::Expansion { .. } => SourceError::TooLarge,
+    })
+}
+
 fn classified<E: fmt::Debug + 'static>(error: SourceError, source: &E) -> SourceError {
     trace_source_cause(error.category(), source);
     error
@@ -3447,6 +3472,10 @@ pub enum SecretMapError {
     },
     #[error("private secret map is not strict valid YAML or JSON: {diagnostic}")]
     Decode { diagnostic: String },
+    #[error(
+        "private secret map {path} has YAML aliases that expand past the {budget}-byte decode budget"
+    )]
+    Expansion { path: PathBuf, budget: usize },
     #[error("{drn} {field} {path}: {reason}")]
     Material {
         drn: SecretDrn,
@@ -3709,6 +3738,25 @@ secrets:
         };
         *acknowledge_non_secret_source = true;
         assert!(super::validate_map(map, path, uid()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_alias_bomb_secret_map_is_refused_as_expansion() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        write(&map, crate::config::alias_bomb().as_bytes()).await;
+        assert!(matches!(
+            load(&map, uid()).await,
+            Err(SecretMapError::Expansion { path, .. }) if path.ends_with("map.yaml")
+        ));
+    }
+
+    #[test]
+    fn an_alias_bomb_source_document_is_refused_as_too_large() {
+        assert!(matches!(
+            super::source_yaml::<serde_yaml::Value>(crate::config::alias_bomb().as_bytes()),
+            Err(super::SourceError::TooLarge)
+        ));
     }
 
     #[tokio::test]
