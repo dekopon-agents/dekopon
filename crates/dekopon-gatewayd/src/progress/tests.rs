@@ -2755,3 +2755,57 @@ async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
     );
     assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn one_byte_deltas_copy_the_answer_per_render_not_per_delta() {
+    let offers = Offers {
+        stream: true,
+        ..Offers::default()
+    };
+    let mut harness = start(offers, ProgressDetail::Plain, liveness(true));
+    harness.sink.emit(started());
+    let byte = recorded_delta().truncated(1);
+    assert_eq!(byte.len(), 1, "the fixture has to be one byte per delta");
+    let mut whole = ModelText::default();
+    let mut expected = Vec::new();
+    for delta in 1..=8192 {
+        whole.push(&byte);
+        harness.sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            text: byte.clone(),
+            cumulative_chars: whole.len(),
+        });
+        settle().await;
+        if delta == 1 {
+            expected.push(whole.as_str().to_owned());
+        }
+        if delta % 1024 == 0 {
+            advance(Duration::from_secs(2)).await;
+            expected.push(format!(
+                "{}{TRUNCATION_MARKER}",
+                whole.truncated(STREAM_CEILING).as_str()
+            ));
+        }
+    }
+
+    assert_eq!(
+        harness.recorder.texts(),
+        expected,
+        "8,192 observed deltas render nine times, once per cooldown"
+    );
+    assert!(
+        harness
+            .policy
+            .terminal(Terminal::Failed(FAILURE_REPLY.to_owned()))
+            .await
+            .accepted()
+    );
+    assert_eq!(
+        harness.recorder.writes().last(),
+        Some(&Call::StreamFinalize(format!(
+            "{}\n\n{FAILURE_REPLY}",
+            whole.as_str()
+        ))),
+        "the terminal edit carries the whole answer"
+    );
+}
