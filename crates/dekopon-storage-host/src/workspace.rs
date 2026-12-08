@@ -1,19 +1,6 @@
-//! `dekopon:storage/workspace`: a durable, path-addressed file tree per conversation pool.
-//!
-//! ```text
-//! workspace/pools/<pool identity>/tree/<encoded path>   committed files and directories
-//! workspace/pools/<pool identity>/stage/<n>             private files of staged writes
-//! workspace/pools/<pool identity>/last-used             its mtime is the pool's idle clock
-//! workspace/trash/<n>                                    swept pools, deleted outside the map
-//! ```
-//!
-//! Reads take no lock: an open handle pins the file it opened. A staged write streams into its
-//! own file with no lock held; publishing flushes it, then renames it into place under the
-//! per-path lock. Quota is reserved per byte by compare-and-swap.
-
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{BinaryHeap, HashMap},
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
     io,
@@ -37,7 +24,6 @@ use crate::{
     workspace_path::{WsPath, decode_component},
 };
 
-/// The most a `list` page returns, whatever the guest asks.
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,7 +41,6 @@ pub enum Failure {
     Io,
 }
 
-/// Every error names the path it is about.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspaceError {
     pub path: String,
@@ -169,7 +154,8 @@ struct Shared {
     stage_seq: AtomicU64,
 }
 
-/// Every pool on the broker. The map's lock covers only a lookup or insert, never I/O on a file.
+/// The map's lock never covers I/O on a pool's files: only creating a new pool's directories,
+/// and the sweeper's rename of an idle pool, which must exclude a concurrent lookup.
 #[derive(Debug)]
 pub(crate) struct Workspace {
     pools_root: PathBuf,
@@ -191,8 +177,9 @@ fn private_dir(path: &Path) -> io::Result<()> {
 }
 
 impl Workspace {
-    /// Recounts every pool's usage from its tree and deletes stale stage files (never
-    /// committed) and swept pools left in the trash.
+    /// Stage files were never committed, so boot deletes them with any swept pool left in the
+    /// trash. The directory is made by the first pool, so a broker that never grants `workspace`
+    /// leaves the storage root as an older broker expects it.
     pub(crate) fn boot(root: &Path, config: FsConfig) -> Result<Self, StorageHostError> {
         let io_error = |path: &Path| {
             let path = path.to_owned();
@@ -200,14 +187,16 @@ impl Workspace {
         };
         let pools_root = root.join("pools");
         let trash = root.join("trash");
-        private_dir(&pools_root).map_err(io_error(&pools_root))?;
-        private_dir(&trash).map_err(io_error(&trash))?;
-        for entry in fs::read_dir(&trash).map_err(io_error(&trash))? {
-            let path = entry.map_err(io_error(&trash))?.path();
-            fs::remove_dir_all(&path).map_err(io_error(&path))?;
+        if trash.is_dir() {
+            for entry in fs::read_dir(&trash).map_err(io_error(&trash))? {
+                let path = entry.map_err(io_error(&trash))?.path();
+                fs::remove_dir_all(&path).map_err(io_error(&path))?;
+            }
         }
         let mut found = Vec::new();
-        discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
+        if pools_root.is_dir() {
+            discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
+        }
         let mut counted = Vec::with_capacity(found.len());
         let mut total = 0_u64;
         let mut stale = 0_u64;
@@ -289,7 +278,6 @@ impl Workspace {
         self.shared.ledger.used()
     }
 
-    /// Removes each idle pool whose isolation has an idle TTL and that no invocation holds.
     pub(crate) fn sweep(&self, policies: &RetentionPolicies, now: SystemTime) -> WorkspaceSweep {
         let mut summary = WorkspaceSweep::default();
         let candidates = self
@@ -313,11 +301,12 @@ impl Workspace {
             let moved = {
                 let mut pools = self.pools.lock();
                 // The map and our `pool` are the only holders, so no invocation is inside it, and
-                // none can start until the lock drops, by when the pool is gone from the map.
-                if Arc::strong_count(&pool) != 2 {
+                // none can start until the lock drops, by when the pool is gone from the map. One
+                // may have used it since the first idle check, so that check runs again here.
+                if Arc::strong_count(&pool) != 2 || !pool.idle_for(*ttl, now) {
                     continue;
                 }
-                match fs::rename(&pool.dir, &target) {
+                match private_dir(&self.trash).and_then(|()| fs::rename(&pool.dir, &target)) {
                     Ok(()) => {
                         pools.remove(&identity);
                         true
@@ -372,7 +361,6 @@ impl Workspace {
     }
 }
 
-/// A directory whose depth matches what its level and isolation imply is a pool.
 fn discover(
     dir: &Path,
     components: &mut Vec<String>,
@@ -401,7 +389,6 @@ fn discover(
     Ok(())
 }
 
-/// Bytes and entries; files and directories each count one entry.
 fn recount(dir: &Path) -> io::Result<(u64, u64)> {
     let mut bytes = 0_u64;
     let mut entries = 0_u64;
@@ -529,17 +516,26 @@ impl Pool {
     ) -> Result<Listing, WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         let dir = self.host_path(&path);
-        let mut names = fs::read_dir(&dir)
-            .map_err(host_failure(&path))?
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let host = entry.file_name().to_str()?.to_owned();
-                Some((decode_component(&host)?, host))
-            })
-            .filter(|(name, _)| cursor.is_none_or(|after| name.as_str() > after))
-            .collect::<Vec<_>>();
-        names.sort_unstable();
         let max = usize::try_from(max_entries.clamp(1, MAX_LIST_ENTRIES)).unwrap_or(1);
+        // The page plus one, to learn whether more follow; memory stays bounded by the page.
+        let mut smallest = BinaryHeap::with_capacity(max + 2);
+        for entry in fs::read_dir(&dir).map_err(host_failure(&path))? {
+            let Ok(entry) = entry else { continue };
+            let Some(host) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(name) = decode_component(&host) else {
+                continue;
+            };
+            if cursor.is_some_and(|after| name.as_str() <= after) {
+                continue;
+            }
+            smallest.push((name, host));
+            if smallest.len() > max + 1 {
+                smallest.pop();
+            }
+        }
+        let mut names = smallest.into_sorted_vec();
         let more = names.len() > max;
         names.truncate(max);
         let entries = names
@@ -579,34 +575,16 @@ impl Pool {
             None => return Err(WorkspaceError::new(&path, Failure::InvalidPath)),
         }
         BrokerLedger::reserve_entry(&self.ledger).map_err(|refusal| self.refuse(&path, refusal))?;
-        let seq = self.shared.stage_seq.fetch_add(1, Ordering::AcqRel);
-        let temp = self.stage.join(seq.to_string());
-        let opened = (|| -> io::Result<(File, u64)> {
-            let current = match from {
-                StageFrom::Empty => false,
-                StageFrom::Current => match fs::symlink_metadata(&dest) {
-                    Ok(meta) if meta.is_dir() => {
-                        return Err(io::Error::from(io::ErrorKind::IsADirectory));
-                    }
-                    Ok(_) => true,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error),
-                },
-            };
-            let len = if current { fs::copy(&dest, &temp)? } else { 0 };
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(!current)
-                .truncate(false)
-                .mode(0o600)
-                .open(&temp)?;
-            Ok((file, len))
-        })();
-        let (file, len) = match opened {
-            Ok(opened) => opened,
+        let temp = self.stage_name();
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => file,
             Err(error) => {
-                remove_stage_file(&temp);
                 BrokerLedger::release_entry(&self.ledger);
                 return Err(WorkspaceError::io(&path, &error));
             }
@@ -619,8 +597,15 @@ impl Pool {
             reserved: 0,
             published: false,
         };
-        staging.grow_to(len)?;
+        if from == StageFrom::Current {
+            staging.copy_from(&dest)?;
+        }
         Ok(StagedFile { staging })
+    }
+
+    fn stage_name(&self) -> PathBuf {
+        let seq = self.shared.stage_seq.fetch_add(1, Ordering::AcqRel);
+        self.stage.join(seq.to_string())
     }
 
     pub fn create_directory(&self, raw: &str) -> Result<(), WorkspaceError> {
@@ -639,7 +624,6 @@ impl Pool {
             })
     }
 
-    /// A file, or an empty directory; at once.
     pub fn remove(&self, raw: &str) -> Result<(), WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         if path.is_root() {
@@ -667,7 +651,9 @@ impl Pool {
             return Err(WorkspaceError::new(&from, Failure::InvalidPath));
         }
         if from == to {
-            return Ok(());
+            return fs::symlink_metadata(self.host_path(&from))
+                .map(drop)
+                .map_err(host_failure(&from));
         }
         if to.starts_with(&from) {
             return Err(WorkspaceError::new(&to, Failure::InvalidPath));
@@ -743,7 +729,6 @@ fn read_at(
     Ok(buffer)
 }
 
-/// A committed file opened for reading.
 #[derive(Debug)]
 pub struct WorkspaceFile {
     path: WsPath,
@@ -751,7 +736,6 @@ pub struct WorkspaceFile {
 }
 
 impl WorkspaceFile {
-    /// An empty result is the end of the file.
     pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, WorkspaceError> {
         read_at(&self.path, &self.file, offset, max_bytes)
     }
@@ -776,9 +760,12 @@ struct Staging {
 }
 
 impl Staging {
-    fn grow_to(&mut self, end: u64) -> Result<(), WorkspaceError> {
+    /// The returned hold keeps the new bytes counted against the free-disk floor until the
+    /// write that needs them has landed.
+    fn grow_to(&mut self, end: u64) -> Result<DiskHold, WorkspaceError> {
+        let shared = Arc::clone(&self.pool.shared);
         if end <= self.reserved {
-            return Ok(());
+            return Ok(DiskHold { shared, bytes: 0 });
         }
         let limits = self.pool.ledger.limits;
         if end > limits.max_file_bytes {
@@ -792,40 +779,142 @@ impl Staging {
                 },
             ));
         }
-        self.pool
-            .shared
+        let bytes = end - self.reserved;
+        shared
             .ledger
-            .reserve_bytes(&self.pool.ledger, end - self.reserved)
+            .reserve_bytes(&self.pool.ledger, bytes)
             .map_err(|refusal| self.pool.refuse(&self.path, refusal))?;
         self.reserved = end;
-        Ok(())
+        Ok(DiskHold { shared, bytes })
     }
 
-    /// Flush with no lock held, then the rename under the per-path lock. The lock covers the old
-    /// file's size lookup, the rename and the ledger update, so two publishes to one path can't
-    /// both credit the same replaced bytes.
-    fn publish(mut self) -> Result<(), WorkspaceError> {
-        let pool = Arc::clone(&self.pool);
-        let path = self.path.clone();
-        self.file.sync_data().map_err(host_failure(&path))?;
-        let dest = pool.host_path(&path);
-        let _guard = pool.locks.lock(&[&path], &pool.shared.lock_stats);
-        let replaced = match fs::symlink_metadata(&dest) {
-            Ok(meta) if meta.is_dir() => {
-                return Err(WorkspaceError::new(&path, Failure::IsADirectory));
-            }
-            Ok(meta) => Some(meta.len()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(WorkspaceError::io(&path, &error)),
-        };
-        fs::rename(&self.temp, &dest).map_err(host_failure(&path))?;
-        self.published = true;
-        if let Some(bytes) = replaced {
-            pool.shared.ledger.release_bytes(&pool.ledger, bytes);
-            BrokerLedger::release_entry(&pool.ledger);
+    /// Returns any reservation the file did not grow into, after a short or failed write.
+    fn reconcile(&mut self) -> Result<(), WorkspaceError> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(host_failure(&self.path))?
+            .len();
+        if len < self.reserved {
+            self.pool
+                .shared
+                .ledger
+                .release_bytes(&self.pool.ledger, self.reserved - len);
+            self.reserved = len;
         }
         Ok(())
     }
+
+    /// Reserves the committed file's length before copying it. Committed files are only ever
+    /// replaced, never written in place, so the open handle's bytes can't change underneath.
+    fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
+        let mut source = match File::open(dest) {
+            Ok(source) => source,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(WorkspaceError::io(&self.path, &error)),
+        };
+        let meta = source.metadata().map_err(host_failure(&self.path))?;
+        if meta.is_dir() {
+            return Err(WorkspaceError::new(&self.path, Failure::IsADirectory));
+        }
+        let _hold = self.grow_to(meta.len())?;
+        let copied = io::copy(&mut source, &mut self.file);
+        self.reconcile()?;
+        copied.map(drop).map_err(host_failure(&self.path))
+    }
+}
+
+/// A reservation not yet on disk. While it lives, the free-disk check counts it, so two writers
+/// can't both spend the same headroom above the floor.
+struct DiskHold {
+    shared: Arc<Shared>,
+    bytes: u64,
+}
+
+impl Drop for DiskHold {
+    fn drop(&mut self) {
+        self.shared.ledger.settle_disk(self.bytes);
+    }
+}
+
+/// One committed write moved into place, and what undoes it.
+struct Swap {
+    dest: PathBuf,
+    backup: Option<(PathBuf, u64)>,
+}
+
+impl Swap {
+    fn undo(self) {
+        let undone = match &self.backup {
+            Some((backup, _)) => fs::rename(backup, &self.dest),
+            None => fs::remove_file(&self.dest),
+        };
+        if let Err(error) = undone {
+            tracing::error!(storage.fs.check = "publish-undo", error = %error, "storage.fs.publish.undo.failed");
+        }
+    }
+}
+
+/// Publishes every write or none. All bytes are flushed before anything moves; then, under the
+/// per-path lock, each replaced file is hard-linked aside before the rename, so a later failure
+/// renames every earlier one back. The lock covers the old files' sizes, the renames and the
+/// ledger update, so two publishes to one path can't both credit the same replaced bytes.
+fn publish_all(pool: &Pool, mut writes: Vec<Staging>) -> Result<(), WorkspaceError> {
+    for staging in &mut writes {
+        staging.reconcile()?;
+        staging
+            .file
+            .sync_data()
+            .map_err(host_failure(&staging.path))?;
+    }
+    let paths = writes
+        .iter()
+        .map(|staging| &staging.path)
+        .collect::<Vec<_>>();
+    let _guard = pool.locks.lock(&paths, &pool.shared.lock_stats);
+    let mut swaps = Vec::with_capacity(writes.len());
+    for staging in &writes {
+        match swap_in(pool, staging) {
+            Ok(swap) => swaps.push(swap),
+            Err(error) => {
+                for swap in swaps.into_iter().rev() {
+                    swap.undo();
+                }
+                return Err(error);
+            }
+        }
+    }
+    for (staging, swap) in writes.iter_mut().zip(swaps) {
+        staging.published = true;
+        if let Some((backup, bytes)) = swap.backup {
+            remove_stage_file(&backup);
+            pool.shared.ledger.release_bytes(&pool.ledger, bytes);
+            BrokerLedger::release_entry(&pool.ledger);
+        }
+    }
+    Ok(())
+}
+
+fn swap_in(pool: &Pool, staging: &Staging) -> Result<Swap, WorkspaceError> {
+    let path = &staging.path;
+    let dest = pool.host_path(path);
+    let backup = match fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.is_dir() => return Err(WorkspaceError::new(path, Failure::IsADirectory)),
+        Ok(meta) => {
+            let backup = pool.stage_name();
+            fs::hard_link(&dest, &backup).map_err(host_failure(path))?;
+            Some((backup, meta.len()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(WorkspaceError::io(path, &error)),
+    };
+    if let Err(error) = fs::rename(&staging.temp, &dest) {
+        if let Some((backup, _)) = &backup {
+            remove_stage_file(backup);
+        }
+        return Err(WorkspaceError::io(path, &error));
+    }
+    Ok(Swap { dest, backup })
 }
 
 impl Drop for Staging {
@@ -857,16 +946,20 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
-    /// Reserves quota as the file grows; takes no lock.
+    /// Reserves quota as the file grows; takes no lock. An empty write grows nothing.
     pub fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), WorkspaceError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| WorkspaceError::new(&self.staging.path, Failure::Io))?;
-        self.staging.grow_to(end)?;
-        self.staging
-            .file
-            .write_all_at(bytes, offset)
-            .map_err(host_failure(&self.staging.path))
+        let _hold = self.staging.grow_to(end)?;
+        if let Err(error) = self.staging.file.write_all_at(bytes, offset) {
+            self.staging.reconcile()?;
+            return Err(WorkspaceError::io(&self.staging.path, &error));
+        }
+        Ok(())
     }
 
     pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, WorkspaceError> {
@@ -885,15 +978,13 @@ impl StagedFile {
 
     /// Replaces the path now; a failed invocation does not undo it.
     pub fn publish(self) -> Result<(), WorkspaceError> {
-        self.staging.publish()
+        let pool = Arc::clone(&self.staging.pool);
+        publish_all(&pool, vec![self.staging])
     }
 
-    /// Drops the bytes and returns their quota.
     pub fn discard(self) {}
 }
 
-/// One invocation's workspace: its pool, its committed writes and its share of the
-/// per-invocation I/O budget.
 #[derive(Debug)]
 pub struct WorkspaceSession {
     pool: Arc<Pool>,
@@ -933,7 +1024,6 @@ impl WorkspaceSession {
         Arc::clone(&self.pool)
     }
 
-    /// `PermissionDenied` for a write on a read-only grant.
     pub fn writable(&self, path: &str) -> Result<(), WorkspaceError> {
         match self.access {
             StorageAccess::ReadWrite => Ok(()),
@@ -994,18 +1084,13 @@ impl WorkspaceSession {
         self.committed.push(staged.staging);
     }
 
-    /// On success, publishes each committed write in commit order; otherwise drops them all,
-    /// keeping the old files. A publish that fails fails the invocation.
+    /// On success, publishes every committed write, in commit order, or none of them; a
+    /// publish that fails fails the invocation. Otherwise drops them all, keeping the old files.
     pub fn finish(self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
-        let mut failed = None;
         let committed = self.committed.len() as u64;
-        if succeeded {
-            for staging in self.committed {
-                if let Err(error) = staging.publish() {
-                    tracing::warn!(event = "storage_fs_publish_failed", "{error}");
-                    failed.get_or_insert(error);
-                }
-            }
+        let published = succeeded.then(|| publish_all(&self.pool, self.committed));
+        if let Some(Err(error)) = &published {
+            tracing::warn!(event = "storage_fs_publish_failed", "{error}");
         }
         let counters = [
             self.operations,
@@ -1019,15 +1104,19 @@ impl WorkspaceSession {
         fields.extend(counters.iter().map(<[u8; 8]>::as_slice));
         let evidence = StorageEvidence {
             operations: self.operations,
-            syncs: if succeeded { committed } else { 0 },
+            syncs: if matches!(published, Some(Ok(()))) {
+                committed
+            } else {
+                0
+            },
             quota_denials: self.quota_denials,
             read_bytes: self.read_bytes,
             write_bytes: self.write_bytes,
             evidence_commitment: commitment(DOMAIN_DECISION_EVIDENCE, &fields),
         };
-        match failed {
-            None => Ok(evidence),
-            Some(_) => Err(StorageHostError::Io),
+        if matches!(published, Some(Err(_))) {
+            return Err(StorageHostError::Io);
         }
+        Ok(evidence)
     }
 }

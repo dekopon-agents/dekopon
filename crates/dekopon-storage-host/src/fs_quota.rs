@@ -1,8 +1,3 @@
-//! The `storage.fs` quota: per-pool caps under a broker-wide cap and a free-disk floor.
-//!
-//! Reservation is a compare-and-swap on atomics, never a lock: a write that would cross a limit
-//! is refused with the limit and the path, and nothing else waits. Nothing is evicted.
-
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -33,7 +28,6 @@ pub struct PoolLimits {
     pub max_file_bytes: u64,
 }
 
-/// Raises or lowers one agent's `maxBytes`, matched by agent DRN only.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PoolOverride {
@@ -70,16 +64,25 @@ impl Default for PoolLimits {
 }
 
 impl FsConfig {
+    /// Reports every conflict together: one alone as itself, several as `Conflicts`.
     pub fn validate(&self) -> Result<(), StorageConfigError> {
         let pool = self.per_pool;
-        for (field, value) in [
+        let mut conflicts = [
             ("fs.maxTotalBytes", self.max_total_bytes),
             ("fs.perPool.maxBytes", pool.max_bytes),
             ("fs.perPool.maxFiles", pool.max_files),
             ("fs.perPool.maxFileBytes", pool.max_file_bytes),
-        ] {
-            if value == 0 {
-                return Err(StorageConfigError::Zero { field });
+        ]
+        .into_iter()
+        .filter(|(_, value)| *value == 0)
+        .map(|(field, _)| StorageConfigError::Zero { field })
+        .collect::<Vec<_>>();
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in &self.overrides {
+            if !seen.insert(entry.matches.agent.as_str()) {
+                conflicts.push(StorageConfigError::DuplicateOverride {
+                    agent: entry.matches.agent.to_string(),
+                });
             }
         }
         let caps = std::iter::once((None, pool.max_bytes)).chain(
@@ -90,21 +93,25 @@ impl FsConfig {
         for (agent, max_bytes) in caps {
             let agent = agent.map(ToString::to_string);
             if max_bytes > self.max_total_bytes {
-                return Err(StorageConfigError::PoolCapOverTotal {
-                    agent,
+                conflicts.push(StorageConfigError::PoolCapOverTotal {
+                    agent: agent.clone(),
                     max_bytes,
                     max_total_bytes: self.max_total_bytes,
                 });
             }
             if pool.max_file_bytes > max_bytes {
-                return Err(StorageConfigError::FileCapOverPoolCap {
+                conflicts.push(StorageConfigError::FileCapOverPoolCap {
                     agent,
                     max_file_bytes: pool.max_file_bytes,
                     max_bytes,
                 });
             }
         }
-        Ok(())
+        match conflicts.len() {
+            0 => Ok(()),
+            1 => Err(conflicts.remove(0)),
+            _ => Err(StorageConfigError::Conflicts(conflicts)),
+        }
     }
 
     pub(crate) fn limits_for(&self, agent: &str) -> PoolLimits {
@@ -156,6 +163,8 @@ pub struct QuotaRefusal {
 #[derive(Debug)]
 pub(crate) struct BrokerLedger {
     used: AtomicU64,
+    /// Bytes reserved whose writes have not landed: the free-disk check can't see them yet.
+    in_flight: AtomicU64,
     max_total_bytes: u64,
     min_free_disk_bytes: u64,
     volume: PathBuf,
@@ -186,7 +195,6 @@ impl PoolLedger {
     }
 }
 
-/// Adds `amount` unless the sum would pass `cap`; the error is the value seen.
 fn try_add(counter: &AtomicU64, amount: u64, cap: u64) -> Result<(), u64> {
     let mut current = counter.load(Ordering::Acquire);
     loop {
@@ -205,6 +213,7 @@ impl BrokerLedger {
     pub(crate) const fn new(config: &FsConfig, volume: PathBuf, used: u64) -> Self {
         Self {
             used: AtomicU64::new(used),
+            in_flight: AtomicU64::new(0),
             max_total_bytes: config.max_total_bytes,
             min_free_disk_bytes: config.min_free_disk_bytes,
             volume,
@@ -237,16 +246,26 @@ impl BrokerLedger {
             pool.used.fetch_sub(bytes, Ordering::AcqRel);
             return Err(refusal(QuotaLimit::TotalBytes, used, self.max_total_bytes));
         }
+        let pending = self
+            .in_flight
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
         let free = self.free_disk();
-        if free.saturating_sub(bytes) < self.min_free_disk_bytes {
+        if free.saturating_sub(pending) < self.min_free_disk_bytes {
+            self.settle_disk(bytes);
             self.release_bytes(pool, bytes);
             return Err(refusal(
                 QuotaLimit::FreeDisk,
-                free,
+                free.saturating_sub(pending - bytes),
                 self.min_free_disk_bytes,
             ));
         }
         Ok(())
+    }
+
+    /// The write a successful `reserve_bytes` admitted has landed, or failed.
+    pub(crate) fn settle_disk(&self, bytes: u64) {
+        self.in_flight.fetch_sub(bytes, Ordering::AcqRel);
     }
 
     pub(crate) fn release_bytes(&self, pool: &PoolLedger, bytes: u64) {
@@ -254,7 +273,6 @@ impl BrokerLedger {
         self.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    /// A swept pool's bytes leave the broker total with it.
     pub(crate) fn forget_pool(&self, pool: &PoolLedger) {
         self.used.fetch_sub(pool.used(), Ordering::AcqRel);
     }
@@ -272,7 +290,6 @@ impl BrokerLedger {
         pool.files.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Headroom is the smallest of the pool's, the broker's and the disk floor's.
     pub(crate) fn usage(&self, pool: &PoolLedger) -> PoolUsage {
         let used = pool.used();
         let broker_headroom_bytes = self.max_total_bytes.saturating_sub(self.used());
@@ -284,7 +301,9 @@ impl BrokerLedger {
             (QuotaLimit::TotalBytes, broker_headroom_bytes),
             (
                 QuotaLimit::FreeDisk,
-                self.free_disk().saturating_sub(self.min_free_disk_bytes),
+                self.free_disk()
+                    .saturating_sub(self.in_flight.load(Ordering::Acquire))
+                    .saturating_sub(self.min_free_disk_bytes),
             ),
         ]
         .into_iter()
@@ -313,4 +332,39 @@ pub struct PoolUsage {
     pub broker_headroom_bytes: u64,
     pub headroom_bytes: u64,
     pub limiting: QuotaLimit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_reservations_cannot_spend_the_same_disk_headroom() {
+        let volume = std::env::temp_dir();
+        let probe = BrokerLedger::new(&FsConfig::default(), volume.clone(), 0);
+        let free = probe.free_disk();
+        let chunk = 64 * MIB;
+        assert!(free > 4 * chunk, "the test volume has room");
+        let config = FsConfig {
+            min_free_disk_bytes: free - chunk - chunk / 2,
+            max_total_bytes: u64::MAX,
+            ..FsConfig::default()
+        };
+        let ledger = BrokerLedger::new(&config, volume, 0);
+        let pool = PoolLedger::new(
+            PoolLimits {
+                max_bytes: u64::MAX,
+                ..PoolLimits::default()
+            },
+            0,
+            0,
+        );
+        ledger.reserve_bytes(&pool, chunk).unwrap();
+        let refused = ledger.reserve_bytes(&pool, chunk).unwrap_err();
+        assert_eq!(refused.limit, QuotaLimit::FreeDisk);
+        assert_eq!(ledger.usage(&pool).limiting, QuotaLimit::FreeDisk);
+        ledger.settle_disk(chunk);
+        ledger.release_bytes(&pool, chunk);
+        ledger.reserve_bytes(&pool, chunk).unwrap();
+    }
 }

@@ -452,10 +452,7 @@ fn byte_entry_and_rename_quotas_refuse_with_their_names_and_reads_keep_serving()
         (pool_bytes.used, pool_bytes.cap, pool_bytes.requested),
         (4 * MIB, 4 * MIB, MIB)
     );
-    assert!(
-        error.to_string().contains("refused by perPool.maxBytes"),
-        "{error}"
-    );
+    assert_eq!(error.path, "/three");
     assert_eq!(read_all(&pool, "one").unwrap(), text(2 * MIB as usize, 1));
 
     let rewrite = put(&pool, "one", &text(2 * MIB as usize, 5)).unwrap_err();
@@ -749,6 +746,28 @@ fn quota_conflicts_fail_at_boot() {
         conflict(small(4 * MIB, MIB, MIB, 0)),
         StorageHostError::Configuration(StorageConfigError::Zero { .. })
     ));
+    let mut twice = small(4 * MIB, 2 * MIB, MIB, 10);
+    for max_bytes in [2 * MIB, 3 * MIB] {
+        twice.overrides.push(PoolOverride {
+            matches: OverrideMatch {
+                agent: "scientist-developer".parse().unwrap(),
+            },
+            max_bytes,
+        });
+    }
+    let StorageHostError::Configuration(StorageConfigError::DuplicateOverride { agent }) =
+        conflict(twice.clone())
+    else {
+        panic!("a repeated override agent fails boot");
+    };
+    assert_eq!(agent, "scientist-developer");
+    twice.per_pool.max_files = 0;
+    twice.overrides[1].max_bytes = 8 * MIB;
+    let StorageHostError::Configuration(StorageConfigError::Conflicts(all)) = conflict(twice)
+    else {
+        panic!("several conflicts are reported together");
+    };
+    assert_eq!(all.len(), 3, "{all:?}");
     let d1: FsConfig =
         serde_json::from_str(r#"{"maxTotalBytes":42949672960,"perPool":{"maxBytes":262144000}}"#)
             .unwrap();
@@ -757,12 +776,113 @@ fn quota_conflicts_fail_at_boot() {
 }
 
 #[test]
-fn the_workspace_root_leaves_the_namespace_layout_intact() {
+fn the_workspace_root_appears_with_the_first_pool_and_leaves_the_namespace_layout_intact() {
     let fixture = Fixture::new();
     drop(fixture.open(FsConfig::default()));
-    assert!(Path::new(&fixture.root).join("workspace/pools").is_dir());
+    let workspace = Path::new(&fixture.root).join("workspace");
+    assert!(
+        !workspace.exists(),
+        "a broker without workspace grants stays revertible"
+    );
     let host = fixture.open(FsConfig::default());
     put(&pool_of(&host), "f", b"x").unwrap();
+    assert!(workspace.join("pools").is_dir());
     drop(host);
-    drop(fixture.open(FsConfig::default()));
+    let host = fixture.open(FsConfig::default());
+    assert_eq!(read_all(&pool_of(&host), "f").unwrap(), b"x");
+}
+
+fn stage_files(fixture: &Fixture) -> usize {
+    walk(&fixture.root.join("workspace/pools"))
+        .into_iter()
+        .filter(|path| path.parent().is_some_and(|dir| dir.ends_with("stage")))
+        .count()
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn commit(session: &mut WorkspaceSession, path: &str, bytes: &[u8]) {
+    let mut staged = session.pool().stage(path, StageFrom::Empty).unwrap();
+    staged.write_at(0, bytes).unwrap();
+    session.commit(staged);
+}
+
+#[test]
+fn a_commit_that_cannot_publish_at_finish_publishes_none_of_the_invocations_writes() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let pool = pool_of(&host);
+    put(&pool, "a", b"old a").unwrap();
+    put(&pool, "b", b"old b").unwrap();
+    pool.create_directory("d").unwrap();
+    let baseline = pool.usage();
+
+    let mut invocation = session(&host, AT);
+    commit(&mut invocation, "a", b"new a");
+    commit(&mut invocation, "c", b"new c");
+    commit(&mut invocation, "d/f", b"new d/f");
+    commit(&mut invocation, "b", b"new b");
+    pool.remove("d").unwrap();
+    assert!(matches!(invocation.finish(true), Err(StorageHostError::Io)));
+    assert_eq!(read_all(&pool, "a").unwrap(), b"old a");
+    assert_eq!(read_all(&pool, "b").unwrap(), b"old b");
+    assert!(pool.stat("c").unwrap().is_none());
+    pool.create_directory("d").unwrap();
+    assert_eq!(pool.usage(), baseline);
+    assert_eq!(stage_files(&fixture), 0);
+
+    let mut invocation = session(&host, AT);
+    commit(&mut invocation, "a", b"first");
+    commit(&mut invocation, "a", b"second a");
+    commit(&mut invocation, "d/f", b"f");
+    assert_eq!(invocation.finish(true).unwrap().syncs, 3);
+    assert_eq!(read_all(&pool, "a").unwrap(), b"second a");
+    assert_eq!(read_all(&pool, "d/f").unwrap(), b"f");
+    assert_eq!(pool.usage().used_bytes, 8 + 5 + 1);
+    assert_eq!(pool.usage().files, baseline.files + 1);
+    assert_eq!(stage_files(&fixture), 0);
+}
+
+#[test]
+fn an_empty_write_reserves_nothing() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(64 * MIB, 4 * MIB, 4 * MIB, 50));
+    let pool = pool_of(&host);
+    for _ in 0..3 {
+        let mut staged = pool.stage("empty", StageFrom::Empty).unwrap();
+        staged.write_at(3 * MIB, &[]).unwrap();
+        assert_eq!(pool.usage().used_bytes, 0);
+        staged.publish().unwrap();
+        assert_eq!(pool.usage().used_bytes, 0);
+        pool.remove("empty").unwrap();
+    }
+    assert_eq!(pool.usage().used_bytes, 0);
+    assert_eq!(host.workspace_used_bytes(), 0);
+}
+
+#[test]
+fn staging_the_current_file_is_refused_before_it_is_copied() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(64 * MIB, 3 * MIB, 2 * MIB, 50));
+    let pool = pool_of(&host);
+    put(&pool, "f", &text(2 * MIB as usize, 1)).unwrap();
+    let refused = refusal(pool.stage("f", StageFrom::Current).unwrap_err());
+    assert_eq!(
+        (refused.limit, refused.used, refused.requested),
+        (QuotaLimit::PoolBytes, 2 * MIB, 2 * MIB)
+    );
+    assert_eq!(stage_files(&fixture), 0);
+    assert_eq!(pool.usage().used_bytes, 2 * MIB);
+    assert_eq!(pool.usage().files, 1);
 }

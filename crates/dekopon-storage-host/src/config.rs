@@ -235,6 +235,24 @@ pub enum StorageConfigError {
         max_file_bytes: u64,
         max_bytes: u64,
     },
+    #[error("storage.fs overrides name agent {agent} more than once")]
+    DuplicateOverride { agent: String },
+    #[error("storage.fs has {} conflicts: {}", .0.len(), Joined(.0))]
+    Conflicts(Vec<StorageConfigError>),
+}
+
+struct Joined<'a>(&'a [StorageConfigError]);
+
+impl std::fmt::Display for Joined<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, conflict) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{conflict}")?;
+        }
+        Ok(())
+    }
 }
 
 struct OverrideFor<'a>(Option<&'a str>);

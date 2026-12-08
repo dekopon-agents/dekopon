@@ -1889,16 +1889,7 @@ fn a_fresh_ext4_root_with_lost_and_found_initializes() {
         })
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "layout",
-            "lost+found",
-            "namespaces",
-            "workspace",
-            "writer.lock"
-        ]
-    );
+    assert_eq!(names, ["layout", "lost+found", "namespaces", "writer.lock"]);
 
     let unknown = root.join("unknown-root-entry");
     fs::write(&unknown, b"unknown").expect("write unknown root entry");

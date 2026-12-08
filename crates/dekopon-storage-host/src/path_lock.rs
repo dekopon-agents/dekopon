@@ -1,8 +1,3 @@
-//! The workspace's only lock: a short per-path lock for a namespace change (a publishing rename,
-//! rename, remove, create-directory). Reads and streamed writes never take it. It covers the
-//! path's ancestors too, so a commit to `d/f` and a rename of `d` serialize. Striped, so bounded;
-//! stripes are taken in ascending order, so two callers can't deadlock.
-
 use parking_lot::{Mutex, MutexGuard};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -68,6 +63,7 @@ impl PathLocks {
                 usize::try_from(hasher.finish() % STRIPES).unwrap_or(0)
             })
             .collect::<Vec<_>>();
+        // Every caller takes stripes in ascending order, so two callers can't deadlock.
         stripes.sort_unstable();
         stripes.dedup();
         stats.acquisitions.fetch_add(1, Ordering::AcqRel);

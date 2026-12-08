@@ -1,7 +1,3 @@
-//! One pool identity, `(agent, level, isolation, conversation key)`, plus the provider for an
-//! `isolation: provider` pool. The same value names the pool's directory, so the grant, the
-//! sweeper walking the root and `usage` all read one identity.
-
 use std::path::PathBuf;
 
 use dekopon_capability::ConversationLevel;
@@ -46,6 +42,29 @@ pub struct PoolIdentity {
 
 /// "No thread" at thread level. `%` alone is no valid encoding, so no attested id produces it.
 const NO_THREAD: &str = "%";
+/// A whole component of `.`, `..` or nothing has meaning to the host, so these spell it out.
+/// `encode_component` never writes `%2E` (a dot passes through), so they can't collide.
+const DOT: &str = "%2E";
+const DOT_DOT: &str = "%2E%2E";
+const EMPTY: &str = "%%";
+
+fn encode_key(part: &str) -> String {
+    match part {
+        "." => DOT.to_owned(),
+        ".." => DOT_DOT.to_owned(),
+        "" => EMPTY.to_owned(),
+        part => encode_component(part),
+    }
+}
+
+fn decode_key(encoded: &str) -> Option<String> {
+    match encoded {
+        DOT => Some(".".to_owned()),
+        DOT_DOT => Some("..".to_owned()),
+        EMPTY => Some(String::new()),
+        encoded => decode_component(encoded),
+    }
+}
 const CHANNEL: &str = "channel";
 const THREAD: &str = "thread";
 const SHARED: &str = "shared";
@@ -90,7 +109,7 @@ impl PoolIdentity {
     /// separator convention.
     pub(crate) fn components(&self) -> Vec<String> {
         let mut parts = vec![
-            encode_component(&self.agent),
+            encode_key(&self.agent),
             match self.level {
                 ConversationLevel::Channel => CHANNEL,
                 ConversationLevel::Thread => THREAD,
@@ -101,18 +120,18 @@ impl PoolIdentity {
             PoolIsolation::Shared => parts.push(SHARED.to_owned()),
             PoolIsolation::Provider(provider) => {
                 parts.push(PROVIDER.to_owned());
-                parts.push(encode_component(provider.as_str()));
+                parts.push(encode_key(provider.as_str()));
             }
         }
         let conversation = &self.conversation;
-        parts.push(encode_component(&conversation.transport_kind));
-        parts.push(encode_component(&conversation.transport));
-        parts.push(encode_component(&conversation.channel));
+        parts.push(encode_key(&conversation.transport_kind));
+        parts.push(encode_key(&conversation.transport));
+        parts.push(encode_key(&conversation.channel));
         if let Some(thread) = &conversation.thread {
             parts.push(
                 thread
                     .as_deref()
-                    .map_or_else(|| NO_THREAD.to_owned(), encode_component),
+                    .map_or_else(|| NO_THREAD.to_owned(), encode_key),
             );
         }
         parts
@@ -124,7 +143,7 @@ impl PoolIdentity {
 
     pub(crate) fn from_components(components: &[String]) -> Option<Self> {
         let mut rest = components.iter();
-        let agent = decode_component(rest.next()?)?;
+        let agent = decode_key(rest.next()?)?;
         let level = match rest.next()?.as_str() {
             CHANNEL => ConversationLevel::Channel,
             THREAD => ConversationLevel::Thread,
@@ -132,17 +151,17 @@ impl PoolIdentity {
         };
         let isolation = match rest.next()?.as_str() {
             SHARED => PoolIsolation::Shared,
-            PROVIDER => PoolIsolation::Provider(decode_component(rest.next()?)?.parse().ok()?),
+            PROVIDER => PoolIsolation::Provider(decode_key(rest.next()?)?.parse().ok()?),
             _ => return None,
         };
-        let transport_kind = decode_component(rest.next()?)?;
-        let transport = decode_component(rest.next()?)?;
-        let channel = decode_component(rest.next()?)?;
+        let transport_kind = decode_key(rest.next()?)?;
+        let transport = decode_key(rest.next()?)?;
+        let channel = decode_key(rest.next()?)?;
         let thread = match level {
             ConversationLevel::Channel => None,
             ConversationLevel::Thread => Some(match rest.next()?.as_str() {
                 NO_THREAD => None,
-                encoded => Some(decode_component(encoded)?),
+                encoded => Some(decode_key(encoded)?),
             }),
         };
         if rest.next().is_some() {
@@ -174,5 +193,41 @@ impl PoolIdentity {
             _ => return None,
         };
         Some(6 + level + isolation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_and_empty_components_keep_their_depth_and_round_trip() {
+        for channel in [".", "..", "", "%2E", "x"] {
+            for transport in ["transport-a", "transport-b"] {
+                let identity = PoolIdentity::new(
+                    "ergo",
+                    ConversationLevel::Thread,
+                    PoolIsolation::Shared,
+                    &AttestedConversation {
+                        transport_kind: "local".to_owned(),
+                        transport: transport.to_owned(),
+                        channel: channel.to_owned(),
+                        thread: Some("..".to_owned()),
+                    },
+                );
+                let components = identity.components();
+                assert!(
+                    components
+                        .iter()
+                        .all(|part| !matches!(part.as_str(), "" | "." | "..")),
+                    "{components:?}"
+                );
+                assert_eq!(identity.key_path().components().count(), components.len());
+                assert_eq!(
+                    PoolIdentity::from_components(&components).as_ref(),
+                    Some(&identity)
+                );
+            }
+        }
     }
 }

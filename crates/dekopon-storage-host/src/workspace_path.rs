@@ -1,10 +1,3 @@
-//! Workspace paths and their host encoding.
-//!
-//! The pool's directory tree is the name index: each component is one host directory entry, so
-//! a listing recovers the names and a rename is one `rename(2)`. `[a-z0-9._-]` passes through and
-//! every other byte becomes `%XX`, which is reversible, keeps `Main.rs` and `main.rs` apart on a
-//! case-insensitive volume, sidesteps Unicode normalization and leaves no byte that can escape.
-
 use std::path::PathBuf;
 
 use crate::workspace::Failure;
