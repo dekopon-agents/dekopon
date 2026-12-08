@@ -43,27 +43,43 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
+use dekopon_capability::{
+    ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
+};
 use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod config;
+mod fs_quota;
 mod handle;
 mod jsonl;
 mod key;
 mod layout;
 mod namespace;
+mod path_lock;
+mod pool_identity;
 mod quota;
 mod sweep;
 mod vfs;
+mod workspace;
+mod workspace_path;
 
 pub use config::{StorageConfigError, StorageLimits};
+pub use fs_quota::{
+    FsConfig, OverrideMatch, PoolLimits, PoolOverride, PoolUsage, QuotaLimit, QuotaRefusal,
+};
 pub use handle::StorageHandle;
 pub use jsonl::JsonlChunk;
 pub use namespace::{StorageCopyError, copy_agent_database};
+pub use path_lock::LockSnapshot;
+pub use pool_identity::{AttestedConversation, PoolIdentity, PoolIsolation};
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
+pub use workspace::{
+    DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, StageFrom,
+    StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
+};
 
 use key::{
     DOMAIN_AUDIT_SCOPE, DOMAIN_CONTENT, DOMAIN_DECISION_EVIDENCE, DOMAIN_NAMESPACE_PATH,
@@ -75,6 +91,7 @@ use quota::QuotaLedger;
 
 const AGENT_SCOPE_VERSION: &str = "agent-v1";
 const INSTANCE_SCOPE_VERSION: &str = "instance-v1";
+const WORKSPACE_SCOPE_VERSION: &str = "workspace-v1";
 
 fn agent_values(provider: String, agent: String) -> Vec<String> {
     vec![AGENT_SCOPE_VERSION.to_owned(), provider, agent]
@@ -201,6 +218,9 @@ pub struct StorageGrantRequest {
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
     principal: Option<PrincipalId>,
+    level: ConversationLevel,
+    isolation: StorageIsolation,
+    thread: Option<String>,
 }
 
 impl fmt::Debug for StorageGrantRequest {
@@ -250,7 +270,42 @@ impl StorageGrantRequest {
             shared_namespace: None,
             space_key: None,
             principal: None,
+            level: ConversationLevel::Thread,
+            isolation: StorageIsolation::Shared,
+            thread: None,
         }
+    }
+
+    /// A `workspace` pool's level, from the attested claim, its isolation and the attested
+    /// thread.
+    #[must_use]
+    pub fn with_workspace(
+        mut self,
+        level: ConversationLevel,
+        isolation: StorageIsolation,
+        thread: Option<String>,
+    ) -> Self {
+        self.level = level;
+        self.isolation = isolation;
+        self.thread = thread;
+        self
+    }
+
+    fn pool_identity(&self) -> PoolIdentity {
+        PoolIdentity::new(
+            self.agent.as_str(),
+            self.level,
+            match self.isolation {
+                StorageIsolation::Shared => PoolIsolation::Shared,
+                StorageIsolation::Provider => PoolIsolation::Provider(self.provider.clone()),
+            },
+            &AttestedConversation {
+                transport_kind: self.transport_kind.clone(),
+                transport: self.transport.clone(),
+                channel: self.channel.clone(),
+                thread: self.thread.clone(),
+            },
+        )
     }
 
     #[must_use]
@@ -278,6 +333,11 @@ impl StorageGrantRequest {
     }
 
     pub(crate) fn scope_values(&self) -> Vec<String> {
+        if self.interface == StorageInterface::Workspace {
+            return std::iter::once(WORKSPACE_SCOPE_VERSION.to_owned())
+                .chain(self.pool_identity().components())
+                .collect();
+        }
         let provider = self
             .shared_namespace
             .as_ref()
@@ -387,8 +447,35 @@ pub struct StorageGrant {
     interface: StorageInterface,
     access: StorageAccess,
     scope_kind: StorageScope,
-    namespace: Namespace,
+    target: GrantTarget,
     limits: StorageLimits,
+}
+
+enum GrantTarget {
+    Namespace(Namespace),
+    Pool {
+        pool: Arc<Pool>,
+        base_token: String,
+        scope_commitment: String,
+    },
+}
+
+impl GrantTarget {
+    fn base_token(&self) -> &str {
+        match self {
+            Self::Namespace(namespace) => &namespace.base_token,
+            Self::Pool { base_token, .. } => base_token,
+        }
+    }
+
+    fn scope_commitment(&self) -> &str {
+        match self {
+            Self::Namespace(namespace) => &namespace.scope_commitment,
+            Self::Pool {
+                scope_commitment, ..
+            } => scope_commitment,
+        }
+    }
 }
 
 impl fmt::Debug for StorageGrant {
@@ -428,27 +515,23 @@ impl StorageGrant {
     }
     #[must_use]
     pub fn scope_commitment(&self) -> StorageScopeCommitment {
-        StorageScopeCommitment(self.namespace.scope_commitment.clone())
+        StorageScopeCommitment(self.target.scope_commitment().to_owned())
     }
     #[must_use]
     pub fn record_id(&self, delivery: &[u8]) -> String {
-        record_id(&self.namespace.base_token, delivery)
+        record_id(self.target.base_token(), delivery)
     }
     #[must_use]
     pub fn evidence_commitment(&self, label: &str, bytes: &[u8]) -> String {
         commitment(
             DOMAIN_DECISION_EVIDENCE,
-            &[
-                self.namespace.base_token.as_bytes(),
-                label.as_bytes(),
-                bytes,
-            ],
+            &[self.target.base_token().as_bytes(), label.as_bytes(), bytes],
         )
     }
 
     #[must_use]
     pub fn content_commitment(&self, user: &str, assistant: &str) -> String {
-        content_commitment(&self.namespace.base_token, user, assistant)
+        content_commitment(self.target.base_token(), user, assistant)
     }
 }
 
@@ -471,6 +554,7 @@ struct HostInner {
     limits: StorageLimits,
     namespace_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     namespace_observation_lock: Mutex<()>,
+    workspace: workspace::Workspace,
 }
 
 #[derive(Clone)]
@@ -500,6 +584,8 @@ impl StorageHost {
             storage.namespace.limit = limits.max_namespaces,
             "storage.namespace.capacity"
         );
+        let workspace =
+            workspace::Workspace::boot(&root.join(layout::WORKSPACE), limits.fs.clone())?;
         let ledger = QuotaLedger::new(limits.clone(), usage);
         #[allow(
             clippy::map_err_ignore,
@@ -517,6 +603,7 @@ impl StorageHost {
                 limits,
                 namespace_locks: Mutex::new(BTreeMap::new()),
                 namespace_observation_lock: Mutex::new(()),
+                workspace,
             }),
         })
     }
@@ -544,6 +631,14 @@ impl StorageHost {
         if request.scope == StorageScope::Instance && request.principal.is_none() {
             return Err(StorageHostError::InvalidArgument);
         }
+        let workspace = request.interface == StorageInterface::Workspace;
+        if (workspace
+            && (request.scope != StorageScope::SharedConversation
+                || request.shared_namespace.is_some()))
+            || (!workspace && request.isolation != StorageIsolation::Shared)
+        {
+            return Err(StorageHostError::InvalidArgument);
+        }
         let values = request.scope_values();
         let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
         Ok(StorageGrantPreparation {
@@ -564,6 +659,9 @@ impl StorageHost {
         base: String,
     ) -> Result<StorageGrant, StorageHostError> {
         debug_assert_eq!(base, namespace_token(&request.scope_values()));
+        if request.interface == StorageInterface::Workspace {
+            return self.materialize_pool(request, base);
+        }
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.limits.lock_timeout_ms)?;
@@ -700,7 +798,33 @@ impl StorageHost {
             interface: request.interface,
             access: request.access,
             scope_kind: request.scope,
-            namespace,
+            target: GrantTarget::Namespace(namespace),
+            limits: self.inner.limits.clone(),
+        })
+    }
+
+    fn materialize_pool(
+        &self,
+        request: StorageGrantRequest,
+        base: String,
+    ) -> Result<StorageGrant, StorageHostError> {
+        let pool = self.inner.workspace.pool(&request.pool_identity())?;
+        let values = request.scope_values();
+        let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
+        Ok(StorageGrant {
+            host_id: self.inner.id,
+            invocation: request.invocation,
+            capability: request.capability,
+            provider: request.provider,
+            shared_namespace: None,
+            interface: request.interface,
+            access: request.access,
+            scope_kind: request.scope,
+            target: GrantTarget::Pool {
+                pool,
+                base_token: base,
+                scope_commitment: commitment(DOMAIN_AUDIT_SCOPE, &fields),
+            },
             limits: self.inner.limits.clone(),
         })
     }
@@ -710,6 +834,45 @@ impl StorageHost {
             return Err(StorageHostError::GrantHostMismatch);
         }
         StorageHandle::begin(grant, Arc::clone(&self.inner.ledger))
+    }
+
+    /// Opens a `workspace` grant's pool for one invocation and marks the pool used.
+    pub fn begin_workspace(
+        &self,
+        grant: StorageGrant,
+    ) -> Result<WorkspaceSession, StorageHostError> {
+        if grant.host_id != self.inner.id {
+            return Err(StorageHostError::GrantHostMismatch);
+        }
+        let GrantTarget::Pool {
+            pool, base_token, ..
+        } = grant.target
+        else {
+            return Err(StorageHostError::InvalidArgument);
+        };
+        Ok(WorkspaceSession::begin(
+            pool,
+            grant.access,
+            base_token,
+            grant.limits,
+        ))
+    }
+
+    /// Every `workspace` pool's bytes together.
+    #[must_use]
+    pub fn workspace_used_bytes(&self) -> u64 {
+        self.inner.workspace.used_bytes()
+    }
+
+    /// The per-path lock's counters, for proving nothing waited.
+    #[must_use]
+    pub fn workspace_lock_stats(&self) -> LockSnapshot {
+        self.inner.workspace.lock_stats()
+    }
+
+    /// Best-effort flush of the `workspace` pools at shutdown, with a usage log line.
+    pub fn flush_workspace(&self) {
+        self.inner.workspace.flush();
     }
 
     pub fn validate_layout_capacity(

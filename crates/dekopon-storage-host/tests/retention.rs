@@ -7,7 +7,6 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     fs::{self, File, FileTimes},
     time::{Duration, SystemTime},
 };
@@ -74,7 +73,7 @@ fn request_at(
 }
 
 fn policies(retention: StorageRetention) -> RetentionPolicies {
-    BTreeMap::from([(
+    RetentionPolicies::from([(
         ("storage-probe".parse().unwrap(), StorageScope::Agent),
         retention,
     )])
@@ -89,6 +88,10 @@ fn logical_usage(directory: &std::path::Path) -> (u64, u64) {
     let mut entries = 0;
     for entry in fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
+        // The workspace pools keep their own quota, outside the namespace root's.
+        if entry.file_name() == "workspace" {
+            continue;
+        }
         let metadata = entry.metadata().unwrap();
         entries += 1;
         bytes += 4096;
@@ -171,7 +174,7 @@ fn an_instance_survives_transport_changes_and_is_private_to_its_agent_and_princi
 
     drop(slack.materialize().unwrap());
     old_marker(&base(&root, &namespace).join("last-used"));
-    let policies = BTreeMap::from([(
+    let policies = RetentionPolicies::from([(
         ("storage-probe".parse().unwrap(), StorageScope::Instance),
         StorageRetention::IdleTtl(Duration::from_secs(30)),
     )]);
@@ -393,7 +396,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     fs::remove_file(private_base.join("identity")).unwrap();
     fs::remove_file(private_base.join("last-used")).unwrap();
     assert_eq!(
-        host.sweep(&BTreeMap::from([(
+        host.sweep(&RetentionPolicies::from([(
             (
                 "storage-probe".parse().unwrap(),
                 StorageScope::PrivateConversation
@@ -697,7 +700,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
         let protected = generations[1].join("data");
         fs::set_permissions(&protected, fs::Permissions::from_mode(0o500)).unwrap();
         old_marker(&path.join("last-used"));
-        let ttl = BTreeMap::from([(
+        let ttl = RetentionPolicies::from([(
             (
                 "storage-probe".parse().unwrap(),
                 StorageScope::PrivateConversation,
@@ -779,7 +782,7 @@ fn idle_space_storage_is_swept_with_its_configured_retention() {
         .commit()
         .unwrap();
     old_marker(&base(&root, &token).join("last-used"));
-    let policies = BTreeMap::from([(
+    let policies = RetentionPolicies::from([(
         ("storage-probe".parse().unwrap(), StorageScope::Space),
         StorageRetention::IdleTtl(Duration::from_secs(30)),
     )]);
@@ -829,7 +832,7 @@ fn a_long_space_identity_can_be_reopened_read_and_swept() {
     );
     reader.finish_read().unwrap();
     old_marker(&base(&root, &token).join("last-used"));
-    let policies = BTreeMap::from([(
+    let policies = RetentionPolicies::from([(
         ("storage-probe".parse().unwrap(), StorageScope::Space),
         StorageRetention::IdleTtl(Duration::from_secs(30)),
     )]);

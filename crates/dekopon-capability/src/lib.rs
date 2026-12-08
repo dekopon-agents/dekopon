@@ -479,6 +479,38 @@ pub enum SecretUseGrantError {
 pub enum StorageInterface {
     Jsonl,
     DurableFiles,
+    Workspace,
+}
+
+/// Which conversation a `workspace` pool spans: the route's `memory.level`, attested by the
+/// gateway, never a storage setting.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ConversationLevel {
+    #[default]
+    Thread,
+    Channel,
+}
+
+/// Whether a `workspace` pool is shared by every provider in the conversation or keyed by
+/// provider too.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageIsolation {
+    #[default]
+    Shared,
+    Provider,
+}
+
+impl StorageIsolation {
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        *self == Self::Shared
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -571,6 +603,8 @@ pub struct StorageConstraints {
     pub retention: StorageRetention,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "StorageIsolation::is_shared")]
+    pub isolation: StorageIsolation,
 }
 
 #[cfg(test)]
@@ -799,8 +833,6 @@ pub enum AuthorizationError {
     ZeroTimeout,
     #[error(transparent)]
     InvalidHttp(#[from] HttpConstraintsError),
-    #[error("HTTP and storage authority cannot coexist in one capability")]
-    MixedHttpAndStorage,
     #[error("authorization secret-use proposal does not match its effective grant")]
     SecretUseMismatch,
     #[error(transparent)]
@@ -851,9 +883,6 @@ pub mod broker {
             }
             if constraints.timeout_ms == 0 {
                 return Err(AuthorizationError::ZeroTimeout);
-            }
-            if constraints.http.is_some() && constraints.storage.is_some() {
-                return Err(AuthorizationError::MixedHttpAndStorage);
             }
             if let Some(http) = &constraints.http {
                 http.validate()?;

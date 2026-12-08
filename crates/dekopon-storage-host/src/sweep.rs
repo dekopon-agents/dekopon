@@ -4,12 +4,36 @@ use dekopon_capability::{StorageRetention, StorageScope};
 use dekopon_core::ProviderId;
 
 use crate::{
-    StorageHost, StorageHostError,
+    PoolIsolation, StorageHost, StorageHostError,
     layout::{Directory, EntryKind, scan_usage, usage_with_directory_entry},
     namespace::{is_token, marker_time, read_identity},
 };
 
-pub type RetentionPolicies = BTreeMap<(ProviderId, StorageScope), StorageRetention>;
+/// Namespaces are kept by `(provider or shared namespace, scope)`; `workspace` pools by their
+/// isolation, the one part of a pool identity a capability declares.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RetentionPolicies {
+    pub namespaces: BTreeMap<(ProviderId, StorageScope), StorageRetention>,
+    pub workspace: BTreeMap<PoolIsolation, StorageRetention>,
+}
+
+impl RetentionPolicies {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<const N: usize> From<[((ProviderId, StorageScope), StorageRetention); N]>
+    for RetentionPolicies
+{
+    fn from(namespaces: [((ProviderId, StorageScope), StorageRetention); N]) -> Self {
+        Self {
+            namespaces: BTreeMap::from(namespaces),
+            workspace: BTreeMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct SweepSummary {
@@ -35,6 +59,10 @@ impl StorageHost {
                 }
             }
         }
+        let pools = self.inner.workspace.sweep(policies, now);
+        summary.examined += pools.examined;
+        summary.deleted += pools.deleted;
+        summary.skipped += pools.examined - pools.deleted;
         tracing::info!(
             examined = summary.examined,
             deleted = summary.deleted,
@@ -160,7 +188,7 @@ fn eligible(
         tracing::warn!(storage.namespace = %token, error = %error, "storage.sweep.identity.invalid");
         base.corrupt("identity", "storage-resource-identity")
     })?;
-    let Some(policy) = policies.get(&(provider, scope)) else {
+    let Some(policy) = policies.namespaces.get(&(provider, scope)) else {
         tracing::warn!(storage.namespace = %token, reason = "no-policy", "storage.sweep.preserved");
         return Ok(false);
     };
