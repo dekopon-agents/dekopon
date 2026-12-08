@@ -77,7 +77,7 @@ fn interpret_escapes(text: &str) -> String {
 }
 
 pub(crate) fn printf(
-    _context: &mut BuiltinContext<'_>,
+    context: &mut BuiltinContext<'_>,
     arguments: &[String],
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
@@ -86,8 +86,22 @@ pub(crate) fn printf(
             "printf: a format argument is required",
         ));
     };
-    let rendered = format_text(format, values)?;
-    Ok(CommandResult::value(Value::String(rendered)).without_newline())
+    let mut output = String::new();
+    let mut charges = Vec::new();
+    let mut remaining = values;
+    loop {
+        context.budget.charge_step()?;
+        let (pass, consumed) = format_pass(format, remaining)?;
+        charges.push(context.budget.charge_value_bytes(pass.len() as u64)?);
+        output.push_str(&pass);
+        remaining = &remaining[consumed..];
+        if consumed == 0 || remaining.is_empty() {
+            break;
+        }
+    }
+    let mut result = CommandResult::value(Value::String(output)).without_newline();
+    result.retained = charges;
+    Ok(result)
 }
 
 #[allow(
@@ -96,7 +110,7 @@ pub(crate) fn printf(
               quotes back in full; \"invalid float literal\" adds nothing to naming the operand \
               that was not a number"
 )]
-fn format_text(format: &str, values: &[String]) -> Result<String, CommandFailure> {
+fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), CommandFailure> {
     let mut output = String::new();
     let mut next = values.iter();
     let mut characters = format.chars().peekable();
@@ -141,7 +155,7 @@ fn format_text(format: &str, values: &[String]) -> Result<String, CommandFailure
             other => output.push(other),
         }
     }
-    Ok(output)
+    Ok((output, values.len() - next.len()))
 }
 
 pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
@@ -532,6 +546,32 @@ mod tests {
             json!("100%")
         );
         assert!(run_builtin(Printf, &["%q", "x"], None).is_err());
+    }
+
+    #[test]
+    fn printf_reuses_the_format_until_the_arguments_run_out() {
+        let render = |arguments: &[&str]| {
+            run_builtin(Printf, arguments, None)
+                .expect("printf runs")
+                .value
+        };
+        assert_eq!(render(&["%s\\n", "a", "b", "c"]), json!("a\nb\nc\n"));
+        assert_eq!(render(&["%s=%s\\n", "a", "b", "c"]), json!("a=b\nc=\n"));
+        assert_eq!(render(&["x\\n", "a", "b"]), json!("x\n"));
+    }
+
+    #[test]
+    fn printf_charges_every_pass_against_the_value_budget() {
+        let limits = Limits {
+            max_value_bytes: 64,
+            ..Limits::default()
+        };
+        let format = format!("{}%s", "x".repeat(16));
+        let mut arguments = vec![format.as_str()];
+        arguments.extend(["", "", "", "", "", "", "", ""]);
+        let failure = run_builtin_with(Printf, &arguments, None, limits)
+            .expect_err("nine 16-byte passes exceed a 64-byte budget");
+        assert!(matches!(failure, CommandFailure::Fatal(_)));
     }
 
     #[test]
