@@ -4,7 +4,7 @@ use crate::{
         CommandFailure,
         text::{
             grep::{GrepConfig, GrepMode},
-            sed::Substitution,
+            sed::{Place, Script, SedState},
         },
     },
     limits::Budget,
@@ -16,15 +16,21 @@ pub(crate) fn grep(arguments: &[String]) -> Result<(Operation, Option<String>), 
     GrepConfig::parse(arguments).map(|(config, input)| (Operation::Grep(config), input))
 }
 pub(crate) fn sed(arguments: &[String]) -> Result<(Operation, Option<String>), CommandFailure> {
-    Ok((
-        Operation::Sed(super::sed::parse_arguments(arguments)?),
-        None,
-    ))
+    super::sed::parse_arguments(arguments).map(|(script, input)| (Operation::Sed(script), input))
 }
 
 pub(crate) enum Operation {
     Grep(GrepConfig),
-    Sed(Substitution),
+    Sed(Script),
+}
+
+impl Operation {
+    fn reads_last_line(&self) -> bool {
+        match self {
+            Self::Grep(_) => false,
+            Self::Sed(script) => script.reads_last_line(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +40,7 @@ struct LineProgress {
     last_emitted: usize,
     after_until: usize,
     before: std::collections::VecDeque<BeforeLine>,
+    sed: SedState,
 }
 
 type BeforeLine = (usize, Vec<u8>, RetainedBytes);
@@ -45,13 +52,29 @@ pub(crate) fn run_parsed(
 
     mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<ExitCode, CommandFailure> {
+    let lookahead = operation.reads_last_line();
     let mut pending = Vec::new();
     let mut pending_charge = None;
+    let mut held: Option<(Vec<u8>, RetainedBytes)> = None;
     let mut progress = LineProgress::default();
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
         let mut rest = chunk.as_slice();
         while !rest.is_empty() {
+            if let Some((line, charge)) = held.take() {
+                if !process_line(
+                    &operation,
+                    (&line, charge),
+                    Place::Earlier,
+                    &mut progress,
+                    budget,
+                    &mut emit,
+                )? {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                pending = line;
+                pending.clear();
+            }
             let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
             let part = &rest[..end.unwrap_or(rest.len())];
             let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
@@ -61,10 +84,14 @@ pub(crate) fn run_parsed(
                 pending_charge = Some(charge);
                 continue;
             }
-            progress.index += 1;
+            if lookahead {
+                held = Some((std::mem::take(&mut pending), charge));
+                continue;
+            }
             if !process_line(
                 &operation,
                 (&pending, charge),
+                Place::Earlier,
                 &mut progress,
                 budget,
                 &mut emit,
@@ -74,17 +101,18 @@ pub(crate) fn run_parsed(
             pending.clear();
         }
     }
-    if let Some(charge) = pending_charge {
-        progress.index += 1;
-        if !process_line(
+    if let Some((line, charge)) =
+        held.or_else(|| pending_charge.map(|charge| (std::mem::take(&mut pending), charge)))
+        && !process_line(
             &operation,
-            (&pending, charge),
+            (&line, charge),
+            Place::Last,
             &mut progress,
             budget,
             &mut emit,
-        )? {
-            return Ok(ExitCode::SUCCESS);
-        }
+        )?
+    {
+        return Ok(ExitCode::SUCCESS);
     }
     if let Operation::Grep(config) = &operation {
         if let GrepMode::Count = config.mode
@@ -108,16 +136,19 @@ pub(crate) fn run_parsed(
 fn process_line(
     operation: &Operation,
     line_bytes: (&[u8], RetainedBytes),
+    place: Place,
     progress: &mut LineProgress,
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
     let (bytes, charge) = line_bytes;
-    let terminated = bytes.ends_with(b"\n");
-    let line = std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(bytes)).map_err(
-        |_invalid_utf8| CommandFailure::failed("standard input is not valid UTF-8 text"),
-    )?;
+    progress.index += 1;
+    let text = std::str::from_utf8(bytes).map_err(|_invalid_utf8| {
+        CommandFailure::failed("standard input is not valid UTF-8 text")
+    })?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let terminated = line.len() < text.len();
     let emitted = match operation {
         Operation::Grep(config) => {
             let selected = config.selects(line, budget)?;
@@ -174,7 +205,15 @@ fn process_line(
             }
             super::sed::emit_chunks(line.as_bytes(), budget, emit)?
         }
-        Operation::Sed(substitution) => substitution.emit(line, budget, emit)?,
+        Operation::Sed(script) => {
+            return script.cycle(
+                text,
+                (progress.index, place),
+                &mut progress.sed,
+                budget,
+                emit,
+            );
+        }
     };
     if !emitted {
         return Ok(false);
@@ -215,20 +254,14 @@ fn emit_grep(
 use crate::builtins::Builtin;
 
 #[cfg(test)]
-pub(crate) fn run_test(
+pub(crate) fn run_bytes(
     command: Builtin,
     arguments: &[&str],
-    input: serde_json::Value,
-) -> Result<crate::builtins::CommandResult, CommandFailure> {
-    use crate::{builtins::CommandResult, value::to_lines};
+    input: &[u8],
+) -> Result<(Vec<u8>, ExitCode), CommandFailure> {
     use dekopon_process::Limits;
-    let lines = to_lines(&input);
-    let bytes = if lines.is_empty() {
-        Vec::new()
-    } else {
-        format!("{}\n", lines.join("\n")).into_bytes()
-    };
-    let mut reader = PipeReader::from_bytes(bytes, None, crate::interp::telemetry::stage_read);
+    let mut reader =
+        PipeReader::from_bytes(input.to_vec(), None, crate::interp::telemetry::stage_read);
     let mut budget = Budget::start(Limits::default());
     let mut output = Vec::new();
     let operation = command.parse_text(
@@ -241,6 +274,23 @@ pub(crate) fn run_test(
         output.extend_from_slice(bytes);
         Ok(true)
     })?;
+    Ok((output, status))
+}
+
+#[cfg(test)]
+pub(crate) fn run_test(
+    command: Builtin,
+    arguments: &[&str],
+    input: serde_json::Value,
+) -> Result<crate::builtins::CommandResult, CommandFailure> {
+    use crate::{builtins::CommandResult, value::to_lines};
+    let lines = to_lines(&input);
+    let bytes = if lines.is_empty() {
+        Vec::new()
+    } else {
+        format!("{}\n", lines.join("\n")).into_bytes()
+    };
+    let (output, status) = run_bytes(command, arguments, &bytes)?;
     let output = String::from_utf8(output).expect("text stream emits UTF-8");
     let mut result = if command == Builtin::Grep && arguments.contains(&"-c") {
         CommandResult::value(serde_json::Value::from(
