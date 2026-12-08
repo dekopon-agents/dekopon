@@ -202,30 +202,16 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        let mut synced = self.sync_desired(NonZeroUsize::MIN, None).await?;
-        synced
-            .store
-            .remove_unreferenced(&synced.lock, &mut synced.report);
-        Ok(synced.report)
+        self.sync_for_check(NonZeroUsize::MIN, None).await
     }
 
     pub(crate) async fn sync_for_check(
         &self,
         concurrency: NonZeroUsize,
-        timings: Option<&mut CheckTimings>,
-    ) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_desired(concurrency, timings)
-            .await
-            .map(|synced| synced.report)
-    }
-
-    async fn sync_desired(
-        &self,
-        concurrency: NonZeroUsize,
         mut timings: Option<&mut CheckTimings>,
-    ) -> Result<SyncedStore, ProviderManagerError> {
+    ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
-        let activation_operation = lock_activation(&self.paths.lock_file, uid)?;
+        let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
         let desired = load_provider_set(
             self.paths.provider_set.as_deref().ok_or_else(|| {
                 ProviderManagerError::config("provider sync requires a provider-set path")
@@ -234,7 +220,7 @@ impl ProviderManager {
         )
         .await?;
         let store = ProviderStore::open(&self.paths.store, uid, true)?;
-        let store_operation = store.lock()?;
+        let _store_operation = store.lock()?;
         let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
         let old_by_source = old_lock
             .as_ref()
@@ -318,21 +304,17 @@ impl ProviderManager {
         if lock_changed {
             atomic_write(&self.paths.lock_file, &encoded, uid)?;
         }
-        Ok(SyncedStore {
-            report: ProviderSyncReport {
-                providers: lock.providers.len(),
-                fetched,
-                lock_changed,
-                restart_required: lock_changed,
-                removed_files: 0,
-                removed_bytes: 0,
-                removal_failures: 0,
-            },
-            lock,
-            store,
-            _store_operation: store_operation,
-            _activation_operation: activation_operation,
-        })
+        let mut report = ProviderSyncReport {
+            providers: lock.providers.len(),
+            fetched,
+            lock_changed,
+            restart_required: lock_changed,
+            removed_files: 0,
+            removed_bytes: 0,
+            removal_failures: 0,
+        };
+        store.remove_unreferenced(&lock, &mut report);
+        Ok(report)
     }
 
     pub async fn sync_locked(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
@@ -488,14 +470,6 @@ impl ProviderManager {
                 source: dekopon_core::TaskOutcome::from(source),
             })?
     }
-}
-
-struct SyncedStore {
-    report: ProviderSyncReport,
-    lock: ProviderLock,
-    store: ProviderStore,
-    _store_operation: ProviderOperationLock,
-    _activation_operation: ProviderOperationLock,
 }
 
 pub(crate) async fn probe_provider_set(
@@ -4322,7 +4296,7 @@ mod tests {
                 counts, expected,
                 "seeded: {seeded}, compileOnLoad: {compile_on_load}"
             );
-            assert!(orphan.exists(), "check never removes a blob");
+            assert!(!orphan.exists(), "check removes an unreferenced blob");
         }
     }
 
@@ -5045,6 +5019,43 @@ providers:
                 report.removal_failures
             ),
             (1, 13, 0)
+        );
+        assert!(!orphan.exists());
+        assert!(temporary.exists());
+        assert!(other.exists());
+        registry.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_sync_removes_an_unreferenced_blob_and_other_files_stay() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
+        manager
+            .sync_for_check(NonZeroUsize::MIN, None)
+            .await
+            .expect("candidate syncs");
+        let sha256 = paths.store.join("blobs/sha256");
+        let temporary = sha256.join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
+        let other = sha256.join("notes.txt");
+        for path in [&temporary, &other] {
+            fs::write(path, b"kept").expect("plant file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure file");
+        }
+
+        let orphan = plant_blob(&paths.store, b"orphan");
+        let report = manager
+            .sync_for_check(NonZeroUsize::MIN, None)
+            .await
+            .expect("unchanged candidate syncs");
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 6, 0)
         );
         assert!(!orphan.exists());
         assert!(temporary.exists());
