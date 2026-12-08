@@ -168,24 +168,8 @@ pub(crate) fn guest_response(
 pub(crate) fn http_error(
     error: dekopon_http_host::HttpError,
 ) -> dekopon_provider_sdk::provider::HttpError {
-    use dekopon_http_host::ErrorCode as E;
-    use dekopon_provider_sdk::provider::HttpErrorCode as G;
     dekopon_provider_sdk::provider::HttpError {
-        code: match error.code {
-            E::InvalidMethod => G::InvalidMethod,
-            E::InvalidUri => G::InvalidUri,
-            E::InvalidHeader => G::InvalidHeader,
-            E::RequestTooLarge => G::RequestTooLarge,
-            E::Denied => G::Denied,
-            E::HostCallLimit => G::HostCallLimit,
-            E::Dns => G::Dns,
-            E::Connect => G::Connect,
-            E::Tls => G::Tls,
-            E::Timeout => G::Timeout,
-            E::Protocol => G::Protocol,
-            E::ResponseTooLarge => G::ResponseTooLarge,
-            E::Internal => G::Internal,
-        },
+        code: error.code,
         message: error.message,
     }
 }

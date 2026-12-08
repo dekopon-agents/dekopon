@@ -67,7 +67,7 @@ pub mod jsonl {
     impl Error for StorageError {}
 
     pub(crate) fn size(name: &str) -> Result<u64, StorageError> {
-        wit::size(name).map_err(map_error)
+        wit::size(name).map_err(StorageError::from)
     }
 
     pub(crate) fn read_chunk(
@@ -81,7 +81,7 @@ pub mod jsonl {
                 next_offset: chunk.next_offset,
                 eof: chunk.eof,
             })
-            .map_err(map_error)
+            .map_err(StorageError::from)
     }
 
     pub(crate) fn append(
@@ -89,7 +89,7 @@ pub mod jsonl {
         expected_size: u64,
         record: &[u8],
     ) -> Result<u64, StorageError> {
-        wit::append(name, expected_size, record).map_err(map_error)
+        wit::append(name, expected_size, record).map_err(StorageError::from)
     }
 
     pub(crate) fn replace(
@@ -97,62 +97,13 @@ pub mod jsonl {
         expected_size: u64,
         contents: &[u8],
     ) -> Result<(), StorageError> {
-        wit::replace(name, expected_size, contents).map_err(map_error)
+        wit::replace(name, expected_size, contents).map_err(StorageError::from)
     }
 
-    fn map_error(error: wit::StorageError) -> StorageError {
-        match error {
-            wit::StorageError::NotFound => StorageError::NotFound,
-            wit::StorageError::AlreadyExists => StorageError::AlreadyExists,
-            wit::StorageError::InvalidName => StorageError::InvalidName,
-            wit::StorageError::InvalidArgument => StorageError::InvalidArgument,
-            wit::StorageError::PermissionDenied => StorageError::PermissionDenied,
-            wit::StorageError::QuotaExceeded => StorageError::QuotaExceeded,
-            wit::StorageError::Busy => StorageError::Busy,
-            wit::StorageError::Timeout => StorageError::Timeout,
-            wit::StorageError::Unsupported => StorageError::Unsupported,
-            wit::StorageError::Corrupt => StorageError::Corrupt,
-            wit::StorageError::Io => StorageError::Io,
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::{StorageError, map_error, wit};
-
-        #[test]
-        fn every_wit_error_maps_to_its_own_variant() {
-            let table = [
-                (wit::StorageError::NotFound, StorageError::NotFound),
-                (
-                    wit::StorageError::AlreadyExists,
-                    StorageError::AlreadyExists,
-                ),
-                (wit::StorageError::InvalidName, StorageError::InvalidName),
-                (
-                    wit::StorageError::InvalidArgument,
-                    StorageError::InvalidArgument,
-                ),
-                (
-                    wit::StorageError::PermissionDenied,
-                    StorageError::PermissionDenied,
-                ),
-                (
-                    wit::StorageError::QuotaExceeded,
-                    StorageError::QuotaExceeded,
-                ),
-                (wit::StorageError::Busy, StorageError::Busy),
-                (wit::StorageError::Timeout, StorageError::Timeout),
-                (wit::StorageError::Unsupported, StorageError::Unsupported),
-                (wit::StorageError::Corrupt, StorageError::Corrupt),
-                (wit::StorageError::Io, StorageError::Io),
-            ];
-            assert_eq!(table.len(), 11, "every WIT failure class must be covered");
-            for (wire, expected) in table {
-                assert_eq!(map_error(wire), expected, "{wire:?} must not be remapped");
-            }
-        }
-    }
+    dekopon_core::wit_codes!(wit::StorageError => StorageError {
+        NotFound, AlreadyExists, InvalidName, InvalidArgument, PermissionDenied, QuotaExceeded,
+        Busy, Timeout, Unsupported, Corrupt, Io,
+    });
 }
 
 pub mod durable_files {
@@ -269,19 +220,23 @@ pub mod durable_files {
 
     impl File {
         pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
-            self.0.read_at(offset, max_bytes).map_err(map_error)
+            self.0
+                .read_at(offset, max_bytes)
+                .map_err(StorageError::from)
         }
         pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
-            self.0.write_at(offset, bytes).map_err(map_error)
+            self.0.write_at(offset, bytes).map_err(StorageError::from)
         }
         pub fn size(&self) -> Result<u64, StorageError> {
-            self.0.size().map_err(map_error)
+            self.0.size().map_err(StorageError::from)
         }
         pub fn truncate(&self, size: u64) -> Result<(), StorageError> {
-            self.0.truncate(size).map_err(map_error)
+            self.0.truncate(size).map_err(StorageError::from)
         }
         pub fn sync(&self, mode: Durability) -> Result<(), StorageError> {
-            self.0.sync(map_durability(mode)).map_err(map_error)
+            self.0
+                .sync(map_durability(mode))
+                .map_err(StorageError::from)
         }
     }
 
@@ -292,7 +247,7 @@ pub mod durable_files {
         flags.set(wit::OpenFlags::CREATE, options.create);
         flags.set(wit::OpenFlags::CREATE_NEW, options.create_new);
         flags.set(wit::OpenFlags::DELETE_ON_CLOSE, options.delete_on_close);
-        wit::open(name, flags).map(File).map_err(map_error)
+        wit::open(name, flags).map(File).map_err(StorageError::from)
     }
 
     pub(crate) fn stat(name: &str) -> Result<Option<FileStat>, StorageError> {
@@ -303,11 +258,11 @@ pub mod durable_files {
                     identity: stat.identity,
                 })
             })
-            .map_err(map_error)
+            .map_err(StorageError::from)
     }
 
     pub(crate) fn remove(name: &str, mode: Durability) -> Result<(), StorageError> {
-        wit::remove(name, map_durability(mode)).map_err(map_error)
+        wit::remove(name, map_durability(mode)).map_err(StorageError::from)
     }
 
     pub(crate) fn rename_atomic(
@@ -316,17 +271,17 @@ pub mod durable_files {
         replace: bool,
         mode: Durability,
     ) -> Result<(), StorageError> {
-        wit::rename_atomic(from, to, replace, map_durability(mode)).map_err(map_error)
+        wit::rename_atomic(from, to, replace, map_durability(mode)).map_err(StorageError::from)
     }
 
     pub(crate) fn random_bytes(length: u32) -> Result<Vec<u8>, StorageError> {
-        wit::random_bytes(length).map_err(map_error)
+        wit::random_bytes(length).map_err(StorageError::from)
     }
     pub(crate) fn monotonic_time_ns() -> Result<u64, StorageError> {
-        wit::monotonic_time_ns().map_err(map_error)
+        wit::monotonic_time_ns().map_err(StorageError::from)
     }
     pub(crate) fn wall_time_ms() -> Result<u64, StorageError> {
-        wit::wall_time_ms().map_err(map_error)
+        wit::wall_time_ms().map_err(StorageError::from)
     }
 
     fn map_durability(value: Durability) -> wit::Durability {
@@ -336,57 +291,9 @@ pub mod durable_files {
             Durability::Full => wit::Durability::Full,
         }
     }
-    fn map_error(error: wit::StorageError) -> StorageError {
-        match error {
-            wit::StorageError::NotFound => StorageError::NotFound,
-            wit::StorageError::AlreadyExists => StorageError::AlreadyExists,
-            wit::StorageError::InvalidName => StorageError::InvalidName,
-            wit::StorageError::InvalidArgument => StorageError::InvalidArgument,
-            wit::StorageError::PermissionDenied => StorageError::PermissionDenied,
-            wit::StorageError::QuotaExceeded => StorageError::QuotaExceeded,
-            wit::StorageError::Busy => StorageError::Busy,
-            wit::StorageError::Timeout => StorageError::Timeout,
-            wit::StorageError::Unsupported => StorageError::Unsupported,
-            wit::StorageError::Corrupt => StorageError::Corrupt,
-            wit::StorageError::Io => StorageError::Io,
-        }
-    }
 
-    #[cfg(test)]
-    mod tests {
-        use super::{StorageError, map_error, wit};
-
-        #[test]
-        fn every_wit_error_maps_to_its_own_variant() {
-            let table = [
-                (wit::StorageError::NotFound, StorageError::NotFound),
-                (
-                    wit::StorageError::AlreadyExists,
-                    StorageError::AlreadyExists,
-                ),
-                (wit::StorageError::InvalidName, StorageError::InvalidName),
-                (
-                    wit::StorageError::InvalidArgument,
-                    StorageError::InvalidArgument,
-                ),
-                (
-                    wit::StorageError::PermissionDenied,
-                    StorageError::PermissionDenied,
-                ),
-                (
-                    wit::StorageError::QuotaExceeded,
-                    StorageError::QuotaExceeded,
-                ),
-                (wit::StorageError::Busy, StorageError::Busy),
-                (wit::StorageError::Timeout, StorageError::Timeout),
-                (wit::StorageError::Unsupported, StorageError::Unsupported),
-                (wit::StorageError::Corrupt, StorageError::Corrupt),
-                (wit::StorageError::Io, StorageError::Io),
-            ];
-            assert_eq!(table.len(), 11, "every WIT failure class must be covered");
-            for (wire, expected) in table {
-                assert_eq!(map_error(wire), expected, "{wire:?} must not be remapped");
-            }
-        }
-    }
+    dekopon_core::wit_codes!(wit::StorageError => StorageError {
+        NotFound, AlreadyExists, InvalidName, InvalidArgument, PermissionDenied, QuotaExceeded,
+        Busy, Timeout, Unsupported, Corrupt, Io,
+    });
 }

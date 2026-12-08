@@ -7,6 +7,39 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.113.0] - 2026-12-08
+
+### Added
+
+- Chart: gateway.control.tlsSecret mounts a TLS Secret holding tls.crt and tls.key read-only at /etc/dekopon-control-tls in the gateway and the gateway config check, for controlApi.certFile and controlApi.keyFile.
+- `gateway.room.moved` logs each group-DM history splice with rows injected and dropped.
+- the `dekopon:storage/workspace` interface: a durable, path-addressed file tree per conversation (`level: thread | channel`), with lock-free reads, atomic renames and a broker quota under `storage.fs` that refuses writes and keeps serving.
+
+### Changed
+
+- `dekopon_http_host::ErrorCode` and the SDK's `HttpErrorCode` are now one type, `dekopon_core::HttpErrorCode`, re-exported at both old paths; `dekopon_http_host::ErrorCode` gains `as_str()` and `Display`.
+- Here-document bodies are read where bash reads them, so the words after a here-document header are lexed in order with the rest of the command.
+
+### Removed
+
+- **Breaking Rust API.** dekopon-broker removes AuditLog, AuditSink, InMemoryAuditLog, TraceOnlyAuditLog, the audit errors and capacity_failure_code, and AuditEvent is no longer public. Broker and BrokerServer lose their type parameter, and Broker::new/start lose the audit argument.
+- the rule refusing HTTP and storage authority in one invocation.
+
+### Fixed
+
+- the control API reloads a renewed certificate without a restart and logs why it refused an assertion.
+- after people are added to a Slack group DM with history, the moved messages reach the next turn even when more than a page of messages followed the move, and a long moved reply no longer pushes out the oldest moved messages.
+
+## [dekopon-chart-0.99.0] - 2026-12-08
+
+### Added
+
+- Chart: gateway.control.tlsSecret mounts a TLS Secret holding tls.crt and tls.key read-only at /etc/dekopon-control-tls in the gateway and the gateway config check, for controlApi.certFile and controlApi.keyFile.
+
+### Changed
+
+- Chart 0.99.0 targets core v0.113.0 and renders the `v0.113.0` image tag.
+
 ## [0.112.0] - 2026-12-08
 
 ### Added
