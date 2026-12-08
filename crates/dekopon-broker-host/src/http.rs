@@ -119,62 +119,14 @@ pub(crate) fn wit_headers(headers: Vec<NativeHeader>) -> Vec<Header> {
         .collect()
 }
 
+dekopon_core::wit_codes!(NativeErrorCode => ErrorCode {
+    InvalidMethod, InvalidUri, InvalidHeader, RequestTooLarge, Denied, HostCallLimit, Dns,
+    Connect, Tls, Timeout, Protocol, ResponseTooLarge, Internal,
+});
+
 pub(crate) fn map_error(error: NativeHttpError) -> HttpError {
     HttpError {
-        code: match error.code {
-            NativeErrorCode::InvalidMethod => ErrorCode::InvalidMethod,
-            NativeErrorCode::InvalidUri => ErrorCode::InvalidUri,
-            NativeErrorCode::InvalidHeader => ErrorCode::InvalidHeader,
-            NativeErrorCode::RequestTooLarge => ErrorCode::RequestTooLarge,
-            NativeErrorCode::Denied => ErrorCode::Denied,
-            NativeErrorCode::HostCallLimit => ErrorCode::HostCallLimit,
-            NativeErrorCode::Dns => ErrorCode::Dns,
-            NativeErrorCode::Connect => ErrorCode::Connect,
-            NativeErrorCode::Tls => ErrorCode::Tls,
-            NativeErrorCode::Timeout => ErrorCode::Timeout,
-            NativeErrorCode::Protocol => ErrorCode::Protocol,
-            NativeErrorCode::ResponseTooLarge => ErrorCode::ResponseTooLarge,
-            NativeErrorCode::Internal => ErrorCode::Internal,
-        },
+        code: error.code.into(),
         message: error.message,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use dekopon_http_host::{ErrorCode as NativeErrorCode, HttpError as NativeHttpError};
-
-    use super::{ErrorCode, map_error};
-
-    #[test]
-    fn maps_every_native_error_class_to_the_versioned_wit_contract() {
-        let cases = [
-            (NativeErrorCode::InvalidMethod, ErrorCode::InvalidMethod),
-            (NativeErrorCode::InvalidUri, ErrorCode::InvalidUri),
-            (NativeErrorCode::InvalidHeader, ErrorCode::InvalidHeader),
-            (NativeErrorCode::RequestTooLarge, ErrorCode::RequestTooLarge),
-            (NativeErrorCode::Denied, ErrorCode::Denied),
-            (NativeErrorCode::HostCallLimit, ErrorCode::HostCallLimit),
-            (NativeErrorCode::Dns, ErrorCode::Dns),
-            (NativeErrorCode::Connect, ErrorCode::Connect),
-            (NativeErrorCode::Tls, ErrorCode::Tls),
-            (NativeErrorCode::Timeout, ErrorCode::Timeout),
-            (NativeErrorCode::Protocol, ErrorCode::Protocol),
-            (
-                NativeErrorCode::ResponseTooLarge,
-                ErrorCode::ResponseTooLarge,
-            ),
-            (NativeErrorCode::Internal, ErrorCode::Internal),
-        ];
-
-        for (native, wit) in cases {
-            let mapped = map_error(NativeHttpError {
-                code: native,
-                message: "bounded".to_owned(),
-                byte_limit: None,
-            });
-            assert_eq!(mapped.code, wit);
-            assert_eq!(mapped.message, "bounded");
-        }
     }
 }

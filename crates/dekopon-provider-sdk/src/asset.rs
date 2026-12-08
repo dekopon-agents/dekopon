@@ -69,24 +69,15 @@ impl fmt::Display for AssetError {
 
 impl Error for AssetError {}
 
+dekopon_core::wit_codes!(wit::ErrorCode => AssetErrorCode {
+    UnknownReference, Denied, SendsExhausted, AlreadySent, NotSeekable, InvalidEncoding, TooLarge,
+    OverBudget, TooManyAssets, Unconfigured, Io, Internal,
+});
+
 impl From<wit::Error> for AssetError {
     fn from(error: wit::Error) -> Self {
-        let code = match error.code {
-            wit::ErrorCode::UnknownReference => AssetErrorCode::UnknownReference,
-            wit::ErrorCode::Denied => AssetErrorCode::Denied,
-            wit::ErrorCode::SendsExhausted => AssetErrorCode::SendsExhausted,
-            wit::ErrorCode::AlreadySent => AssetErrorCode::AlreadySent,
-            wit::ErrorCode::NotSeekable => AssetErrorCode::NotSeekable,
-            wit::ErrorCode::InvalidEncoding => AssetErrorCode::InvalidEncoding,
-            wit::ErrorCode::TooLarge => AssetErrorCode::TooLarge,
-            wit::ErrorCode::OverBudget => AssetErrorCode::OverBudget,
-            wit::ErrorCode::TooManyAssets => AssetErrorCode::TooManyAssets,
-            wit::ErrorCode::Unconfigured => AssetErrorCode::Unconfigured,
-            wit::ErrorCode::Io => AssetErrorCode::Io,
-            wit::ErrorCode::Internal => AssetErrorCode::Internal,
-        };
         Self {
-            code,
+            code: error.code.into(),
             message: error.message,
         }
     }

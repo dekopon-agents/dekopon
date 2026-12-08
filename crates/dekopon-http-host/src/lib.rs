@@ -14,6 +14,7 @@ mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
 mod vm_exec_stdin;
+pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
@@ -82,23 +83,6 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ErrorCode {
-    InvalidMethod,
-    InvalidUri,
-    InvalidHeader,
-    RequestTooLarge,
-    Denied,
-    HostCallLimit,
-    Dns,
-    Connect,
-    Tls,
-    Timeout,
-    Protocol,
-    ResponseTooLarge,
-    Internal,
 }
 
 #[derive(Clone, Copy)]

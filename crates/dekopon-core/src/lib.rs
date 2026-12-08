@@ -26,6 +26,7 @@ pub mod env_file;
 mod failure;
 #[cfg(unix)]
 pub mod fragments;
+mod http_error;
 #[cfg(feature = "tokio-task")]
 mod offload;
 #[cfg(unix)]
@@ -44,6 +45,7 @@ mod trace;
 #[cfg(unix)]
 mod trusted_file;
 mod vm;
+mod wit_codes;
 #[cfg(unix)]
 pub mod yaml;
 
@@ -59,6 +61,7 @@ pub use backoff::Backoff;
 pub use cli_error::render_cli_error;
 pub use diagnostics::{MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, bounded_problems, error_chain};
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
+pub use http_error::HttpErrorCode;
 #[cfg(feature = "offload-tracing")]
 pub use offload::OffloadTrace;
 #[cfg(feature = "tokio-task")]

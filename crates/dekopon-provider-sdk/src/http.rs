@@ -2,6 +2,8 @@ use std::{error::Error, fmt};
 
 use crate::asset::{Encoding, Handle};
 
+pub use dekopon_core::HttpErrorCode;
+
 #[cfg(test)]
 const HTTP_WIT: &str = include_str!("../wit/deps/http.wit");
 
@@ -157,50 +159,6 @@ pub struct StreamedResponse {
     pub body: Handle,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HttpErrorCode {
-    InvalidMethod,
-    InvalidUri,
-    InvalidHeader,
-    RequestTooLarge,
-    Denied,
-    HostCallLimit,
-    Dns,
-    Connect,
-    Tls,
-    Timeout,
-    Protocol,
-    ResponseTooLarge,
-    Internal,
-}
-
-impl HttpErrorCode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidMethod => "invalid-method",
-            Self::InvalidUri => "invalid-uri",
-            Self::InvalidHeader => "invalid-header",
-            Self::RequestTooLarge => "request-too-large",
-            Self::Denied => "denied",
-            Self::HostCallLimit => "host-call-limit",
-            Self::Dns => "dns",
-            Self::Connect => "connect",
-            Self::Tls => "tls",
-            Self::Timeout => "timeout",
-            Self::Protocol => "protocol",
-            Self::ResponseTooLarge => "response-too-large",
-            Self::Internal => "internal",
-        }
-    }
-}
-
-impl fmt::Display for HttpErrorCode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpError {
     pub code: HttpErrorCode,
@@ -268,7 +226,7 @@ pub(crate) fn send(request: Request) -> Result<Response, HttpError> {
             body: response.body,
         })
         .map_err(|error| HttpError {
-            code: map_error_code(error.code),
+            code: error.code.into(),
             message: error.message,
         })
 }
@@ -313,30 +271,16 @@ pub(crate) fn stream(request: StreamedRequest<'_>) -> Result<StreamedResponse, H
             body: Handle::from_inner(response.body),
         })
         .map_err(|error| HttpError {
-            code: map_error_code(error.code),
+            code: error.code.into(),
             message: error.message,
         })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn map_error_code(code: bindings::dekopon::http1_1_0::client::ErrorCode) -> HttpErrorCode {
-    use bindings::dekopon::http1_1_0::client::ErrorCode as Wit;
-    match code {
-        Wit::InvalidMethod => HttpErrorCode::InvalidMethod,
-        Wit::InvalidUri => HttpErrorCode::InvalidUri,
-        Wit::InvalidHeader => HttpErrorCode::InvalidHeader,
-        Wit::RequestTooLarge => HttpErrorCode::RequestTooLarge,
-        Wit::Denied => HttpErrorCode::Denied,
-        Wit::HostCallLimit => HttpErrorCode::HostCallLimit,
-        Wit::Dns => HttpErrorCode::Dns,
-        Wit::Connect => HttpErrorCode::Connect,
-        Wit::Tls => HttpErrorCode::Tls,
-        Wit::Timeout => HttpErrorCode::Timeout,
-        Wit::Protocol => HttpErrorCode::Protocol,
-        Wit::ResponseTooLarge => HttpErrorCode::ResponseTooLarge,
-        Wit::Internal => HttpErrorCode::Internal,
-    }
-}
+dekopon_core::wit_codes!(bindings::dekopon::http1_1_0::client::ErrorCode => HttpErrorCode {
+    InvalidMethod, InvalidUri, InvalidHeader, RequestTooLarge, Denied, HostCallLimit, Dns,
+    Connect, Tls, Timeout, Protocol, ResponseTooLarge, Internal,
+});
 
 fn is_token(value: &str) -> bool {
     !value.is_empty()
