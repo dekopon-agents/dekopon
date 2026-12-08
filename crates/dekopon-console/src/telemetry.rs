@@ -26,6 +26,8 @@ pub enum TelemetryError {
         "invalid telemetry settings: use a credential-free base endpoint, nonempty serviceName and positive exportTimeoutMs"
     )]
     Settings,
+    #[error(transparent)]
+    CaCertificate(dekopon_telemetry::TelemetryError),
     #[error("telemetry transport grpc is no longer supported; use http")]
     GrpcTransport,
     #[error("could not initialize telemetry exporter or subscriber")]
@@ -67,15 +69,21 @@ fn exporter_settings(config: Config) -> Result<ExporterSettings, TelemetryError>
         env!("CARGO_PKG_VERSION"),
         Duration::from_millis(config.export_timeout_ms),
     )
-    .map_err(|error| match error {
+    .map_err(exporter_error)
+}
+
+fn exporter_error(error: dekopon_telemetry::TelemetryError) -> TelemetryError {
+    match error {
         dekopon_telemetry::TelemetryError::GrpcTransport => TelemetryError::GrpcTransport,
+        dekopon_telemetry::TelemetryError::CaCertificateUnreadable { .. }
+        | dekopon_telemetry::TelemetryError::CaCertificateNotPem => {
+            TelemetryError::CaCertificate(error)
+        }
         dekopon_telemetry::TelemetryError::Configuration(_)
         | dekopon_telemetry::TelemetryError::NoRuntime
         | dekopon_telemetry::TelemetryError::HttpClient(_)
-        | dekopon_telemetry::TelemetryError::CaCertificateUnreadable { .. }
-        | dekopon_telemetry::TelemetryError::CaCertificateNotPem
         | dekopon_telemetry::TelemetryError::Exporter { .. } => TelemetryError::Settings,
-    })
+    }
 }
 
 fn configured(
@@ -158,6 +166,33 @@ pub fn initialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ca_certificate_errors_pass_through_unchanged() {
+        let unreadable =
+            exporter_error(dekopon_telemetry::TelemetryError::CaCertificateUnreadable {
+                kind: io::ErrorKind::NotFound,
+            });
+        assert!(matches!(
+            unreadable,
+            TelemetryError::CaCertificate(
+                dekopon_telemetry::TelemetryError::CaCertificateUnreadable { .. }
+            )
+        ));
+        let not_pem = exporter_error(dekopon_telemetry::TelemetryError::CaCertificateNotPem);
+        assert!(matches!(
+            not_pem,
+            TelemetryError::CaCertificate(dekopon_telemetry::TelemetryError::CaCertificateNotPem)
+        ));
+        assert_eq!(
+            not_pem.to_string(),
+            dekopon_telemetry::TelemetryError::CaCertificateNotPem.to_string()
+        );
+    }
+    #[test]
+    fn malformed_endpoint_is_still_settings() {
+        let error = settings("endpoint: not a url").err().unwrap();
+        assert!(matches!(error, TelemetryError::Settings));
+    }
     #[test]
     fn telemetry_defaults_and_explicit_values_use_shared_validation() {
         let default = settings("endpoint: http://127.0.0.1:4318").unwrap();
