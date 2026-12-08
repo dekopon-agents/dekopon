@@ -18,16 +18,18 @@ pub enum YamlError {
 }
 
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, YamlError> {
-    let budget = Budget(Cell::new(Some(BUDGET_BYTES)));
+    from_slice_within(bytes, BUDGET_BYTES)
+}
+
+fn from_slice_within<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, YamlError> {
+    let budget = Budget(Cell::new(Some(limit)));
     T::deserialize(Bounded {
         inner: serde_yaml::Deserializer::from_slice(bytes),
         budget: &budget,
     })
     .map_err(|source| match budget.0.get() {
         Some(_) => YamlError::Syntax(source),
-        None => YamlError::Expansion {
-            budget: BUDGET_BYTES,
-        },
+        None => YamlError::Expansion { budget: limit },
     })
 }
 
@@ -316,6 +318,19 @@ mod tests {
         assert!(matches!(
             from_slice::<Value>(document.as_bytes()),
             Err(YamlError::Expansion { .. })
+        ));
+    }
+
+    #[test]
+    fn aliased_small_nodes_are_charged_per_node() {
+        let document = format!(
+            "flat: &a [{}~]\ncopies: [{}*a]\n",
+            "~,".repeat(599),
+            "*a,".repeat(599)
+        );
+        assert!(matches!(
+            from_slice_within::<Value>(document.as_bytes(), 1024 * 1024),
+            Err(YamlError::Expansion { budget: 1_048_576 })
         ));
     }
 

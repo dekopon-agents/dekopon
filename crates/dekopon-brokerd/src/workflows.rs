@@ -567,12 +567,7 @@ mod decode_tests {
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
             .expect("private directory");
         let path = directory.path().join("bomb.yaml");
-        let bomb = format!(
-            "anchor: &a {}\ncopies: [{}*a]\n",
-            "x".repeat(300 * 1024),
-            "*a,".repeat(230_000)
-        );
-        fs::write(&path, bomb).expect("write fixture");
+        fs::write(&path, config::alias_bomb()).expect("write fixture");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
         assert!(matches!(
             load(directory.path(), crate::socket::current_uid()).await,

@@ -4769,6 +4769,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_bomb_provider_state_file_is_refused_as_expansion() {
+        assert!(matches!(
+            ProviderManagerError::decode_yaml::<serde_yaml::Value>(
+                Path::new("providers.lock"),
+                crate::config::alias_bomb().as_bytes(),
+                "provider lock is not strict valid YAML",
+            ),
+            Err(ProviderManagerError::Expansion { path, .. }) if path == Path::new("providers.lock")
+        ));
+    }
+
+    #[test]
     fn strict_yaml_rejects_unknown_fields() {
         let error = serde_yaml::from_str::<ProviderSet>(
             r#"

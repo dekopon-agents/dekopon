@@ -1733,8 +1733,25 @@ impl ConfigError {
 }
 
 #[cfg(test)]
+pub(crate) fn alias_bomb() -> String {
+    format!(
+        "anchor: &a {}\ncopies: [{}*a]\n",
+        "x".repeat(300 * 1024),
+        "*a,".repeat(230_000)
+    )
+}
+
+#[cfg(test)]
 mod secret_map_reference_tests {
     use super::*;
+
+    #[test]
+    fn an_alias_bomb_secret_map_reference_is_refused_as_expansion() {
+        let error = ConfigSnapshot::default()
+            .record_authority_references(Some(alias_bomb().as_bytes()))
+            .expect_err("alias bomb");
+        assert!(matches!(error, ConfigError::SecretMapExpansion { .. }));
+    }
 
     #[test]
     fn invalid_reference_yaml_does_not_echo_a_token_shaped_value() {
@@ -1818,13 +1835,8 @@ mod decode_diagnostic_tests {
     #[tokio::test]
     async fn an_alias_bomb_fragment_is_refused_before_it_expands() {
         let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
-        let bomb = format!(
-            "anchor: &a {}\ncopies: [{}*a]\n",
-            "x".repeat(300 * 1024),
-            "*a,".repeat(230_000)
-        );
         assert!(matches!(
-            directory(&[("00-base.yaml", base), ("10-bomb.yaml", &bomb)]).await,
+            directory(&[("00-base.yaml", base), ("10-bomb.yaml", &alias_bomb())]).await,
             ConfigError::Expansion { path, .. } if path.ends_with("10-bomb.yaml")
         ));
     }

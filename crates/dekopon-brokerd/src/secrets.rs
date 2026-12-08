@@ -2191,12 +2191,22 @@ fn decode_map<T: serde::de::DeserializeOwned>(
             diagnostic: sanitized_yaml_diagnostic(&source, &bytes),
         }),
     };
-    let file = file.map_err(|error| removed_signed_jwt_field_error(&bytes).unwrap_or(error))?;
+    let file =
+        file.map_err(|error| removed_signed_jwt_field_error(path, &bytes).unwrap_or(error))?;
     Ok((file, bytes))
 }
 
-fn removed_signed_jwt_field_error(bytes: &[u8]) -> Option<SecretMapError> {
-    let document = yaml::from_slice::<serde_yaml::Value>(bytes).ok()?;
+fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMapError> {
+    let document = match yaml::from_slice::<serde_yaml::Value>(bytes) {
+        Ok(document) => document,
+        Err(YamlError::Expansion { budget }) => {
+            return Some(SecretMapError::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            });
+        }
+        Err(YamlError::Syntax(_)) => return None,
+    };
     let jwt_problems: Vec<_> = document
         .get("secrets")?
         .as_sequence()?
@@ -3728,6 +3738,25 @@ secrets:
         };
         *acknowledge_non_secret_source = true;
         assert!(super::validate_map(map, path, uid()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_alias_bomb_secret_map_is_refused_as_expansion() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        write(&map, crate::config::alias_bomb().as_bytes()).await;
+        assert!(matches!(
+            load(&map, uid()).await,
+            Err(SecretMapError::Expansion { path, .. }) if path.ends_with("map.yaml")
+        ));
+    }
+
+    #[test]
+    fn an_alias_bomb_source_document_is_refused_as_too_large() {
+        assert!(matches!(
+            super::source_yaml::<serde_yaml::Value>(crate::config::alias_bomb().as_bytes()),
+            Err(super::SourceError::TooLarge)
+        ));
     }
 
     #[tokio::test]
