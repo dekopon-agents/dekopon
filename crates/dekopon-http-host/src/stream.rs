@@ -142,12 +142,12 @@ impl StreamBody {
 
 impl Body for StreamBody {
     type Data = Bytes;
-    type Error = io::Error;
+    type Error = AssetIoError;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, AssetIoError>>> {
         let this = self.get_mut();
         loop {
             if let Some(pending) = &mut this.pending {
@@ -155,12 +155,8 @@ impl Body for StreamBody {
                 this.pending = None;
                 let chunk = match result {
                     Ok(Ok(chunk)) => chunk,
-                    Ok(Err(error)) => return Poll::Ready(Some(Err(error))),
-                    Err(error) => {
-                        return Poll::Ready(Some(Err(io::Error::other(
-                            dekopon_core::TaskOutcome::from(error),
-                        ))));
-                    }
+                    Ok(Err(error)) => return Poll::Ready(Some(Err(error.into()))),
+                    Err(_failed) => return Poll::Ready(Some(Err(AssetIoError::Worker))),
                 };
                 this.remaining -= chunk.bytes.len() as u64;
                 if chunk.active.cursor == chunk.active.part.decoded_bytes {
@@ -206,6 +202,21 @@ impl Body for StreamBody {
     fn is_end_stream(&self) -> bool {
         self.remaining == 0
     }
+}
+
+fn upload_failure(error: &reqwest::Error) -> Option<AssetIoError> {
+    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| {
+        error.source()
+    })
+    .find_map(|error| error.downcast_ref::<AssetIoError>())
+    .map(|failure| match failure {
+        AssetIoError::OverBudget => AssetIoError::OverBudget,
+        AssetIoError::TooManySpools { maximum } => {
+            AssetIoError::TooManySpools { maximum: *maximum }
+        }
+        AssetIoError::Io { kind } => AssetIoError::Io { kind: *kind },
+        AssetIoError::Worker => AssetIoError::Worker,
+    })
 }
 
 fn record_asset(active: ActiveFile) {
@@ -361,7 +372,10 @@ impl BufferedHttpClient {
         )
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-        .map_err(|error| map_reqwest_error(&error))?;
+        .map_err(|error| match upload_failure(&error) {
+            Some(failure) => self.asset_error(failure),
+            None => map_reqwest_error(&error),
+        })?;
         let Head {
             status,
             headers,
@@ -1051,6 +1065,37 @@ mod tests {
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
             server.join();
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_read_blames_the_spool() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, b"ab").unwrap();
+        let server = LoopbackServer::once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let mut client = client(server.authority(), 1024, None);
+        let file = FilePart {
+            file: AssetReader::input(File::open(path).unwrap(), Default::default()),
+            stored: Representation::Identity,
+            wire: Representation::Identity,
+            decoded_bytes: 4,
+            id: Some(1),
+            content_type: "text/plain".to_owned(),
+        };
+        let error = client
+            .stream(
+                request(&server, vec![Part::Asset(file)]),
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(client.asset_spool_failed());
+        assert!(!client.asset_over_budget());
+        server.join();
     }
 
     #[tokio::test]

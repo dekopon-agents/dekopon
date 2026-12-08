@@ -2430,11 +2430,11 @@ async fn a_caught_stream_transport_failure_is_the_guests_to_handle() {
         ..Default::default()
     });
     let (piped, stdout) = fixture::piped_stdout();
-    registry
+    let output = registry
         .invoke(
             authorized(
                 "http-probe.fetch".parse().unwrap(),
-                json!({"assetMode": "stream", "references": [], "uri": server.url(), "catch_stream_error": true}),
+                json!({"assetMode": "stream", "references": [], "uri": format!("{}/upload?part=1", server.url()), "catch_stream_error": true}),
                 constraints,
             ),
             None,
@@ -2443,6 +2443,18 @@ async fn a_caught_stream_transport_failure_is_the_guests_to_handle() {
         .await
         .unwrap();
     assert_eq!(stdout.json(), json!({"caught": true}));
+    assert_eq!(output.http_calls.len(), 1);
+    assert_eq!(output.http_calls[0].method, "POST");
+    assert_eq!(output.http_calls[0].authority, server.authority());
+    assert_eq!(output.http_calls[0].status, None);
+    assert!(!output.http_calls[0].credential_injected);
+    let request = server.request_text();
+    assert!(request.starts_with("POST /upload?part=1 HTTP/1.1\r\n"));
+    assert!(!request.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("authorization:") || line.starts_with("cookie:")
+    }));
+    assert!(server.recorded().is_empty());
     server.join();
 }
 
