@@ -2083,7 +2083,7 @@ impl<'a> Evaluator<'a> {
         let status = match flow {
             Flow::Normal => self.last_status,
             Flow::Break(_) | Flow::Continue(_) | Flow::Return(_) | Flow::Exit(_) => {
-                self.route_diagnostics(diagnostics, &stderr)?;
+                self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
                 return Ok(Executed::Flow(flow));
             }
         };
@@ -2263,7 +2263,7 @@ impl<'a> Evaluator<'a> {
         drop(here_doc_charges);
         let executed = executed?;
         let Executed::Result(mut result) = executed else {
-            self.route_diagnostics(diagnostics, &stderr)?;
+            self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
             return Ok(executed);
         };
 
@@ -2351,6 +2351,25 @@ impl<'a> Evaluator<'a> {
             }
         }
         Ok((stdout, stderr))
+    }
+
+    fn route_flow_diagnostics(
+        &mut self,
+        diagnostics: Vec<Diagnostic>,
+        stdout: &Sink,
+        stderr: &Sink,
+    ) -> Result<(), FatalError> {
+        if *stderr != Sink::Value || diagnostics.is_empty() {
+            return self.route_diagnostics(diagnostics, stderr);
+        }
+        if *stdout != Sink::Value {
+            return self.route_diagnostics(diagnostics, stdout);
+        }
+        let mut result = CommandResult::status(ExitCode::SUCCESS);
+        merge_diagnostics(&mut result, diagnostics);
+        retain_value(&self.budget, &result.value, &mut result.retained)?;
+        self.emit(result)?;
+        Ok(())
     }
 
     fn route_diagnostics(

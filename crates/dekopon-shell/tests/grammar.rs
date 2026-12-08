@@ -3027,6 +3027,21 @@ fn dev_stderr_and_dev_stdout_are_the_script_s_streams() {
 }
 
 #[test]
+fn two_to_one_carries_diagnostics_written_before_an_exit_or_return() {
+    let outcome = run(r#"f() { echo "fatal: bad" >&2; exit 1; }; f 2>&1 | grep -c fatal"#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "1");
+    assert_eq!(
+        output(r#"g() { { echo "warn: x" >&2; return 2; } 2>&1 | grep -c warn; }; g"#),
+        "1"
+    );
+    assert_eq!(
+        output("f() { echo w >&2; return 1; }\nf > out 2>&1\ncat out"),
+        "w"
+    );
+}
+
+#[test]
 fn a_redirection_covers_the_whole_body_of_the_function_it_is_written_on() {
     let outcome = run(
         "noisy() { nosuchone; nosuchtwo; echo value; }\nnoisy 2> log\necho ---\ncat log | wc -l",
