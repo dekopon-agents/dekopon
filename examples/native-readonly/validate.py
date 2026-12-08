@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -39,6 +40,17 @@ def workspace_version():
     return re.search(r'^version\s*=\s*"([^"]+)"', section, re.M).group(1)
 
 
+def rows(database):
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    try:
+        tables = [name for (name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        return {table: sorted(map(repr, connection.execute(f'SELECT * FROM "{table}"')))
+                for table in tables}
+    finally:
+        connection.close()
+
+
 def tree(directory):
     digest = {}
     for path in sorted(directory.rglob("*")):
@@ -49,8 +61,6 @@ def tree(directory):
 
 
 class Model:
-    """Loopback OpenAI-compatible stand-in that scripts one tool call per turn."""
-
     def __init__(self):
         self.calls = []
         self.failures = []
@@ -226,6 +236,7 @@ def validate(binaries, directory):
     local = directory / "local.sock"
     broker_sock = directory / "broker.sock"
     stand_in = {STAND_IN_KEY: CREDENTIAL}
+    database = directory / "state" / "state.sqlite"
     state = {}
 
     def records(name):
@@ -323,18 +334,23 @@ def validate(binaries, directory):
     def journal_exists():
         files = list((directory / "journal" / render.AGENT).glob("*.jsonl"))
         expect(any("HELLO" in p.read_text() for p in files), "the HELLO turn is not in the journal")
-        expect((directory / "state" / "state.sqlite").is_file(), "durable state missing")
         state["journal"] = {str(p): p.stat().st_size for p in files}
+        state["rows"] = rows(database)
+        expect(any(state["rows"].values()), "durable state is empty")
 
     def stop_both():
         run.stop(state.pop("gateway"))
         run.stop(state.pop("broker"))
         expect(not local.exists() and not broker_sock.exists(), "a socket outlived its daemon")
 
+    def state_survived():
+        run.stop(state.pop("gateway"))
+        expect(rows(database) == state["rows"], "durable state changed across the restart")
+        start_gateway()
+
     def survived():
         for path, size in state["journal"].items():
             expect(Path(path).is_file() and Path(path).stat().st_size >= size, f"{path} lost data")
-        expect((directory / "state" / "state.sqlite").is_file(), "durable state lost")
         before = len(model.calls)
         reply = ask(local, render.SUBJECT, "remember what you said?")
         expect(not model.failures, "; ".join(model.failures))
@@ -359,7 +375,8 @@ def validate(binaries, directory):
         run.step("journal and state exist", journal_exists)
         run.step("broker restarts and probe answers", start_broker)
         run.step("gateway restarts", start_gateway)
-        run.step("journal and state survive the restart", survived)
+        run.step("durable state survives the restart", state_survived)
+        run.step("journal recall survives the restart", survived)
         run.step("both stop cleanly after restart", stop_both)
     except Exception:
         run.kill_all()
