@@ -188,6 +188,19 @@ fn streaming_sort_reverse_and_unique_compose() {
 }
 
 #[test]
+fn streaming_sort_unique_keeps_the_first_line_of_each_equal_key() {
+    assert_eq!(
+        sorted(&["-nu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "3 pears\n10 figs\n"
+    );
+    assert_eq!(sorted(&["-nu"], "1\n01\n").expect("sort"), "1\n");
+    assert_eq!(
+        sorted(&["-rnu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "10 figs\n3 pears\n"
+    );
+}
+
+#[test]
 fn streaming_sort_keys_numeric_lines_by_their_leading_number() {
     assert_eq!(sorted(&["-n"], "10 b\n9 a\n").expect("sort"), "9 a\n10 b\n");
     assert_eq!(
