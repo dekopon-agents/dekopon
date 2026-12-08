@@ -1,7 +1,6 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, RetainedBytes};
-use std::cmp::Ordering;
 
 use clap::{Arg, ArgAction, Command};
 
