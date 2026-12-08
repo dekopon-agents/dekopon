@@ -111,10 +111,25 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "examples/standalone-gateways/telegram.yaml",
             "examples/native-readonly/catalog.yaml",
             "examples/providers/build-component.sh",
+            "examples/whatsapp/gatewayd.yaml",
         ):
             with self.subTest(path=path):
                 self.assert_selected(
                     [path],
+                    "run_rust",
+                    "run_otel",
+                )
+
+    def test_crate_transcripts_run_rust(self) -> None:
+        for name in (
+            "codex-responses-tool-call.sse",
+            "codex-responses-two-deltas.sse",
+            "openai-chat-completions-tool-call.sse",
+            "openai-chat-completions-two-deltas.sse",
+        ):
+            with self.subTest(name=name):
+                self.assert_selected(
+                    [f"crates/dekopon-test-support/transcripts/{name}"],
                     "run_rust",
                     "run_otel",
                 )
