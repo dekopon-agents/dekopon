@@ -704,6 +704,10 @@ fn validate_header(header: &Header, body_len: u64) -> Result<(), JournalError> {
                 .is_none_or(|end| end > body_len)
         })
         || header.id.0.get().checked_add(1) != Some(header.next_record_id.get())
+        || header
+            .arrived
+            .iter()
+            .any(|asset| asset.summaries.len() > usize::from(u8::MAX))
     {
         return Err(JournalError::Corrupt);
     }

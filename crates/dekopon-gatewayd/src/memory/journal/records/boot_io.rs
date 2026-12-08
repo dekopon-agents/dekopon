@@ -84,3 +84,31 @@ fn a_partial_boot_append_is_truncated_before_boot_fails() {
     let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
     assert_eq!(snapshot.records[0].header.summaries[0], Slot::Queued);
 }
+
+#[test]
+fn an_attachment_with_more_summaries_than_parts_is_reset_at_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (journal, _boot) = boot(dir.path()).unwrap();
+    let mut record = fixture();
+    record.original = vec![
+        Item::User(Kept::new("user", 1024)),
+        Item::Asset(1.try_into().unwrap()),
+    ];
+    let mut summaries = vec![Slot::Queued; usize::from(u8::MAX)];
+    summaries.push(Slot::Running);
+    let arrived = ArrivedAsset {
+        item: 1,
+        number: 1.try_into().unwrap(),
+        kind: dekopon_core::asset::AssetKind::Image,
+        bytes: Some(12),
+        summaries,
+    };
+    journal.append_record(STEM, &record, vec![arrived]).unwrap();
+    let path = journal.path(STEM);
+    drop(journal);
+    let (_journal, boot) = boot(dir.path()).unwrap();
+    assert_eq!(boot.reset, 1);
+    assert!(boot.tasks.is_empty());
+    assert!(!path.exists());
+    assert!(!dir.path().join("loading.marker").exists());
+}
