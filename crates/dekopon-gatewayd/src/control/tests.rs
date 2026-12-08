@@ -36,6 +36,10 @@ const CAPABILITY: &str = "gateway-control.agent.inspect";
 const SECRET: &str = "drn:secret:control/assertion";
 
 pub(super) async fn routes() -> CurrentGeneration {
+    routes_with_authored_prompt("Answer briefly and never claim authority.").await
+}
+
+pub(super) async fn routes_with_authored_prompt(instructions: &str) -> CurrentGeneration {
     let directory = crate::tests::temporary();
     let mut document = crate::tests::document(directory.path());
     let mut model = document["models"][0].clone();
@@ -51,7 +55,8 @@ pub(super) async fn routes() -> CurrentGeneration {
     let config = crate::tests::load(directory.path(), &document)
         .await
         .unwrap();
-    let base = crate::tests::catalog_text(true, Some("reasoning"));
+    let base = crate::tests::catalog_text(true, Some("reasoning"))
+        .replace("Answer briefly and never claim authority.", instructions);
     let second = base.replace("name: reviewer", "name: writer");
     let catalog =
         LocalCatalog::from_str(Path::new("catalog.yaml"), &format!("{base}\n---\n{second}"))

@@ -524,9 +524,9 @@ fn managed_broker_diff_config(root: &std::path::Path, directory: bool) -> PathBu
     let config = copy_broker_diff_example(root);
     std::fs::rename(
         config.with_file_name("secret-map.yaml"),
-        config.with_file_name("secret-map.yaml.example"),
+        root.join("secret-map.yaml.example"),
     )
-    .expect("keep the secret map out of the fragment scan");
+    .expect("keep the secret map beside the configuration directory");
     let mut document: serde_json::Value =
         serde_yaml::from_str(&read("broker.yaml")).expect("example broker config");
     let fields = document.as_object_mut().expect("config object");
@@ -537,7 +537,7 @@ fn managed_broker_diff_config(root: &std::path::Path, directory: bool) -> PathBu
     document["providerSet"] = serde_json::json!({
         "lockPath": "../providers.lock.yaml", "storePath": "../store"
     });
-    document["secretMapPath"] = serde_json::json!("secret-map.yaml.example");
+    document["secretMapPath"] = serde_json::json!("../secret-map.yaml.example");
     write_broker_fixture(&config, &document.to_string());
     config
 }
@@ -1069,13 +1069,15 @@ fn broker_diff_reports_key_policy_and_secret_map_dispositions_in_directories() {
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
     let temporary = tempfile::tempdir().expect("fixture root");
-    let previous = temporary.path().join("previous.d");
-    let proposed = temporary.path().join("proposed.d");
+    let previous_root = temporary.path().join("previous");
+    let proposed_root = temporary.path().join("proposed");
+    let previous = previous_root.join("broker.d");
+    let proposed = proposed_root.join("broker.d");
     let config = read("broker.yaml")
         .replace("policiesPath: policies.cedar\n", "")
         .replace(
             "secretMapPath: secret-map.yaml",
-            "secretMapPath: secret-map.yaml.example",
+            "secretMapPath: ../secret-map.yaml.example",
         )
         .replace(
             "../providers/http-probe-provider.wasm",
@@ -1094,11 +1096,13 @@ fn broker_diff_reports_key_policy_and_secret_map_dispositions_in_directories() {
             .to_string(),
     );
     for root in [&previous, &proposed] {
-        fs::create_dir(root).expect("create config directory");
+        fs::create_dir_all(root).expect("create config directory");
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))
             .expect("secure config directory");
         write_broker_fixture(&root.join("broker.yaml"), &config);
         write_broker_fixture(&root.join("policies.cedar"), &policies);
+    }
+    for root in [&previous_root, &proposed_root] {
         write_broker_fixture(&root.join("secret-map.yaml.example"), &secret_map);
     }
 
@@ -1113,7 +1117,7 @@ fn broker_diff_reports_key_policy_and_secret_map_dispositions_in_directories() {
         &policies.replace("conditional-writer-surface", "changed-policy-name"),
     );
     write_broker_fixture(
-        &proposed.join("secret-map.yaml.example"),
+        &proposed_root.join("secret-map.yaml.example"),
         &secret_map.replace("mapRevision: example-1", "mapRevision: example-2"),
     );
     let output = broker_diff(&proposed, &previous, &["--output", "json"]);
