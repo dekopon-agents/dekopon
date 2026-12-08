@@ -350,5 +350,36 @@ fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
     .expect("a turn that ran nothing may decline");
 
     assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
-    assert_eq!(outcome.capability_invocations, 0);
+    assert_eq!(outcome.capability_invocations, 1);
+}
+
+#[test]
+fn a_wake_after_calls_spent_before_the_session_still_forces_a_reply_reporting_the_live_count() {
+    let registrar = PendingWake::default();
+    let runtime = AuthorizingRuntime(Mutex::new(1));
+    let model = ScriptedModel::new([
+        wake_call("wake", OBSERVED),
+        decline(json!({})),
+        answer("Scheduled a reminder."),
+    ]);
+
+    let outcome = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("maybe remind me", limits(4, 4))
+            .with_optional_reply()
+            .with_authorized_wakes(&registrar),
+        &[],
+    )
+    .0
+    .expect("the model reports the wake instead of hiding it");
+
+    assert_eq!(outcome.disposition, ReplyDisposition::Send);
+    assert_eq!(outcome.capability_invocations, 2);
+    assert!(
+        model
+            .tool_messages()
+            .iter()
+            .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+    );
 }

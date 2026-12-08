@@ -1168,9 +1168,7 @@ where
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
-                capability_invocations: runtime
-                    .capability_calls_used()
-                    .saturating_sub(calls_before),
+                capability_invocations: runtime.capability_calls_used(),
                 suggestions,
             });
         }
@@ -1206,9 +1204,8 @@ where
                     decline_reply_argument(&call.function.name, &call.function.arguments)?;
                 }
             }
-            let capability_invocations =
-                runtime.capability_calls_used().saturating_sub(calls_before);
-            if reply_mode.permits_decline(capability_invocations) {
+            let capability_invocations = runtime.capability_calls_used();
+            if reply_mode.permits_decline(capability_invocations.saturating_sub(calls_before)) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
                     Seal::Stopped => return Err(PromptError::Cancelled),
