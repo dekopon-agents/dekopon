@@ -92,7 +92,7 @@ def parse_trailers(messages):
             raise ValueError(f"expected Changelog: <category>: <text>, got {line!r}")
         following = lines[index + 1] if index + 1 < len(lines) else ""
         if following.strip() and not (
-            re.match(r"[A-Za-z0-9-]+: ", following)
+            re.match(r"[A-Za-z0-9-]+(?:[ \t]+:|:(?!//))", following)
             or following.startswith("* ")
             or following.lstrip().startswith("Changelog: ")
         ):

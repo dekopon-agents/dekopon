@@ -42,11 +42,16 @@ class ReleasePrepTests(unittest.TestCase):
         messages = "Changelog: Fixed: Keep retries bounded when the broker\nrestarts mid-request.\n"
         with self.assertRaisesRegex(ValueError, r"expected Changelog.*'restarts mid-request\.'"):
             parse_trailers(messages)
+        with self.assertRaisesRegex(ValueError, r"expected Changelog.*'https://example\.invalid/x'"):
+            parse_trailers("Changelog: Fixed: See\nhttps://example.invalid/x\n")
 
     def test_lines_after_a_trailer_that_are_not_wrapped_prose_still_parse(self):
         for following in (
             "    Changelog: Changed: Quoted text is not a trailer.",
             "Co-authored-by: Another contributor <another@example.invalid>",
+            "Co-authored-by:\tAnother contributor <another@example.invalid>",
+            "Co-authored-by : Another contributor <another@example.invalid>",
+            "Signed-off-by:Another contributor <another@example.invalid>",
             "",
             "* Next squashed change",
         ):
