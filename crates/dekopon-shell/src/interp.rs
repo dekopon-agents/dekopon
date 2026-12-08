@@ -4560,8 +4560,16 @@ impl<'a> Evaluator<'a> {
             let functions = this.functions.clone();
             let function_names = this.function_names.clone();
             let options = this.options;
+            this.options.errexit = false;
             this.captures.push(Vec::new());
             let flow = this.execute_program(program);
+            let flow = match flow {
+                Ok(Flow::Exit(status)) if this.options.errexit => {
+                    this.last_status = status;
+                    Ok(Flow::Normal)
+                }
+                flow => flow,
+            };
             let captured = this.captures.pop().unwrap_or_default();
             let status = this.last_status;
             this.frames = saved_frames;

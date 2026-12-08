@@ -2603,6 +2603,27 @@ fn errexit_leaves_a_tested_status_alone() {
 }
 
 #[test]
+fn errexit_does_not_reach_inside_a_command_substitution() {
+    let outcome = run("set -e\nx=$(false; echo inner)\necho \"[$x]\"");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[inner]");
+    for (script, status) in [
+        ("set -e\nx=$(nosuchcmd)\necho after", 127),
+        ("set -e\nv=$(probe denied)\necho after", 126),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+        assert!(
+            !outcome.output.contains("inside $( )"),
+            "{script}: {outcome:?}"
+        );
+    }
+    let outcome = run("x=$(set -e; false; echo inner)\necho \"[$x] $?\"");
+    assert!(outcome.output.ends_with("[] 1"), "{outcome:?}");
+}
+
+#[test]
 fn nounset_refuses_a_name_nothing_ever_set() {
     let outcome = run("set -u\necho \"[$missing]\"\necho after");
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
