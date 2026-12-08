@@ -258,6 +258,7 @@ where
         deadline.start(limits.shutdown_grace);
         result
     };
+    let workspace = storage.clone();
     let result = refresh_scheduler::serve(
         reaper::serve(
             serving,
@@ -275,6 +276,9 @@ where
         deadline.clone(),
     )
     .await;
+    if let Some(workspace) = workspace {
+        drop(dekopon_core::offload(move || workspace.flush_workspace()).await);
+    }
     let drained = self_reload::drain_bounded(&deadline, limits.shutdown_grace, &mut reload).await;
 
     coordination.drain_credentials().await;

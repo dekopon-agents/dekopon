@@ -290,6 +290,7 @@ async fn inspect(
         AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap(),
         "reviewer".parse().unwrap(),
         ChatScopeClaim {
+            level: None,
             kind: ChatTransportKind::Slack,
             transport: "dev".parse().unwrap(),
             conversation: Conversation {

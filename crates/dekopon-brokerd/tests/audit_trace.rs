@@ -290,6 +290,7 @@ fn chat_claim() -> Attestation {
         .expect("one-form subject"),
         AGENT.parse::<AgentId>().expect("valid agent fixture"),
         ChatScopeClaim {
+            level: None,
             participant: None,
             github: None,
             transport: "scientist-slack"

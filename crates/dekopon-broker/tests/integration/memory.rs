@@ -109,6 +109,7 @@ fn memory_constraints() -> ConstraintCatalog {
                 timeout_ms: 10_000,
                 http: None,
                 storage: Some(StorageConstraints {
+                    isolation: Default::default(),
                     interface: StorageInterface::DurableFiles,
                     access: StorageAccess::ReadWrite,
                     scope: StorageScope::PrivateConversation,
@@ -158,6 +159,7 @@ fn claim_for(conversation: &str) -> Attestation {
         .expect("one-form subject"),
         "reviewer".parse::<AgentId>().expect("agent"),
         ChatScopeClaim {
+            level: None,
             participant: None,
             github: None,
             transport: "scientist-slack".parse::<TransportId>().expect("transport"),
@@ -183,6 +185,7 @@ fn local_claim(transport: &str, conversation: &str) -> Attestation {
         .expect("subject"),
         "reviewer".parse().expect("agent"),
         ChatScopeClaim {
+            level: None,
             participant: None,
             github: None,
             transport: transport.parse().expect("transport"),
@@ -674,6 +677,7 @@ async fn a_watch_probe_is_neither_shown_nor_granted_a_write() {
             risk: RiskLevel::Medium,
             constraints: dekopon_capability::ExecutionConstraints {
                 storage: Some(StorageConstraints {
+                    isolation: Default::default(),
                     interface: StorageInterface::DurableFiles,
                     access: StorageAccess::ReadWrite,
                     scope: StorageScope::PrivateConversation,
@@ -1175,6 +1179,7 @@ fn memory_constraint(
             timeout_ms: 10_000,
             http: None,
             storage: Some(StorageConstraints {
+                isolation: Default::default(),
                 interface: StorageInterface::Jsonl,
                 access,
                 scope: StorageScope::PrivateConversation,
@@ -1229,6 +1234,7 @@ async fn chat_memory_without_routes_names_every_missing_role() {
             risk: RiskLevel::Medium,
             constraints: dekopon_capability::ExecutionConstraints {
                 storage: Some(StorageConstraints {
+                    isolation: Default::default(),
                     interface: StorageInterface::DurableFiles,
                     access: StorageAccess::ReadWrite,
                     scope: StorageScope::PrivateConversation,
@@ -1313,6 +1319,7 @@ async fn every_declared_route_conflict_is_reported_at_startup() {
         },
     };
     let read_only = Some(StorageConstraints {
+        isolation: Default::default(),
         interface: StorageInterface::Jsonl,
         access: StorageAccess::ReadOnly,
         scope: StorageScope::PrivateConversation,

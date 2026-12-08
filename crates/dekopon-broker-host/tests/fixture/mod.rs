@@ -387,6 +387,7 @@ impl FixtureHost {
             storage: self
                 .storage_grant
                 .map(|(interface, access)| StorageConstraints {
+                    isolation: Default::default(),
                     interface,
                     access,
                     scope: StorageScope::PrivateConversation,

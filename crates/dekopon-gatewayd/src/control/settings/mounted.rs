@@ -252,6 +252,7 @@ async fn invoke(
         AttestedSubject::one(scope.subject).unwrap(),
         scope.agent,
         ChatScopeClaim {
+            level: None,
             kind: ChatTransportKind::Slack,
             transport: scope.transport,
             conversation: scope.conversation,

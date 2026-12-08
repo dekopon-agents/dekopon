@@ -158,6 +158,7 @@ pub(crate) struct Anchor {
     agent: AgentId,
     scheduled_in: Option<TraceParent>,
     durability: Durability,
+    level: Option<dekopon_broker_protocol::ConversationLevel>,
 }
 
 impl Anchor {
@@ -216,6 +217,7 @@ impl Anchor {
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
             durability: Durability::of(route.memory),
+            level: route.claim_level(),
         })
     }
 
@@ -244,6 +246,7 @@ impl Anchor {
             self.subject.clone(),
             self.agent.clone(),
             ChatScopeClaim {
+                level: self.level,
                 participant: None,
                 github: None,
                 transport: self.transport.clone(),

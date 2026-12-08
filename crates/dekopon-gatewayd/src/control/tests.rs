@@ -411,6 +411,7 @@ fn inspect_attestation(scope: Scope, conversation: &str) -> Attestation {
             subjects,
             scope.agent,
             ChatScopeClaim {
+                level: None,
                 transport: if conversation == "console-smoke" {
                     "console-smoke".parse().unwrap()
                 } else {

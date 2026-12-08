@@ -1,5 +1,5 @@
 use crate::{
-    StorageEvidence, StorageGrant, StorageHostError,
+    StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
     key::{DOMAIN_OPERATION_EVIDENCE, commitment, logical_path_token},
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, deadline_after, lock_exclusive, logical_file},
@@ -119,12 +119,13 @@ impl StorageHandle {
         grant: StorageGrant,
         ledger: Arc<QuotaLedger>,
     ) -> Result<Self, StorageHostError> {
-        let (lease, usage, baseline_files) = Self::open_generation(&grant).map_err(|error| {
-            error.in_namespace(
-                &grant.namespace.base_token,
-                Some(&grant.namespace.generation_token),
-            )
-        })?;
+        let crate::GrantTarget::Namespace(namespace) = grant.target else {
+            return Err(StorageHostError::InvalidArgument);
+        };
+        let (lease, usage, baseline_files) = Self::open_generation(&namespace, &grant.limits)
+            .map_err(|error| {
+                error.in_namespace(&namespace.base_token, Some(&namespace.generation_token))
+            })?;
         if baseline_files.len() as u64 > grant.limits.max_files_per_namespace {
             return Err(StorageHostError::QuotaExceeded);
         }
@@ -132,16 +133,13 @@ impl StorageHandle {
             return Err(StorageHostError::QuotaExceeded);
         }
         let reservation = ledger.begin(
-            format!(
-                "{}/{}",
-                grant.namespace.base_token, grant.namespace.generation_token
-            ),
+            format!("{}/{}", namespace.base_token, namespace.generation_token),
             usage,
         )?;
         Ok(Self {
             interface: grant.interface,
             access: grant.access,
-            namespace: grant.namespace,
+            namespace,
             limits: grant.limits,
             ledger,
             entries: BTreeMap::new(),
@@ -165,24 +163,22 @@ impl StorageHandle {
     }
 
     fn open_generation(
-        grant: &StorageGrant,
+        namespace: &Namespace,
+        limits: &StorageLimits,
     ) -> Result<(File, Usage, BTreeSet<String>), StorageHostError> {
         // This is the one defined lock order: `Namespace::resolve` already holds the base lease
         // before the generation lease is taken here.
-        let lease = grant
-            .namespace
-            .directory
-            .open_private("lease.lock", false)?;
-        lock_exclusive(&lease, deadline_after(grant.limits.lock_timeout_ms)?)?;
+        let lease = namespace.directory.open_private("lease.lock", false)?;
+        lock_exclusive(&lease, deadline_after(limits.lock_timeout_ms)?)?;
 
         let usage = usage_with_directory_entry(scan_usage(
-            &grant.namespace.directory,
-            grant.limits.startup_max_entries,
+            &namespace.directory,
+            limits.startup_max_entries,
         )?)?;
-        let data = &grant.namespace.data_directory;
+        let data = &namespace.data_directory;
         let mut baseline_files = BTreeSet::new();
-        for token in data.entries_bounded(grant.limits.max_files_per_namespace)? {
-            if logical_file(data, &token)?.len > grant.limits.max_file_bytes {
+        for token in data.entries_bounded(limits.max_files_per_namespace)? {
+            if logical_file(data, &token)?.len > limits.max_file_bytes {
                 return Err(StorageHostError::QuotaExceeded);
             }
             baseline_files.insert(token);

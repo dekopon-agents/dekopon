@@ -1058,6 +1058,7 @@ impl Gateway {
         let conversation = conversation.clone();
         let subject = subject.clone();
         let stopper = subject.name().clone();
+        let level = route.claim_level();
         let route = route.route_index;
         stops.spawn(
             async move {
@@ -1077,6 +1078,7 @@ impl Gateway {
                         subject,
                         agent,
                         ChatScopeClaim {
+                            level,
                             transport: transport
                                 .parse()
                                 .map_err(session::SessionError::TransportId)?,

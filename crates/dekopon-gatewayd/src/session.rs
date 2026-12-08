@@ -4733,6 +4733,7 @@ fn chat_claim_for(
         subject,
         route.agent.clone(),
         ChatScopeClaim {
+            level: route.claim_level(),
             participant: None,
             transport,
             kind: message.transport_kind,

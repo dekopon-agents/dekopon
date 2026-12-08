@@ -80,6 +80,7 @@ pub(crate) fn usage_with_directory_entry(mut usage: Usage) -> Result<Usage, Stor
 }
 
 const LOST_AND_FOUND: &str = "lost+found";
+pub(crate) const WORKSPACE: &str = "workspace";
 
 fn is_temporary_name(name: &str) -> bool {
     name.strip_prefix("tmp-").is_some_and(|suffix| {
@@ -142,10 +143,9 @@ impl Layout {
             .metadata(LOST_AND_FOUND)?
             .is_some_and(|metadata| matches!(metadata.kind, EntryKind::Directory));
         let storage_entries = |maximum: u64| -> Result<Vec<String>, StorageHostError> {
-            let mut entries = root.entries_prefix(maximum + u64::from(lost_and_found))?;
-            if lost_and_found {
-                entries.retain(|name| name != LOST_AND_FOUND);
-            }
+            let mut entries = root.entries_prefix(maximum + u64::from(lost_and_found) + 1)?;
+            entries.retain(|name| (!lost_and_found || name != LOST_AND_FOUND) && name != WORKSPACE);
+            entries.truncate(usize::try_from(maximum).unwrap_or(usize::MAX));
             Ok(entries)
         };
         let mut initial_entries = storage_entries(5)?;
@@ -788,9 +788,9 @@ pub(crate) fn scan_root_usage(
     let mut namespace_count = 0;
     let root_entries = layout
         .root
-        .entries_bounded(maximum_entries.saturating_add(u64::from(layout.lost_and_found)))?;
+        .entries_bounded(maximum_entries.saturating_add(u64::from(layout.lost_and_found) + 1))?;
     for name in root_entries {
-        if layout.lost_and_found && name == LOST_AND_FOUND {
+        if (layout.lost_and_found && name == LOST_AND_FOUND) || name == WORKSPACE {
             continue;
         }
         if name != "namespaces" {

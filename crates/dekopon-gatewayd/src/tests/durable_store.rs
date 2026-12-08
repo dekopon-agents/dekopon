@@ -59,6 +59,27 @@ fn anchor_in(conversation: &str) -> Anchor {
     Anchor::from_inbound(&message, &journal_route()).expect("anchorable")
 }
 
+#[test]
+fn a_channel_level_anchor_attests_its_level_across_a_restart() {
+    use dekopon_broker_protocol::ConversationLevel;
+    let mut route = journal_route();
+    if let crate::config::MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.level = crate::config::MemoryLevel::Channel;
+    }
+    let channel =
+        Anchor::from_inbound(&wakes::slack_message("anchor"), &route).expect("anchorable");
+    let level = |anchor: &Anchor| {
+        anchor
+            .claim(dekopon_broker_protocol::Trigger::Probe)
+            .scope
+            .and_then(|scope| scope.level)
+    };
+    assert_eq!(level(&channel), Some(ConversationLevel::Channel));
+    let restored = Anchor::restored(channel.row()).expect("restores");
+    assert_eq!(level(&restored), Some(ConversationLevel::Channel));
+    assert_eq!(level(&anchor()), Some(ConversationLevel::Thread));
+}
+
 fn restored(acquired: &Acquired, now: SystemTime) -> (Arc<WakeStore>, Replay) {
     let rows = acquired.store.restore(now).expect("the store restores");
     WakeStore::restored(

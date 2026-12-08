@@ -2280,6 +2280,7 @@ fn space_storage_separates_channels_and_shares_threads_across_speakers() {
                     writer.vfs_write_at(handle, 0, b"space").expect("write");
                     writer.vfs_close(handle).expect("close");
                 }
+                StorageInterface::Workspace => unreachable!("not a namespace interface"),
             }
             writer.commit().expect("commit");
             for (channel, thread, same) in [
@@ -2306,6 +2307,7 @@ fn space_storage_separates_channels_and_shares_threads_across_speakers() {
                     StorageInterface::DurableFiles => {
                         assert_eq!(reader.vfs_stat("shared.db").expect("stat").is_some(), same);
                     }
+                    StorageInterface::Workspace => unreachable!("not a namespace interface"),
                 }
                 reader.finish_read().expect("finish");
             }

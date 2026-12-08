@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fs_quota::FsConfig;
+
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
@@ -26,6 +28,8 @@ pub struct StorageLimits {
     pub finalization_budget_ms: u64,
     pub max_active_invocations: u64,
     pub startup_max_entries: u64,
+    #[serde(default)]
+    pub fs: FsConfig,
 }
 
 impl Default for StorageLimits {
@@ -49,6 +53,7 @@ impl Default for StorageLimits {
             finalization_budget_ms: 5_000,
             max_active_invocations: 64,
             startup_max_entries: 100_000,
+            fs: FsConfig::default(),
         }
     }
 }
@@ -197,7 +202,7 @@ impl StorageLimits {
                 configured: self.startup_max_entries,
             });
         }
-        Ok(())
+        self.fs.validate()
     }
 }
 
@@ -217,6 +222,47 @@ pub enum StorageConfigError {
     Arithmetic,
     #[error("startupMaxEntries {configured} cannot scan runtime-admissible {required} entries")]
     RestartCapacity { required: u64, configured: u64 },
+    #[error("storage.fs maxBytes {max_bytes}{} exceeds maxTotalBytes {max_total_bytes}", OverrideFor(agent.as_deref()))]
+    PoolCapOverTotal {
+        agent: Option<String>,
+        max_bytes: u64,
+        max_total_bytes: u64,
+    },
+    #[error("storage.fs perPool.maxFileBytes {max_file_bytes} exceeds maxBytes {max_bytes}{}", OverrideFor(agent.as_deref()))]
+    FileCapOverPoolCap {
+        agent: Option<String>,
+        max_file_bytes: u64,
+        max_bytes: u64,
+    },
+    #[error("storage.fs overrides name agent {agent} more than once")]
+    DuplicateOverride { agent: String },
+    #[error("storage.fs has {} conflicts: {}", .0.len(), Joined(.0))]
+    Conflicts(Vec<StorageConfigError>),
+}
+
+struct Joined<'a>(&'a [StorageConfigError]);
+
+impl std::fmt::Display for Joined<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, conflict) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{conflict}")?;
+        }
+        Ok(())
+    }
+}
+
+struct OverrideFor<'a>(Option<&'a str>);
+
+impl std::fmt::Display for OverrideFor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(agent) => write!(f, " of the override for {agent}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

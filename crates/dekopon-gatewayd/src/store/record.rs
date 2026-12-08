@@ -150,6 +150,8 @@ pub(crate) struct AnchorRow {
     pub(crate) agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scheduled_in: Option<TraceParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) level: Option<dekopon_broker_protocol::ConversationLevel>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
