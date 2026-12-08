@@ -433,9 +433,48 @@ pub(crate) const MAX_INTERRUPTS: u8 = 8;
 #[derive(Clone)]
 pub(crate) struct SessionGate {
     stranger_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
-    permits: Arc<Semaphore>,
-    refusals: Arc<Semaphore>,
+    permits: Arc<Capacity>,
+    refusals: Arc<Capacity>,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
+}
+
+struct Capacity {
+    permits: Arc<Semaphore>,
+    ledger: Mutex<Ledger>,
+}
+
+struct Ledger {
+    limit: usize,
+    owed: usize,
+}
+
+impl Capacity {
+    fn new(limit: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            ledger: Mutex::new(Ledger { limit, owed: 0 }),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        let mut ledger = self.ledger.lock();
+        ledger.owed -= self.permits.forget_permits(ledger.owed);
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    fn resize(&self, limit: usize) {
+        let mut ledger = self.ledger.lock();
+        if limit >= ledger.limit {
+            let raise = limit - ledger.limit;
+            let repaid = raise.min(ledger.owed);
+            ledger.owed -= repaid;
+            self.permits.add_permits(raise - repaid);
+        } else {
+            let lower = ledger.limit - limit;
+            ledger.owed += lower - self.permits.forget_permits(lower);
+        }
+        ledger.limit = limit;
+    }
 }
 
 enum Holder {
@@ -732,10 +771,15 @@ impl SessionGate {
     pub fn new(max_concurrent: usize) -> Self {
         Self {
             stranger_reply: Arc::default(),
-            permits: Arc::new(Semaphore::new(max_concurrent)),
-            refusals: Arc::new(Semaphore::new(max_concurrent)),
+            permits: Arc::new(Capacity::new(max_concurrent)),
+            refusals: Arc::new(Capacity::new(max_concurrent)),
             in_flight: Arc::default(),
         }
+    }
+
+    pub(crate) fn resize(&self, max_concurrent: usize) {
+        self.permits.resize(max_concurrent);
+        self.refusals.resize(max_concurrent);
     }
 
     pub(crate) fn admit(
@@ -837,7 +881,7 @@ impl SessionGate {
             });
             return Admit::Queued;
         }
-        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+        let Some(permit) = self.permits.try_acquire() else {
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
@@ -864,7 +908,7 @@ impl SessionGate {
         if entries.contains_key(&key) {
             return None;
         }
-        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        let permit = self.permits.try_acquire()?;
         entries.insert(key.clone(), Holder::Probe);
         Some(ProbeAdmission {
             _permit: permit,
@@ -1121,7 +1165,7 @@ fn seal_locked(
 
 impl SessionGate {
     pub fn refusal(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = Arc::clone(&self.refusals).try_acquire_owned().ok();
+        let permit = self.refusals.try_acquire();
         if permit.is_none() {
             tracing::info!(
                 event = "gateway_refusal_reply_skipped",

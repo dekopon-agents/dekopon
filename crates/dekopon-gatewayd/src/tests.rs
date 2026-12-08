@@ -324,7 +324,7 @@ async fn resident_gateway_edits_refuse_the_whole_reload_and_preserve_the_old_sna
     assert!(
         report.problems.iter().any(|problem| matches!(problem,
             crate::GatewaydError::Config(ConfigError::RestartRequired { categories })
-                if categories == &["broker", "sessions"]
+                if categories == &["broker"]
         )),
         "{report:?}"
     );
@@ -423,8 +423,8 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
         catalog: config::SourceSnapshot(Default::default()),
     };
     let changes = before.changes(&after).unwrap();
-    assert_eq!(changes.restart_required, ["broker", "sessions"]);
-    assert_eq!(changes.swap, ["models", "indicators"]);
+    assert_eq!(changes.restart_required, ["broker"]);
+    assert_eq!(changes.swap, ["models", "indicators", "maxConcurrent"]);
     edited = document(root.path());
     edited["metering"] = json!({});
     edited["sessions"] = json!({});
@@ -21836,6 +21836,86 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
             assert!(broker.recorded().is_empty(), "Active is not committed");
         }
     }
+}
+
+#[tokio::test]
+async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
+    use dekopon_broker_protocol::{
+        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
+    };
+    use dekopon_test_support::BrokerFixture;
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["sessions"] = json!({"maxConcurrent": 3});
+    let path = write_config(root.path(), &document);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let response = || ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::Generation {
+            digest: "b".repeat(64),
+            outcome: GenerationOutcome::Active,
+        },
+    };
+    let mut broker = BrokerFixture::answering(root.path(), [response(), response()]);
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 3);
+    let mut gateway = reloading_gateway(
+        Arc::clone(&runner),
+        path.clone(),
+        candidate,
+        BTreeMap::new(),
+    );
+    let route = gateway.route_for_test(&message("first")).unwrap();
+    let admit = |conversation: &str| {
+        runner.gate.admit(
+            &route,
+            message_in(conversation, "hello"),
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(first, _, _) = admit("first") else {
+        panic!("the first session is admitted under the boot limit");
+    };
+    let probe = runner
+        .gate
+        .admit_probe(("probe".to_owned(), "probe".to_owned()))
+        .expect("the probe is admitted under the boot limit");
+    let (capture, _guard) = capture_spans();
+
+    document["sessions"] = json!({"maxConcurrent": 1});
+    write_config(root.path(), &document);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    assert!(matches!(
+        admit("second"),
+        crate::session::Admit::Saturated(..)
+    ));
+    drop(probe);
+    assert!(
+        matches!(admit("second"), crate::session::Admit::Saturated(..)),
+        "a probe permit released after the decrease still counts against the new limit"
+    );
+
+    document["sessions"] = json!({"maxConcurrent": 2});
+    write_config(root.path(), &document);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    let crate::session::Admit::Admitted(second, _, _) = admit("second") else {
+        panic!("the raised limit admits a distinct conversation while the first is held");
+    };
+    assert!(matches!(
+        admit("third"),
+        crate::session::Admit::Saturated(..)
+    ));
+    let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+    assert_eq!(applied.len(), 2);
+    assert!(
+        applied
+            .iter()
+            .all(|event| event.field("categories") == Some("maxConcurrent"))
+    );
+    drop((first, second));
+    let crate::session::Admit::Admitted(..) = admit("third") else {
+        panic!("released sessions return their permits under the reloaded limit");
+    };
 }
 
 #[tokio::test]

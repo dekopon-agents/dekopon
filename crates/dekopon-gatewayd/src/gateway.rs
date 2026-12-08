@@ -187,6 +187,7 @@ struct ReloadState {
     gateway_digest: String,
     credentials: Arc<session::ConfiguredModels>,
     metering: Arc<Metering>,
+    gate: session::SessionGate,
     pending: Option<(String, String)>,
     unsettled: Option<config::RawCandidate>,
     rejected: Option<config::RawCandidate>,
@@ -388,6 +389,7 @@ impl Gateway {
             gateway_digest,
             credentials: owners.credentials,
             metering: owners.metering,
+            gate: self.runner.gate.clone(),
             pending: None,
             unsettled: None,
             rejected: None,
@@ -1829,6 +1831,7 @@ impl ReloadState {
         }));
         candidate.config.emit_effective_indicators();
         self.credentials.set_active_models(&candidate.config.models);
+        self.gate.resize(candidate.config.sessions.max_concurrent);
         self.config = candidate.config;
         self.sources = sources;
         self.broker_digest = broker_digest;
