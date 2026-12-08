@@ -10,8 +10,8 @@ A model's bash script is a sequence of effects that runs under an environment it
 `ReaderT Env IO a` ([IO](https://www.haskell.org/tutorial/io.html),
 [ReaderT](https://hackage-content.haskell.org/package/transformers-0.6.1.0/docs/Control-Monad-Trans-Reader.html)).
 A script is not a monad, and the environment it receives is not a boundary: the script holds no
-credential. Authority lives in the broker, Cedar policy and the Wasm sandbox, and each command word
-is a proposal the broker authorizes afresh ([security model](security-model.md#authority-flow)).
+credential. Authority lives in the broker, Cedar policy and the Wasm sandbox, and each provider
+invocation is a proposal the broker authorizes afresh ([authority flow](design.md#authority-flow)).
 
 ## Partial application: a summarizer with its arguments bound
 
@@ -20,8 +20,8 @@ The closest analogy. A summary job fixes its model, part sizes and input cap in 
 and the journal record is the one argument left
 ([partial application](https://www.haskell.org/tutorial/functions.html)).
 Binding arguments evaluates nothing and caches nothing. Prompt caching is a separate provider
-feature that reuses an identical prefix while the provider keeps it, so Dekopon keeps older history
-byte-identical between repacks and promises no cache lifetime ([memory](memory.md#the-ladder)).
+feature that reuses an identical prefix while the provider keeps it, so Dekopon keeps records outside the
+hot window with unchanged pins byte-identical between repacks and promises no cache lifetime ([memory](memory.md#the-ladder)).
 
 ## Sparks: summaries written before demand
 
@@ -37,8 +37,8 @@ are metered but never admitted against the agent's token budget.
 A thunk is work held back until demanded; a future is work already running, with a handle for its
 outcome ([`async`](https://hackage-content.haskell.org/package/async-2.2.6/docs/Control-Concurrent-Async.html)).
 A summary that has not been requested is thunk-like. A running summary is future-like only loosely:
-the engine queues its tasks (`SummaryEngine`) and a finished summary replays at the next repack, not
-when it completes. The gateway's shell jobs fit the future shape better: each has an id, a cancel
+the engine queues its tasks (`SummaryEngine`) and finishing a summary does not change the rung a record already replays at: a summary enters
+replay when the record leaves the hot window, its pin changes or a repack runs. The gateway's shell jobs fit the future shape better: each has an id, a cancel
 handle and a wait ([`jobs.rs`](../crates/dekopon-gatewayd/src/jobs.rs)). Sharing a result is its own
 mechanism. Rerunning a closure or an IO action runs it again, so a stored summary is read, not
 recomputed.
