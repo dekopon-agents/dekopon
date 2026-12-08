@@ -16,6 +16,7 @@ use std::{
     io::{self, BufRead, Read},
     os::unix::fs::FileExt as _,
     pin::Pin,
+    sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -79,6 +80,7 @@ struct StreamBody {
     active: Option<ActiveFile>,
     pending: Option<dekopon_core::Offload<Completed<io::Result<Chunk>>>>,
     remaining: u64,
+    failure: Arc<OnceLock<AssetIoError>>,
 }
 
 impl StreamBody {
@@ -134,6 +136,7 @@ impl StreamBody {
                 active: None,
                 pending: None,
                 remaining: lengths.total,
+                failure: Arc::default(),
             },
             lengths,
         ))
@@ -155,8 +158,14 @@ impl Body for StreamBody {
                 this.pending = None;
                 let chunk = match result {
                     Ok(Ok(chunk)) => chunk,
-                    Ok(Err(error)) => return Poll::Ready(Some(Err(error.into()))),
-                    Err(_failed) => return Poll::Ready(Some(Err(AssetIoError::Worker))),
+                    Ok(Err(error)) => return Poll::Ready(Some(Err(this.fail(error.into())))),
+                    Err(failure) => {
+                        tracing::error!(
+                            failure = dekopon_core::TaskOutcome::from(failure).category(),
+                            "http.asset.worker.failed"
+                        );
+                        return Poll::Ready(Some(Err(this.fail(AssetIoError::Worker))));
+                    }
                 };
                 this.remaining -= chunk.bytes.len() as u64;
                 if chunk.active.cursor == chunk.active.part.decoded_bytes {
@@ -204,19 +213,23 @@ impl Body for StreamBody {
     }
 }
 
-fn upload_failure(error: &reqwest::Error) -> Option<AssetIoError> {
-    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |error| {
-        error.source()
-    })
-    .find_map(|error| error.downcast_ref::<AssetIoError>())
-    .map(|failure| match failure {
+impl StreamBody {
+    fn fail(&self, failure: AssetIoError) -> AssetIoError {
+        let copy = duplicate(&failure);
+        let _first = self.failure.set(failure);
+        copy
+    }
+}
+
+fn duplicate(failure: &AssetIoError) -> AssetIoError {
+    match failure {
         AssetIoError::OverBudget => AssetIoError::OverBudget,
         AssetIoError::TooManySpools { maximum } => {
             AssetIoError::TooManySpools { maximum: *maximum }
         }
         AssetIoError::Io { kind } => AssetIoError::Io { kind: *kind },
         AssetIoError::Worker => AssetIoError::Worker,
-    })
+    }
 }
 
 fn record_asset(active: ActiveFile) {
@@ -344,17 +357,28 @@ impl BufferedHttpClient {
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
         let (body, lengths) = StreamBody::new(request.body)?;
-        let (prepared, grant, index) = self
-            .authorize_request(
-                Request {
-                    method: request.method,
-                    uri: request.uri,
-                    headers: request.headers,
-                    body: Vec::new(),
-                },
-                Some(lengths),
-            )
-            .await?;
+        let upload = Arc::clone(&body.failure);
+        let head = Request {
+            method: request.method,
+            uri: request.uri,
+            headers: request.headers,
+            body: Vec::new(),
+        };
+        let result = self.exchange(head, body, lengths, directory).await;
+        match upload.get() {
+            Some(failure) => Err(self.asset_error(duplicate(failure))),
+            None => result,
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        head: Request,
+        body: StreamBody,
+        lengths: RequestLengths,
+        directory: &AssetDirectory,
+    ) -> Result<StreamedResponse, HttpError> {
+        let (prepared, grant, index) = self.authorize_request(head, Some(lengths)).await?;
         let mut spool = directory
             .allocate()
             .await
@@ -372,10 +396,7 @@ impl BufferedHttpClient {
         )
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-        .map_err(|error| match upload_failure(&error) {
-            Some(failure) => self.asset_error(failure),
-            None => map_reqwest_error(&error),
-        })?;
+        .map_err(|error| map_reqwest_error(&error))?;
         let Head {
             status,
             headers,
@@ -1096,6 +1117,87 @@ mod tests {
         assert!(client.asset_spool_failed());
         assert!(!client.asset_over_budget());
         server.join();
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_read_over_http2_blames_the_spool() {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let authority = format!("fixture.example.test:{}", address.port());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let mut connection = h2::server::handshake(tls).await.unwrap();
+            let (request, _respond) = connection.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            tokio::spawn(async move { while let Some(Ok(_)) = connection.accept().await {} });
+            while let Some(Ok(_)) = body.data().await {}
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("input");
+        std::fs::write(&path, b"ab").unwrap();
+        let pin =
+            crate::LoopbackHttpsPin::new(&authority, address, certified.cert.pem().into_bytes())
+                .unwrap();
+        let mut client = BufferedHttpClient::authorized(
+            HttpConstraints {
+                allowed_hosts: vec![authority.clone()],
+                allowed_methods: vec!["POST".to_owned()],
+                max_requests: 1,
+                max_request_bytes: 1024,
+                max_response_bytes: 1024,
+                allow_plaintext_loopback: false,
+                propagate_trace: false,
+                request_templates: Vec::new(),
+                signed_download: None,
+            },
+            HttpHostCeilings {
+                loopback_https_pin: Some(pin),
+                ..HttpHostCeilings::default()
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let file = FilePart {
+            file: AssetReader::input(File::open(path).unwrap(), Default::default()),
+            stored: Representation::Identity,
+            wire: Representation::Identity,
+            decoded_bytes: 4,
+            id: Some(1),
+            content_type: "text/plain".to_owned(),
+        };
+        let error = client
+            .stream(
+                StreamedRequest {
+                    method: "POST".to_owned(),
+                    uri: format!("https://{authority}/"),
+                    headers: vec![],
+                    body: vec![Part::Asset(file)],
+                },
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(client.asset_spool_failed());
+        server.await.unwrap();
     }
 
     #[tokio::test]
