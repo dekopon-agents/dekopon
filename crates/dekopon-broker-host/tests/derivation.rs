@@ -8,7 +8,10 @@ mod fixture;
 
 use std::io::Write as _;
 
-use dekopon_broker_host::{BrokerHostLimits, BrokerInvocationOutput, BrokerProviderRegistry};
+use dekopon_broker_host::{
+    BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerInvocationOutput,
+    BrokerProviderRegistry,
+};
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, DerivedAsset};
 use dekopon_capability::{
     AssetConstraints, AuthorizedInvocation, ExecutionConstraints, broker::AuthorizationGate,
@@ -195,7 +198,7 @@ async fn invoke_into(
     capability: &str,
     source: u64,
     inputs: dekopon_broker_host::asset::AssetInputs,
-) -> Result<BrokerInvocationOutput, String> {
+) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
     registry
         .invoke(
             authorized(
@@ -206,7 +209,6 @@ async fn invoke_into(
             inputs,
         )
         .await
-        .map_err(|failure| failure.error.to_string())
 }
 
 async fn invoke(
@@ -271,10 +273,16 @@ async fn a_replay_into_a_closed_stdout_exits_as_a_broken_pipe() {
     let derivation = first.assets.attached[0].derivation.clone().unwrap();
     let offered = vec![DerivedAsset { id: 4, derivation }];
     let inputs = source_inputs(closed_stdout(), 3, offered);
-    let error = invoke_into(&registry, "stand-in.convert", 3, inputs)
+    let failure = invoke_into(&registry, "stand-in.convert", 3, inputs)
         .await
         .unwrap_err();
-    assert!(error.contains("status 141"), "{error}");
+    assert!(
+        matches!(
+            *failure.error,
+            BrokerHostError::ProviderFailure { status: 141, .. }
+        ),
+        "{failure:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
