@@ -884,7 +884,6 @@ where
     let _session = session_span.enter();
     let session_started = Instant::now();
     let mut script_calls = 0_u32;
-    let mut capability_invocations = 0_u32;
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -1168,7 +1167,7 @@ where
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
-                capability_invocations,
+                capability_invocations: runtime.capability_calls_used(),
                 suggestions,
             });
         }
@@ -1204,6 +1203,7 @@ where
                     decline_reply_argument(&call.function.name, &call.function.arguments)?;
                 }
             }
+            let capability_invocations = runtime.capability_calls_used();
             if reply_mode.permits_decline(capability_invocations) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
@@ -1439,7 +1439,6 @@ where
             };
             check_cancelled(cancellation)?;
             script_calls = script_calls.saturating_add(1);
-            capability_invocations = runtime.capability_calls_used();
             let text = format_script_outcome(&outcome);
             record.exchange(&call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
             messages.push(ModelMessage::tool(call.id, text));
