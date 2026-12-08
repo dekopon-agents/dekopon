@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     control::{
         router,
-        tests::{ISSUER, routes, scope},
+        tests::{ISSUER, routes, routes_with_authored_prompt, scope},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -303,6 +303,83 @@ async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer:
         assert_eq!(
             send(router, method, token, media, body).await.status(),
             expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_prompt() {
+    const PRIVATE: &str = "Saved private fixture instruction.";
+    const AUTHORED: &str = "Authored fixture instruction.";
+    const SET_PROMPT: &[u8] = br#"{"set":{"promptInstructions":"Group replacement."}}"#;
+    let directory = tempfile::tempdir().unwrap();
+    let store = DurableStore::acquire(
+        &DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: SyncMode::Normal,
+        },
+        &LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
+        .unwrap()
+        .public_key()
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let audience = "https://gateway.example";
+    let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), audience.to_owned()).unwrap();
+    let router = router(
+        routes_with_authored_prompt(AUTHORED).await,
+        Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
+        Some(Arc::clone(&store)),
+    );
+    let mut owner = scope("reviewer", "first");
+    owner.transport_kind = Some(ChatTransportKind::Slack);
+    owner.conversation.container = Some("t0123abc".to_owned());
+    let saved = serde_json::from_value(serde_json::json!({"set": {"promptInstructions": PRIVATE}}));
+    store
+        .patch_settings(&owner.principal, &owner.agent, saved.unwrap())
+        .unwrap();
+
+    let mut group = owner.clone();
+    group.conversation.kind = ConversationKind::GroupDirectMessage;
+    group.conversation.id = "g0123abc".to_owned();
+    let group_read = signed(&signer, SETTINGS_READ_OPERATION, group.clone(), None);
+    let group_patch = signed(&signer, SETTINGS_PATCH_OPERATION, group, Some(SET_PROMPT));
+    for (method, token, body) in [
+        (Method::GET, group_read.expose(), b"".as_slice()),
+        (Method::PATCH, group_patch.expose(), SET_PROMPT),
+    ] {
+        let response = send(&router, method, token, "application/json", body).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        store
+            .settings(&owner.principal, &owner.agent)
+            .unwrap()
+            .prompt_instructions(),
+        Some(PRIVATE)
+    );
+
+    let mut bob = owner.clone();
+    bob.principal = "bob".parse().unwrap();
+    bob.subject = "drn:slack:user:t0123abc:u7abc".parse().unwrap();
+    for (scope, source) in [(bob, "authored"), (owner, "override")] {
+        let read = signed(&signer, SETTINGS_READ_OPERATION, scope, None);
+        let response = send(&router, Method::GET, read.expose(), "application/json", b"").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["effective"]["promptInstructionsSource"], source);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(PRIVATE) && !text.contains(AUTHORED),
+            "{text}"
         );
     }
 }
