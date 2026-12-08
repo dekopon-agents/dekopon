@@ -264,6 +264,7 @@ impl Line {
                     reply: self.reply,
                     agent: self.agent,
                     scheduled_in: self.scheduled_in,
+                    level: None,
                 },
                 note: self.note,
                 next_at_ms: self.next_at_ms,

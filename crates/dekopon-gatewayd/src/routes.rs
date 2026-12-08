@@ -48,6 +48,18 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    /// The attested `memory.level`, which picks a `workspace` pool's span; `None` off a window.
+    pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
+        self.memory.window().map(|window| match window.level {
+            crate::config::MemoryLevel::Thread => {
+                dekopon_broker_protocol::ConversationLevel::Thread
+            }
+            crate::config::MemoryLevel::Channel => {
+                dekopon_broker_protocol::ConversationLevel::Channel
+            }
+        })
+    }
+
     pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
         self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
     }

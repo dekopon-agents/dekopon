@@ -320,6 +320,7 @@ impl Anchor {
             agent: row.agent,
             scheduled_in: row.scheduled_in,
             durability: Durability::Durable,
+            level: row.level,
         })
     }
 
@@ -333,6 +334,10 @@ impl Anchor {
             reply: self.reply.clone(),
             agent: self.agent.clone(),
             scheduled_in: self.scheduled_in,
+            // Absent reads as thread, so only a channel-level row changes shape.
+            level: self
+                .level
+                .filter(|level| *level == dekopon_broker_protocol::ConversationLevel::Channel),
         }
     }
 
