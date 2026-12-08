@@ -1959,6 +1959,34 @@ async fn a_configuration_directory_merges_fragments_and_refuses_every_collision(
 }
 
 #[tokio::test]
+async fn a_configuration_directory_refuses_unrecognised_entries_at_boot_and_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let uid = current_uid();
+    let root = tempfile::tempdir().expect("create configuration fixture");
+    let directory = root.path().join("broker.d");
+    fs::create_dir(&directory).expect("create broker.d");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).expect("restrict broker.d");
+    write_config(&directory.join("host.yaml"), &attested_document(uid));
+    write_owner_only(&directory.join("typo.yml"), b"socketPath: /x.sock\n");
+    write_owner_only(&directory.join("policies.cedr"), POLICIES.as_bytes());
+
+    for mode in [config::LoadMode::Boot, config::LoadMode::Check] {
+        let Err(config::ConfigError::Fragments(
+            dekopon_core::fragments::FragmentError::Unrecognised { entries, .. },
+        )) = config::load_in(&directory, uid, mode).await
+        else {
+            panic!("unrecognised entries must refuse {mode:?}");
+        };
+        let names = entries
+            .iter()
+            .map(|entry| entry.file_name().and_then(|name| name.to_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(names, [Some("policies.cedr"), Some("typo.yml")]);
+    }
+}
+
+#[tokio::test]
 async fn an_unset_frame_ceiling_fits_the_largest_configured_request_or_response() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("create configuration fixture");

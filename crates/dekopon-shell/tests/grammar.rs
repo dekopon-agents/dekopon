@@ -1216,6 +1216,25 @@ fn an_assignment_condition_uses_the_last_substitution_status() {
 }
 
 #[test]
+fn a_bare_failed_substitution_exits_with_its_status() {
+    assert_eq!(output("$(false); echo $?"), "1");
+    assert_eq!(output("$(true); echo $?"), "0");
+}
+
+#[test]
+fn a_bare_failed_substitution_condition_takes_the_failure_branch() {
+    assert_eq!(
+        output("if $(false); then echo success; else echo failure; fi"),
+        "failure"
+    );
+}
+
+#[test]
+fn a_bare_substitution_status_belongs_to_its_own_command() {
+    assert_eq!(output("x=$(false); $(true); echo $?"), "0");
+}
+
+#[test]
 fn an_interpolated_substitution_still_reports_its_status() {
     assert_eq!(output("x=a$(false); echo $?"), "1");
     assert_eq!(output("x=$(false); echo $?"), "1");

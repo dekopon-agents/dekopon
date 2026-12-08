@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use crate::{
     config::ResolvedBroker,
     transport::{
-        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, bound_inbound,
+        CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
         floor_boundary,
     },
     wake::Anchor,
@@ -65,6 +65,9 @@ struct Row {
     text: Arc<str>,
     state: RowState,
     started: Instant,
+    turn_received_at: Instant,
+    invitation: Option<crate::follow::RunningInvitation>,
+    ended_by_invitation: bool,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
@@ -194,18 +197,45 @@ impl Jobs {
             .expect("one serve loop owns job notices")
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(
         self: &Arc<Self>,
-        owner: JobOwner,
+        (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         starter: Option<TraceParent>,
         text: Arc<str>,
         threads: &dekopon_process::ShellThreads,
     ) -> Result<Admitted, JobRefusal> {
+        self.admit_with_invitation(
+            (owner, turn_received_at),
+            anchor,
+            starter,
+            text,
+            threads,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "admission binds one job and its originating invitation"
+    )]
+    pub(crate) fn admit_with_invitation(
+        self: &Arc<Self>,
+        (owner, turn_received_at): (JobOwner, Instant),
+        anchor: Anchor,
+        starter: Option<TraceParent>,
+        text: Arc<str>,
+        threads: &dekopon_process::ShellThreads,
+        invitation: Option<&crate::follow::RunningInvitation>,
+    ) -> Result<Admitted, JobRefusal> {
         let full = JobRefusal::Full {
             maximum: self.maximum,
         };
         let mut table = self.table.lock();
+        if invitation.is_some_and(|invitation| invitation.signal.is_cancelled()) {
+            return Err(JobRefusal::Limit(dekopon_process::LimitExceeded::Cancelled));
+        }
         if table.sealed {
             return Err(JobRefusal::Off);
         }
@@ -243,6 +273,9 @@ impl Jobs {
             text,
             state: RowState::Running,
             started: Instant::now(),
+            turn_received_at,
+            invitation: invitation.cloned(),
+            ended_by_invitation: false,
             cancel: Some(handle),
             stop: None,
             waiters: 0,
@@ -268,6 +301,15 @@ impl Jobs {
         let id = run.id;
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
+            if row.stop.is_none()
+                && row
+                    .invitation
+                    .as_ref()
+                    .is_some_and(|invitation| invitation.signal.is_cancelled())
+            {
+                row.stop = Some(Stop::Cancelled);
+                row.ended_by_invitation = true;
+            }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
                 (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
@@ -426,10 +468,34 @@ impl Jobs {
     }
 
     pub(crate) fn cancel_owner(&self, request: &CancelRequest) -> bool {
+        self.cancel_owner_work(request, OwnerStop::All)
+    }
+
+    pub(crate) fn cancel_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stopper: &dekopon_core::Subject,
+    ) {
+        let mut table = self.table.lock();
+        for row in &mut table.rows {
+            if row
+                .invitation
+                .as_ref()
+                .is_some_and(|current| current.key == key && current.id == invitation)
+                && (row.stop_running() || std::mem::take(&mut row.ended_by_invitation))
+            {
+                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+            }
+        }
+    }
+
+    pub(crate) fn cancel_owner_work(&self, request: &CancelRequest, scope: OwnerStop) -> bool {
         let mut table = self.table.lock();
         let mut stopped = false;
         for row in &mut table.rows {
-            if row.owner.transport == request.transport
+            if scope.includes(row.turn_received_at, row.invitation.is_some())
+                && row.owner.transport == request.transport
                 && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject
             {
@@ -485,7 +551,7 @@ impl Notice {
             }),
             MessageId::Github(_)
             | MessageId::Native(_)
-            | MessageId::Follow(_)
+            | MessageId::Follow(..)
             | MessageId::Wake { .. } => None,
         }
     }
@@ -575,6 +641,7 @@ enum Origin {
 
 #[derive(Clone)]
 pub(crate) struct JobContext {
+    turn_received_at: Instant,
     jobs: Arc<Jobs>,
     owner: JobOwner,
     anchor: Anchor,
@@ -585,6 +652,7 @@ pub(crate) struct JobContext {
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
+    invitation: Option<crate::follow::RunningInvitation>,
 }
 
 impl JobContext {
@@ -596,7 +664,7 @@ impl JobContext {
         limits: ShellLimits,
     ) -> Self {
         let participant_delivery = match &message.message_id {
-            MessageId::Native(id) | MessageId::Follow(id) => {
+            MessageId::Native(id) | MessageId::Follow(id, _) => {
                 crate::session::delivery_identity(message, id, &anchor.claim(Trigger::Job))
             }
             MessageId::Job { .. } | MessageId::Wake { .. } | MessageId::Github(_) => None,
@@ -604,6 +672,7 @@ impl JobContext {
         Self {
             jobs,
             owner: JobOwner::of(message),
+            turn_received_at: message.received_at.into_std(),
             anchor,
             broker,
             runtime: tokio::runtime::Handle::current(),
@@ -612,6 +681,7 @@ impl JobContext {
             participant: None,
             participant_delivery,
             thread_asset_import: None,
+            invitation: None,
         }
     }
 
@@ -620,6 +690,14 @@ impl JobContext {
         import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     ) -> Self {
         self.thread_asset_import = import;
+        self
+    }
+
+    pub(crate) fn with_invitation(
+        mut self,
+        invitation: Option<crate::follow::RunningInvitation>,
+    ) -> Self {
+        self.invitation = invitation;
         self
     }
 
@@ -642,6 +720,7 @@ impl JobContext {
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
         limits: ShellLimits,
+        turn_received_at: Instant,
     ) -> Self {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
@@ -651,6 +730,7 @@ impl JobContext {
         Self {
             jobs,
             owner,
+            turn_received_at,
             anchor,
             broker,
             runtime,
@@ -659,6 +739,7 @@ impl JobContext {
             participant: None,
             participant_delivery: None,
             thread_asset_import: None,
+            invitation: None,
         }
     }
 
@@ -699,6 +780,10 @@ impl JobContext {
                 );
             })
             .ok()?;
+        let leg = match &self.invitation {
+            Some(invitation) => leg.with_send_gate(invitation.gate.clone()),
+            None => leg,
+        };
         let nested = Self {
             origin: Origin::Tree(self.trigger()),
             ..self.clone()
@@ -722,10 +807,20 @@ impl JobContext {
     }
 
     fn run(&self, seed: JobSeed, tree: &TreeContext, signal: CancelSignal) -> Ended {
-        let tree = tree
-            .clone()
-            .with_cancel(vec![signal.clone()])
-            .with_script_timer(None);
+        let mut signals = vec![signal.clone()];
+        signals.extend(
+            self.invitation
+                .iter()
+                .map(|invitation| invitation.signal.clone()),
+        );
+        let tree = tree.clone().with_cancel(signals).with_script_timer(None);
+        if tree.is_cancelled() {
+            return Ended {
+                exit: ExitCode::FAILURE,
+                output: String::new(),
+                ending: Ending::Ran { expired: false },
+            };
+        }
         let Some(leg) = self.connect(signal) else {
             return Ended {
                 exit: ExitCode::FAILURE,
@@ -801,17 +896,30 @@ impl Started {
 }
 
 impl JobControl for JobContext {
+    fn requires_authorization(&self) -> bool {
+        true
+    }
+
+    fn start_capability(&self) -> &'static str {
+        if self.trigger() == Trigger::Probe {
+            "gateway-actions.start-read-only-probe-job"
+        } else {
+            dekopon_shell::START_JOB_CAPABILITY
+        }
+    }
+
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
         let Admitted {
             run,
             signal,
             thread,
-        } = self.jobs.admit(
-            self.owner.clone(),
+        } = self.jobs.admit_with_invitation(
+            (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             current_trace_parent(),
             Arc::clone(seed.text()),
             seed.tree().shell_threads(),
+            self.invitation.as_ref(),
         )?;
         let id = run.id;
         let tree = self.tree(&seed);

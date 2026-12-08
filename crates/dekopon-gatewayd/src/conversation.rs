@@ -18,10 +18,15 @@ use crate::{
     routes::BoundRoute,
 };
 
+// Older gateways remove unrecognized records from files named with a bare digest at startup.
+pub(crate) const ROOM_JOURNAL_PREFIX: &str = "room-";
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ConversationAudience {
     Private(Subject),
     Shared,
+    SlackRoom,
+    SlackRoomParticipant(Subject),
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -88,6 +93,19 @@ impl ConversationKey {
         }
     }
 
+    pub(crate) fn slack_room(&self, thread: Option<&str>) -> Self {
+        Self {
+            space: self.space.clone(),
+            thread: thread.map(str::to_owned),
+            audience: ConversationAudience::SlackRoom,
+        }
+    }
+
+    pub(crate) fn slack_room_participant(mut self, subject: &Subject) -> Self {
+        self.audience = ConversationAudience::SlackRoomParticipant(subject.clone());
+        self
+    }
+
     pub(crate) fn absorb(&self, digest: &mut impl Update) {
         cache_key::absorb(digest, self.space.agent.as_str().as_bytes());
         cache_key::absorb(digest, self.space.transport.0.as_bytes());
@@ -112,6 +130,11 @@ impl ConversationKey {
                 cache_key::absorb(digest, subject.canonical().as_bytes());
             }
             ConversationAudience::Shared => digest.update(&[0]),
+            ConversationAudience::SlackRoom => digest.update(&[2]),
+            ConversationAudience::SlackRoomParticipant(subject) => {
+                digest.update(&[3]);
+                cache_key::absorb(digest, subject.canonical().as_bytes());
+            }
         }
     }
 
@@ -123,7 +146,13 @@ impl ConversationKey {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        format!("{}/{stem}", self.space.agent.as_str())
+        let prefix = match self.audience {
+            ConversationAudience::SlackRoom => ROOM_JOURNAL_PREFIX,
+            ConversationAudience::Private(_)
+            | ConversationAudience::Shared
+            | ConversationAudience::SlackRoomParticipant(_) => "",
+        };
+        format!("{}/{prefix}{stem}", self.space.agent.as_str())
     }
 }
 

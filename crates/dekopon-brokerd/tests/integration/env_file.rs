@@ -264,7 +264,7 @@ fn helper_modes_refuse_the_env_file_before_opening_it() {
     let directory = private_directory();
     let blocking = fifo(directory.path());
     let store = ["--lock-file", "providers.lock", "--store", "store"];
-    let helpers: [Vec<&str>; 7] = [
+    let helpers: [Vec<&str>; 6] = [
         vec!["probe", "--socket", "broker.sock"],
         [
             &["provider", "sync", "--provider-set", "set.yaml"][..],
@@ -274,7 +274,6 @@ fn helper_modes_refuse_the_env_file_before_opening_it() {
         [&["provider", "list"][..], &store].concat(),
         [&["provider", "precompile"][..], &store].concat(),
         [&["provider", "skills", "--out", "skills"][..], &store].concat(),
-        [&["provider", "verify"][..], &store].concat(),
         vec!["check", "broker.json"],
     ];
     for helper in helpers {
@@ -378,17 +377,9 @@ fn a_file_supplied_ca_path_is_not_echoed() {
 fn helper_modes_refuse_the_log_file_and_create_nothing() {
     let directory = private_directory();
     let log = directory.path().join("broker.log");
-    let helpers: [&[&str]; 5] = [
+    let helpers: [&[&str]; 4] = [
         &["probe", "--socket", "broker.sock"],
         &["check", "broker.json"],
-        &[
-            "provider",
-            "--lock-file",
-            "lock",
-            "--store",
-            "store",
-            "verify",
-        ],
         &["--help"],
         &["--version"],
     ];

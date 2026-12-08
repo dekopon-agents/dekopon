@@ -1359,6 +1359,7 @@ impl Default for BrokerLimits {
 fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
     match scope.conversation.kind {
         ConversationKind::Channel | ConversationKind::Thread => {}
+        ConversationKind::GroupDirectMessage if scope.kind == ChatTransportKind::Slack => {}
         ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => return None,
     }
     let kind = match scope.kind {
@@ -3036,12 +3037,14 @@ where
         };
         if self.identities.principal_kind(principal) == PrincipalKind::Space
             && !claim.scope.as_ref().is_some_and(|scope| {
-                (match scope.trigger {
-                    Trigger::Wake | Trigger::Probe => true,
-                    Trigger::Message | Trigger::Job => false,
-                }) && scope.participant.is_none()
+                matches!(scope.trigger, Trigger::Wake | Trigger::Probe)
+                    && scope.participant.is_none()
                     && scope.github.is_none()
                     && scope.delivery.is_none()
+                    && matches!(
+                        scope.conversation.kind,
+                        ConversationKind::Channel | ConversationKind::Thread
+                    )
                     && space_subject(scope).as_ref() == Some(claim.subjects.name())
             })
         {

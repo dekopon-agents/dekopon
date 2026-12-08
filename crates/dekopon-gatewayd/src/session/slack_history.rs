@@ -1,0 +1,299 @@
+use super::*;
+
+pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
+    (message.is_slack_group_dm() || independent_follow_thread(route, message))
+        && matches!(
+            route.memory,
+            MemoryPolicy::Persistent(MemoryWindow {
+                scope: MemoryScope::SharedConversation,
+                recall: RecallSource::Journal,
+                ..
+            })
+        )
+}
+
+pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
+    let id = message.message_id.native_id()?;
+    Some(RoomMessage {
+        author: message.subject.name().clone(),
+        message_id: id.to_owned(),
+        native_root: message
+            .conversation
+            .thread
+            .as_deref()
+            .unwrap_or(id)
+            .to_owned(),
+    })
+}
+
+const UNREGISTERED_ROOM_MESSAGE: &str = "[ message from unregistered user, ignore ]";
+
+pub(super) async fn record_refusal(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) {
+    let room = Room {
+        key,
+        message,
+        principal,
+    };
+    record_message(runner, route, room, "", None).await;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Room<'a> {
+    pub(super) key: &'a ConversationKey,
+    pub(super) message: &'a InboundMessage,
+    pub(super) principal: Option<&'a PrincipalId>,
+}
+
+pub(super) async fn keep_reply(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    room: Room<'_>,
+    deferred: &mut Deferred,
+    reply: Option<String>,
+) {
+    let Some(reply) = reply else {
+        return;
+    };
+    match deferred.record.as_mut() {
+        Some(PostReply {
+            keep: journal::Keep::SlackRoom {
+                delivered_reply, ..
+            },
+            ..
+        }) => {
+            *delivered_reply = Some(dekopon_agent::memory::Kept::new(&reply, capture_cap(route)));
+        }
+        Some(_) => {}
+        None if enabled(route, room.message) && room.principal.is_some() => {
+            // The drain resets a corrupt journal; resetting it later would delete this record.
+            if let (Some(corrupt), Some(journal)) =
+                (deferred.corrupt.take(), runner.journal.clone())
+                && offload(move || journal.reset(corrupt)).await.is_err()
+            {
+                tracing::warn!(
+                    event = "gateway_journal_reset_failed",
+                    "gateway.journal.reset.failed"
+                );
+            }
+            record_message(runner, route, room, "", Some(&reply)).await;
+        }
+        None => {}
+    }
+}
+
+fn capture_cap(route: &BoundRoute) -> usize {
+    route
+        .memory_knobs
+        .as_ref()
+        .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
+            knobs.capture_max_item_bytes.get() as usize
+        })
+}
+
+pub(super) async fn record_context(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    principal: Option<&PrincipalId>,
+) -> bool {
+    let room = Room {
+        key,
+        message,
+        principal,
+    };
+    record_message(
+        runner,
+        route,
+        room,
+        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
+        None,
+    )
+    .await
+}
+
+async fn record_message(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    room: Room<'_>,
+    prefix: &str,
+    delivered_reply: Option<&str>,
+) -> bool {
+    let Room {
+        key,
+        message,
+        principal,
+    } = room;
+    use dekopon_model::model::{Backend, ModelKey};
+    let (Some(journal), Some(window), Some(source)) = (
+        runner.journal.clone(),
+        route.memory.window(),
+        source(message),
+    ) else {
+        return false;
+    };
+    let text = match principal {
+        Some(principal) => {
+            let Some(authored) = &message.slack_room_text else {
+                return false;
+            };
+            format!("{prefix}{}", attributed_prompt(Some(principal), authored))
+        }
+        None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
+    };
+    let backend = match route.model.as_ref() {
+        ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
+        ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
+        ModelConfig::Openrouter { .. } => Backend::OpenRouter,
+        ModelConfig::Anthropic { .. } => return false, // proxy-only models cannot serve a chat route
+    };
+    let model = ModelKey::new(backend, route.model.vendor_model());
+    let stem = key
+        .slack_room(
+            message
+                .conversation
+                .thread
+                .as_deref()
+                .filter(|_| !message.is_slack_group_dm()),
+        )
+        .journal_stem();
+    let cap = capture_cap(route);
+    let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
+    let result = offload(move || {
+        let at = SystemTime::now();
+        let prior = journal
+            .recall(&stem, &Audience::SlackRoom, window, at)
+            .map_err(|err| err.label())?;
+        if prior.snapshot.is_some_and(|snapshot| {
+            snapshot.records.iter().any(|row| {
+                row.header.room_message.as_ref().is_some_and(|stored| {
+                    stored.message_id == source.message_id && stored.author == source.author
+                })
+            })
+        }) {
+            return Ok(());
+        }
+        journal
+            .append(
+                &stem,
+                &journal::Entry {
+                    at,
+                    grant: &GrantDigest::of(&[]),
+                    captured: &dekopon_agent::memory::CapturedTurn {
+                        model,
+                        original: Vec::new(),
+                    },
+                    keep: journal::Keep::SlackRoom {
+                        message: source,
+                        text: dekopon_agent::memory::Kept::new(&text, cap),
+                        steers: Vec::new(),
+                        delivered_reply,
+                    },
+                    plan: None,
+                    attachments: Default::default(),
+                    arrivals: &[],
+                    inventory: &[],
+                    next_asset_id: 1,
+                },
+            )
+            .map_err(|err| err.label())?
+            .ok_or("retention")?;
+        Ok::<_, &'static str>(())
+    })
+    .await;
+    if matches!(result, Ok(Ok(()))) {
+        true
+    } else {
+        tracing::warn!(
+            event = "gateway_room_message_write_failed",
+            ?result,
+            "gateway.room.message.write.failed"
+        );
+        false
+    }
+}
+
+pub(super) async fn visible_at_move(
+    recall: &Recall<'_>,
+    window: Option<MemoryWindow>,
+    snapshot: Option<&journal::records::Snapshot>,
+) -> Option<(String, String)> {
+    let window = window?;
+    let history = recall.driver.history()?;
+    let known = snapshot
+        .into_iter()
+        .flat_map(|s| &s.records)
+        .filter_map(|r| {
+            r.header
+                .room_message
+                .as_ref()
+                .map(|room| room.native_root.clone())
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + PLATFORM_RECALL_TIMEOUT;
+    let before = recall.message.message_id.native_id()?;
+    let (at, mut messages) = match tokio::time::timeout_at(
+        deadline,
+        history.shared_at_group_move(
+            &recall.message.conversation,
+            before,
+            &known,
+            window.limits.max_turns.min(PLATFORM_RECALL_MAX_MESSAGES),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result?,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                event = "gateway_recall_failed",
+                reason = error.category(),
+                "gateway.recall.failed"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(
+                event = "gateway_recall_failed",
+                reason = "timeout",
+                "gateway.recall.failed"
+            );
+            return None;
+        }
+    };
+    let cutoff = recall
+        .sealed_at
+        .map_or(horizon(window), |seal| horizon(window).max(seal));
+    messages.retain(|msg| msg.at >= cutoff);
+    let names = recall.names(&messages, window.scope, deadline).await;
+    let header = "[gateway: earlier messages visible in this Slack group when membership changed]";
+    let mut bytes = header.len();
+    let mut lines = Vec::new();
+    for msg in messages.into_iter().rev() {
+        let line = if msg.from_bot {
+            format!("[Dekopon] {}", msg.text)
+        } else if let Some(principal) = names.principals.get(&msg.subject) {
+            attributed_prompt(Some(principal), &msg.text)
+        } else if names.unregistered.contains(&msg.subject) {
+            UNREGISTERED_ROOM_MESSAGE.to_owned()
+        } else {
+            continue;
+        };
+        bytes += line.len() + 1;
+        if bytes > window.limits.max_bytes / 2 {
+            break;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    Some((at, format!("{header}\n{}", lines.join("\n"))))
+}

@@ -1,0 +1,28 @@
+# Local socket, as rendered by examples/native-readonly/render.py: write JSON lines to the socket.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: local
+    kind: local
+    socketPath: /home/you/dekopon/local.sock
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: local
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000

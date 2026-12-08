@@ -299,6 +299,30 @@ def test_against_config_mounts_the_live_catalog_from_the_deployment_source():
                 assert "catalog" not in volumes
 
 
+def test_console_trusts_the_gateway_otlp_ca():
+    def certificate(container):
+        return [e for e in container["env"] if e["name"] == "OTEL_EXPORTER_OTLP_CERTIFICATE"]
+
+    base = (
+        "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=g",
+        "--set", "gateway.catalog.existingConfigMap=agents", "--set", "console.enabled=true",
+    )
+    _, _, pod, _, gateway, _, _ = render(
+        *base,
+        "--set", "otlp.caBundle.configMap=otel-ca",
+        "--set", "otlp.caBundle.key=ca.pem",
+    )
+    console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
+    assert certificate(gateway)
+    assert certificate(console) == certificate(gateway)
+    assert mounts(console)["otlp-ca"] == mounts(gateway)["otlp-ca"]
+
+    _, _, pod, _, _, _, _ = render(*base)
+    console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
+    assert not certificate(console)
+    assert "otlp-ca" not in mounts(console)
+
+
 if __name__ == "__main__":
     test_live_gateway_directory_and_nested_skills()
     test_inline_gateway_source_changes_without_broker_roll()
@@ -309,3 +333,4 @@ if __name__ == "__main__":
     test_config_check_mounts_gateway_candidates_as_the_deployment_does()
 
     test_against_config_mounts_the_live_catalog_from_the_deployment_source()
+    test_console_trusts_the_gateway_otlp_ca()

@@ -1838,6 +1838,7 @@ pub(crate) struct LoadedMap {
     pub(crate) scheduled: ScheduledCatalog,
     pub(crate) chatgpt: Vec<Arc<dekopon_model::chatgpt::CredentialFile>>,
     pub(crate) minted_digest: [u8; 32],
+    pub(crate) lints: Vec<String>,
 }
 
 pub(crate) async fn load_with_bytes(
@@ -1853,6 +1854,7 @@ async fn load_with_bytes_resolving(
     resolve: impl FnOnce(&Path, u32) -> Result<MountedFile, ProjectionError> + Send + 'static,
 ) -> Result<LoadedMap, SecretMapError> {
     let (file, bytes) = read_map_resolving::<SecretMapFile>(path, expected_uid, resolve).await?;
+    let lints = lint_entries(&file.secrets, expected_uid).await;
     let validated = validate_map(file, path, expected_uid).await?;
     Ok(LoadedMap {
         catalog: validated.catalog,
@@ -1860,15 +1862,61 @@ async fn load_with_bytes_resolving(
         scheduled: validated.scheduled,
         chatgpt: validated.chatgpt,
         minted_digest: validated.minted_digest,
+        lints,
     })
+}
+
+async fn lint_entries(entries: &[SecretEntry], uid: u32) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in entries {
+        let bytes = match &entry.source {
+            SecretSource::SecureFile { path } => {
+                read_private_file(path, uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await
+            }
+            SecretSource::KubernetesProjection { root, key, .. } => {
+                read_kubernetes_projection(root, key).await
+            }
+            SecretSource::OnePasswordConnect { .. }
+            | SecretSource::VaultKv1 { .. }
+            | SecretSource::VaultKv2 { .. }
+            | SecretSource::AwsSecretsManager { .. }
+            | SecretSource::AwsSsmParameter { .. }
+            | SecretSource::GcpSecretManager { .. }
+            | SecretSource::AzureKeyVault { .. }
+            | SecretSource::OAuth2Refresh { .. }
+            | SecretSource::KubernetesTokenRequest { .. }
+            | SecretSource::KubernetesApi { .. }
+            | SecretSource::ChatgptSubscription { .. }
+            | SecretSource::GithubApp { .. }
+            | SecretSource::SignedJwt(_)
+            | SecretSource::HttpAssertion { .. } => continue,
+        };
+        let Ok(bytes) = bytes else { continue };
+        let capabilities = entry
+            .bindings
+            .iter()
+            .flat_map(|binding| &binding.capabilities)
+            .collect::<Vec<_>>();
+        let view = crate::secret_lints::SecretView {
+            drn: &entry.drn,
+            capabilities: &capabilities,
+            bytes: &bytes,
+        };
+        warnings.extend(crate::secret_lints::run(&view));
+    }
+    warnings
 }
 
 pub(crate) async fn load_shapes(
     path: &Path,
     expected_uid: u32,
     mut material_problems: Option<&mut Vec<SecretMapError>>,
+    lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
     let (file, bytes) = read_map::<SecretMapFile>(path, expected_uid).await?;
+    if material_problems.is_some() {
+        lints.extend(lint_entries(&file.secrets, expected_uid).await);
+    }
     let mut problems = Vec::new();
     let runners =
         signed_jwt_runners(file.secrets.iter().map(|entry| (&entry.drn, &entry.source))).collect();
@@ -3676,6 +3724,39 @@ secrets:
         write(&map, document.as_bytes()).await;
         let catalog = load(&map, uid()).await.expect("load map");
         assert_eq!(catalog.drns().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fine_grained_pat_bound_to_checks_warns_at_preflight_and_boot() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let secret = directory.path().join("secret");
+        write(&secret, b"github_pat_fixturevalue").await;
+        let map = directory.path().join("map.yaml");
+        let document = format!(
+            "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: test\nsecrets:\n  - drn: drn:secret:github/pat\n    source: {{ kind: secureFile, path: {} }}\n    destinations: [api.github.com]\n    bindings:\n      - id: gh\n        capabilities: [gh.pull-request.status]\n        sink: httpBearer\n        allowedHosts: [api.github.com]\n        allowedMethods: [GET]\n        allowedPaths: [{{ match: segmentPrefix, path: / }}]\n",
+            secret.display()
+        );
+        write(&map, document.as_bytes()).await;
+        let mut quiet = Vec::new();
+        super::load_shapes(&map, uid(), None, &mut quiet)
+            .await
+            .expect("shapes");
+        assert!(quiet.is_empty());
+        let mut preflight = Vec::new();
+        super::load_shapes(&map, uid(), Some(&mut Vec::new()), &mut preflight)
+            .await
+            .expect("materialized shapes");
+        let boot = super::load_with_bytes(&map, uid())
+            .await
+            .expect("boot")
+            .lints;
+        assert_eq!(preflight, boot);
+        assert_eq!(
+            boot,
+            [
+                "drn:secret:github/pat is a fine-grained PAT; gh.pull-request.status needs Checks: Read (GitHub App only), expect 403s"
+            ]
+        );
     }
 
     #[tokio::test]

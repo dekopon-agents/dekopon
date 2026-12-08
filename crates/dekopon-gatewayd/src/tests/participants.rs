@@ -539,7 +539,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             status: 0,
         })
     };
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_action_responses(
         directory.path(),
         vec![
             listing("asker", true),
@@ -551,6 +551,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
             listing("ana", true),
             rendered(),
         ],
+        FIXTURE_JOB_ACTIONS,
     )
     .await;
     let mut selected = script_call("probe first; probe second");
@@ -578,7 +579,7 @@ async fn scripts_select_only_current_participant_legs_and_default_to_the_asker()
     let driver = Arc::new(RecordingDriver::default());
     let mut route = shared_route();
     route.limits.max_steps = 8;
-    route.job_timeout = Some(Duration::from_secs(5));
+    route.background_job_max_runtime = Duration::from_secs(5);
     let task = tokio::spawn(
         run_session(
             Arc::clone(&runner),
