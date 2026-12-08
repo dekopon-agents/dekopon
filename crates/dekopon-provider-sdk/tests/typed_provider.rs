@@ -11,7 +11,7 @@ use dekopon_provider_sdk::provider::{
     SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin, with_port,
 };
 use dekopon_provider_sdk::{
-    CommandRunOutcome, ComponentFailure, EffectKind, RiskLevel, SecretUseProposal,
+    CommandRunOutcome, ComponentFailure, EffectKind, Reuse, RiskLevel, SecretUseProposal,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -201,6 +201,7 @@ impl Capability for Count {
     const DESCRIPTION: &'static str = "Counts characters";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
+    const REUSE: Reuse = Reuse::Derived;
     type Input = CountInput;
     type Needs = ();
     type Error = CountFailure;
@@ -584,6 +585,9 @@ fn the_manifest_derives_capability_ids_from_the_provider_and_capability_names() 
         .collect();
     assert_eq!(ids, ["fixture.upper", "fixture.count"]);
     assert_eq!(manifest.capabilities[1].description, "Counts characters");
+    let declared = serde_json::to_value(&manifest).expect("the manifest serializes");
+    assert_eq!(declared["capabilities"][0].get("reuse"), None);
+    assert_eq!(declared["capabilities"][1]["reuse"], "derived");
 }
 
 #[test]

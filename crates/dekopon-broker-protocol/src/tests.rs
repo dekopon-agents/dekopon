@@ -3586,6 +3586,7 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         bytes: Some(0),
         origin: "chat".into(),
         sent: false,
+        derived: None,
     };
     let run = BrokerRequest::Run {
         attestation: None,

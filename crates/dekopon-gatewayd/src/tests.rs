@@ -5454,6 +5454,7 @@ fn asset_response(bytes: &[u8], label: &str) -> (ResponseEnvelope, Vec<std::os::
         encoding: dekopon_broker_protocol::AssetEncoding::Identity,
         bytes: bytes.len() as u64,
         sha256: "0".repeat(64),
+        derivation: None,
     };
     (
         ResponseEnvelope::invocation(record_success(), vec![metadata], Vec::new(), Vec::new()),
@@ -17755,6 +17756,251 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
     }
 }
 
+struct DerivedTurns {
+    route: crate::routes::BoundRoute,
+    second_listing: Vec<&'static str>,
+    second_output: Option<&'static [u8]>,
+    retention: Option<usize>,
+    prompt_check: Option<&'static str>,
+    declared: bool,
+}
+
+const DERIVATION_STDOUT: &str = "{\"format\":\"png\"}\n";
+
+async fn derived_two_turns(
+    turns: DerivedTurns,
+) -> (Vec<Vec<dekopon_broker_protocol::AssetRow>>, Arc<AssetStore>) {
+    use crate::transport::whatsapp::tests_media::{
+        JPEG, MediaPeer, PNG, admitted_photo, bytes_reply, metadata,
+    };
+    use dekopon_broker_protocol::{BrokerResponse, Derivation, Reuse};
+
+    let peer = MediaPeer::new(|origin, index| match index {
+        0 => metadata(origin, "image/jpeg", JPEG),
+        1 => bytes_reply(JPEG),
+        _ => panic!("the retained photo should only be downloaded once"),
+    })
+    .await;
+    let (transport, inbound) = admitted_photo(&peer.origin, "image/jpeg", None).await;
+    let listing = |ids: &[&str]| {
+        let capabilities = ids
+            .iter()
+            .map(|id| {
+                let mut available = capability(id);
+                if *id == "convert.image" && turns.declared {
+                    available.capability.reuse = Reuse::Derived;
+                }
+                available
+            })
+            .collect();
+        ResponseEnvelope::capabilities(capabilities, vec!["convert".to_owned()], BTreeMap::new())
+    };
+    let proposal = ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": "convert.image",
+            "input": {"format":"png", "source":"chat-asset:1"}
+        }))
+        .unwrap(),
+    );
+    let converted = |bytes: &[u8], derived: bool| {
+        let (success, descriptors) = asset_response(bytes, "image/png");
+        let BrokerResponse::Invocation {
+            result,
+            mut attached,
+            ..
+        } = success.response
+        else {
+            panic!("expected an attachment response");
+        };
+        attached[0].derivation = derived.then(|| Derivation {
+            source: 1,
+            key: "a".repeat(64),
+            stdout: DERIVATION_STDOUT.to_owned(),
+        });
+        (
+            ResponseEnvelope::invocation(result, attached, vec![], vec![]),
+            descriptors,
+        )
+    };
+    let second = match turns.second_output {
+        Some(bytes) => converted(bytes, false),
+        None => plain_response(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        )),
+    };
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(listing(&["convert.image", "extra.read"])),
+            plain_response(proposal.clone()),
+            converted(PNG, true),
+            plain_response(listing(&turns.second_listing)),
+            plain_response(proposal),
+            second,
+        ],
+    )
+    .await;
+    let models = ModelScript::new((0..2).flat_map(|_| {
+        [
+            script_call("convert --format png chat-asset:1"),
+            answer("Converted."),
+        ]
+    }));
+    let mut runner = runner(broker, Arc::clone(&models), 4);
+    let unique = Arc::get_mut(&mut runner).expect("unique runner");
+    unique
+        .asset_fetchers
+        .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+    if let Some(budget) = turns.retention {
+        unique.assets = Arc::new(AssetStore::with_retention(
+            4,
+            Duration::from_secs(60 * 60),
+            budget,
+        ));
+    }
+
+    let mut route = turns.route;
+    route.transport = "wa".to_owned();
+    let driver = Arc::new(RecordingDriver::default());
+    let mut followup = inbound.clone();
+    followup.assets.clear();
+    followup.message_id = MessageId::Native("convert-followup".to_owned());
+    for message in [inbound, followup] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let mut requests = Vec::new();
+    while let Ok(request) = observed.try_recv() {
+        if let BrokerRequest::Run { assets, .. } = request.request {
+            requests.push(assets);
+        }
+    }
+    peer.finish().await;
+    if let Some(prompt) = turns.prompt_check {
+        assert!(
+            models
+                .prompt(2)
+                .iter()
+                .any(|(_, text)| text.contains(prompt))
+        );
+    }
+    (requests, Arc::clone(&runner.assets))
+}
+
+fn image_model() -> ModelConfig {
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    model
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_call_on_the_same_source_offers_the_derived_asset_to_the_broker() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [first, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(first[0].derived.as_deref(), Some([].as_slice()));
+    let [retained] = repeated[0].derived.as_deref().unwrap() else {
+        panic!("expected the derived attachment on the repeated call");
+    };
+    assert_eq!(retained.id, 2);
+    assert_eq!(retained.derivation.source, 1);
+    assert_eq!(retained.derivation.stdout, DERIVATION_STDOUT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offered_derived_asset_does_not_hold_the_room_a_new_output_needs() {
+    use crate::transport::whatsapp::tests_media::{JPEG, PNG};
+    let rebuilt: &[u8] = &[0x89; 22];
+    let (requests, store) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: Some(rebuilt),
+        retention: Some(JPEG.len() + PNG.len() + 1),
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(requests[1][0].derived.as_ref().map(Vec::len), Some(1));
+    assert_eq!(store.retained_bytes(), JPEG.len() + rebuilt.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_listing_no_derived_capability_offers_and_locks_nothing() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: false,
+    })
+    .await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|rows| rows.iter().all(|row| row.derived.is_none()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the narrowed grant no longer sees chat-asset:1"
+    );
+    assert_eq!(requests[0][0].derived.as_deref(), Some([].as_slice()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [_, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(repeated[0].derived.as_ref().map(Vec::len), Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
     use crate::transport::whatsapp::tests_media::{MediaPeer, admitted_photo};
@@ -17841,7 +18087,7 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
 
             let store = Arc::new(asset_store());
             let key = private_conversation_key("wa", "one", "drn:whatsapp:number::15550000001");
-            let access = AssetAccess::one_shot(key);
+            let access = AssetAccess::one_shot(key, String::new());
             let registered = store.assets_for_access(&access, inbound.assets, Instant::now());
             let [id] = registered.arrived[..] else {
                 panic!("one registered asset");
@@ -18154,11 +18400,10 @@ async fn whatsapp_asset_numbers_cannot_cross_conversations_or_retired_generation
     let registered = store.assets_for_access(&seed.assets, inbound.assets, Instant::now());
     assert_eq!(registered.arrived, vec![1]);
     let accesses = [
-        AssetAccess::one_shot(private_conversation_key(
-            "wa",
-            "other",
-            "drn:whatsapp:number::15550000001",
-        )),
+        AssetAccess::one_shot(
+            private_conversation_key("wa", "other", "drn:whatsapp:number::15550000001"),
+            String::new(),
+        ),
         seed.assets.clone(),
     ];
     assert!(

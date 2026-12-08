@@ -67,7 +67,7 @@ async fn returned_asset_crosses_shell_legs_only_within_one_agent_entry() {
                     "invocation":request["invocation"]["id"],
                     "decision":{"decisionId":"asset-test", "authorizedBy":"broker", "policyDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
                     "outcome":"Succeeded"
-                })).unwrap(), vec![NewAsset { descriptor:0, content_type:"image/heic".into(), encoding:AssetEncoding::Identity, bytes:4, sha256:String::new() }], vec![], vec![])
+                })).unwrap(), vec![NewAsset { descriptor:0, content_type:"image/heic".into(), encoding:AssetEncoding::Identity, bytes:4, sha256:String::new(), derivation: None }], vec![], vec![])
             } else {
                 assert_eq!(request["word"], "probe");
                 assert_eq!(request["argv"], json!([{"asset": 0}]));

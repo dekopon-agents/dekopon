@@ -21,7 +21,7 @@ use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
     prompt::{AssetSource, FetchedAsset},
 };
-use dekopon_broker_protocol::{AssetEncoding, AssetRow, NewAsset};
+use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
 use dekopon_core::asset::AssetKind;
 use dekopon_core::offload;
@@ -87,6 +87,8 @@ pub(crate) enum AssetSourceRef {
     Generated {
         capability: String,
         invocation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derivation: Option<Derived>,
     },
     Slack {
         file_id: String,
@@ -105,6 +107,13 @@ pub(crate) enum AssetSourceRef {
     Telegram {
         file_id: String,
     },
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Derived {
+    derivation: Derivation,
+    source_sha256: String,
 }
 
 impl AssetSourceRef {
@@ -188,12 +197,12 @@ pub(crate) struct AssetAccess {
 }
 
 impl AssetAccess {
-    pub fn one_shot(conversation: ConversationKey) -> Self {
+    pub fn one_shot(conversation: ConversationKey, grant: String) -> Self {
         Self {
             key: AssetStateKey {
                 conversation,
                 generation: None,
-                grant: Arc::new(String::new()),
+                grant: Arc::new(grant),
             },
             fence: None,
         }
@@ -259,6 +268,7 @@ pub(crate) struct AssetStore {
 
 struct ConversationAssets {
     assets: Vec<Row>,
+    derivation_locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
     delivery_failed: bool,
@@ -268,6 +278,7 @@ impl ConversationAssets {
     fn new(fence: Option<Weak<AssetFence>>, now: Instant) -> Self {
         Self {
             assets: Vec::new(),
+            derivation_locks: HashMap::new(),
             touched: now,
             fence,
             delivery_failed: false,
@@ -419,7 +430,11 @@ impl AssetStore {
         arriving: Vec<PendingAsset>,
         now: Instant,
     ) -> Registered {
-        self.assets_for_access(&AssetAccess::one_shot(conversation.clone()), arriving, now)
+        self.assets_for_access(
+            &AssetAccess::one_shot(conversation.clone(), String::new()),
+            arriving,
+            now,
+        )
     }
 
     fn refresh_states(
@@ -544,8 +559,17 @@ impl AssetStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retention.lock().bytes
+    }
+
+    #[cfg(test)]
     pub fn get(&self, conversation: &ConversationKey, id: u64, now: Instant) -> Option<AssetRef> {
-        self.get_access(&AssetAccess::one_shot(conversation.clone()), id, now)
+        self.get_access(
+            &AssetAccess::one_shot(conversation.clone(), String::new()),
+            id,
+            now,
+        )
     }
 
     pub fn get_access(&self, access: &AssetAccess, id: u64, now: Instant) -> Option<AssetRef> {
@@ -724,7 +748,7 @@ impl NoteLine {
         } else {
             ""
         };
-        match self {
+        let mut line = match self {
             Self::Shown => format!("\n  chat-asset:{id} — {name} ({mime}, {size}){arrived}"),
             Self::Cat => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — read with `asset cat chat-asset:{id}`{arrived}"
@@ -749,7 +773,18 @@ impl NoteLine {
             Self::Invisible => format!(
                 "\n  {name} ({mime}, {size}) — the gateway cannot see this file at all{arrived}"
             ),
+        };
+        if let Some(AssetSourceRef::Generated {
+            derivation: Some(derived),
+            ..
+        }) = &asset.source
+        {
+            line.push_str(&format!(
+                " — derived from chat-asset:{}",
+                derived.derivation.source
+            ));
         }
+        line
     }
 }
 
@@ -932,6 +967,7 @@ impl AssetRef {
                 | None => "chat".to_owned(),
             },
             sent: self.sent,
+            derived: None,
         }
     }
 }
@@ -1214,6 +1250,74 @@ impl AssetSource for SessionAssets {
 }
 
 impl ChatAssetSource for SessionAssets {
+    fn derivation_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.access
+            .with_active(|key| {
+                let mut entries = self.store.entries.lock();
+                let entry = entries.get_mut(key)?;
+                let digest = resident_source_digest(entry, source)?.to_owned();
+                entry
+                    .derivation_locks
+                    .retain(|_, lock| lock.strong_count() != 0);
+                let slot = entry.derivation_locks.entry(digest).or_default();
+                Some(slot.upgrade().unwrap_or_else(|| {
+                    let lock = Arc::default();
+                    *slot = Arc::downgrade(&lock);
+                    lock
+                }))
+            })
+            .flatten()
+    }
+
+    fn derived_assets(&self, source: u64) -> Vec<DerivedAsset> {
+        self.access
+            .with_active(|key| {
+                let entries = self.store.entries.lock();
+                let retention = self.store.retention.lock();
+                let Some(entry) = entries.get(key) else {
+                    return Vec::new();
+                };
+                let Some(source_sha256) = resident_source_digest(entry, source) else {
+                    return Vec::new();
+                };
+                // The broker knows which artifact, settings and input will run, and picks the match.
+                let mut keys = HashSet::new();
+                entry
+                    .assets
+                    .iter()
+                    .rev()
+                    .filter_map(|row| {
+                        // A sent asset cannot be sent again, so a repeat must produce a fresh one.
+                        if row.asset.sent {
+                            return None;
+                        }
+                        let AssetSourceRef::Generated {
+                            derivation: Some(derived),
+                            ..
+                        } = row.asset.source.as_ref()?
+                        else {
+                            return None;
+                        };
+                        let Attachment::Resident(digest) = &row.state else {
+                            return None;
+                        };
+                        if derived.source_sha256 != source_sha256
+                            || !retention.is_bound(key, &row.asset, digest)
+                            || !keys.insert(derived.derivation.key.as_str())
+                        {
+                            return None;
+                        }
+                        Some(DerivedAsset {
+                            id: row.asset.id,
+                            derivation: derived.derivation.clone(),
+                        })
+                    })
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
         Box::pin(async move {
             let asset = self.asset(id).map_err(AssetFailure::for_capability)?;
@@ -1238,6 +1342,14 @@ impl ChatAssetSource for SessionAssets {
             })
         })
     }
+}
+
+fn resident_source_digest(entry: &ConversationAssets, id: u64) -> Option<&str> {
+    let row = entry.assets.iter().find(|row| row.asset.id == id)?;
+    let Attachment::Resident(digest) = &row.state else {
+        return None;
+    };
+    (row.asset.encoding == AssetEncoding::Identity).then_some(digest.as_str())
 }
 
 enum Located {
@@ -2127,9 +2239,24 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             let mut retention = self.store.retention.lock();
             let id = self.access.allocate_id(&self.store.next_one_shot_id);
             let now = Instant::now();
-            let asset = AssetRef { id, name: format!("asset-{id}"), mime: metadata.content_type.clone(), size: Some(metadata.bytes),
-                source: Some(AssetSourceRef::Generated { capability: capability.to_owned(), invocation: invocation.to_owned() }),
-                arrived: SystemTime::now(), encoding: metadata.encoding, sent: false,
+            let derived = metadata.derivation.as_ref().and_then(|derivation| {
+                let entry = entries.get(key)?;
+                let digest = resident_source_digest(entry, derivation.source)?;
+                Some(Derived { derivation: derivation.clone(), source_sha256: digest.to_owned() })
+            });
+            let mut asset = AssetRef {
+                id,
+                name: format!("asset-{id}"),
+                mime: metadata.content_type.clone(),
+                size: Some(metadata.bytes),
+                source: Some(AssetSourceRef::Generated {
+                    capability: capability.to_owned(),
+                    invocation: invocation.to_owned(),
+                    derivation: None,
+                }),
+                arrived: SystemTime::now(),
+                encoding: metadata.encoding,
+                sent: false,
             };
             let len = usize::try_from(metadata.bytes).unwrap_or(usize::MAX);
             let result = retention.check_size(id, len).and_then(|()| DiskBlob::from_descriptor(descriptor, len)).and_then(|data| {
@@ -2144,7 +2271,13 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 retention.store(key, &asset, data)
             });
             let state = match result {
-                Ok(digest) => Attachment::Resident(digest),
+                Ok(digest) => {
+                    if let Some(AssetSourceRef::Generated { derivation, .. }) = &mut asset.source {
+                        *derivation = derived;
+                    }
+                    Attachment::Resident(digest)
+                }
+
                 Err(error) => retention.record_failure(key, &asset, error),
             };
             let entry = entries.entry(key.clone()).or_insert_with(|| ConversationAssets::new(self.access.weak_fence(), now));
@@ -2873,6 +3006,7 @@ pub(crate) mod retention_tests {
             .source = Some(AssetSourceRef::Generated {
             capability: "asset.attach".into(),
             invocation: "invocation".into(),
+            derivation: None,
         });
         id
     }
@@ -3285,7 +3419,7 @@ pub(crate) mod retention_tests {
             .unwrap();
         store.attach_journal(&journal).unwrap();
         let first = access("first");
-        let mut second = AssetAccess::one_shot(access("second").key.conversation);
+        let mut second = AssetAccess::one_shot(access("second").key.conversation, String::new());
         second.key.grant = Arc::new(test_grant().hex());
         let now = SystemTime::now();
         for access in [&first, &second] {
@@ -3833,7 +3967,7 @@ pub(crate) mod retention_tests {
     #[test]
     fn a_one_shot_inventory_still_expires_when_idle() {
         let store = AssetStore::new(8, crate::ONE_SHOT_ASSET_IDLE);
-        let access = AssetAccess::one_shot(access("one-shot").key.conversation);
+        let access = AssetAccess::one_shot(access("one-shot").key.conversation, String::new());
         let id = register(&store, &access);
         let later = Instant::now() + crate::ONE_SHOT_ASSET_IDLE;
         assert!(
@@ -4567,6 +4701,7 @@ pub(crate) mod retention_tests {
                 encoding,
                 bytes: bytes.len() as u64,
                 sha256: "0".repeat(64),
+                derivation: None,
             },
         )
     }
@@ -4603,7 +4738,7 @@ pub(crate) mod retention_tests {
         );
         assert!(
             matches!(store.get_access(&access, id, Instant::now()).unwrap().source,
-            Some(AssetSourceRef::Generated { capability, invocation }) if capability == "image.edit" && invocation == "invocation-2")
+            Some(AssetSourceRef::Generated { capability, invocation, .. }) if capability == "image.edit" && invocation == "invocation-2")
         );
         assert_eq!(store.retention.lock().bytes, png.len());
         let slot = ReplyAttachments::new(
@@ -4626,6 +4761,222 @@ pub(crate) mod retention_tests {
         assert!(next.take().is_empty());
         assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
     }
+    #[tokio::test]
+    async fn derived_assets_skip_sent_rows_and_offer_the_newest_result_for_at_most_four_keys() {
+        let store = store(1024);
+        let conversation = access("bounded");
+        let source = register(&store, &conversation);
+        drop(store.admit(&conversation, source, b"photo").unwrap());
+        let turn = session(Arc::clone(&store), conversation);
+        let derive = |key: &str, pixels: &[u8]| {
+            let (fd, mut metadata) = received(pixels, "image/png", AssetEncoding::Identity);
+            metadata.derivation = Some(Derivation {
+                source,
+                key: key.to_owned(),
+                stdout: String::new(),
+            });
+            turn.register(fd, &metadata, "image.convert", key).unwrap()
+        };
+        let keys = ["k0", "k1", "k2", "k3", "k4"];
+        let outputs: Vec<u64> = keys.iter().map(|key| derive(key, key.as_bytes())).collect();
+        let newest_k4 = derive("k4", b"k4 again");
+        let offered = |turn: &SessionAssets| {
+            turn.derived_assets(source)
+                .into_iter()
+                .map(|candidate| candidate.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            offered(&turn),
+            [newest_k4, outputs[3], outputs[2], outputs[1]]
+        );
+        assert!(turn.send(newest_k4).unwrap().is_some());
+        assert_eq!(
+            offered(&turn),
+            [outputs[4], outputs[3], outputs[2], outputs[1]]
+        );
+    }
+
+    #[tokio::test]
+    async fn derived_assets_follow_the_source_bytes_across_turns_and_reimports_within_its_grant() {
+        let store = store(256);
+        let conversation = access("derived");
+        let source = register(&store, &conversation);
+        let original = b"original photo";
+        drop(store.admit(&conversation, source, original).unwrap());
+        let first_turn = session(Arc::clone(&store), conversation.clone());
+        let (fd, mut metadata) = received(
+            b"\xff\xd8\xff transformed",
+            "image/jpeg",
+            AssetEncoding::Identity,
+        );
+        metadata.derivation = Some(Derivation {
+            source,
+            key: "a".repeat(64),
+            stdout: "{\"width\":64}\n".to_owned(),
+        });
+        let output = first_turn
+            .register(fd, &metadata, "image.convert", "convert")
+            .unwrap();
+        assert_eq!(output, source + 1);
+
+        let next_turn = session(Arc::clone(&store), conversation.clone());
+        let inventory = store.assets_for_access(&conversation, Vec::new(), Instant::now());
+        let note = reference_note(&inventory, true, TextReader::Absent, 1024);
+        assert!(
+            note.text
+                .contains(&format!("derived from chat-asset:{source}"))
+        );
+
+        let reimport = register(&store, &conversation);
+        assert_ne!(reimport, source);
+        drop(store.admit(&conversation, reimport, original).unwrap());
+        let different = register(&store, &conversation);
+        drop(
+            store
+                .admit(&conversation, different, b"different photo")
+                .unwrap(),
+        );
+        let original_lock = first_turn
+            .derivation_lock(source)
+            .unwrap()
+            .lock_owned()
+            .await;
+        let reimport_lock = next_turn.derivation_lock(reimport).unwrap();
+        assert!(reimport_lock.try_lock().is_err());
+        assert!(
+            next_turn
+                .derivation_lock(different)
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
+        drop(original_lock);
+        assert!(reimport_lock.try_lock().is_ok());
+        drop(first_turn);
+
+        assert!(next_turn.derived_assets(different).is_empty());
+        for input in [source, reimport] {
+            let candidates = next_turn.derived_assets(input);
+            let [candidate] = candidates.as_slice() else {
+                panic!("expected one derived asset, got {}", candidates.len());
+            };
+            assert_eq!(candidate.id, output);
+            assert_eq!(candidate.derivation.source, source);
+        }
+
+        let changed_grant = AssetAccess::persistent(
+            conversation.key.conversation.clone(),
+            1,
+            Arc::new(AssetFence::new().with_grant("another grant".to_owned())),
+        );
+        let other_id = register(&store, &changed_grant);
+        drop(store.admit(&changed_grant, other_id, original).unwrap());
+        assert!(
+            session(Arc::clone(&store), changed_grant)
+                .derived_assets(other_id)
+                .is_empty()
+        );
+
+        let (fd, _) = received(b"small", "image/jpeg", AssetEncoding::Identity);
+        metadata.bytes = 512;
+        let failed = next_turn
+            .register(fd, &metadata, "image.convert", "failure")
+            .unwrap();
+        assert_ne!(failed, output);
+        assert_eq!(next_turn.derived_assets(source).len(), 1);
+        next_turn.remove(output).unwrap();
+        assert!(next_turn.derived_assets(reimport).is_empty());
+        let pixels = b"\xff\xd8\xff rebuilt";
+        let (fd, _) = received(pixels, "image/jpeg", AssetEncoding::Identity);
+        metadata.bytes = pixels.len() as u64;
+        let rebuilt = next_turn
+            .register(fd, &metadata, "image.convert", "rebuild")
+            .unwrap();
+        assert_eq!(next_turn.derived_assets(reimport)[0].id, rebuilt);
+        reclaim(&store, &conversation, rebuilt);
+        assert!(next_turn.derived_assets(reimport).is_empty());
+    }
+
+    async fn single_asset_call_in_flight(
+        store: &Arc<AssetStore>,
+        conversation: &AssetAccess,
+    ) -> (
+        Arc<SessionAssets>,
+        u64,
+        dekopon_agent::attachment::PreparedRun,
+    ) {
+        let source = register(store, conversation);
+        drop(
+            store
+                .admit(conversation, source, b"original photo")
+                .unwrap(),
+        );
+        let turn = session(Arc::clone(store), conversation.clone());
+        let (fd, mut metadata) = received(
+            b"\xff\xd8\xff transformed",
+            "image/jpeg",
+            AssetEncoding::Identity,
+        );
+        metadata.derivation = Some(Derivation {
+            source,
+            key: "a".repeat(64),
+            stdout: "{}\n".to_owned(),
+        });
+        let derived = turn
+            .register(fd, &metadata, "image.convert", "convert")
+            .unwrap();
+        let argv = [dekopon_shell::Arg::Asset(
+            dekopon_core::AssetNumber::parse(&format!("chat-asset:{source}")).unwrap(),
+        )];
+        let in_flight = dekopon_agent::attachment::ChatAssetInputs::new(Arc::clone(&turn) as _)
+            .prepare_run_offering(&argv, 4, dekopon_broker_protocol::Reuse::Derived)
+            .await
+            .unwrap();
+        let offered = in_flight.assets.rows[0].derived.as_deref().unwrap();
+        assert_eq!(
+            offered.iter().map(|asset| asset.id).collect::<Vec<_>>(),
+            [derived]
+        );
+        (turn, derived, in_flight)
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_an_offer_evicted_by_a_sibling_output_is_refused_as_evicted() {
+        let store = store(40);
+        let conversation = access("sibling");
+        let (turn, derived, in_flight) = single_asset_call_in_flight(&store, &conversation).await;
+        let (fd, plain) = received(
+            &[7; 20],
+            "application/octet-stream",
+            AssetEncoding::Identity,
+        );
+        let sibling = turn.register(fd, &plain, "other.tool", "sibling").unwrap();
+        assert!(
+            store
+                .pin(&conversation, sibling, Recency::Keep)
+                .unwrap()
+                .is_some()
+        );
+        let source = in_flight.assets.rows[0].id;
+        drop(in_flight);
+        assert!(matches!(
+            turn.resolve_input(derived).await,
+            Err(ChatAssetRefusal::Evicted)
+        ));
+        assert!(turn.derived_assets(source).is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_conversations_upload_is_admitted_while_a_single_asset_call_is_in_flight() {
+        let store = store(40);
+        let (_turn, _, in_flight) = single_asset_call_in_flight(&store, &access("busy")).await;
+        let other = access("bystander");
+        let upload = register(&store, &other);
+        assert!(store.admit(&other, upload, &[9; 20]).is_ok());
+        drop(in_flight);
+    }
+
     #[tokio::test]
     async fn pathless_removal_closes_residency_and_disabled_intake_keeps_a_reference() {
         let store = store(3);

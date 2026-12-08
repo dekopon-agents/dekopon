@@ -3039,7 +3039,7 @@ async fn session_turn(
             Window::Owned(History::default()),
             runner.conversations.route_cache_key(route),
             None,
-            AssetAccess::one_shot(key.clone()),
+            AssetAccess::one_shot(key.clone(), crate::memory::journal::grant_digest(&granted)),
             None,
         ),
     };
