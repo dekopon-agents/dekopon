@@ -363,10 +363,11 @@ fn continued_reads_obey_the_shared_value_budget() {
         };
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("script stdin");
         let stdin = dekopon_shell::ChildStdin::adopt(reader).expect("adopt script stdin");
-        writer
-            .write_all(b"12345678\\\n".repeat(lines).as_slice())
-            .expect("continued input lines");
-        drop(writer);
+        let feeder = std::thread::spawn(move || {
+            writer
+                .write_all(b"12345678\\\n".repeat(lines).as_slice())
+                .unwrap_or_default();
+        });
         let tree = dekopon_process::TreeContext::new(
             limits,
             dekopon_process::CallBudget::new(1),
@@ -378,6 +379,7 @@ fn continued_reads_obey_the_shared_value_budget() {
             &Fixture::default(),
             &tree,
         );
+        feeder.join().expect("feeder thread");
         assert_eq!(outcome.exit_code, expected, "{outcome:?}");
         if expected == ExitCode::SYNTAX {
             assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
