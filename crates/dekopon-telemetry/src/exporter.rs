@@ -73,11 +73,12 @@ impl ExporterSettings {
         }
         let (scheme, rest) = endpoint.split_once("://").unwrap_or_default();
         let endpoint_authority = rest.split('/').next().unwrap_or_default();
-        let transport_url = reqwest::Url::parse(&signal_endpoint(endpoint, "traces")).ok();
         if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
             || endpoint_authority.is_empty()
             || endpoint_authority.starts_with(':')
-            || transport_url.is_none_or(|url| url.host_str().is_none_or(str::is_empty))
+            || !["traces", "logs"]
+                .iter()
+                .all(|signal| transport_accepts(&signal_endpoint(endpoint, signal)))
         {
             return Err(TelemetryError::Configuration(
                 "OTLP endpoint must be an absolute http:// or https:// URL with a host".to_owned(),
@@ -224,6 +225,21 @@ fn read_ca_certificate(path: &Path) -> Result<Vec<u8>, TelemetryError> {
 
 fn signal_endpoint(base: &str, signal: &str) -> String {
     format!("{}/v1/{signal}", base.trim_end_matches('/'))
+}
+
+fn transport_accepts(endpoint: &str) -> bool {
+    let uri = |text: &str| {
+        Request::builder()
+            .uri(text)
+            .body(())
+            .ok()
+            .map(|request| request.uri().to_string())
+    };
+    uri(endpoint)
+        .and_then(|uri| reqwest::Url::parse(&uri).ok())
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
+        .and_then(|url| uri(url.as_str()))
+        .is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -596,6 +612,8 @@ mod tests {
             "http://collector:-1",
             "http://[::1/base",
             "http://coll ector",
+            "http://collector/a b",
+            &format!("http://collector/{}", "{".repeat(22_000)),
         ] {
             assert!(
                 ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)

@@ -213,6 +213,7 @@ mod tests {
             "http://:4318/synthetic-secret",
             "http://synthetic-secret:65536",
             "http://synthetic-secret:abc",
+            "http://localhost/synthetic-secret a",
         ] {
             let error = configured(None, Ok(endpoint.into())).err().unwrap();
             assert!(matches!(error, TelemetryError::Settings), "{endpoint:?}");
