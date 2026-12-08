@@ -10,10 +10,11 @@ pub use crate::http::{
     StreamedRequest, StreamedResponse, method,
 };
 pub use crate::spawn::{Child, ChildStdin, Exit, SpawnError};
-pub use crate::storage::{durable_files, jsonl};
+pub use crate::storage::{durable_files, jsonl, workspace};
 pub use bounded::{Bounded, TooLong, Truncated};
 pub use handles::{
     Assets, Clock, DurableFiles, Http, Jsonl, Monotonic, Random, Settings, Spawn, Storage,
+    Workspace,
 };
 #[cfg(all(feature = "native-test", not(target_arch = "wasm32")))]
 pub(crate) use port::signed_download as native_signed_download;
@@ -92,6 +93,7 @@ impl ImportSet {
     pub const MONOTONIC: Self = Self(64);
     pub const RANDOM: Self = Self(128);
     pub const SPAWN: Self = Self(256);
+    pub const WORKSPACE: Self = Self(512);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
