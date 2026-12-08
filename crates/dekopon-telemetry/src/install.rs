@@ -417,7 +417,6 @@ struct LogExport {
 
 pub struct Install {
     console: Console,
-    extra: Option<Box<dyn Layer<Registry> + Send + Sync>>,
     traces: Option<TraceExport>,
     logs: Option<LogExport>,
     shutdown_timeout: Option<Duration>,
@@ -428,7 +427,6 @@ impl Install {
     pub const fn new(console: Console) -> Self {
         Self {
             console,
-            extra: None,
             traces: None,
             logs: None,
             shutdown_timeout: None,
@@ -484,15 +482,6 @@ impl Install {
     }
 
     #[must_use]
-    pub fn with_layer<L>(mut self, layer: L) -> Self
-    where
-        L: Layer<Registry> + Send + Sync + 'static,
-    {
-        self.extra = Some(layer.boxed());
-        self
-    }
-
-    #[must_use]
     pub const fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
         self
@@ -506,7 +495,6 @@ impl Install {
                     writer,
                     filter,
                 },
-            extra,
             traces,
             logs,
             shutdown_timeout,
@@ -527,7 +515,6 @@ impl Install {
         };
         let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> =
             vec![format.layer(&filter, writer)];
-        layers.extend(extra);
         let log_level = traces.as_ref().and_then(|traces| traces.log_level(&filter));
         let tracer_provider = traces.map(|traces| {
             let (layer, provider) = traces.into_layer();

@@ -317,20 +317,52 @@ async fn missing_bootstrap_and_invalid_ca_fail_before_issuance() {
 #[tokio::test]
 async fn token_request_config_is_strict_and_its_bootstrap_cannot_be_application_material() {
     let root = tempfile::tempdir().expect("projection root");
-    for (key, value) in [
-        ("endpoint", json!("http://127.0.0.1:443")),
-        ("namespace", json!("../other")),
-        ("serviceAccount", json!("other/token")),
-        ("audience", json!("")),
-        ("tokenKey", json!("../token")),
-        ("bootstrapRoot", json!("relative")),
-        ("expirationSeconds", json!(599)),
-        ("timeoutMs", json!(120001)),
+    for (key, value, expected) in [
+        (
+            "endpoint",
+            json!("http://127.0.0.1:443"),
+            "endpoint must be credential-free HTTPS or explicit literal loopback HTTP",
+        ),
+        (
+            "namespace",
+            json!("../other"),
+            "locator part must be one non-dot path segment",
+        ),
+        (
+            "serviceAccount",
+            json!("other/token"),
+            "locator part must be one non-dot path segment",
+        ),
+        (
+            "audience",
+            json!(""),
+            "locator parts must be nonempty bounded text without controls",
+        ),
+        (
+            "tokenKey",
+            json!("../token"),
+            "value must be one relative path component",
+        ),
+        (
+            "bootstrapRoot",
+            json!("relative"),
+            "path must be canonical absolute with no dot segments",
+        ),
+        (
+            "expirationSeconds",
+            json!(599),
+            "TokenRequest expirationSeconds must be at least 600",
+        ),
+        (
+            "timeoutMs",
+            json!(120001),
+            "timeout must be between 1 and 120000 milliseconds",
+        ),
     ] {
         let mut value_source = source_value(root.path(), "https://kubernetes.default.svc");
         value_source[key] = value;
         let source: SecretSource = serde_json::from_value(value_source).expect("source shape");
-        assert!(source.validate().is_err(), "invalid {key}");
+        assert_eq!(source.validate(), Err(expected), "invalid {key}");
     }
     let mut value = source_value(root.path(), "https://kubernetes.default.svc");
     value["audiences"] = json!(["other"]);

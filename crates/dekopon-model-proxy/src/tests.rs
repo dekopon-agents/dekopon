@@ -522,7 +522,7 @@ async fn a_missing_or_malformed_session_header_records_no_session() {
         let running = proxy(&upstream.url, 100_000).await;
         let mut request = running.post("/v1/chat/completions", CHAT_CALL);
         if let Some(session) = session {
-            request = request.header(VM_SESSION_HEADER, session);
+            request = request.header(VM_SESSION_HEADER, session.as_bytes());
             assert!(!upstream_saw(&upstream, request).await.contains(session));
         } else {
             upstream_saw(&upstream, request).await;

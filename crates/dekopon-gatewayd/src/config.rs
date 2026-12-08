@@ -1750,6 +1750,9 @@ impl GatewaySources {
                     if before.journal_projection != after.journal_projection {
                         changes.swap.push("journalProjection");
                     }
+                    if before.max_concurrent != after.max_concurrent {
+                        changes.swap.push("maxConcurrent");
+                    }
                 }
                 "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
                 | "controlApi" => {
@@ -1835,6 +1838,7 @@ struct ReloadFields {
     resident: Option<serde_yaml::Value>,
     indicators: Option<serde_yaml::Value>,
     journal_projection: Option<serde_yaml::Value>,
+    max_concurrent: Option<serde_yaml::Value>,
 }
 
 fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> ReloadFields {
@@ -1856,13 +1860,10 @@ fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> Rel
         let indicators = resident
             .remove("indicators")
             .filter(|value| !value.is_null());
-        if resident
-            .get("maxConcurrent")
-            .and_then(serde_yaml::Value::as_u64)
-            == u64::try_from(SessionsConfig::default().max_concurrent).ok()
-        {
-            resident.remove("maxConcurrent");
-        }
+        let max_concurrent = resident.remove("maxConcurrent").filter(|value| {
+            !value.is_null()
+                && value.as_u64() != u64::try_from(SessionsConfig::default().max_concurrent).ok()
+        });
         let mut projection = None;
         if let Some(memory) = resident
             .get_mut("memory")
@@ -1880,6 +1881,7 @@ fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> Rel
             resident: Some(serde_yaml::Value::Mapping(resident)),
             indicators,
             journal_projection: projection,
+            max_concurrent,
         };
     }
     let Some(items) = value.as_sequence() else {
@@ -3072,6 +3074,9 @@ fn resolve_with_service(
     if config.sessions.max_concurrent == 0 {
         problems.push(ConfigProblem::InvalidSessionLimits);
     }
+    if config.sessions.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
+        problems.push(ConfigProblem::MaxConcurrentTooLarge);
+    }
     if config.sessions.max_conversations == 0 {
         problems.push(ConfigProblem::InvalidMaxConversations);
     }
@@ -3780,6 +3785,11 @@ pub enum ConfigProblem {
     InvalidRouteLimits { agent: String },
     #[error("session bounds must be greater than zero")]
     InvalidSessionLimits,
+    #[error(
+        "sessions.maxConcurrent must be at most {}",
+        tokio::sync::Semaphore::MAX_PERMITS
+    )]
+    MaxConcurrentTooLarge,
     #[error(
         "sessions.maxJobs is 0, which refuses every job; omit it for the {DEFAULT_MAX_JOBS} default"
     )]
