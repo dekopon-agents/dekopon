@@ -1925,6 +1925,7 @@ pub(crate) async fn load_shapes(
         lints.extend(lint_entries(&file.secrets, expected_uid).await);
     }
     let mut problems = Vec::new();
+    problems.extend(entry_count_problem(&file.secrets));
     let runners =
         signed_jwt_runners(file.secrets.iter().map(|entry| (&entry.drn, &entry.source))).collect();
     let mut bindings = Vec::new();
@@ -1943,6 +1944,11 @@ pub(crate) async fn load_shapes(
     SecretCatalog::unresolved(bindings)
         .map(|catalog| (catalog.with_signed_jwt_runners(runners), bytes))
         .map_err(|source| SecretMapError::Catalog { source })
+}
+
+fn entry_count_problem(secrets: &[SecretEntry]) -> Option<String> {
+    (!(1..=HARD_MAX_SECRETS).contains(&secrets.len()))
+        .then(|| format!("secrets must contain between one and {HARD_MAX_SECRETS} entries"))
 }
 
 fn signed_jwt_runners<'a>(
@@ -2256,11 +2262,7 @@ async fn validate_map(
     {
         problems.push("mapRevision must be nonempty and at most 128 bytes".to_owned());
     }
-    if file.secrets.is_empty() || file.secrets.len() > HARD_MAX_SECRETS {
-        problems.push(format!(
-            "secrets must contain between one and {HARD_MAX_SECRETS} entries"
-        ));
-    }
+    problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
     let mut self_rotated_paths = BTreeSet::new();
     let mut file_owners: BTreeMap<PathBuf, BTreeSet<SecretDrn>> = BTreeMap::new();
@@ -3807,6 +3809,55 @@ secrets:
                 "drn:secret:github/pat is a fine-grained PAT; gh.pull-request.status needs Checks: Read (GitHub App only), expect 403s"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn load_shapes_refuses_every_entry_count_serve_refuses() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let map = directory.path().join("map.yaml");
+        let document = |count: usize| {
+            let secrets = (0..count)
+                .map(|index| {
+                    serde_json::json!({
+                        "drn": format!("drn:secret:api/token-{index}"),
+                        "source": {"kind": "secureFile", "path": format!("/run/token-{index}")},
+                        "destinations": ["api.example.test"],
+                        "bindings": [{
+                            "id": format!("token-{index}"),
+                            "capabilities": ["http-probe.fetch"],
+                            "sink": "httpBearer",
+                            "allowedHosts": ["api.example.test"],
+                            "allowedMethods": ["GET"],
+                            "allowedPaths": [{"match": "exact", "path": "/v1/thing"}]
+                        }]
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                "mapRevision": "test",
+                "secrets": secrets
+            }))
+            .expect("map serializes")
+        };
+        for count in [0, super::HARD_MAX_SECRETS + 1] {
+            write(&map, &document(count)).await;
+            let Err(SecretMapError::Validation { problems: checked }) =
+                super::load_shapes(&map, uid(), None, &mut Vec::new()).await
+            else {
+                panic!("check accepts {count} entries");
+            };
+            let Err(SecretMapError::Validation { problems: served }) =
+                super::load_with_bytes(&map, uid()).await
+            else {
+                panic!("serve accepts {count} entries");
+            };
+            assert_eq!(checked, served);
+        }
+        write(&map, &document(super::HARD_MAX_SECRETS)).await;
+        super::load_shapes(&map, uid(), None, &mut Vec::new())
+            .await
+            .expect("the largest map serve accepts passes check");
     }
 
     #[tokio::test]
