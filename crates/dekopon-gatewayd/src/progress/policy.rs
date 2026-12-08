@@ -231,8 +231,6 @@ impl ProgressPolicy {
         delivered
     }
 
-    /// The text of the terminal reply the worker delivered, whether requested or sent on its own
-    /// at cancellation. Read it after `terminal` has joined the worker.
     pub(crate) fn accepted_text(&self) -> Option<String> {
         self.coordination.accepted.lock().clone()
     }

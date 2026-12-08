@@ -50,8 +50,6 @@ pub(super) struct Room<'a> {
     pub(super) principal: Option<&'a PrincipalId>,
 }
 
-/// Shares a delivered terminal reply with the room: on the turn's own record when it has one,
-/// otherwise on a minimal record of the attributed input, so a reply sent before capture is kept.
 pub(super) async fn keep_reply(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -73,6 +71,16 @@ pub(super) async fn keep_reply(
         }
         Some(_) => {}
         None if enabled(route, room.message) && room.principal.is_some() => {
+            // The drain resets a corrupt journal; resetting it later would delete this record.
+            if let (Some(corrupt), Some(journal)) =
+                (deferred.corrupt.take(), runner.journal.clone())
+                && offload(move || journal.reset(corrupt)).await.is_err()
+            {
+                tracing::warn!(
+                    event = "gateway_journal_reset_failed",
+                    "gateway.journal.reset.failed"
+                );
+            }
             record_message(runner, route, room, "", Some(&reply)).await;
         }
         None => {}

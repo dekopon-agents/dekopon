@@ -1032,56 +1032,145 @@ fn assert_kept_reply(rows: &[(Value, Value)], msg: &InboundMessage, text: &str, 
     );
 }
 
+fn corrupt_room(journal: &Path, route: &crate::routes::BoundRoute, msg: &InboundMessage) {
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    let path = journal.join(stem).with_extension("jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "broken\n").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
-    let mut runner = journaled_runner(broker, Arc::new(UnbuildableModel), journal.path());
-    let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
-    let driver = Arc::new(RoomDriver::default());
-    run_session(
-        runner,
-        route.clone(),
-        msg.clone(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let replies = driver.0.lock().clone();
-    assert_eq!(replies.len(), 1, "{replies:?}");
-    assert!(replies[0].1.contains(FAILURE_REPLY), "{replies:?}");
-    let rows = room_rows(journal.path(), &route, &msg);
-    assert_kept_reply(&rows, &msg, "Anyone know the answer?", &replies[0].1);
-    assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
+    for corrupt in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) =
+            stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+        let mut runner = journaled_runner(broker, Arc::new(UnbuildableModel), journal.path());
+        let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
+        if corrupt {
+            corrupt_room(journal.path(), &route, &msg);
+        }
+        let driver = Arc::new(RoomDriver::default());
+        run_session(
+            runner,
+            route.clone(),
+            msg.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let replies = driver.0.lock().clone();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(replies[0].1.contains(FAILURE_REPLY), "{replies:?}");
+        let rows = room_rows(journal.path(), &route, &msg);
+        assert_kept_reply(&rows, &msg, "Anyone know the answer?", &replies[0].1);
+        assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_room_turn_refused_at_the_thread_budget_keeps_its_notice_once() {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
-    let models = ModelScript::new([answer("must not run")]);
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let mut runner = Arc::into_inner(runner).expect("fresh runner");
-    runner.shell_threads = dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
-    runner.thread_owner = crate::threads::Owner::new(1);
-    let runner = Arc::new(runner);
-    let held = runner.shell_threads.reserve::<1>().unwrap();
-    let route = room_route();
-    let msg = room_message("u1", "1.000001", "1.000001", "first question");
-    let driver = Arc::new(RoomDriver::default());
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        msg.clone(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    drop(held);
-    assert_eq!(models.requests(), 0);
-    let replies = driver.0.lock().clone();
-    assert_eq!(replies.len(), 1, "{replies:?}");
-    let rows = room_rows(journal.path(), &route, &msg);
-    assert_kept_reply(&rows, &msg, "first question", &replies[0].1);
-    runner.thread_owner.shutdown().await;
+    for corrupt in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) =
+            stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+        let models = ModelScript::new([answer("must not run")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut runner = Arc::into_inner(runner).expect("fresh runner");
+        runner.shell_threads =
+            dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
+        runner.thread_owner = crate::threads::Owner::new(1);
+        let runner = Arc::new(runner);
+        let held = runner.shell_threads.reserve::<1>().unwrap();
+        let route = room_route();
+        let msg = room_message("u1", "1.000001", "1.000001", "first question");
+        if corrupt {
+            corrupt_room(journal.path(), &route, &msg);
+        }
+        let driver = Arc::new(RoomDriver::default());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        drop(held);
+        assert_eq!(models.requests(), 0);
+        let replies = driver.0.lock().clone();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        let rows = room_rows(journal.path(), &route, &msg);
+        assert_kept_reply(&rows, &msg, "first question", &replies[0].1);
+        runner.thread_owner.shutdown().await;
+    }
+}
+
+struct CancelledBuild(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl ModelFactory for CancelledBuild {
+    fn build_bound(
+        &self,
+        _model: &Arc<ModelConfig>,
+        _runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        if let Some(entered) = self.0.lock().take() {
+            entered.send(()).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !*cancel.borrow() {
+            assert!(std::time::Instant::now() < deadline, "the turn was stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(SessionError::Prompt(
+            dekopon_agent::prompt::PromptError::Cancelled,
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_turn_stopped_before_capture_keeps_its_notice_once() {
+    for corrupt in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) =
+            stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+        let (entered, building) = std::sync::mpsc::channel();
+        let factory = CancelledBuild(Mutex::new(Some(entered)));
+        let runner = journaled_runner(broker, Arc::new(factory), journal.path());
+        let route = room_route();
+        let msg = room_message("u1", "1.000001", "1.000001", "first question");
+        if corrupt {
+            corrupt_room(journal.path(), &route, &msg);
+        }
+        let stop = crate::transport::CancelRequest {
+            transport: msg.transport.clone(),
+            conversation_id: msg.conversation.key(),
+            subject: msg.subject.name().canonical().to_owned(),
+            via: CancelVia::NativeStop,
+        };
+        let driver = Arc::new(RoomDriver::default());
+        let turn = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        tokio::task::block_in_place(|| building.recv_timeout(Duration::from_secs(10)))
+            .expect("the turn reaches its model build");
+        assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+        turn.await.unwrap();
+        let replies = driver.0.lock().clone();
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(
+            replies[0].1.contains(crate::session::STOPPED_REPLY),
+            "{replies:?}"
+        );
+        let rows = room_rows(journal.path(), &route, &msg);
+        assert_kept_reply(&rows, &msg, "first question", &replies[0].1);
+        assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
+    }
 }
