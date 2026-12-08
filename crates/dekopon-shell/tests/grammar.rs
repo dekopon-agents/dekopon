@@ -3018,6 +3018,15 @@ fn dev_null_discards_on_write_and_reads_empty() {
 }
 
 #[test]
+fn dev_stderr_and_dev_stdout_are_the_script_s_streams() {
+    assert_eq!(output("echo oops > /dev/stderr; echo after"), "oops\nafter");
+    assert_eq!(output("echo kept > /dev/stdout"), "kept");
+    let outcome = run("x=$(echo oops > /dev/stderr; echo kept)\necho \"[$x]\"");
+    assert!(outcome.output.ends_with("[kept]"), "{outcome:?}");
+    assert!(outcome.output.contains("oops"), "{outcome:?}");
+}
+
+#[test]
 fn a_redirection_covers_the_whole_body_of_the_function_it_is_written_on() {
     let outcome = run(
         "noisy() { nosuchone; nosuchtwo; echo value; }\nnoisy 2> log\necho ---\ncat log | wc -l",

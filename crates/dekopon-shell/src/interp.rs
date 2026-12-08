@@ -2330,13 +2330,14 @@ impl<'a> Evaluator<'a> {
                             "dekopon-shell: a redirection target must expand to exactly one buffer name",
                         ));
                     };
-                    if name == DEV_NULL {
-                        Sink::Discard
-                    } else {
-                        Sink::Buffer {
+                    match name.as_str() {
+                        DEV_NULL => Sink::Discard,
+                        "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
+                        "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
+                        _ => Sink::Buffer {
                             name: name.clone(),
                             append: *append,
-                        }
+                        },
                     }
                 }
             };
