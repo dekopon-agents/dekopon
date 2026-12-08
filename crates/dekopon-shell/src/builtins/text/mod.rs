@@ -133,7 +133,7 @@ impl Pattern {
         if anchored_start {
             needle = &needle[1..];
         }
-        let anchored_end = needle.len() > 1 && ends_with_anchor(needle);
+        let anchored_end = (anchored_start || needle.len() > 1) && ends_with_anchor(needle);
         if anchored_end {
             needle = &needle[..needle.len() - 1];
         }
@@ -231,6 +231,15 @@ mod tests {
     #[test]
     fn a_lone_dollar_stays_literal() {
         assert!(compile("$", false).matches("cost: $5"));
+    }
+
+    #[test]
+    fn caret_dollar_matches_only_the_empty_line() {
+        let pattern = compile("^$", false);
+        assert!(pattern.matches(""));
+        assert!(!pattern.matches("$5"));
+        assert!(!pattern.matches("a"));
+        assert!(compile(r"^\$", false).matches("$5"));
     }
 
     #[test]
