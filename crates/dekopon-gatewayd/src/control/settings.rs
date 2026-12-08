@@ -10,8 +10,8 @@ use axum::{
 use dekopon_broker_protocol::{
     ChatTransportKind, ConversationKind,
     gateway_control::{
-        MAX_SETTINGS_BODY_BYTES, RequestBody, SETTINGS_PATCH_OPERATION, SETTINGS_READ_OPERATION,
-        Scope,
+        MAX_SETTINGS_BODY_BYTES, Refusal, RequestBody, SETTINGS_PATCH_OPERATION,
+        SETTINGS_READ_OPERATION, Scope,
     },
 };
 use dekopon_core::{PrincipalId, offload, strict_json};
@@ -22,7 +22,7 @@ use crate::{
     store::{DurableStore, SettingsWriteError, StoreFailed},
 };
 
-use super::{Control, clock, verify};
+use super::{Control, Refused, clock, refuse, verify};
 
 struct Target {
     store: Arc<DurableStore>,
@@ -102,7 +102,7 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
         Err(status) => return status.into_response(),
     };
     let Some(expected_body) = assertion.body_sha256 else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(Refused::Assertion(Refusal::DigestMissing)).into_response();
     };
     let target = match target(&state, assertion.scope) {
         Ok(target) => target,
@@ -129,15 +129,17 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_error)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        Err(_elapsed) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_elapsed) => {
+            return refuse(Refused::Assertion(Refusal::Expired)).into_response();
+        }
     };
     match clock() {
         Ok(now) if now.as_secs() < assertion.expires_at => {}
-        Ok(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Ok(_) => return refuse(Refused::Assertion(Refusal::Expired)).into_response(),
         Err(status) => return status.into_response(),
     }
     if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return refuse(Refused::DigestMismatch).into_response();
     }
     let Ok(fields) = strict_json::object(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();

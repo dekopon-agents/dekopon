@@ -62,8 +62,38 @@ pub enum AssertionError {
     Invalid,
     #[error("gateway control assertion expired or outside its lifetime")]
     Lifetime,
-    #[error("gateway control assertion is outside its accepted scope")]
-    Scope,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    Malformed,
+    Signature,
+    Issuer,
+    Audience,
+    Operation,
+    Expired,
+    NotYetValid,
+    LifetimeTooLong,
+    DigestMissing,
+    DigestUnexpected,
+}
+
+impl Refusal {
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::Signature => "signature",
+            Self::Issuer => "issuer",
+            Self::Audience => "audience",
+            Self::Operation => "operation",
+            Self::Expired => "expired",
+            Self::NotYetValid => "not yet valid",
+            Self::LifetimeTooLong => "lifetime too long",
+            Self::DigestMissing => "digest missing",
+            Self::DigestUnexpected => "digest unexpected",
+        }
+    }
 }
 
 pub struct Signer {
@@ -115,7 +145,7 @@ impl Signer {
         if expires <= now {
             return Err(AssertionError::Lifetime);
         }
-        let claims = Assertion {
+        self.encode(&Assertion {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
             iat: now,
@@ -123,8 +153,11 @@ impl Signer {
             operation: operation.to_owned(),
             scope,
             body_sha256,
-        };
-        let encoded = serde_json::to_vec(&claims).map_err(|_error| AssertionError::Invalid)?;
+        })
+    }
+
+    fn encode(&self, claims: &Assertion) -> Result<Redacted<String>, AssertionError> {
+        let encoded = serde_json::to_vec(claims).map_err(|_error| AssertionError::Invalid)?;
         let mut message = format!("{PROTECTED_HEADER}.{}", URL_SAFE_NO_PAD.encode(encoded));
         let signature = self.key.sign(message.as_bytes());
         message.push('.');
@@ -164,7 +197,7 @@ impl Verifier {
         }
     }
 
-    pub fn verify(&self, token: &str, operation: &str, now: u64) -> Result<Scope, AssertionError> {
+    pub fn verify(&self, token: &str, operation: &str, now: u64) -> Result<Scope, Refusal> {
         self.verify_http(token, operation, now, RequestBody::Empty)
             .map(|assertion| assertion.scope)
     }
@@ -175,38 +208,46 @@ impl Verifier {
         operation: &str,
         now: u64,
         request_body: RequestBody,
-    ) -> Result<VerifiedAssertion, AssertionError> {
+    ) -> Result<VerifiedAssertion, Refusal> {
         if token.len() > ASSERTION_MAX_BYTES {
-            return Err(AssertionError::Invalid);
+            return Err(Refusal::Malformed);
         }
-        let (signed, signature) = token.rsplit_once('.').ok_or(AssertionError::Invalid)?;
+        let (signed, signature) = token.rsplit_once('.').ok_or(Refusal::Malformed)?;
         let body = signed
             .strip_prefix(PROTECTED_HEADER)
             .and_then(|remaining| remaining.strip_prefix('.'))
-            .ok_or(AssertionError::Invalid)?;
+            .ok_or(Refusal::Malformed)?;
         let signature = URL_SAFE_NO_PAD
             .decode(signature)
-            .map_err(|_error| AssertionError::Invalid)?;
+            .map_err(|_error| Refusal::Malformed)?;
         self.key
             .verify(signed.as_bytes(), &signature)
-            .map_err(|_error| AssertionError::Invalid)?;
+            .map_err(|_error| Refusal::Signature)?;
         let body = URL_SAFE_NO_PAD
             .decode(body)
-            .map_err(|_error| AssertionError::Invalid)?;
+            .map_err(|_error| Refusal::Malformed)?;
         let assertion: Assertion =
-            serde_json::from_slice(&body).map_err(|_error| AssertionError::Invalid)?;
-        if assertion.iss != self.issuer
-            || assertion.aud != self.audience
-            || assertion.operation != operation
-            || assertion.body_sha256.is_some() != matches!(request_body, RequestBody::Sha256)
-        {
-            return Err(AssertionError::Scope);
-        }
-        if assertion.iat > now
-            || assertion.exp <= now
-            || assertion.exp > assertion.iat.saturating_add(ASSERTION_LIFETIME_SECONDS)
-        {
-            return Err(AssertionError::Lifetime);
+            serde_json::from_slice(&body).map_err(|_error| Refusal::Malformed)?;
+        let expects_digest = match request_body {
+            RequestBody::Empty => false,
+            RequestBody::Sha256 => true,
+        };
+        let has_digest = assertion.body_sha256.is_some();
+        let latest_expiry = assertion.iat.saturating_add(ASSERTION_LIFETIME_SECONDS);
+        let refused = [
+            (assertion.iss != self.issuer, Refusal::Issuer),
+            (assertion.aud != self.audience, Refusal::Audience),
+            (assertion.operation != operation, Refusal::Operation),
+            (expects_digest && !has_digest, Refusal::DigestMissing),
+            (!expects_digest && has_digest, Refusal::DigestUnexpected),
+            (assertion.iat > now, Refusal::NotYetValid),
+            (assertion.exp <= now, Refusal::Expired),
+            (assertion.exp > latest_expiry, Refusal::LifetimeTooLong),
+        ]
+        .into_iter()
+        .find_map(|(failed, refusal)| failed.then_some(refusal));
+        if let Some(refusal) = refused {
+            return Err(refusal);
         }
         Ok(VerifiedAssertion {
             scope: assertion.scope,
@@ -258,24 +299,94 @@ mod tests {
         );
         assert_eq!(
             verifier.verify(assertion.expose(), INSPECT_OPERATION, 110),
-            Err(AssertionError::Lifetime)
+            Err(Refusal::Expired)
         );
-        assert_eq!(
-            Verifier::new(
-                issuer.to_owned(),
-                "https://other.example".to_owned(),
-                public
-            )
-            .verify(assertion.expose(), INSPECT_OPERATION, 109),
-            Err(AssertionError::Scope)
+    }
+
+    #[test]
+    fn each_refused_assertion_names_its_own_reason() {
+        use RequestBody::{Empty, Sha256};
+
+        const OTHER: &str = "https://other.example";
+        let issuer = "https://broker.example";
+        let audience = "https://gateway.example";
+        let signer =
+            |key: &[u8]| Signer::from_pkcs8(key, issuer.to_owned(), audience.to_owned()).unwrap();
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let stranger = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let (signer, stranger) = (signer(key.as_ref()), signer(stranger.as_ref()));
+        let verifier = Verifier::new(
+            issuer.to_owned(),
+            audience.to_owned(),
+            signer.key.public_key().as_ref().try_into().unwrap(),
         );
-        assert_eq!(
-            Verifier::new(issuer.to_owned(), audience.to_owned(), [0; 32]).verify(
-                assertion.expose(),
-                INSPECT_OPERATION,
-                109
+        let claims = |edit: fn(&mut Assertion)| {
+            let mut claims = Assertion {
+                iss: issuer.to_owned(),
+                aud: audience.to_owned(),
+                iat: 100,
+                exp: 110,
+                operation: INSPECT_OPERATION.to_owned(),
+                scope: scope(),
+                body_sha256: None,
+            };
+            edit(&mut claims);
+            claims
+        };
+        let refusal = |token: Redacted<String>, now, body| {
+            verifier
+                .verify_http(token.expose(), INSPECT_OPERATION, now, body)
+                .err()
+        };
+        let signed = |edit| signer.encode(&claims(edit)).unwrap();
+        let cases = [
+            (
+                refusal(Redacted::new("garbage".to_owned()), 105, Empty),
+                Refusal::Malformed,
             ),
-            Err(AssertionError::Invalid)
-        );
+            (
+                refusal(stranger.encode(&claims(|_| {})).unwrap(), 105, Empty),
+                Refusal::Signature,
+            ),
+            (
+                refusal(signed(|claims| claims.iss = OTHER.to_owned()), 105, Empty),
+                Refusal::Issuer,
+            ),
+            (
+                refusal(signed(|claims| claims.aud = OTHER.to_owned()), 105, Empty),
+                Refusal::Audience,
+            ),
+            (
+                refusal(
+                    signed(|claims| claims.operation = OTHER.to_owned()),
+                    105,
+                    Empty,
+                ),
+                Refusal::Operation,
+            ),
+            (refusal(signed(|_| {}), 110, Empty), Refusal::Expired),
+            (refusal(signed(|_| {}), 99, Empty), Refusal::NotYetValid),
+            (
+                refusal(signed(|claims| claims.exp = 116), 105, Empty),
+                Refusal::LifetimeTooLong,
+            ),
+            (refusal(signed(|_| {}), 105, Sha256), Refusal::DigestMissing),
+            (
+                refusal(
+                    signed(|claims| claims.body_sha256 = Some([0; 32])),
+                    105,
+                    Empty,
+                ),
+                Refusal::DigestUnexpected,
+            ),
+        ];
+        for (refused, expected) in cases {
+            assert_eq!(refused, Some(expected), "{}", expected.reason());
+        }
+        let reasons = cases
+            .iter()
+            .map(|(_, expected)| expected.reason())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(reasons.len(), cases.len());
     }
 }

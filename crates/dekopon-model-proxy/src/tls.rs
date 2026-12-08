@@ -190,26 +190,57 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
 
 type Stamp = [Option<SystemTime>; 3];
 
-fn stamp(files: &TlsFiles) -> Stamp {
-    [&files.cert, &files.key, &files.client_ca].map(|path| {
-        std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .ok()
-    })
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+enum Source {
+    Mutual { files: TlsFiles, identity: String },
+    ServerOnly { cert: PathBuf, key: PathBuf },
+}
+
+impl Source {
+    fn stamp(&self) -> Stamp {
+        match self {
+            Self::Mutual { files, .. } => [
+                modified(&files.cert),
+                modified(&files.key),
+                modified(&files.client_ca),
+            ],
+            Self::ServerOnly { cert, key } => [modified(cert), modified(key), None],
+        }
+    }
+
+    fn config(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        match self {
+            Self::Mutual { files, identity } => server_config(files, identity),
+            Self::ServerOnly { cert, key } => server_only_config(cert, key),
+        }
+    }
 }
 
 struct Reloading {
-    files: TlsFiles,
-    identity: String,
+    source: Source,
     current: Mutex<(Stamp, TlsAcceptor)>,
 }
 
 impl Reloading {
+    fn new(source: Source) -> Result<Self, TlsError> {
+        let stamp = source.stamp();
+        let config = source.config()?;
+        Ok(Self {
+            current: Mutex::new((stamp, TlsAcceptor::from(config))),
+            source,
+        })
+    }
+
     fn acceptor(&self) -> TlsAcceptor {
-        let now = stamp(&self.files);
+        let now = self.source.stamp();
         let mut current = self.current.lock();
         if current.0 != now {
-            match server_config(&self.files, &self.identity) {
+            match self.source.config() {
                 Ok(config) => *current = (now, TlsAcceptor::from(config)),
                 Err(error) => {
                     tracing::warn!(target: "model", event = "proxy.tls_reload_failed", error = %error, "proxy.tls_reload_failed");
@@ -248,31 +279,31 @@ impl Listener {
         files: TlsFiles,
         identity: String,
     ) -> Result<Self, ListenError> {
-        let config = server_config(&files, &identity)?;
-        let tcp = TcpListener::bind(bind)
-            .await
-            .map_err(|source| ListenError::Bind { bind, source })?;
-        Ok(Self {
-            tcp,
-            tls: ListenerTls::Reloading(Reloading {
-                current: Mutex::new((stamp(&files), TlsAcceptor::from(config))),
-                files,
-                identity,
-            }),
-        })
+        let reloading = Reloading::new(Source::Mutual { files, identity })?;
+        Self::open(bind, ListenerTls::Reloading(reloading)).await
+    }
+
+    pub async fn bind_server_files(
+        bind: SocketAddr,
+        cert: PathBuf,
+        key: PathBuf,
+    ) -> Result<Self, ListenError> {
+        let reloading = Reloading::new(Source::ServerOnly { cert, key })?;
+        Self::open(bind, ListenerTls::Reloading(reloading)).await
     }
 
     pub async fn bind_server(
         bind: SocketAddr,
         config: Arc<ServerConfig>,
     ) -> Result<Self, ListenError> {
+        Self::open(bind, ListenerTls::Fixed(TlsAcceptor::from(config))).await
+    }
+
+    async fn open(bind: SocketAddr, tls: ListenerTls) -> Result<Self, ListenError> {
         let tcp = TcpListener::bind(bind)
             .await
             .map_err(|source| ListenError::Bind { bind, source })?;
-        Ok(Self {
-            tcp,
-            tls: ListenerTls::Fixed(TlsAcceptor::from(config)),
-        })
+        Ok(Self { tcp, tls })
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -428,13 +459,16 @@ mod tests {
     }
 
     async fn serve(fixture: &Fixture) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
-        let listener = Listener::bind(
+        run(Listener::bind(
             "127.0.0.1:0".parse().unwrap(),
             fixture.files.clone(),
             JAIL.to_owned(),
         )
         .await
-        .unwrap();
+        .unwrap())
+    }
+
+    fn run(listener: Listener) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
         let address = listener.local_addr().unwrap();
         let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -537,6 +571,31 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn server_only_files_reload_and_a_corrupt_replacement_keeps_the_current_certificate() {
+        let fixture = fixture();
+        let (address, _stop) = run(Listener::bind_server_files(
+            "127.0.0.1:0".parse().unwrap(),
+            fixture.files.cert.clone(),
+            fixture.files.key.clone(),
+        )
+        .await
+        .unwrap());
+        let served = |response: Result<String, std::io::Error>| {
+            response.is_ok_and(|response| response.ends_with("served"))
+        };
+        assert!(served(request(address, &fixture.server_ca, None).await));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        write(&fixture.files.cert, "not a certificate");
+        assert!(served(request(address, &fixture.server_ca, None).await));
+        let renewed_server_ca = Authority::new("renewed server ca");
+        let (cert, key) = renewed_server_ca.leaf(&["dekopon-gatewayd.test"], None, false);
+        write(&fixture.files.cert, &cert);
+        write(&fixture.files.key, &key);
+        assert!(served(request(address, &renewed_server_ca, None).await));
+        assert!(request(address, &fixture.server_ca, None).await.is_err());
     }
 
     #[test]
