@@ -561,6 +561,53 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
 }
 
+fn migrated_backup_restores_one_wake(stale: impl FnOnce(&Path, &Path)) {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    {
+        let acquired = acquire(&path);
+        let (store, _replay) = restored(&acquired, now);
+        once(&store, anchor(), "current", now);
+    }
+    let existing = directory.path().join(format!(
+        "state.sqlite.schema-{}.bak",
+        SchemaVersion::CURRENT
+    ));
+    stale(directory.path(), &existing);
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE later (id INTEGER) STRICT;",
+    ));
+    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let backup = migrated
+        .report
+        .migration
+        .as_ref()
+        .map(|migration| migration.backup.clone())
+        .expect("the migration reports its backup");
+    drop(migrated);
+    assert_eq!(backup, existing);
+    fs::rename(&backup, &path).unwrap();
+    let acquired = acquire(&path);
+    assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
+}
+
+#[test]
+fn a_stale_backup_is_replaced_at_the_next_migration() {
+    migrated_backup_restores_one_wake(|directory, existing| {
+        let older = directory.join("older.sqlite");
+        drop(acquire(&older));
+        fs::rename(&older, existing).unwrap();
+    });
+}
+
+#[test]
+fn a_torn_backup_is_replaced() {
+    migrated_backup_restores_one_wake(|_, existing| fs::write(existing, b"torn").unwrap());
+}
+
 #[test]
 fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();

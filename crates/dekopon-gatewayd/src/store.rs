@@ -7,7 +7,7 @@ pub(crate) use settings::SettingsWriteError;
 
 use std::{
     collections::BTreeMap,
-    fs::{DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -570,9 +570,15 @@ fn backup(
     version: SchemaVersion,
 ) -> Result<PathBuf, StoreError> {
     let backup = version.backup_path(path);
-    if !backup.exists() {
-        connection.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+    let mut partial = backup.clone().into_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    match fs::remove_file(&partial) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
     }
+    connection.execute("VACUUM INTO ?1", [partial.to_string_lossy()])?;
+    fs::rename(&partial, &backup)?;
     Ok(backup)
 }
 
