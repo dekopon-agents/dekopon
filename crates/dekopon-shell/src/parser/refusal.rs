@@ -56,7 +56,6 @@ pub(crate) enum Refusal {
     },
     UnexpectedRightParen,
     UnterminatedSubstitution,
-    UnterminatedHereDocument,
     DuplicationOrder {
         source: Stream,
         copied: Stream,
@@ -171,7 +170,6 @@ impl std::fmt::Display for Refusal {
             Self::UnexpectedToken { kind } => write!(formatter, "unexpected {kind}"),
             Self::UnexpectedRightParen => formatter.write_str("unexpected `)`"),
             Self::UnterminatedSubstitution => formatter.write_str("unterminated $( ... )"),
-            Self::UnterminatedHereDocument => formatter.write_str("unterminated here-document"),
             Self::DuplicationOrder { source, copied } => write!(formatter, "`{}>&{}` must come after the redirection of stream {}, not before it: write `> name {}>&{}` rather than `{}>&{} > name`", source.descriptor(), copied.descriptor(), copied.descriptor(), source.descriptor(), copied.descriptor(), source.descriptor(), copied.descriptor()),
             Self::ExpectedReserved { expected, context } => write!(formatter, "expected `{expected}` in {}", context.name()),
             Self::UnexpectedAfterCommand { other } => write!(formatter, "unexpected {other} after a command"),

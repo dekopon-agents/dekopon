@@ -2429,6 +2429,27 @@ fn a_here_document_replaces_what_a_pipe_would_have_supplied() {
 }
 
 #[test]
+fn here_documents_on_one_line_fill_in_header_order() {
+    assert_eq!(output("cat <<A; cat <<B\na\nA\nb\nB"), "ab");
+}
+
+#[test]
+fn a_header_inside_a_compound_command_reads_its_body_after_the_line() {
+    for script in [
+        "f() { cat <<E; }\nbody\nE\nf",
+        "case x in x) cat <<E;; esac\nbody\nE",
+        "if true; then cat <<E; fi\nbody\nE",
+    ] {
+        assert_eq!(output(script), "body", "{script}");
+    }
+}
+
+#[test]
+fn a_header_line_continues_into_a_pipe_and_an_and_list() {
+    assert_eq!(output("cat <<E | wc -l && echo ok\na\nb\nE"), "2\nok");
+}
+
+#[test]
 fn a_here_document_body_charges_the_value_byte_ceiling() {
     let body = "x".repeat(4096);
     let outcome = run_with(

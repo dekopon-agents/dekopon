@@ -13,8 +13,8 @@ use crate::{
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assignment, Background,
         CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
-        FunctionDefinition, IfStatement, Pattern, Pipeline, Program, Redirect, RedirectTarget,
-        SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        FunctionDefinition, HereDocument, IfStatement, Pattern, Pipeline, Program, Redirect,
+        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     lexer::{Lexer, Token, TokenKind},
 };
@@ -57,9 +57,6 @@ pub(crate) fn parse_substitution(
     parser.substitution = true;
     let result = parser.parse_program(&[]);
     if let Some(error) = parser.lex_error.take() {
-        if let Some(close) = parser.lexer.pending_here_doc_close() {
-            parse_nested(&source[..close + 1], depth, line)?;
-        }
         return Err(error);
     }
     let program = result?;
@@ -70,13 +67,7 @@ pub(crate) fn parse_substitution(
     let end = token.offset + 1;
     match &token.kind {
         TokenKind::RightParen => {
-            if parser.lexer.offset() != end {
-                // Reparse the bounded prefix to preserve the here-document's delimiter-specific refusal.
-                return parse_nested(&source[..end], depth, line).and(Err(ParseError::refused(
-                    token_line,
-                    Refusal::UnterminatedHereDocument,
-                )));
-            }
+            parser.lexer.bodies_read()?;
             Ok((program, end))
         }
         kind @ (TokenKind::Word(_)
@@ -169,6 +160,10 @@ impl<'a> Parser<'a> {
 
     fn peek(&mut self) -> Option<&Token> {
         self.token_at(self.position)
+    }
+
+    fn read_pending_bodies(&mut self) {
+        while self.lexer.bodies_pending() && self.token_at(self.tokens.len()).is_some() {}
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -740,7 +735,7 @@ impl<'a> Parser<'a> {
         let mut assignments = Vec::new();
         let mut words = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
-        let mut here_doc: Option<Word> = None;
+        let mut here_doc: Option<HereDocument> = None;
         let mut after_empty_assignment = false;
 
         loop {
@@ -787,14 +782,15 @@ impl<'a> Parser<'a> {
                     let line = self.line();
                     return Err(ParseError::refused(line, Refusal::UnexpectedRightParen));
                 }
-                Some(TokenKind::HereDoc(word)) => {
+                Some(TokenKind::HereDoc(body)) => {
                     let line = self.line();
                     self.position += 1;
                     if here_doc.is_some() {
+                        self.read_pending_bodies();
                         return Err(ParseError::refused(line, Refusal::MultipleHereDocuments));
                     }
                     after_empty_assignment = false;
-                    here_doc = Some(word);
+                    here_doc = Some(body);
                 }
                 Some(TokenKind::LessParen) => {
                     let line = self.line();
@@ -1768,7 +1764,11 @@ mod tests {
     fn a_here_document_becomes_the_command_input() {
         let command = simple_command_of("jq . <<EOF\n{\"a\": 1}\nEOF\n");
         assert_eq!(command.words.len(), 2);
-        let body = command.here_doc.as_ref().expect("a here-document");
+        let body = command
+            .here_doc
+            .as_ref()
+            .and_then(crate::ast::HereDocument::body)
+            .expect("a here-document");
         assert_eq!(body.as_literal(), Some("{\"a\": 1}"));
     }
 

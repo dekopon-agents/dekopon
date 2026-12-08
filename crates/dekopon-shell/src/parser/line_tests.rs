@@ -1,4 +1,5 @@
 use super::{Construct, ParseError, Refusal, parse};
+use crate::lexer::LexError;
 
 const MISSING_THEN: Refusal = Refusal::ExpectedReserved {
     expected: "then",
@@ -58,4 +59,29 @@ fn arithmetic_scanning_preserves_the_offending_characters_line() {
 #[test]
 fn each_pending_here_document_uses_its_actual_body_line() {
     assert_refusal_line("cat <<A <<B\nx\nA\n\n$(if true)\nB\n", 5, MISSING_THEN);
+}
+
+#[test]
+fn a_backtick_after_a_case_pattern_close_on_a_header_line_is_refused_on_that_line() {
+    assert_eq!(
+        parse("cat <<EOF; case a in a) `x`").expect_err("script is refused"),
+        ParseError::lexical(1, LexError::Backtick)
+    );
+}
+
+#[test]
+fn a_backtick_after_a_function_close_on_a_header_line_is_refused_on_that_line() {
+    assert_eq!(
+        parse("cat <<EOF; f() `x`").expect_err("script is refused"),
+        ParseError::lexical(1, LexError::Backtick)
+    );
+}
+
+#[test]
+fn a_backtick_after_completed_here_documents_is_refused_on_its_own_line() {
+    assert_eq!(
+        parse("cat <<EOF; cat <<'END'; f() { true; }\nhi\nEOF\nEND\n`x`")
+            .expect_err("script is refused"),
+        ParseError::lexical(5, LexError::Backtick)
+    );
 }
