@@ -771,6 +771,45 @@ fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
 }
 
 #[test]
+fn a_quoted_case_pattern_releases_each_discarded_replacement() {
+    let pattern = "${s//x/}".repeat(9);
+    let outcome = run_with(
+        &format!("s=xxxxxxxxxxxxxxxx; case \"\" in \"{pattern}\") echo done;; esac"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+}
+
+#[test]
+fn strip_and_replace_reuse_the_charge_of_a_joined_source() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    for expansion in [
+        "${a[*]#${a[*]}}",
+        "${a[*]%${a[*]}}",
+        "${a[*]/${a[*]}/x}",
+        "${a[*]//${a[*]}/x}",
+    ] {
+        let outcome = run_with(
+            &format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); y={expansion}; echo done"),
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{expansion}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, "done", "{expansion}");
+    }
+}
+
+#[test]
 fn unset_references_in_a_local_word_charge_nothing() {
     let references = "$u".repeat(48);
     let outcome = run_with(

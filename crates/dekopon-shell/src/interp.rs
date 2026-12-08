@@ -3133,6 +3133,19 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn charge_uncovered(
+        &self,
+        value: &Value,
+        mark: usize,
+    ) -> Result<dekopon_process::RetainedBytes, LimitExceeded> {
+        let covered = self.expansion_charges[mark..]
+            .iter()
+            .map(dekopon_process::RetainedBytes::bytes)
+            .sum::<u64>();
+        self.budget
+            .charge_value_bytes(value_bytes(value).saturating_sub(covered))
+    }
+
     fn join_expanded(&mut self, mark: usize, fields: Vec<String>) -> Result<String, LimitExceeded> {
         if fields.len() <= 1 {
             return Ok(fields.into_iter().next().unwrap_or_default());
@@ -3596,15 +3609,16 @@ impl<'a> Evaluator<'a> {
                     self.record_text(spans, &text, Protection::Quoted)?;
                 }
                 WordPart::Parameter(parameter) => {
+                    let mark = self.expansion_charges.len();
                     if context != FieldContext::Fields {
                         self.expand_parameter_fields(
                             parameter,
                             spans,
                             FieldContext::QuotedCasePattern,
                         )?;
+                        self.expansion_charges.truncate(mark);
                         continue;
                     }
-                    let mark = self.expansion_charges.len();
                     let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
                     if splits_inside_quotes(parameter) {
                         let protection = match parameter {
@@ -4287,7 +4301,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             Modifier::StripPrefix(pattern) => {
-                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
+                let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
                 let mut text = into_text(value);
@@ -4298,7 +4312,7 @@ impl<'a> Evaluator<'a> {
                 Value::String(text)
             }
             Modifier::StripSuffix(pattern) => {
-                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
+                let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 drop(source);
                 let mut text = into_text(value);
@@ -4313,7 +4327,7 @@ impl<'a> Evaluator<'a> {
                 pattern,
                 replacement,
             } => {
-                let source = self.budget.charge_value_bytes(value_bytes(&value))?;
+                let source = self.charge_uncovered(&value, mark)?;
                 let (pattern, _pattern_charge) = self.literal_pattern(pattern, output)?;
                 let replacement = self.expand_preserved_fields(&replacement.parts, output)?;
                 let (replacement, _replacement_charge) = self.joined(replacement)?;
