@@ -1,5 +1,6 @@
-# Discord. Create a bot in the developer portal, enable its Message Content intent for any route
-# beyond direct messages, and export its token under this name.
+# Discord. In the developer portal create an application and its bot, copy the bot token into
+# DISCORD_BOT_TOKEN, enable the Message Content intent for any route beyond direct messages, and
+# invite the bot to your server with the bot scope.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:

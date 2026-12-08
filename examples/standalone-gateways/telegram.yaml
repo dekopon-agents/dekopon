@@ -1,5 +1,5 @@
-# Telegram. Create a bot with @BotFather and export its token under this name. A bot with a webhook
-# set cannot long-poll: clear it first with the Bot API's deleteWebhook.
+# Telegram. Message @BotFather, send /newbot, and export the token it returns as TELEGRAM_BOT_TOKEN.
+# A bot with a webhook set cannot long-poll: clear it first with the Bot API's deleteWebhook.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:

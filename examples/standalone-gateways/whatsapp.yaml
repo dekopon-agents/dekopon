@@ -1,6 +1,12 @@
-# WhatsApp Cloud API. The listener stays on loopback; point Meta's webhook at it through HTTPS
-# forwarding you run yourself (a reverse proxy or tunnel), never an all-interface bind. Meta signs
-# each delivery with the app secret, and unsigned ones are refused.
+# WhatsApp Cloud API.
+# 1. In Meta for Developers, create a Business app and add the WhatsApp product; its WhatsApp
+#    Business account and test phone number supply wabaId and phoneNumberId below.
+# 2. Export the app secret (App settings, Basic) as WHATSAPP_APP_SECRET, a system-user access token
+#    with whatsapp_business_messaging as WHATSAPP_ACCESS_TOKEN, and any string you choose as
+#    WHATSAPP_VERIFY_TOKEN.
+# 3. The listener stays on loopback. Point the app's webhook callback, with that verify token, at
+#    HTTPS forwarding you run yourself (a reverse proxy or tunnel), never an all-interface bind.
+#    Meta signs each delivery with the app secret, and unsigned ones are refused.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:

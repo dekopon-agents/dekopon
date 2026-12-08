@@ -1,6 +1,7 @@
-# GitHub webhook. Add a repository webhook with a secret, content type application/json, pointing
-# at your HTTPS forwarding of this loopback listener. The gateway discards replies, so nothing is
-# posted back to GitHub: the agent can only act through providers the broker grants.
+# GitHub webhook. Choose a random secret and export it as GITHUB_WEBHOOK_SECRET. Add a repository
+# webhook with that secret, content type application/json, pointing at HTTPS forwarding you run
+# yourself for this loopback listener. The gateway discards replies, so nothing is posted back to
+# GitHub: the agent can only act through providers the broker grants.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:
