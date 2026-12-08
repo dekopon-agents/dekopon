@@ -116,7 +116,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     const OPERATOR_TEXT: &str = "Operator-authored fixture content ";
     let long_authored = format!("{}end.", OPERATOR_TEXT.repeat(400));
     let app = router(
-        routes_with_authored_prompt(&long_authored).await,
+        routes_with_authored_prompt(&long_authored, true).await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
         Some(Arc::clone(&store)),
     )
@@ -222,6 +222,7 @@ fn assert_private_view(bytes: &[u8], progress_detail: &str, source: &str, hidden
     assert_eq!(view["effective"]["progressDetail"], progress_detail);
     assert_eq!(view["effective"]["promptInstructionsSource"], source);
     assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
+    assert_eq!(view["defaults"]["privatePromptOverrides"], true);
     assert!(view["defaults"].get("promptInstructions").is_none());
     assert!(view["effective"].get("promptInstructions").is_none());
     assert!(
