@@ -590,19 +590,15 @@ pub(crate) mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.server_ca.der().clone()).unwrap();
         let (cert, key) = &pki.jail;
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            rustls::pki_types::pem::PemObject::pem_slice_iter(cert.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-            rustls::pki_types::pem::PemObject::from_pem_slice(key.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                rustls::pki_types::pem::PemObject::pem_slice_iter(cert.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                rustls::pki_types::pem::PemObject::from_pem_slice(key.as_bytes()).unwrap(),
+            )
+            .unwrap();
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect("dekopon-gatewayd.test".try_into().unwrap(), stream)
