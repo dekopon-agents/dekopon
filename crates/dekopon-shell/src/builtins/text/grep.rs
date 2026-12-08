@@ -2,7 +2,7 @@ use clap::{Arg, ArgAction, Command};
 
 use crate::builtins::{CommandFailure, parse_flags, text::lines::parse_count};
 
-use super::{Pattern, build_extended, check_extended_length};
+use super::{Pattern, check_extended_length};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GrepMode {
@@ -115,31 +115,12 @@ fn compile_patterns(
     ignore_case: bool,
     extended: bool,
 ) -> Result<Vec<Pattern>, CommandFailure> {
-    if !pattern.contains('\n') {
-        return Ok(vec![Pattern::compile(
-            "grep",
-            pattern,
-            ignore_case,
-            extended,
-        )?]);
-    }
     if extended {
         check_extended_length("grep", pattern)?;
-        let alternation = pattern
-            .split('\n')
-            .map(|line| format!("(?:{line})"))
-            .collect::<Vec<_>>()
-            .join("|");
-        return Ok(vec![Pattern::Extended(build_extended(
-            "grep",
-            &alternation,
-            pattern,
-            ignore_case,
-        )?)]);
     }
     pattern
         .split('\n')
-        .map(|line| Pattern::compile("grep", line, ignore_case, false))
+        .map(|line| Pattern::compile("grep", line, ignore_case, extended))
         .collect()
 }
 
@@ -199,6 +180,35 @@ mod tests {
             assert_eq!(with(&["-c"]), json!(2), "{flags:?}");
             assert_eq!(with(&["-v"]), json!("banana"), "{flags:?}");
         }
+    }
+
+    #[test]
+    fn each_line_of_an_e_pattern_compiles_on_its_own() {
+        let failure = run_test(Builtin::Grep, &["-E", "a(\n)b"], json!("a\nb"))
+            .expect_err("neither line is a regex on its own");
+        assert!(
+            format!("{failure:?}").contains("closing ')'"),
+            "{failure:?}"
+        );
+        let input = json!("apple\nbanana\ncherry");
+        for pattern in [
+            "(?x)apple # note\ncherry",
+            "(?P<fruit>apple)\n(?P<fruit>cherry)",
+        ] {
+            assert_eq!(
+                grep(&["-E", pattern], input.clone()).value,
+                json!("apple\ncherry"),
+                "{pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_e_length_limit_covers_the_whole_multi_line_argument() {
+        let pattern = vec!["a"; 600].join("\n");
+        let failure = run_test(Builtin::Grep, &["-E", &pattern], json!("a"))
+            .expect_err("the limit is on the argument, not each line");
+        assert!(format!("{failure:?}").contains("the limit"), "{failure:?}");
     }
 
     #[test]
