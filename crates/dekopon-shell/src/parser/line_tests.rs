@@ -84,3 +84,37 @@ fn element_assignment_with_an_expanded_index_is_refused() {
 fn append_text_in_an_argument_still_parses() {
     parse("echo out+=x a[0]=x").expect("arguments are not assignments");
 }
+
+#[test]
+fn element_assignment_with_a_spaced_index_is_refused() {
+    assert_refusal_line("a[1 + 1]=x; echo done", 1, Refusal::ElementAssignment);
+}
+
+#[test]
+fn element_assignment_with_a_parenthesized_index_is_refused() {
+    assert_refusal_line("\na[(1)]=x", 2, Refusal::ElementAssignment);
+}
+
+#[test]
+fn empty_array_append_is_refused_as_an_append() {
+    assert_refusal_line("arr+=()", 1, Refusal::AppendAssignment);
+}
+
+#[test]
+fn empty_element_array_assignments_are_refused_as_elements() {
+    assert_refusal_line("a[0]=()", 1, Refusal::ElementAssignment);
+    assert_refusal_line("a[0]+=()", 1, Refusal::ElementAssignment);
+}
+
+#[test]
+fn empty_array_append_is_refused_inside_functions_and_substitutions() {
+    assert_refusal_line("f() {\n  arr+=()\n}", 2, Refusal::AppendAssignment);
+    assert_refusal_line("x=$(arr+=())", 1, Refusal::AppendAssignment);
+}
+
+#[test]
+fn a_bracketed_command_word_without_an_assignment_still_parses() {
+    parse("echo a[1 + 1]=x").expect("arguments are not assignments");
+    parse("a[1 + 1] x").expect("a subscript closed without `=` is a command word");
+    parse("a[1 2\necho b]=x").expect("a subscript does not span lines");
+}

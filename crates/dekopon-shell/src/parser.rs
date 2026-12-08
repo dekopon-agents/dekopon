@@ -365,6 +365,9 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
 
+        if self.unsupported_assignment().is_some() {
+            return Ok(None);
+        }
         let line = self.line();
         if !is_valid_name(&name) {
             return Err(ParseError::refused(
@@ -736,6 +739,58 @@ impl<'a> Parser<'a> {
         true
     }
 
+    fn unsupported_assignment(&mut self) -> Option<Refusal> {
+        let Some(TokenKind::Word(word)) = self.peek_kind() else {
+            return None;
+        };
+        let word = word.clone();
+        let first = match word.parts.first()? {
+            WordPart::Literal(text) => text,
+            WordPart::Asset(_)
+            | WordPart::SingleQuoted(_)
+            | WordPart::DoubleQuoted(_)
+            | WordPart::Parameter(_)
+            | WordPart::CommandSubstitution(_)
+            | WordPart::Arithmetic(_) => return None,
+        };
+        if let Some(equals) = first.find('=')
+            && let Some(name) = first[..equals].strip_suffix('+')
+            && is_valid_name(name)
+        {
+            return Some(Refusal::AppendAssignment);
+        }
+        let bracket = first.find('[')?;
+        if !is_valid_name(&first[..bracket]) {
+            return None;
+        }
+        let mut depth = 1;
+        let mut closed = closes_subscript(&mut depth, &first[bracket + 1..])
+            .or_else(|| parts_close_subscript(&mut depth, &word.parts[1..]));
+        let mut position = self.position;
+        while closed.is_none() {
+            position += 1;
+            match &self.token_at(position)?.kind {
+                TokenKind::Word(next) => closed = parts_close_subscript(&mut depth, &next.parts),
+                TokenKind::LeftParen | TokenKind::RightParen => {}
+                TokenKind::Pipe
+                | TokenKind::Semicolon
+                | TokenKind::DoubleSemicolon
+                | TokenKind::Newline
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+                | TokenKind::Ampersand
+                | TokenKind::LeftBrace
+                | TokenKind::RightBrace
+                | TokenKind::Redirect { .. }
+                | TokenKind::Duplicate { .. }
+                | TokenKind::Less
+                | TokenKind::HereDoc(_)
+                | TokenKind::LessParen => return None,
+            }
+        }
+        closed?.then_some(Refusal::ElementAssignment)
+    }
+
     fn parse_simple_command(&mut self) -> Result<SimpleCommand, ParseError> {
         let mut assignments = Vec::new();
         let mut words = Vec::new();
@@ -750,7 +805,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     if words.is_empty()
-                        && let Some(refusal) = unsupported_assignment(&word)
+                        && let Some(refusal) = self.unsupported_assignment()
                     {
                         let line = self.line();
                         return Err(ParseError::refused(line, refusal));
@@ -884,28 +939,33 @@ fn is_valid_name(name: &str) -> bool {
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-fn unsupported_assignment(word: &Word) -> Option<Refusal> {
-    let WordPart::Literal(first) = word.parts.first()? else {
-        return None;
-    };
-    if let Some(equals) = first.find('=')
-        && let Some(name) = first[..equals].strip_suffix('+')
-        && is_valid_name(name)
-    {
-        return Some(Refusal::AppendAssignment);
+fn closes_subscript(depth: &mut usize, text: &str) -> Option<bool> {
+    for (index, character) in text.char_indices() {
+        match character {
+            '[' => *depth += 1,
+            ']' => {
+                *depth -= 1;
+                if *depth == 0 {
+                    let rest = &text[index + 1..];
+                    return Some(rest.starts_with('=') || rest.starts_with("+="));
+                }
+            }
+            _ => {}
+        }
     }
-    let bracket = first.find('[')?;
-    if !is_valid_name(&first[..bracket]) {
-        return None;
-    }
-    let index_closed = |text: &str| text.contains("]=") || text.contains("]+=");
-    let closed = index_closed(&first[bracket..])
-        || word
-            .parts
-            .iter()
-            .skip(1)
-            .any(|part| matches!(part, WordPart::Literal(text) if index_closed(text)));
-    closed.then_some(Refusal::ElementAssignment)
+    None
+}
+
+fn parts_close_subscript(depth: &mut usize, parts: &[WordPart]) -> Option<bool> {
+    parts.iter().find_map(|part| match part {
+        WordPart::Literal(text) => closes_subscript(depth, text),
+        WordPart::Asset(_)
+        | WordPart::SingleQuoted(_)
+        | WordPart::DoubleQuoted(_)
+        | WordPart::Parameter(_)
+        | WordPart::CommandSubstitution(_)
+        | WordPart::Arithmetic(_) => None,
+    })
 }
 
 fn split_assignment(word: &Word) -> Option<(String, Word)> {
