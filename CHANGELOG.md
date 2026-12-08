@@ -11,6 +11,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Added
 
+- sed takes `-n`, line-number and `$` addresses and ranges, the `p`, `d` and `q` commands, the `s///p` flag and a buffer operand, as GNU sed does, so `sed -n '120,180p'` prints a slice.
 - `memory.level: thread | channel` on persistent routes, default `thread`: a Slack group DM keeps one history per thread, and `channel` keeps one history across the group DM's threads.
 
 ### Changed
