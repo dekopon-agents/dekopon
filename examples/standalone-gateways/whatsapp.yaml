@@ -1,0 +1,43 @@
+# WhatsApp Cloud API.
+# 1. In Meta for Developers, create a Business app and add the WhatsApp product; its WhatsApp
+#    Business account and test phone number supply wabaId and phoneNumberId below.
+# 2. Export the app secret (App settings, Basic) as WHATSAPP_APP_SECRET, a system-user access token
+#    with whatsapp_business_messaging as WHATSAPP_ACCESS_TOKEN, and any string you choose as
+#    WHATSAPP_VERIFY_TOKEN.
+# 3. The listener stays on loopback. Point the app's webhook callback, with that verify token, at
+#    HTTPS forwarding you run yourself (a reverse proxy or tunnel), never an all-interface bind.
+#    Meta signs each delivery with the app secret, and unsigned ones are refused.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: whatsapp
+    kind: whatsappCloudApi
+    appSecretEnv: WHATSAPP_APP_SECRET
+    verifyTokenEnv: WHATSAPP_VERIFY_TOKEN
+    accessTokenEnv: WHATSAPP_ACCESS_TOKEN
+    bind: 127.0.0.1:9080
+    callbackPath: /webhooks/whatsapp
+    wabaId: "123456789012345"
+    phoneNumberId: "109876543210987"
+    graphApiVersion: v25.0
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: whatsapp
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000
