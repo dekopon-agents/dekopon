@@ -83,60 +83,102 @@ struct StreamBody {
     upload: Arc<Upload>,
 }
 
-#[derive(Default)]
-struct UploadState {
-    failure: Option<AssetIoError>,
-    reading: bool,
+enum UploadState {
+    Open,
+    Reading,
+    Draining,
+    Failed(AssetIoError),
+    Closed(Option<AssetIoError>),
 }
 
 struct Upload(tokio::sync::watch::Sender<UploadState>);
 
 impl Default for Upload {
     fn default() -> Self {
-        Self(tokio::sync::watch::Sender::new(UploadState::default()))
+        Self(tokio::sync::watch::Sender::new(UploadState::Open))
     }
 }
 
 impl Upload {
-    fn start(self: &Arc<Self>) -> Reading {
-        self.0.send_modify(|state| state.reading = true);
-        Reading(Arc::clone(self))
+    fn start(self: &Arc<Self>) -> Option<Reading> {
+        self.0
+            .send_if_modified(|state| match state {
+                UploadState::Open => {
+                    *state = UploadState::Reading;
+                    true
+                }
+                UploadState::Reading
+                | UploadState::Draining
+                | UploadState::Failed(_)
+                | UploadState::Closed(_) => false,
+            })
+            .then(|| Reading(Some(Arc::clone(self))))
     }
 
-    fn fail(&self, failure: AssetIoError) {
+    fn finish(&self, failure: Option<AssetIoError>) {
         self.0.send_modify(|state| {
-            state.failure.get_or_insert(failure);
+            *state = match (std::mem::replace(state, UploadState::Closed(None)), failure) {
+                (UploadState::Reading, None) => UploadState::Open,
+                (UploadState::Reading, Some(failure)) => UploadState::Failed(failure),
+                (UploadState::Draining, failure) => UploadState::Closed(failure),
+                (
+                    unchanged @ (UploadState::Open
+                    | UploadState::Failed(_)
+                    | UploadState::Closed(_)),
+                    _,
+                ) => unchanged,
+            };
         });
     }
 
-    async fn settle(&self) -> Option<AssetIoError> {
-        let mut settled = self.0.subscribe();
-        let state = settled.wait_for(|state| !state.reading).await.ok()?;
-        state.failure.as_ref().map(duplicate)
+    async fn close(&self) -> Option<AssetIoError> {
+        self.0.send_modify(|state| {
+            *state = match std::mem::replace(state, UploadState::Closed(None)) {
+                UploadState::Open => UploadState::Closed(None),
+                UploadState::Reading => UploadState::Draining,
+                UploadState::Failed(failure) => UploadState::Closed(Some(failure)),
+                unchanged @ (UploadState::Draining | UploadState::Closed(_)) => unchanged,
+            };
+        });
+        let mut closed = self.0.subscribe();
+        let state = closed
+            .wait_for(|state| match state {
+                UploadState::Closed(_) => true,
+                UploadState::Open
+                | UploadState::Reading
+                | UploadState::Draining
+                | UploadState::Failed(_) => false,
+            })
+            .await
+            .ok()?;
+        match &*state {
+            UploadState::Closed(outcome) => outcome.as_ref().map(duplicate),
+            UploadState::Open
+            | UploadState::Reading
+            | UploadState::Draining
+            | UploadState::Failed(_) => None,
+        }
     }
 }
 
-struct Reading(Arc<Upload>);
+struct Reading(Option<Arc<Upload>>);
 
 impl Reading {
-    fn finish<T>(self, result: io::Result<T>) -> Result<T, AssetIoError> {
-        result.map_err(|error| {
-            let failure = AssetIoError::from(error);
-            self.0.fail(duplicate(&failure));
-            failure
-        })
+    fn finish<T>(mut self, result: io::Result<T>) -> Result<T, AssetIoError> {
+        let result = result.map_err(AssetIoError::from);
+        if let Some(upload) = self.0.take() {
+            upload.finish(result.as_ref().err().map(duplicate));
+        }
+        result
     }
 }
 
+// A read whose closure never finished (a panic or a cancelled job) still failed the upload.
 impl Drop for Reading {
     fn drop(&mut self) {
-        let panicked = std::thread::panicking();
-        self.0.0.send_modify(|state| {
-            if panicked {
-                state.failure.get_or_insert(AssetIoError::Worker);
-            }
-            state.reading = false;
-        });
+        if let Some(upload) = self.0.take() {
+            upload.finish(Some(AssetIoError::Worker));
+        }
     }
 }
 
@@ -221,7 +263,6 @@ impl Body for StreamBody {
                             failure = dekopon_core::TaskOutcome::from(failure).category(),
                             "http.asset.worker.failed"
                         );
-                        this.upload.fail(AssetIoError::Worker);
                         return Poll::Ready(Some(Err(AssetIoError::Worker)));
                     }
                 };
@@ -239,7 +280,10 @@ impl Body for StreamBody {
                 } else {
                     let span = this.span.clone();
                     let jobs = active.part.file.jobs().clone();
-                    let reading = this.upload.start();
+                    let Some(reading) = this.upload.start() else {
+                        this.parts.clear();
+                        return Poll::Ready(None);
+                    };
                     this.pending = Some(
                         jobs.spawn(move || span.in_scope(|| reading.finish(read_chunk(active)))),
                     );
@@ -418,22 +462,20 @@ impl BufferedHttpClient {
             body: Vec::new(),
         };
         let result = self.exchange(head, body, lengths, directory).await;
-        let upload = upload.settle().await;
-        self.select(result, upload)
+        let spool = upload.close().await;
+        self.select(result, spool)
     }
 
     fn select(
         &mut self,
         result: Result<StreamedResponse, HttpError>,
-        upload: Option<AssetIoError>,
+        spool: Option<AssetIoError>,
     ) -> Result<StreamedResponse, HttpError> {
-        let Some(failure) = upload else {
-            return result;
-        };
-        let spool = self.asset_error(failure);
-        match result {
-            Err(error) if super::PolicyViolation::from_error(&error).is_some() => Err(error),
-            _ => Err(spool),
+        let spool = spool.map(|failure| self.asset_error(failure));
+        match (result, spool) {
+            (Err(error), _) if super::PolicyViolation::from_error(&error).is_some() => Err(error),
+            (_, Some(spool)) => Err(spool),
+            (result, None) => result,
         }
     }
 
@@ -1185,8 +1227,28 @@ mod tests {
         server.join();
     }
 
-    #[tokio::test]
-    async fn a_failed_upload_read_over_http2_blames_the_spool() {
+    struct H2Server {
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    }
+
+    impl H2Server {
+        async fn accept(
+            self,
+        ) -> (
+            http::Request<h2::RecvStream>,
+            h2::server::SendResponse<Bytes>,
+        ) {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            let tls = self.acceptor.accept(stream).await.unwrap();
+            let mut connection = h2::server::handshake(tls).await.unwrap();
+            let accepted = connection.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while let Some(Ok(_)) = connection.accept().await {} });
+            accepted
+        }
+    }
+
+    async fn h2_fixture(max_request_bytes: u64) -> (H2Server, BufferedHttpClient, String) {
         let certified =
             rcgen::generate_simple_self_signed(vec!["fixture.example.test".to_owned()]).unwrap();
         let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
@@ -1206,27 +1268,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let authority = format!("fixture.example.test:{}", address.port());
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let tls = acceptor.accept(stream).await.unwrap();
-            let mut connection = h2::server::handshake(tls).await.unwrap();
-            let (request, _respond) = connection.accept().await.unwrap().unwrap();
-            let mut body = request.into_body();
-            tokio::spawn(async move { while let Some(Ok(_)) = connection.accept().await {} });
-            while let Some(Ok(_)) = body.data().await {}
-        });
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("input");
-        std::fs::write(&path, b"ab").unwrap();
         let pin =
             crate::LoopbackHttpsPin::new(&authority, address, certified.cert.pem().into_bytes())
                 .unwrap();
-        let mut client = BufferedHttpClient::authorized(
+        let client = BufferedHttpClient::authorized(
             HttpConstraints {
                 allowed_hosts: vec![authority.clone()],
                 allowed_methods: vec!["POST".to_owned()],
                 max_requests: 1,
-                max_request_bytes: 1024,
+                max_request_bytes,
                 max_response_bytes: 1024,
                 allow_plaintext_loopback: false,
                 propagate_trace: false,
@@ -1240,21 +1290,42 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        let file = FilePart {
+        (
+            H2Server { listener, acceptor },
+            client,
+            format!("https://{authority}/"),
+        )
+    }
+
+    fn input_part(root: &std::path::Path, stored: &[u8], decoded_bytes: u64) -> FilePart {
+        let path = root.join("input");
+        std::fs::write(&path, stored).unwrap();
+        FilePart {
             file: AssetReader::input(File::open(path).unwrap(), Default::default()),
             stored: Representation::Identity,
             wire: Representation::Identity,
-            decoded_bytes: 4,
+            decoded_bytes,
             id: Some(1),
             content_type: "text/plain".to_owned(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_read_over_http2_blames_the_spool() {
+        let (server, mut client, uri) = h2_fixture(1024).await;
+        let server = tokio::spawn(async move {
+            let (request, _respond) = server.accept().await;
+            let mut body = request.into_body();
+            while let Some(Ok(_)) = body.data().await {}
+        });
+        let root = tempfile::tempdir().unwrap();
         let error = client
             .stream(
                 StreamedRequest {
                     method: "POST".to_owned(),
-                    uri: format!("https://{authority}/"),
+                    uri,
                     headers: vec![],
-                    body: vec![Part::Asset(file)],
+                    body: vec![Part::Asset(input_part(root.path(), b"ab", 4))],
                 },
                 &AssetDirectory::new(root.path().to_owned(), 1024),
             )
@@ -1267,7 +1338,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upload_failure_on_either_side_of_a_response_denial_keeps_the_denial() {
+    async fn no_asset_read_begins_after_the_exchange_completes_though_flow_control_reopens() {
+        let window = vec![b'x'; 100_000];
+        let (server, mut client, uri) = h2_fixture(1 << 20).await;
+        let (release, released) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (request, mut respond) = server.accept().await;
+            let mut response = respond
+                .send_response(
+                    http::Response::builder()
+                        .header("content-encoding", "br")
+                        .body(())
+                        .unwrap(),
+                    false,
+                )
+                .unwrap();
+            released.await.unwrap();
+            response.send_data(Bytes::new(), true).unwrap();
+            let mut body = request.into_body();
+            let mut received = Vec::new();
+            while let Some(Ok(chunk)) = body.data().await {
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                received.extend_from_slice(&chunk);
+            }
+            received
+        });
+        let root = tempfile::tempdir().unwrap();
+        let error = client
+            .stream(
+                StreamedRequest {
+                    method: "POST".to_owned(),
+                    uri,
+                    headers: vec![],
+                    body: vec![
+                        Part::Literal(window.clone()),
+                        Part::Literal(b"y".to_vec()),
+                        Part::Asset(input_part(root.path(), b"abcd", 4)),
+                    ],
+                },
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Protocol);
+        release.send(()).unwrap();
+        assert_eq!(server.await.unwrap(), [window, b"y".to_vec()].concat());
+        assert!(!client.asset_spool_failed());
+        assert!(!client.asset_over_budget());
+        assert_eq!(client.policy_violation(), None);
+    }
+
+    #[test]
+    fn a_read_admitted_before_the_exchange_completes_lands_its_failure_in_the_outcome() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let (mut body, _) = StreamBody::new(vec![
+                Part::Literal(b"[".to_vec()),
+                Part::Asset(input_part(root.path(), b"ab", 4)),
+            ])
+            .unwrap();
+            let upload = Arc::clone(&body.upload);
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let gate = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            running.await.unwrap();
+            std::future::poll_fn(|cx| {
+                assert!(matches!(
+                    Pin::new(&mut body).poll_frame(cx),
+                    Poll::Ready(Some(Ok(_)))
+                ));
+                assert!(Pin::new(&mut body).poll_frame(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let closing = tokio::spawn({
+                let upload = Arc::clone(&upload);
+                async move { upload.close().await }
+            });
+            tokio::task::yield_now().await;
+            assert!(!closing.is_finished());
+            assert!(matches!(*upload.0.borrow(), UploadState::Draining));
+            release.send(()).unwrap();
+            gate.await.unwrap();
+            assert!(matches!(
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await,
+                Some(Err(AssetIoError::Io {
+                    kind: io::ErrorKind::UnexpectedEof
+                }))
+            ));
+            let mut client = client("fixture.example.test:1", 1024, None);
+            let selected = client.select(
+                Err(http_error(ErrorCode::Protocol, "caught by the guest")),
+                closing.await.unwrap(),
+            );
+            client.record_request(&tracing::Span::none(), usize::MAX, &selected);
+            assert_eq!(
+                selected.err().map(|error| error.code),
+                Some(ErrorCode::Internal)
+            );
+            assert!(client.asset_spool_failed());
+            assert!(!client.asset_over_budget());
+            assert_eq!(client.policy_violation(), None);
+        });
+    }
+
+    #[tokio::test]
+    async fn an_upload_failure_before_or_after_a_response_denial_keeps_the_denial_and_the_spool_flag()
+     {
         let limit = crate::byte_limit_error(
             crate::ByteLimitKey::MaxResponseBytes,
             8,
@@ -1281,22 +1467,26 @@ mod tests {
             ),
             (echoed(), crate::PolicyViolation::Denied),
         ];
-        for late in [false, true] {
+        for failure_first in [true, false] {
             for kind in [io::ErrorKind::StorageFull, io::ErrorKind::UnexpectedEof] {
                 for (denial, violation) in denials.clone() {
                     let mut client = client("fixture.example.test:1", 1024, None);
                     let upload = Arc::new(Upload::default());
-                    let reading = upload.start();
-                    let settled = tokio::spawn({
-                        let upload = Arc::clone(&upload);
-                        async move { upload.settle().await }
-                    });
-                    if late {
+                    let reading = upload.start().unwrap();
+                    let spool = if failure_first {
+                        let _failed = reading.finish::<()>(Err(kind.into()));
+                        upload.close().await
+                    } else {
+                        let closing = tokio::spawn({
+                            let upload = Arc::clone(&upload);
+                            async move { upload.close().await }
+                        });
                         tokio::task::yield_now().await;
-                        assert!(!settled.is_finished());
-                    }
-                    let _failed = reading.finish::<()>(Err(kind.into()));
-                    let selected = client.select(Err(denial.clone()), settled.await.unwrap());
+                        assert!(!closing.is_finished());
+                        let _failed = reading.finish::<()>(Err(kind.into()));
+                        closing.await.unwrap()
+                    };
+                    let selected = client.select(Err(denial.clone()), spool);
                     client.record_request(&tracing::Span::none(), usize::MAX, &selected);
                     assert_eq!(selected.err(), Some(denial));
                     assert_eq!(client.policy_violation(), Some(violation));
@@ -1308,6 +1498,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn closing_and_read_admission_leave_no_window_for_another_read() {
+        let open = Arc::new(Upload::default());
+        assert!(open.close().await.is_none());
+        assert!(open.start().is_none());
+
+        let draining = Arc::new(Upload::default());
+        let reading = draining.start().unwrap();
+        let closing = tokio::spawn({
+            let upload = Arc::clone(&draining);
+            async move { upload.close().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(draining.start().is_none());
+        reading.finish(Ok(())).unwrap();
+        assert!(draining.start().is_none());
+        assert!(closing.await.unwrap().is_none());
+
+        let failed = Arc::new(Upload::default());
+        let _failed = failed
+            .start()
+            .unwrap()
+            .finish::<()>(Err(io::ErrorKind::UnexpectedEof.into()));
+        assert!(failed.start().is_none());
+        assert!(matches!(
+            failed.close().await,
+            Some(AssetIoError::Io {
+                kind: io::ErrorKind::UnexpectedEof
+            })
+        ));
+
+        let abandoned = Arc::new(Upload::default());
+        drop(abandoned.start().unwrap());
+        assert!(matches!(
+            abandoned.close().await,
+            Some(AssetIoError::Worker)
+        ));
     }
 
     #[tokio::test]
