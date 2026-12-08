@@ -6,7 +6,9 @@ use std::{
 
 use serde_json::Value;
 
-use super::{Evaluator, Frame, ShellOptions, reduce_charged, rendered_bytes, telemetry};
+use super::{
+    Evaluator, Frame, ShellOptions, StatusOrigin, reduce_charged, rendered_bytes, telemetry,
+};
 use crate::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal,
     builtins::CommandResult,
@@ -73,6 +75,8 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         shared_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,

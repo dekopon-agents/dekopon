@@ -499,6 +499,28 @@ fn break_and_continue_respect_nesting_levels() {
         ),
         "11\n21"
     );
+    let continued = output("for i in 1; do nosuchcmd || continue; done; echo $?");
+    assert_eq!(continued.lines().last(), Some("0"), "{continued}");
+    let read_loop = run(
+        "set -e\nprintf 'a\\n' | while true; do read -r l || break; echo \"$l\"; done\necho done",
+    );
+    assert_eq!(
+        (read_loop.exit_code, read_loop.output.as_str()),
+        (ExitCode::SUCCESS, "a\ndone")
+    );
+    assert_eq!(code("nosuchcmd\ncase x in x) ;; esac"), 0);
+    assert_eq!(code("false; case x in x) exit $?;; esac"), 1);
+    assert_eq!(output("while break 2; do :; done; echo after"), "after");
+    assert_eq!(
+        output("for a in 1; do for b in 1; do break 3; done; done; echo after"),
+        "after"
+    );
+    let outside = run("echo a; break; echo b");
+    assert_eq!(outside.exit_code, ExitCode::SUCCESS);
+    assert!(outside.output.ends_with("\nb"), "{outside:?}");
+    let outside = run("set -e\ncontinue\necho after");
+    assert_eq!(outside.exit_code, ExitCode::SUCCESS);
+    assert!(outside.output.ends_with("\nafter"), "{outside:?}");
 }
 
 #[test]
@@ -2499,6 +2521,31 @@ fn errexit_leaves_a_tested_status_alone() {
         code("set -e\nwhile nosuchcmd; do echo body; done\necho after"),
         0
     );
+    for script in [
+        "set -e\nnosuchcmd && echo x\necho after",
+        "set -e\nfalse || false && echo x\necho after",
+        "set -e\n! true\necho after",
+        "set -e\n{ ! true; }\necho after",
+        "set -e\n{ false && echo x; }\necho after",
+        "set -e\ni=0\nwhile [ $i -lt 1 ]; do i=1; false && x; done\necho after",
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");
+        assert!(
+            outcome.output.contains("after"),
+            "{script}: {}",
+            outcome.output
+        );
+    }
+    for (script, status) in [
+        ("set -e\n[[ \"$(false && :)\" == x ]]\necho after", 1),
+        ("set -e\n{ :; } >$(false && :)\necho after", 2),
+        ("set -e\nf() { false && :; }\n{ f; }\necho after", 1),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+    }
     let outcome = run("set -e\ntrue && nosuchcmd\necho after");
     assert_eq!(outcome.exit_code.get(), 127);
     assert!(!outcome.output.contains("after"), "{outcome:?}");
@@ -3822,7 +3869,8 @@ fn non_final_return_and_break_do_not_escape_to_the_parent() {
     assert_eq!(returned.output, "after 7 0");
     assert_eq!(
         output("for n in 1 2; do { break; } | cat; echo $n; done"),
-        "1\n2"
+        "dekopon-shell: break: only meaningful in a for, while or until loop\n1\n\
+         dekopon-shell: break: only meaningful in a for, while or until loop\n2"
     );
 }
 

@@ -61,6 +61,12 @@ enum Flow {
     Exit(ExitCode),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusOrigin {
+    Checked,
+    Exempt,
+}
+
 enum Executed {
     Result(CommandResult),
     Flow(Flow),
@@ -646,6 +652,8 @@ pub(crate) fn run_with_tree(
         expansion_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         script_stdin: stdin.is_some(),
         stdin: stdin.into_iter().collect(),
         stdout: None,
@@ -693,6 +701,8 @@ pub(crate) fn run_seed(
         expansion_charges: Vec::new(),
         options: scope.options,
         testing_status: 0,
+        loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         script_stdin: false,
         stdin: Vec::new(),
         stdout: None,
@@ -824,6 +834,8 @@ struct Evaluator<'a> {
     shared_charges: Vec<dekopon_process::RetainedBytes>,
     options: ShellOptions,
     testing_status: u32,
+    loop_depth: u32,
+    status_origin: StatusOrigin,
     stderr_capture: Vec<StderrCapture>,
     counters: telemetry::ScriptCounters,
     last_status: ExitCode,
@@ -1099,6 +1111,7 @@ impl<'a> Evaluator<'a> {
 
     fn execute_statement(&mut self, statement: &Statement) -> Result<Flow, FatalError> {
         self.budget.charge_step()?;
+        self.status_origin = StatusOrigin::Checked;
         match statement {
             Statement::List(list) => {
                 let (status, flow) = self.execute_list(list)?;
@@ -1106,8 +1119,10 @@ impl<'a> Evaluator<'a> {
                 Ok(flow.unwrap_or(Flow::Normal))
             }
             Statement::If(statement) => self.execute_if(statement),
-            Statement::For(statement) => self.execute_for(statement),
-            Statement::While(statement) => self.execute_while(statement),
+            Statement::For(statement) => self.looping(|evaluator| evaluator.execute_for(statement)),
+            Statement::While(statement) => {
+                self.looping(|evaluator| evaluator.execute_while(statement))
+            }
             Statement::Case(statement) => self.execute_case(statement),
             Statement::Group(body) => self.execute_program(body),
             Statement::Conditional(expression) => {
@@ -1180,6 +1195,9 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 if matched {
+                    if clause.body.statements.is_empty() {
+                        self.last_status = ExitCode::SUCCESS;
+                    }
                     return self.execute_program(&clause.body);
                 }
             }
@@ -1239,7 +1257,7 @@ impl<'a> Evaluator<'a> {
         reason = "reshaped by the unit that next rewrites this"
     )]
     fn execute_while(&mut self, statement: &WhileLoop) -> Result<Flow, FatalError> {
-        let mut body_status = ExitCode::SUCCESS;
+        let mut body_status = (ExitCode::SUCCESS, StatusOrigin::Checked);
         loop {
             self.budget.charge_step()?;
             let (status, flow) = self.tested(true, |evaluator| {
@@ -1247,7 +1265,12 @@ impl<'a> Evaluator<'a> {
             })?;
             self.last_status = status;
             if let Some(flow) = flow {
-                return Ok(flow);
+                match flow {
+                    Flow::Break(level) => return Ok(unwind_break(level)),
+                    Flow::Continue(level) if level > 1 => return Ok(Flow::Continue(level - 1)),
+                    Flow::Continue(_) | Flow::Normal => continue,
+                    Flow::Return(_) | Flow::Exit(_) => return Ok(flow),
+                }
             }
             let satisfied = if statement.until {
                 status != ExitCode::SUCCESS
@@ -1255,21 +1278,21 @@ impl<'a> Evaluator<'a> {
                 status == ExitCode::SUCCESS
             };
             if !satisfied {
-                self.last_status = body_status;
+                (self.last_status, self.status_origin) = body_status;
                 return Ok(Flow::Normal);
             }
 
             let flow = self.execute_program(&statement.body)?;
-            body_status = self.last_status;
+            body_status = (self.last_status, self.status_origin);
             match flow {
                 Flow::Normal => {}
                 Flow::Break(level) => {
-                    self.last_status = body_status;
+                    (self.last_status, self.status_origin) = body_status;
                     return Ok(unwind_break(level));
                 }
                 Flow::Continue(level) => {
                     if level > 1 {
-                        self.last_status = body_status;
+                        (self.last_status, self.status_origin) = body_status;
                         return Ok(Flow::Continue(level - 1));
                     }
                 }
@@ -1288,6 +1311,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let last = list.rest.len().saturating_sub(1);
+        let mut final_ran = list.rest.is_empty() && self.trips(&list.first);
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
             let should_run = match operator {
                 AndOr::And => status == ExitCode::SUCCESS,
@@ -1304,11 +1328,29 @@ impl<'a> Evaluator<'a> {
             if flow.is_some() {
                 return Ok((status, flow));
             }
+            final_ran = index == last && self.trips(pipeline);
         }
-        if let Some(exit) = self.errexit_trip(status) {
+        self.status_origin = if final_ran {
+            StatusOrigin::Checked
+        } else {
+            StatusOrigin::Exempt
+        };
+        if final_ran && let Some(exit) = self.errexit_trip(status) {
             return Ok((status, Some(exit)));
         }
         Ok((status, None))
+    }
+
+    fn trips(&self, pipeline: &Pipeline) -> bool {
+        let compound = match pipeline.commands.as_slice() {
+            [Command::Compound { .. }] => true,
+            [Command::Simple(_)] | [] | [_, _, ..] => false,
+        };
+        let exempt = match self.status_origin {
+            StatusOrigin::Exempt => compound,
+            StatusOrigin::Checked => false,
+        };
+        !pipeline.negated && !exempt
     }
 
     fn run_read(
@@ -1482,6 +1524,16 @@ impl<'a> Evaluator<'a> {
         self.global_charges
             .insert("PIPESTATUS".to_owned(), vec![charge]);
         Ok(())
+    }
+
+    fn looping(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<Flow, FatalError>,
+    ) -> Result<Flow, FatalError> {
+        self.loop_depth += 1;
+        let flow = body(self);
+        self.loop_depth -= 1;
+        flow
     }
 
     fn tested<T>(
@@ -1805,6 +1857,8 @@ impl<'a> Evaluator<'a> {
             expansion_charges: Vec::new(),
             options: self.options,
             testing_status: 0,
+            loop_depth: 0,
+            status_origin: StatusOrigin::Checked,
             script_stdin: false,
             stdin: Vec::new(),
             stdout: Some(writer),
@@ -1963,6 +2017,7 @@ impl<'a> Evaluator<'a> {
         redirects: &[Redirect],
         input: StageInput,
     ) -> Result<Executed, FatalError> {
+        self.status_origin = StatusOrigin::Checked;
         let (stdout, stderr) = match self.resolve_redirects(redirects) {
             Ok(sinks) => sinks,
             Err(failure) => {
@@ -2822,6 +2877,16 @@ impl<'a> Evaluator<'a> {
                     Ok(level) => level,
                     Err(failure) => return self.failed(failure).map(Some),
                 };
+                self.last_status = ExitCode::SUCCESS;
+                if self.loop_depth == 0 {
+                    self.write_line(&format!(
+                        "dekopon-shell: {command}: only meaningful in a for, while or until loop"
+                    ));
+                    return Ok(Some(Executed::Result(CommandResult::status(
+                        ExitCode::SUCCESS,
+                    ))));
+                }
+                let level = level.min(self.loop_depth);
                 Executed::Flow(if command == "break" {
                     Flow::Break(level)
                 } else {
@@ -2949,6 +3014,7 @@ impl<'a> Evaluator<'a> {
         };
 
         self.budget.charge_step()?;
+        let origin = self.status_origin;
         let flow = self.nested(|this| {
             let positional = arguments
                 .iter()
@@ -2977,6 +3043,7 @@ impl<'a> Evaluator<'a> {
                 .flatten();
             let previous_discard = this.discard_capture_depth;
             let previous_diagnostics = this.diagnostics_depth;
+            let enclosing_loops = std::mem::take(&mut this.loop_depth);
             if *stdout_sink == Sink::Diagnostics {
                 this.diagnostics_depth = Some(this.captures.len());
             }
@@ -2986,6 +3053,7 @@ impl<'a> Evaluator<'a> {
                 Sink::Value => {}
             }
             let flow = this.execute_program(&body);
+            this.loop_depth = enclosing_loops;
             if *stdout_sink != Sink::Value {
                 this.stdout = saved_stdout;
             }
@@ -2996,7 +3064,9 @@ impl<'a> Evaluator<'a> {
             }
             this.frames.pop();
             Ok::<_, FatalError>(flow)
-        })?;
+        });
+        self.status_origin = origin;
+        let flow = flow?;
 
         let mut result = CommandResult::status(self.last_status);
         retain_value(&self.budget, &result.value, &mut result.retained)?;
@@ -4477,7 +4547,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<CommandResult, CommandFailure> {
-        let (flow, mut captured) = self.nested(|this| {
+        let origin = self.status_origin;
+        let nested = self.nested(|this| {
             let frames = this.copy_frames()?;
             let saved_frames = std::mem::replace(&mut this.frames, frames);
             let globals = Arc::clone(&this.globals);
@@ -4500,7 +4571,9 @@ impl<'a> Evaluator<'a> {
             this.last_status = status;
             this.last_substitution_status = status;
             Ok::<_, CommandFailure>((flow, captured))
-        })?;
+        });
+        self.status_origin = origin;
+        let (flow, mut captured) = nested?;
         let flow = flow.map_err(CommandFailure::Fatal)?;
 
         if let Flow::Exit(status) = flow {
