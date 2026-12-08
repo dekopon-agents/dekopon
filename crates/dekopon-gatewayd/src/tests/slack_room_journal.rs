@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::MemoryLevel;
 use crate::memory::journal::{JournalMemoryTools, records::Audience, tools::Admission};
 use dekopon_agent::memory_tools::{MemoryTools as _, Target};
 use dekopon_broker_protocol::SessionRefusal;
@@ -50,6 +51,7 @@ fn room_route() -> crate::routes::BoundRoute {
         model_config(),
         MemoryWindow {
             recall: RecallSource::Journal,
+            level: MemoryLevel::Channel,
             ..shared_window()
         },
     );
@@ -1172,5 +1174,478 @@ async fn a_room_turn_stopped_before_capture_keeps_its_notice_once() {
         let rows = room_rows(journal.path(), &route, &msg);
         assert_kept_reply(&rows, &msg, "first question", &replies[0].1);
         assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
+    }
+}
+
+fn level_route(level: MemoryLevel) -> crate::routes::BoundRoute {
+    let mut route = room_route();
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.level = level;
+    }
+    route
+}
+
+fn room_stem(
+    route: &crate::routes::BoundRoute,
+    msg: &InboundMessage,
+    root: Option<&str>,
+) -> String {
+    ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(root)
+        .journal_stem()
+}
+
+fn joined(prompt: &[(String, String)]) -> String {
+    prompt
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Default)]
+struct Requests(Mutex<Vec<(Vec<String>, Option<usize>)>>);
+
+struct RecordingModel {
+    script: ScriptedModel,
+    requests: Arc<Requests>,
+}
+
+impl ModelFactory for Arc<RecordingModel> {
+    fn build_bound(
+        &self,
+        _model: &Arc<ModelConfig>,
+        _runtime: tokio::runtime::Handle,
+        _cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        Ok(Arc::clone(self) as SharedModel)
+    }
+}
+
+impl ChatModel for RecordingModel {
+    fn complete(
+        &self,
+        messages: &[ModelMessage],
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        self.requests.0.lock().push((
+            messages
+                .iter()
+                .map(|message| {
+                    let (role, text) = message_text(message);
+                    format!("{role}\n{text}")
+                })
+                .collect(),
+            options.stable_system(),
+        ));
+        self.script.complete(messages, tools, options, on_event)
+    }
+}
+
+async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)> {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let requests = Arc::new(Requests::default());
+    let model = Arc::new(RecordingModel {
+        script: ScriptedModel(ModelScript::new([
+            answer("A1-REPLY"),
+            answer("A2-REPLY"),
+            answer("B-REPLY"),
+            answer("A3-REPLY"),
+        ])),
+        requests: Arc::clone(&requests),
+    });
+    let runner = journaled_runner(broker, Arc::new(model), journal.path());
+    let mut route = level_route(level);
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.limits.max_turns = 3;
+    }
+    let knobs = route.memory_knobs.as_mut().unwrap();
+    knobs.journal_projection = crate::config::memory::JournalProjection::Ladder;
+    knobs.hot_turns = std::num::NonZeroUsize::new(2).unwrap();
+    knobs.summaries = Some(crate::config::memory::ResolvedSummaries {
+        model: crate::config::memory::SummaryModel::Named("summary".to_owned()),
+        parts: vec![std::num::NonZeroU32::new(64).unwrap()],
+        max_input_bytes: std::num::NonZeroU32::new(2 * 1024 * 1024).unwrap(),
+        attachments: Default::default(),
+    });
+    let a = "1700000000.000001";
+    let b = "1700000000.000003";
+    let turns = [
+        room_message("u1", a, a, "A1-QUESTION"),
+        room_message("u1", "1700000000.000002", a, "A2-QUESTION"),
+        room_message("u1", b, b, "B-QUESTION"),
+        room_message("u1", "1700000000.000004", a, "A3-QUESTION"),
+    ];
+    let first_stem = room_stem(
+        &route,
+        &turns[0],
+        (level == MemoryLevel::Thread).then_some(a),
+    );
+    let driver = Arc::new(RoomDriver::default());
+    for (index, inbound) in turns.into_iter().enumerate() {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        if index == 0 {
+            assert!(
+                runner
+                    .journal
+                    .as_ref()
+                    .unwrap()
+                    .write_slot(
+                        &first_stem,
+                        crate::memory::record::SlotLine {
+                            at_ms: 1,
+                            record: crate::memory::record::RecordId(std::num::NonZeroU64::MIN),
+                            part: std::num::NonZeroU8::MIN,
+                            slot: crate::memory::record::Slot::Generated("A1-SUMMARY".to_owned()),
+                            subject: crate::memory::record::Subject::Record,
+                        },
+                    )
+                    .unwrap()
+            );
+        }
+    }
+    let recorded = requests.0.lock().clone();
+    assert_eq!(recorded.len(), 4);
+    recorded
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_level_group_turn_extends_its_own_prefix_byte_for_byte() {
+    let recorded = prefix_scenario(MemoryLevel::Thread).await;
+    let (second, _) = &recorded[1];
+    let (third, _) = &recorded[3];
+    let history = second.len() - 1;
+    assert!(second[..history].join("").contains("A1-QUESTION"));
+    assert_eq!(third[..history], second[..history]);
+    let third = third.join("");
+    assert!(third.contains("A2-QUESTION"), "{third}");
+    assert!(
+        !third.contains("B-QUESTION") && !third.contains("A1-SUMMARY"),
+        "{third}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_hot_boundary() {
+    let recorded = prefix_scenario(MemoryLevel::Channel).await;
+    let (second, second_stable) = &recorded[1];
+    let (third, third_stable) = &recorded[3];
+    let stable = second_stable.expect("a stable system breakpoint");
+    assert_eq!(*third_stable, Some(stable));
+    assert_eq!(third[..stable], second[..stable]);
+    let history = second.len() - 1;
+    assert!(second[..history].join("").contains("A1-QUESTION"));
+    assert_ne!(third[..history], second[..history]);
+    // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
+    let recalled = third[..third.len() - 1].join("");
+    let at = |marker: &str| {
+        recalled
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} in {recalled}"))
+    };
+    assert!(!recalled.contains("A1-QUESTION"), "{recalled}");
+    assert!(at("A1-SUMMARY") < at("A2-QUESTION"));
+    assert!(at("A2-QUESTION") < at("B-QUESTION"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_the_channel() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        )
+        .await;
+        let models = ModelScript::new((0..4).map(|_| answer("ok")));
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let route = level_route(level);
+        let first = "1700000000.000001";
+        let second = "1700000000.000002";
+        let driver = Arc::new(RoomDriver::default());
+        for inbound in [
+            room_message("u1", first, first, "RULE-MARKER: answer in haiku"),
+            room_message("u1", second, second, "a second top-level post"),
+            room_message("u1", "1700000000.000003", first, "a reply under the rule"),
+            room_message("u1", "1700000000.000004", second, "a reply elsewhere"),
+        ] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(models.requests(), 4);
+        let recalls = (1..4)
+            .map(|index| joined(&models.prompt(index)).contains("RULE-MARKER"))
+            .collect::<Vec<_>>();
+        let expected = match level {
+            MemoryLevel::Thread => [false, true, false],
+            MemoryLevel::Channel => [true, true, true],
+        };
+        assert_eq!(recalls, expected, "{level:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_threads_write_one_room_journal_each_unless_the_route_pools_the_channel() {
+    for (level, files) in [(MemoryLevel::Thread, 2), (MemoryLevel::Channel, 1)] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        )
+        .await;
+        let models = ModelScript::new((0..2).map(|_| answer("ok")));
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let route = level_route(level);
+        let driver = Arc::new(RoomDriver::default());
+        for root in ["1700000000.000001", "1700000000.000002"] {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                room_message("u1", root, root, "question"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let rooms = std::fs::read_dir(journal.path().join(route.agent.as_str()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                name.starts_with(crate::conversation::ROOM_JOURNAL_PREFIX)
+                    && name.ends_with(".jsonl")
+            })
+            .count();
+        assert_eq!(rooms, files, "{level:?}");
+    }
+}
+
+fn read_record(id: &str, record: u64) -> AssistantTurn {
+    AssistantTurn::new(
+        None,
+        vec![ModelToolCall {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: "read_memory_record".to_owned(),
+                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
+            },
+        }],
+        None,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_tools_on_a_group_thread_cannot_read_a_sibling_thread_record() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        )
+        .await;
+        let models =
+            ModelScript::new([answer("ok"), read_record("memory-call", 1), answer("done")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let route = level_route(level);
+        let driver = Arc::new(RoomDriver::default());
+        for root in ["1700000000.000001", "1700000000.000002"] {
+            let text = if root.ends_with('1') {
+                "SIBLING-MARKER"
+            } else {
+                "read record one"
+            };
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                room_message("u1", root, root, text),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(models.requests(), 3);
+        let prompt = models.prompt(2);
+        let (role, result) = prompt.last().unwrap();
+        assert_eq!(role, "tool");
+        match level {
+            MemoryLevel::Thread => assert!(
+                result.contains(
+                    &dekopon_agent::memory_tools::MemoryRefusal::RecordUnknown.to_string()
+                ),
+                "{result}"
+            ),
+            MemoryLevel::Channel => assert!(result.contains("SIBLING-MARKER"), "{result}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            (0..2)
+                .map(|_| ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject))
+                .collect(),
+        )
+        .await;
+        let models = ModelScript::forbidden();
+        let route = level_route(level);
+        let id = "1700000000.000003";
+        let (first, second) = ("1700000000.000001", "1700000000.000002");
+        let driver = Arc::new(RoomDriver::default());
+        for root in [first, second] {
+            let runner = journaled_runner(
+                broker.clone(),
+                Arc::new(Arc::clone(&models)),
+                journal.path(),
+            );
+            run_session(
+                runner,
+                route.clone(),
+                room_message("u3", id, root, "UNMAPPED-TEXT"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let msg = room_message("u3", id, first, "");
+        let rows = |root| {
+            let path = journal
+                .path()
+                .join(room_stem(&route, &msg, root))
+                .with_extension("jsonl");
+            if path.exists() {
+                journal_records(&path).len()
+            } else {
+                0
+            }
+        };
+        match level {
+            MemoryLevel::Thread => {
+                assert_eq!(rows(Some(first)), 1);
+                assert_eq!(rows(Some(second)), 1);
+                assert_eq!(rows(None), 0);
+            }
+            MemoryLevel::Channel => {
+                assert_eq!(rows(None), 1);
+                assert_eq!(rows(Some(first)), 0);
+            }
+        }
+    }
+}
+
+struct MovedDriver {
+    replies: RoomDriver,
+    moves: AtomicUsize,
+}
+
+#[async_trait]
+impl ChatDriver for MovedDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        self.replies.attachments_per_reply()
+    }
+
+    async fn reply(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        self.replies.reply(target, reply).await
+    }
+
+    fn history(&self) -> Option<&dyn crate::transport::ChatHistory> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl crate::transport::ChatHistory for MovedDriver {
+    async fn recent(
+        &self,
+        _conversation: &Conversation,
+        _after: Option<&str>,
+        _before: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<crate::transport::PastMessage>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    async fn shared_at_group_move(
+        &self,
+        _conversation: &Conversation,
+        _before: &str,
+        _known_roots: &std::collections::HashSet<String>,
+        _limit: usize,
+    ) -> Result<Option<(String, Vec<crate::transport::PastMessage>)>, TransportError> {
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        Ok(Some((
+            "1699999999.000001".to_owned(),
+            vec![crate::transport::PastMessage {
+                from_bot: true,
+                ..past(
+                    "1699999999.000002",
+                    "B1",
+                    "drn:tel:number::16035550000",
+                    "MOVED-MARKER",
+                )
+            }],
+        )))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_membership_move_splice_runs_only_when_the_route_pools_the_channel() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) =
+            stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+        let models = ModelScript::new([answer("ok")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let driver = Arc::new(MovedDriver {
+            replies: RoomDriver::default(),
+            moves: AtomicUsize::new(0),
+        });
+        let root = "1700000000.000001";
+        run_session(
+            runner,
+            level_route(level),
+            room_message("u1", root, root, "after the move"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = joined(&models.prompt(0));
+        let pooled = level == MemoryLevel::Channel;
+        assert_eq!(driver.moves.load(Ordering::SeqCst), usize::from(pooled));
+        assert_eq!(
+            prompt.contains(
+                "[gateway: earlier messages visible in this Slack group when membership changed]"
+            ),
+            pooled,
+            "{prompt}"
+        );
+        assert_eq!(prompt.contains("MOVED-MARKER"), pooled, "{prompt}");
     }
 }

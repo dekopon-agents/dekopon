@@ -12,6 +12,18 @@ pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
         )
 }
 
+pub(super) fn room_thread<'a>(route: &BoundRoute, message: &'a InboundMessage) -> Option<&'a str> {
+    let pooled = message.is_slack_group_dm()
+        && matches!(
+            route.memory,
+            MemoryPolicy::Persistent(MemoryWindow {
+                level: MemoryLevel::Channel,
+                ..
+            })
+        );
+    message.conversation.thread.as_deref().filter(|_| !pooled)
+}
+
 pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     let id = message.message_id.native_id()?;
     Some(RoomMessage {
@@ -154,15 +166,7 @@ async fn record_message(
         ModelConfig::Anthropic { .. } => return false, // proxy-only models cannot serve a chat route
     };
     let model = ModelKey::new(backend, route.model.vendor_model());
-    let stem = key
-        .slack_room(
-            message
-                .conversation
-                .thread
-                .as_deref()
-                .filter(|_| !message.is_slack_group_dm()),
-        )
-        .journal_stem();
+    let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
     let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
     let result = offload(move || {

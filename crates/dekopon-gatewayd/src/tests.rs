@@ -1018,6 +1018,7 @@ async fn persistent_memory_defaults_and_explicit_scopes_survive_route_binding() 
             .expect("persistent route");
         let expected = MemoryPolicy::Persistent(MemoryWindow {
             scope: expected_scope,
+            level: config::MemoryLevel::Thread,
             idle_timeout: Duration::from_secs(900),
             limits: HistoryLimits {
                 max_turns: 12,
@@ -4727,6 +4728,7 @@ pub(crate) fn journal_route() -> crate::routes::BoundRoute {
     let mut route = route(model_config());
     route.memory = MemoryPolicy::Persistent(MemoryWindow {
         scope: MemoryScope::PrivateConversation,
+        level: config::MemoryLevel::Thread,
         idle_timeout: Duration::from_secs(900),
         limits: HistoryLimits {
             max_turns: 12,
@@ -4907,6 +4909,7 @@ pub(crate) fn journal_records(path: &Path) -> Vec<(Value, Value)> {
 fn window() -> MemoryWindow {
     MemoryWindow {
         scope: MemoryScope::PrivateConversation,
+        level: config::MemoryLevel::Thread,
         idle_timeout: Duration::from_secs(900),
         limits: HistoryLimits {
             max_turns: 12,
