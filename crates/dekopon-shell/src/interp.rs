@@ -298,6 +298,7 @@ impl Fed {
 
 struct StageSetup {
     position: StagePosition,
+    negated: bool,
     meter: Arc<telemetry::StageMeter>,
     permit: ThreadPermit,
 }
@@ -1604,6 +1605,7 @@ impl<'a> Evaluator<'a> {
                             pipeline: pipeline_id,
                             index,
                         },
+                        negated: pipeline.negated,
                         meter: Arc::clone(&meters[index]),
                         permit,
                     },
@@ -1718,6 +1720,7 @@ impl<'a> Evaluator<'a> {
     {
         let StageSetup {
             position,
+            negated,
             meter,
             permit,
         } = setup;
@@ -1761,7 +1764,7 @@ impl<'a> Evaluator<'a> {
                 }
                 let status = (|| {
                     let executed =
-                        stage.tested(true, |stage| stage.execute_command(command, input));
+                        stage.tested(negated, |stage| stage.execute_command(command, input));
                     record_compound_outcome(compound_span.as_ref(), &executed);
                     let executed = executed?;
                     match executed {
@@ -1856,7 +1859,7 @@ impl<'a> Evaluator<'a> {
             diagnostics_depth: None,
             expansion_charges: Vec::new(),
             options: self.options,
-            testing_status: 0,
+            testing_status: self.testing_status,
             loop_depth: 0,
             status_origin: StatusOrigin::Checked,
             script_stdin: false,

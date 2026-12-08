@@ -2624,6 +2624,27 @@ fn errexit_does_not_reach_inside_a_command_substitution() {
 }
 
 #[test]
+fn errexit_ends_a_compound_or_function_pipeline_stage() {
+    let outcome = run("set -eo pipefail\n{ false; echo hi; } | cat\necho after");
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+    assert!(!outcome.output.contains("after"), "{outcome:?}");
+
+    let outcome = run("set -e\nf() { false; echo hi; }\nf | cat\necho after");
+    assert!(outcome.output.contains("after"), "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+
+    assert_eq!(
+        output("set -e\nif { false; echo hi; } | cat; then echo yes; fi"),
+        "hi\nyes"
+    );
+    assert_eq!(
+        output("set -e\n! { false; echo hi; } | cat\necho after"),
+        "hi\nafter"
+    );
+}
+
+#[test]
 fn nounset_refuses_a_name_nothing_ever_set() {
     let outcome = run("set -u\necho \"[$missing]\"\necho after");
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
