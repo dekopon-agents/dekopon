@@ -1276,6 +1276,32 @@ fn prefix_assignments_are_transient_and_applied_after_expansion() {
 }
 
 #[test]
+fn whole_number_comparisons_stay_exact_past_two_to_the_fifty_third() {
+    assert_eq!(
+        output(
+            "echo $(( 9007199254740993 > 9007199254740992 )) $(( 9007199254740993 == 9007199254740992 ))"
+        ),
+        "1 0"
+    );
+}
+
+#[test]
+fn whole_number_test_comparisons_stay_exact_past_two_to_the_fifty_third() {
+    assert_eq!(
+        output("[ 9007199254740993 -eq 9007199254740992 ] && echo eq || echo ne"),
+        "ne"
+    );
+    assert_eq!(
+        output("[[ 9007199254740993 -gt 9007199254740992 ]] && echo gt || echo le"),
+        "gt"
+    );
+    assert_eq!(
+        output("[ 1.5 -lt 2 ] && echo lt; [ 2.0 -eq 2 ] && echo eq"),
+        "lt\neq"
+    );
+}
+
+#[test]
 fn shift_consumes_positional_parameters() {
     assert_eq!(output(r#"f() { shift; echo "$1"; }; f a b"#), "b");
     assert_eq!(output(r#"f() { shift 2; echo "$1 $#"; }; f a b c"#), "c 1");

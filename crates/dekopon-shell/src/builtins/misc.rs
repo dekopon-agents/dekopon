@@ -219,15 +219,28 @@ pub(crate) fn evaluate_test(
             "<" => left < right,
             ">" => left > right,
             "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                let left = parse_number(command, left)?;
-                let right = parse_number(command, right)?;
-                match operator.as_str() {
-                    "-eq" => (left - right).abs() < f64::EPSILON,
-                    "-ne" => (left - right).abs() >= f64::EPSILON,
-                    "-lt" => left < right,
-                    "-le" => left <= right,
-                    "-gt" => left > right,
-                    _ => left >= right,
+                if let (Ok(left), Ok(right)) =
+                    (left.trim().parse::<i64>(), right.trim().parse::<i64>())
+                {
+                    match operator.as_str() {
+                        "-eq" => left == right,
+                        "-ne" => left != right,
+                        "-lt" => left < right,
+                        "-le" => left <= right,
+                        "-gt" => left > right,
+                        _ => left >= right,
+                    }
+                } else {
+                    let left = parse_number(command, left)?;
+                    let right = parse_number(command, right)?;
+                    match operator.as_str() {
+                        "-eq" => (left - right).abs() < f64::EPSILON,
+                        "-ne" => (left - right).abs() >= f64::EPSILON,
+                        "-lt" => left < right,
+                        "-le" => left <= right,
+                        "-gt" => left > right,
+                        _ => left >= right,
+                    }
                 }
             }
             other => {
