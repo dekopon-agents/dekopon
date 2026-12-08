@@ -4635,6 +4635,151 @@ routes:
     }
 
     #[test]
+    fn every_transport_env_name_and_endpoint_is_checked_in_a_fixed_order() {
+        use super::{
+            ConfigProblem, DISCORD_ENDPOINT, SLACK_ENDPOINT, TELEGRAM_ENDPOINT, TransportConfig,
+            WHATSAPP_GRAPH_ENDPOINT,
+        };
+        const TRANSPORTS: &str = "transports:
+  - name: dev
+    kind: local
+    socketPath: dev.sock
+  - name: slack
+    kind: slackSocketMode
+    appTokenEnv: SLACK_APP
+    botTokenEnv: SLACK_BOT
+  - name: discord
+    kind: discordGateway
+    botTokenEnv: DISCORD_BOT
+  - name: telegram
+    kind: telegramLongPoll
+    botTokenEnv: TELEGRAM_BOT
+  - name: wa
+    kind: whatsappCloudApi
+    appSecretEnv: WA_APP
+    verifyTokenEnv: WA_VERIFY
+    accessTokenEnv: WA_ACCESS
+    bind: 127.0.0.1:9080
+    callbackPath: /wa
+    wabaId: '1'
+    phoneNumberId: '2'
+    graphApiVersion: v23.0
+  - name: github
+    kind: githubWebhook
+    bind: 127.0.0.1:9080
+    secretEnv: GITHUB_SECRET
+routes:
+  - transport: dev
+    conversation: { kind: [directMessage] }
+    agent: reviewer
+";
+        let config = resolved(TRANSPORTS).expect("every transport resolves");
+        assert!(matches!(
+            config.transports.as_slice(),
+            [
+                TransportConfig::Local { socket_path, .. },
+                TransportConfig::SlackSocketMode { endpoint: Some(slack), .. },
+                TransportConfig::DiscordGateway { endpoint: Some(discord), .. },
+                TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
+                TransportConfig::WhatsappCloudApi { graph_endpoint: Some(graph), .. },
+                TransportConfig::GithubWebhook { .. },
+            ] if *socket_path == PathBuf::from("/tmp/dev.sock")
+                && slack == SLACK_ENDPOINT
+                && discord == DISCORD_ENDPOINT
+                && telegram == TELEGRAM_ENDPOINT
+                && graph == WHATSAPP_GRAPH_ENDPOINT
+        ));
+
+        for variable in [
+            "SLACK_APP",
+            "SLACK_BOT",
+            "DISCORD_BOT",
+            "TELEGRAM_BOT",
+            "WA_APP",
+            "WA_VERIFY",
+            "WA_ACCESS",
+            "GITHUB_SECRET",
+        ] {
+            let error = resolved(&TRANSPORTS.replace(variable, "pasted secret")).unwrap_err();
+            let ConfigError::Invalid { problems, .. } = error else {
+                panic!("semantic errors")
+            };
+            assert!(
+                matches!(problems.as_slice(), [ConfigProblem::InvalidEnvironmentName]),
+                "{variable}: {problems:?}"
+            );
+        }
+
+        for (anchor, key, expected) in [
+            ("SLACK_BOT", "endpoint", SLACK_ENDPOINT),
+            ("DISCORD_BOT", "endpoint", DISCORD_ENDPOINT),
+            ("TELEGRAM_BOT", "endpoint", TELEGRAM_ENDPOINT),
+            ("v23.0", "graphEndpoint", WHATSAPP_GRAPH_ENDPOINT),
+        ] {
+            let error = resolved(
+                &TRANSPORTS.replace(anchor, &format!("{anchor}\n    {key}: https://evil.test")),
+            )
+            .unwrap_err();
+            let ConfigError::Invalid { problems, .. } = error else {
+                panic!("semantic errors")
+            };
+            assert!(
+                matches!(
+                    problems.as_slice(),
+                    [ConfigProblem::UnsupportedEndpoint { production }] if production == expected
+                ),
+                "{key} after {anchor}: {problems:?}"
+            );
+        }
+
+        let error = resolved(
+            "transports:
+  - name: dev
+    kind: local
+    socketPath: dev.sock
+  - name: wa
+    kind: whatsappCloudApi
+    appSecretEnv: pasted secret
+    verifyTokenEnv: pasted secret
+    accessTokenEnv: pasted secret
+    bind: 127.0.0.1:0
+    callbackPath: /Hook/
+    wabaId: waba
+    phoneNumberId: '2'
+    graphApiVersion: v23
+    debounceMs: 10
+    debounceMaxWaitMs: 5
+    graphEndpoint: https://evil.test
+routes:
+  - transport: dev
+    conversation: { kind: [directMessage] }
+    agent: reviewer
+",
+        )
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("semantic errors")
+        };
+        assert!(
+            matches!(
+                problems.as_slice(),
+                [
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidEnvironmentName,
+                    ConfigProblem::InvalidWhatsappDebounce { .. },
+                    ConfigProblem::InvalidWhatsappScope { .. },
+                    ConfigProblem::InvalidWhatsappBind { .. },
+                    ConfigProblem::InvalidWhatsappCallback { .. },
+                    ConfigProblem::InvalidWhatsappGraphVersion { .. },
+                    ConfigProblem::UnsupportedEndpoint { .. },
+                ]
+            ),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn invalid_keep_alive_and_template_are_reported_together() {
         let error = resolved("transports:\n  - name: dev\n    kind: local\n    socketPath: dev.sock\nroutes:\n  - transport: dev\n    conversation: { kind: [directMessage] }\n    agent: reviewer\n    indicators: { mode: native, keepAlive: { everySeconds: 0 }, templates: { working: '{word}' } }\n").unwrap_err();
         let ConfigError::Invalid { problems, .. } = error else {
