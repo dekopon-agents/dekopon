@@ -85,3 +85,19 @@ fn a_backtick_after_completed_here_documents_is_refused_on_its_own_line() {
         ParseError::lexical(5, LexError::Backtick)
     );
 }
+
+#[test]
+fn a_body_error_beats_a_refusal_later_on_its_header_line() {
+    for (script, line) in [
+        ("cat <<A <<B <input\nx\nA\n\n$(if true)\nB\n", 5),
+        ("cat <<A }\nx\n$(if true)\nA\n", 3),
+        ("cat <<A ;;\nx\n$(if true)\nA\n", 3),
+        ("echo $(cat <<A ;;\nx\n$(if true)\nA\n)", 3),
+    ] {
+        assert_eq!(
+            parse(script).expect_err(script),
+            ParseError::refused(line, MISSING_THEN),
+            "{script}"
+        );
+    }
+}

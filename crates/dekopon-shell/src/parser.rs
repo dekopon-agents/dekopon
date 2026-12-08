@@ -34,17 +34,18 @@ pub fn parse(source: &str) -> Result<Program, ParseError> {
 
 fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program, ParseError> {
     let mut parser = Parser::new(source, depth, start_line);
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        return Err(error);
-    }
-    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
-    if let Some(token) = parser.peek() {
-        let line = token.line;
-        let kind = token.kind.clone();
-        return Err(ParseError::refused(line, Refusal::UnexpectedToken { kind }));
-    }
-    Ok(program)
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| match parser.peek() {
+            None => Ok(program),
+            Some(token) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken {
+                    kind: token.kind.clone(),
+                },
+            )),
+        });
+    parser.settle(result)
 }
 
 pub(crate) fn parse_substitution(
@@ -55,41 +56,10 @@ pub(crate) fn parse_substitution(
     let depth = depth.substitution(line)?;
     let mut parser = Parser::new(source, depth, line);
     parser.substitution = true;
-    let result = parser.parse_program(&[]);
-    if let Some(error) = parser.lex_error.take() {
-        return Err(error);
-    }
-    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
-    let Some(token) = parser.peek() else {
-        return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
-    };
-    let token_line = token.line;
-    let end = token.offset + 1;
-    match &token.kind {
-        TokenKind::RightParen => {
-            parser.lexer.bodies_read()?;
-            Ok((program, end))
-        }
-        kind @ (TokenKind::Word(_)
-        | TokenKind::Pipe
-        | TokenKind::Semicolon
-        | TokenKind::DoubleSemicolon
-        | TokenKind::Newline
-        | TokenKind::AndAnd
-        | TokenKind::OrOr
-        | TokenKind::Ampersand
-        | TokenKind::LeftParen
-        | TokenKind::LeftBrace
-        | TokenKind::RightBrace
-        | TokenKind::Redirect { .. }
-        | TokenKind::Duplicate { .. }
-        | TokenKind::Less
-        | TokenKind::HereDoc(_)
-        | TokenKind::LessParen) => Err(ParseError::refused(
-            token_line,
-            Refusal::UnexpectedToken { kind: kind.clone() },
-        )),
-    }
+    let result = parser
+        .parse_program(&[])
+        .and_then(|program| parser.close_substitution(line).map(|end| (program, end)));
+    parser.settle(result)
 }
 
 fn check_duplication_order(redirects: &[Redirect], line: usize) -> Result<(), ParseError> {
@@ -165,6 +135,50 @@ impl<'a> Parser<'a> {
 
     fn peek(&mut self) -> Option<&Token> {
         self.token_at(self.position)
+    }
+
+    fn close_substitution(&mut self, line: usize) -> Result<usize, ParseError> {
+        let Some(token) = self.peek() else {
+            return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
+        };
+        match &token.kind {
+            TokenKind::RightParen => Ok(token.offset + 1),
+            kind @ (TokenKind::Word(_)
+            | TokenKind::Pipe
+            | TokenKind::Semicolon
+            | TokenKind::DoubleSemicolon
+            | TokenKind::Newline
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Ampersand
+            | TokenKind::LeftParen
+            | TokenKind::LeftBrace
+            | TokenKind::RightBrace
+            | TokenKind::Redirect { .. }
+            | TokenKind::Duplicate { .. }
+            | TokenKind::Less
+            | TokenKind::HereDoc(_)
+            | TokenKind::LessParen) => Err(ParseError::refused(
+                token.line,
+                Refusal::UnexpectedToken { kind: kind.clone() },
+            )),
+        }
+    }
+
+    fn settle<T>(&mut self, result: Result<T, ParseError>) -> Result<T, ParseError> {
+        let substitution = self.substitution;
+        let mut index = self.position;
+        while self.lexer.bodies_pending() && self.lex_error.is_none() {
+            match self.token_at(index).map(|token| &token.kind) {
+                None => break,
+                Some(TokenKind::RightParen) if substitution => {
+                    self.lex_error = self.lexer.bodies_read().err();
+                    break;
+                }
+                Some(_) => index += 1,
+            }
+        }
+        self.lex_error.take().map_or(result, Err)
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -1290,10 +1304,13 @@ mod tests {
     }
 
     #[test]
-    fn a_second_header_in_a_substitution_keeps_the_unterminated_body_refusal() {
+    fn a_body_unread_at_end_of_input_or_a_substitution_close_beats_a_refusal() {
         for source in [
             "echo \"$(cat <<A <<B)\"\na\nA\nb\nB\n",
             "echo $(cat <<A <<B)`x`\na\nA\nb\nB\n",
+            "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
+            "echo $(cat <<A })\na\nA\n",
+            "cat <<A <<B <input",
         ] {
             assert_eq!(
                 parse(source).expect_err(source),
