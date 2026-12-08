@@ -1481,6 +1481,22 @@ fn arithmetic_expansion_covers_the_documented_operators() {
 }
 
 #[test]
+fn arithmetic_reads_empty_as_zero_and_refuses_text_that_is_not_a_number() {
+    assert_eq!(output(r#"x=""; echo $(( (x + 7) / 2 ))"#), "3");
+    assert_eq!(output("n=null; echo $(( n + 1 ))"), "1");
+    assert_eq!(output("a=b; b=4; echo $(( a * 2 ))"), "8");
+    let outcome = run("size=12K; echo $(( size * 2 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+    assert!(outcome.output.contains("12K"), "{outcome:?}");
+    assert!(
+        !outcome.output.lines().any(|line| line == "0"),
+        "{outcome:?}"
+    );
+    let outcome = run("a=a; echo $(( a + 1 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+}
+
+#[test]
 fn division_by_zero_is_recoverable_not_fatal() {
     let outcome = run("echo $(( 1 / 0 ))\necho after");
     assert!(
@@ -2603,6 +2619,48 @@ fn errexit_leaves_a_tested_status_alone() {
 }
 
 #[test]
+fn errexit_does_not_reach_inside_a_command_substitution() {
+    let outcome = run("set -e\nx=$(false; echo inner)\necho \"[$x]\"");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[inner]");
+    for (script, status) in [
+        ("set -e\nx=$(nosuchcmd)\necho after", 127),
+        ("set -e\nv=$(probe denied)\necho after", 126),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+        assert!(
+            !outcome.output.contains("inside $( )"),
+            "{script}: {outcome:?}"
+        );
+    }
+    let outcome = run("x=$(set -e; false; echo inner)\necho \"[$x] $?\"");
+    assert!(outcome.output.ends_with("[] 1"), "{outcome:?}");
+}
+
+#[test]
+fn errexit_ends_a_compound_or_function_pipeline_stage() {
+    let outcome = run("set -eo pipefail\n{ false; echo hi; } | cat\necho after");
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+    assert!(!outcome.output.contains("after"), "{outcome:?}");
+
+    let outcome = run("set -e\nf() { false; echo hi; }\nf | cat\necho after");
+    assert!(outcome.output.contains("after"), "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+
+    assert_eq!(
+        output("set -e\nif { false; echo hi; } | cat; then echo yes; fi"),
+        "hi\nyes"
+    );
+    assert_eq!(
+        output("set -e\n! { false; echo hi; } | cat\necho after"),
+        "hi\nafter"
+    );
+}
+
+#[test]
 fn nounset_refuses_a_name_nothing_ever_set() {
     let outcome = run("set -u\necho \"[$missing]\"\necho after");
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
@@ -2634,6 +2692,10 @@ fn pipestatus_reports_every_stage() {
     assert_eq!(output("echo hi\necho ${PIPESTATUS[0]}"), "hi\n0");
     assert_eq!(
         output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[@]}"),
+        "1\n3"
+    );
+    assert_eq!(
+        output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[*]}"),
         "1\n3"
     );
 }
@@ -2973,6 +3035,30 @@ fn dev_null_discards_on_write_and_reads_empty() {
     assert_eq!(output("echo hi > /dev/null\necho after"), "after");
     assert_eq!(output("cat /dev/null"), "");
     assert!(output("cat nosuchbuffer").contains("no such buffer"));
+}
+
+#[test]
+fn dev_stderr_and_dev_stdout_are_the_script_s_streams() {
+    assert_eq!(output("echo oops > /dev/stderr; echo after"), "oops\nafter");
+    assert_eq!(output("echo kept > /dev/stdout"), "kept");
+    let outcome = run("x=$(echo oops > /dev/stderr; echo kept)\necho \"[$x]\"");
+    assert!(outcome.output.ends_with("[kept]"), "{outcome:?}");
+    assert!(outcome.output.contains("oops"), "{outcome:?}");
+}
+
+#[test]
+fn two_to_one_carries_diagnostics_written_before_an_exit_or_return() {
+    let outcome = run(r#"f() { echo "fatal: bad" >&2; exit 1; }; f 2>&1 | grep -c fatal"#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "1");
+    assert_eq!(
+        output(r#"g() { { echo "warn: x" >&2; return 2; } 2>&1 | grep -c warn; }; g"#),
+        "1"
+    );
+    assert_eq!(
+        output("f() { echo w >&2; return 1; }\nf > out 2>&1\ncat out"),
+        "w"
+    );
 }
 
 #[test]
