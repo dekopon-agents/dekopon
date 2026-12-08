@@ -12,7 +12,7 @@ pub(crate) enum ParseError {
 }
 
 impl ParseError {
-    pub(super) fn refused(line: usize, refusal: Refusal) -> Self {
+    pub(crate) fn refused(line: usize, refusal: Refusal) -> Self {
         Self::Refused { line, refusal }
     }
     pub(crate) fn lexical(line: usize, refusal: LexError) -> Self {

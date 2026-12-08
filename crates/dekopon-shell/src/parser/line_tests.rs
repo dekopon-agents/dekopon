@@ -1,5 +1,5 @@
-use super::{Construct, ParseError, Refusal, TooDeep, parse};
-use crate::lexer::{LexError, TokenKind};
+use super::{Construct, ParseError, Refusal, SUBSTITUTION_PARSES, TooDeep, parse};
+use crate::lexer::{LexError, TokenKind, VISITS};
 
 const MISSING_THEN: Refusal = Refusal::ExpectedReserved {
     expected: "then",
@@ -205,12 +205,30 @@ fn line_continuations_inside_a_name_or_operator_are_joined_first() {
     }
 }
 
+fn wrap(shape: &str, innermost: &str, depth: usize) -> String {
+    (0..depth).fold(innermost.to_owned(), |inner, _| shape.replace('X', &inner))
+}
+
+fn assert_one_pass(script: &str) {
+    let visits = VISITS.get();
+    assert!(
+        visits <= 2 * script.len(),
+        "{visits} character visits for {} bytes",
+        script.len()
+    );
+}
+
 #[test]
 fn an_unclosed_subscript_is_refused_at_its_opening_line_in_one_pass() {
-    assert_eq!(
-        parse(&"a[;\n".repeat(20_000)).expect_err("the subscript never closes"),
-        ParseError::lexical(1, LexError::UnterminatedSubscript)
-    );
+    let mut nested = format!("\n{}", wrap("a[${x:-{x}$(\nX)}]", ":", 10));
+    nested.pop();
+    for (script, line) in [("a[;\n".repeat(20_000), 1), (nested, 2)] {
+        assert_eq!(
+            parse(&script).expect_err("the subscript never closes"),
+            ParseError::lexical(line, LexError::UnterminatedSubscript)
+        );
+        assert_one_pass(&script);
+    }
 }
 
 #[test]
@@ -229,14 +247,127 @@ fn a_subscripts_expansions_are_checked_only_when_it_is_not_assigned() {
     }
     assert_eq!(
         parse("a[${i:-1<<2}] x").expect_err("an ordinary word's expansion is checked"),
-        ParseError::lexical(1, LexError::InputDuplication)
+        ParseError::lexical(
+            1,
+            LexError::OperatorInParameter {
+                operator: Some(TokenKind::Less),
+                character: '<',
+            }
+        )
     );
 }
 
 #[test]
-fn a_substitution_in_a_subscript_is_parsed_once() {
-    let nested = (0..24).fold(":".to_owned(), |inner, _| format!("a[$({inner})]"));
-    parse(&nested).expect("nested subscripts that assign nothing are command words");
+fn a_subscripts_nested_expressions_never_open_a_here_document() {
+    for script in [
+        "a[${i:-n << \"0\n\"}]=x",
+        "a[${i[n << \"$(echo 0 # )\n)\"]}]=x",
+        "a[${x:-<<E}]=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    for script in [
+        "a[${i:-n << \"$(if true)\"}]=x",
+        "a[${i[n << \"$(if true)\"]}]=x",
+    ] {
+        assert_refusal_line(script, 1, MISSING_THEN);
+    }
+}
+
+#[test]
+fn an_unsupported_modifier_is_read_from_its_first_character() {
+    for script in [
+        "a[${i:\"0\"}]=x",
+        "a[\"${i:\"0\"}\"]=x",
+        "a[${i:}]=x",
+        "a[${i^\"]\"}]=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    assert_refusal_line("a[${i:$(if true)}]=x", 1, MISSING_THEN);
+    assert_eq!(
+        parse("a[${i:\"0\"}] x").expect_err("an ordinary word's modifier is checked"),
+        ParseError::lexical(
+            1,
+            LexError::UnsupportedParameter {
+                name: "i".to_owned(),
+                colon: true,
+                other: '"',
+            }
+        )
+    );
+}
+
+#[test]
+fn a_subscripts_refused_constructs_end_where_their_own_grammar_ends_them() {
+    for script in [
+        "a[`echo ]`]=x",
+        "a[\"`echo ]`\"]=x",
+        "a[${x:-`echo }`}]=x",
+        "a[${i[`echo ]`]}]=x",
+        "a[$(( `echo )` ))]=x",
+        "a[$[ \"]\" ]]=x",
+        "a[${x:-$[}]}]=x",
+        "a[$(( \"${x:-\"}\"}\" ))]=x",
+        "a[$(($'\\''))]=x",
+        "a[<(echo ])]=x",
+        "a[x>(echo ])]=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    assert_refusal_line("a[<(if true)]=x", 1, MISSING_THEN);
+    assert_refusal_line("a[<(:)] x", 1, Refusal::ProcessSubstitution);
+    assert_eq!(
+        parse("a[`echo ]`] x").expect_err("an ordinary word's backtick is refused"),
+        ParseError::lexical(1, LexError::Backtick)
+    );
+}
+
+#[test]
+fn each_substitution_in_nested_subscripts_is_parsed_once() {
+    let ten = wrap("a[${x:-{x}$(X)}]", ":", 10);
+    assert_eq!(ten.len(), 151);
+    let payload = "true; ".repeat(200);
+    let deep = ["a[\"${x:-'\"'\"\"}$(X)\"'}\"]", "a[${x:-{}$(X)}}]"];
+    for (script, parses) in [
+        (ten, 10),
+        (wrap("a[$(X)]", ":", 24), 24),
+        (wrap("a[${x:-{}[}]$(X)]", &payload, 16), 16),
+        (wrap(deep[0], &payload, 11), 11),
+        (wrap(deep[1], &payload, 11), 11),
+    ] {
+        parse(&script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
+        assert_eq!(SUBSTITUTION_PARSES.get(), parses, "{script:?}");
+    }
+    for shape in deep {
+        assert_eq!(
+            parse(&wrap(shape, &payload, 16)).expect_err(shape),
+            ParseError::TooDeep {
+                line: 1,
+                refusal: TooDeep::Parameter
+            }
+        );
+    }
+}
+
+#[test]
+fn a_subscript_reads_each_character_a_bounded_number_of_times() {
+    let ones = "1".repeat(2_000);
+    let threes = "3".repeat(2_000);
+    let less = "<".repeat(2_000);
+    let more = ">".repeat(2_000);
+    for script in [
+        wrap("a[${x:-{x}$(X\n)}]", &"true; ".repeat(2_000), 10),
+        format!("a[${{x:-{ones}{less}}}]=x"),
+        format!("a[${{x[{ones}{less}]}}]=x"),
+        format!("a[${{x:-{threes}{more}}}]=x"),
+    ] {
+        match parse(&script) {
+            Ok(_) => {}
+            Err(error) => assert_eq!(error, ParseError::refused(1, ELEMENT)),
+        }
+        assert_one_pass(&script);
+    }
 }
 
 #[test]
@@ -249,33 +380,6 @@ fn a_subscripts_nested_expansions_keep_their_own_quotes_newlines_and_substitutio
         assert_refusal_line(script, 1, ELEMENT);
     }
     assert_refusal_line("a[${i[$(if true)]}]=x", 1, MISSING_THEN);
-}
-
-#[test]
-fn nested_unassigned_subscripts_parse_in_linear_time() {
-    let wrap = |shape: &str, innermost: &str, depth: usize| {
-        (0..depth).fold(innermost.to_owned(), |inner, _| shape.replace('X', &inner))
-    };
-    let payload = "true; ".repeat(200);
-    let shapes = [
-        ("a[${x:-{}[}]$(X)]", 16),
-        ("a[\"${x:-'\"'\"\"}$(X)\"'}\"]", 11),
-        ("a[${x:-{}$(X)}}]", 11),
-    ];
-    let mut scripts = vec![wrap("a[${x:-{x}$(X)}]", ":", 10)];
-    scripts.extend(shapes.map(|(shape, limit)| wrap(shape, &payload, limit)));
-    for script in scripts {
-        parse(&script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
-    }
-    for (shape, _) in &shapes[1..] {
-        assert_eq!(
-            parse(&wrap(shape, &payload, 16)).expect_err(shape),
-            ParseError::TooDeep {
-                line: 1,
-                refusal: TooDeep::Parameter
-            }
-        );
-    }
 }
 
 #[test]

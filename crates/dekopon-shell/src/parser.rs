@@ -6,8 +6,8 @@ mod nested;
 use depth::Depth;
 use nested::Construct;
 mod refusal;
-pub(crate) use refusal::ParseError;
-use refusal::{Found, Refusal, TooDeep};
+use refusal::{Found, TooDeep};
+pub(crate) use refusal::{ParseError, Refusal};
 
 use crate::{
     ast::{
@@ -28,7 +28,17 @@ pub(crate) const RESERVED_WORDS: &[&str] = &[
     "until", "select", "function", "[[", "]]",
 ];
 
+#[cfg(test)]
+thread_local! {
+    static SUBSTITUTION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn parse(source: &str) -> Result<Program, ParseError> {
+    #[cfg(test)]
+    {
+        SUBSTITUTION_PARSES.set(0);
+        crate::lexer::VISITS.set(0);
+    }
     depth::parse(source)
 }
 
@@ -52,13 +62,17 @@ pub(crate) fn parse_substitution(
     source: &str,
     depth: Depth,
     line: usize,
-) -> Result<(Program, usize), ParseError> {
+) -> Result<(Program, usize, usize), ParseError> {
+    #[cfg(test)]
+    SUBSTITUTION_PARSES.set(SUBSTITUTION_PARSES.get() + 1);
     let depth = depth.substitution(line)?;
     let mut parser = Parser::new(source, depth, line);
     parser.substitution = true;
-    let result = parser
-        .parse_program(&[])
-        .and_then(|program| parser.close_substitution(line).map(|end| (program, end)));
+    let result = parser.parse_program(&[]).and_then(|program| {
+        parser
+            .close_substitution(line)
+            .map(|(end, end_line)| (program, end, end_line))
+    });
     parser.settle(result)
 }
 
@@ -139,13 +153,13 @@ impl<'a> Parser<'a> {
         self.token_at(self.position)
     }
 
-    fn close_substitution(&mut self, line: usize) -> Result<usize, ParseError> {
+    fn close_substitution(&mut self, line: usize) -> Result<(usize, usize), ParseError> {
         let Some(token) = self.peek() else {
             return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
         };
         match &token.kind {
             TokenKind::RightParen => {
-                let end = token.offset + 1;
+                let end = (token.offset + 1, token.line);
                 self.lex_error = self.lexer.bodies_read().err();
                 Ok(end)
             }
