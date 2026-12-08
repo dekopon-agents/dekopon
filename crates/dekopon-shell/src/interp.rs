@@ -5304,7 +5304,10 @@ fn arithmetic(
             ordering.is_some_and(|ordering| expected.contains(&ordering)),
         ))
     };
-    let ordering = left.as_f64().partial_cmp(&right.as_f64());
+    let ordering = match (left, right) {
+        (Number::Integer(left), Number::Integer(right)) => Some(left.cmp(&right)),
+        _ => left.as_f64().partial_cmp(&right.as_f64()),
+    };
 
     Ok(match operator {
         Op::Less => comparison(ordering, &[Ordering::Less]),
