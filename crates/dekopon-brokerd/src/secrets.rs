@@ -3536,6 +3536,8 @@ mod record_path_exclusivity;
 #[cfg(test)]
 mod signed_jwt_tests;
 #[cfg(test)]
+mod source_row_tests;
+#[cfg(test)]
 mod token_request_tests;
 
 #[cfg(test)]
@@ -3607,7 +3609,9 @@ mod tests {
             .expect("chmod fixture");
     }
 
-    fn mock_json(body: &str) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    pub(super) fn mock_json(
+        body: &str,
+    ) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
         let authority = listener.local_addr().expect("address").to_string();
         let body = body.to_owned();
@@ -3632,7 +3636,7 @@ mod tests {
         (format!("http://{authority}"), receiver, handle)
     }
 
-    fn resolver() -> (MapResolver, reqwest::Client) {
+    pub(super) fn resolver() -> (MapResolver, reqwest::Client) {
         (
             MapResolver {
                 entries: std::collections::BTreeMap::new(),
@@ -3886,11 +3890,14 @@ secrets:
             .await
             .expect("1Password response");
         assert_eq!(value, b"op-value");
+        let request = request.recv().expect("request");
         assert!(
-            request
-                .recv()
-                .expect("request")
-                .contains("authorization: Bearer bootstrap-token")
+            request.starts_with("GET /v1/vaults/vault-id/items/item-id "),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: Bearer bootstrap-token"),
+            "{request}"
         );
         server.join().expect("server");
 
@@ -3905,7 +3912,7 @@ secrets:
                     mount: "secret".to_owned(),
                     path: "apps/api".to_owned(),
                     key: "password".to_owned(),
-                    version: None,
+                    version: Some(3),
                     timeout_ms: 5_000,
                 },
                 &client,
@@ -3914,11 +3921,47 @@ secrets:
             .expect("Vault v2 response");
         assert_eq!(value, b"vault-value");
         let request = request.recv().expect("request");
-        assert!(request.contains("/v1/secret/data/apps/api"), "{request}");
+        assert!(
+            request.starts_with("GET /v1/secret/data/apps/api?version=3 "),
+            "{request}"
+        );
+        assert!(
+            request.contains("x-vault-token: bootstrap-token"),
+            "{request}"
+        );
         assert!(
             request
                 .to_ascii_lowercase()
                 .contains("x-vault-namespace: tenant"),
+            "{request}"
+        );
+        server.join().expect("server");
+
+        let (endpoint, request, server) = mock_json(r#"{"data":{"password":"vault1-value"}}"#);
+        let value = resolver
+            .resolve_source(
+                &SecretSource::VaultKv1 {
+                    endpoint,
+                    token_file: token.clone(),
+                    namespace: None,
+                    mount: "secret".to_owned(),
+                    path: "apps/api".to_owned(),
+                    key: "password".to_owned(),
+                    timeout_ms: 5_000,
+                },
+                &client,
+            )
+            .await
+            .expect("Vault v1 response");
+        assert_eq!(value, b"vault1-value");
+        let request = request.recv().expect("request");
+        assert!(request.starts_with("GET /v1/secret/apps/api "), "{request}");
+        assert!(
+            request.contains("x-vault-token: bootstrap-token"),
+            "{request}"
+        );
+        assert!(
+            !request.to_ascii_lowercase().contains("x-vault-namespace"),
             "{request}"
         );
         server.join().expect("server");
@@ -3999,9 +4042,13 @@ secrets:
             ),
             "{request}"
         );
+        assert!(
+            request.contains("authorization: Bearer bootstrap-token"),
+            "{request}"
+        );
         server.join().expect("server");
 
-        let (endpoint, _request, server) = mock_json(r#"{"value":"azure-value"}"#);
+        let (endpoint, request, server) = mock_json(r#"{"value":"azure-value"}"#);
         let value = resolver
             .resolve_source(
                 &SecretSource::AzureKeyVault {
@@ -4016,14 +4063,23 @@ secrets:
             .await
             .expect("Azure response");
         assert_eq!(value, b"azure-value");
+        let request = request.recv().expect("request");
+        assert!(
+            request.starts_with("GET /secrets/api/version-1?api-version=7.4 "),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: Bearer bootstrap-token"),
+            "{request}"
+        );
         server.join().expect("server");
 
-        let (endpoint, _request, server) = mock_json(r#"{"data":{"password":"a3ViZS12YWx1ZQ=="}}"#);
+        let (endpoint, request, server) = mock_json(r#"{"data":{"password":"a3ViZS12YWx1ZQ=="}}"#);
         let value = resolver
             .resolve_source(
                 &SecretSource::KubernetesApi {
                     endpoint,
-                    token_file: token,
+                    token_file: token.clone(),
                     namespace: "default".to_owned(),
                     object_kind: super::KubernetesObjectKind::Secret,
                     name: "api".to_owned(),
@@ -4036,7 +4092,52 @@ secrets:
             .await
             .expect("Kubernetes response");
         assert_eq!(value, b"kube-value");
+        let request = request.recv().expect("request");
+        assert!(
+            request.starts_with("GET /api/v1/namespaces/default/secrets/api "),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: Bearer bootstrap-token"),
+            "{request}"
+        );
         server.join().expect("server");
+
+        for (body, expected) in [
+            (
+                r#"{"data":{"password":"config-text"}}"#,
+                &b"config-text"[..],
+            ),
+            (
+                r#"{"data":{},"binaryData":{"password":"Y29uZmlnLWJpbmFyeQ=="}}"#,
+                &b"config-binary"[..],
+            ),
+        ] {
+            let (endpoint, request, server) = mock_json(body);
+            let value = resolver
+                .resolve_source(
+                    &SecretSource::KubernetesApi {
+                        endpoint,
+                        token_file: token.clone(),
+                        namespace: "default".to_owned(),
+                        object_kind: super::KubernetesObjectKind::ConfigMap,
+                        name: "api".to_owned(),
+                        key: "password".to_owned(),
+                        acknowledge_non_secret_source: true,
+                        timeout_ms: 5_000,
+                    },
+                    &client,
+                )
+                .await
+                .expect("ConfigMap response");
+            assert_eq!(value, expected);
+            let request = request.recv().expect("request");
+            assert!(
+                request.starts_with("GET /api/v1/namespaces/default/configmaps/api "),
+                "{request}"
+            );
+            server.join().expect("server");
+        }
     }
 
     fn chatgpt_auth_document() -> String {
