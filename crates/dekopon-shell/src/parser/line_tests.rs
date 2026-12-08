@@ -101,3 +101,28 @@ fn a_body_error_beats_a_refusal_later_on_its_header_line() {
         );
     }
 }
+
+#[test]
+fn a_body_error_beats_a_substitution_refusal_followed_by_an_inner_close() {
+    let refusals = [
+        "cat <<A <<B <input; ",
+        "cat <<A <<B }; ",
+        "cat <<A <<B ;; ",
+        "cat <<A <<B |; ",
+        "cat <<A <<B; g() { true; } & ",
+        "cat <<A <<B; 1f() { true; }; ",
+    ];
+    let inner_closes = ["f() { true; }", "case x in x) true;; esac", "[[ ( x ) ]]"];
+    let header_lines = refusals
+        .iter()
+        .flat_map(|refusal| inner_closes.map(|inner| format!("{refusal}{inner}")))
+        .chain(["case x in x) cat <<A <<B <input;; y) true;; esac".to_owned()]);
+    for header_line in header_lines {
+        let script = format!("echo $({header_line}\nx\nA\n$(if true)\nB\n)");
+        assert_eq!(
+            parse(&script).expect_err(&script),
+            ParseError::refused(4, MISSING_THEN),
+            "{script}"
+        );
+    }
+}

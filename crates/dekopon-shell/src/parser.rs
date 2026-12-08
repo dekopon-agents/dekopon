@@ -91,6 +91,81 @@ fn too_deep(line: usize, construct: Construct) -> ParseError {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Enclosure {
+    Paren,
+    CaseHead,
+    CasePatterns,
+    CaseBody,
+}
+
+#[derive(Default)]
+struct Enclosing {
+    open: Vec<Enclosure>,
+    mid_command: bool,
+}
+
+impl Enclosing {
+    fn closes_substitution(&mut self, kind: &TokenKind) -> bool {
+        let start = !std::mem::replace(&mut self.mid_command, true);
+        let top = self.open.last().copied();
+        match kind {
+            TokenKind::RightParen => match top {
+                Some(Enclosure::Paren) => {
+                    self.open.pop();
+                }
+                Some(Enclosure::CasePatterns) => self.enter(Enclosure::CaseBody),
+                Some(Enclosure::CaseHead | Enclosure::CaseBody) | None => return true,
+            },
+            TokenKind::LeftParen | TokenKind::LessParen => {
+                if !matches!(top, Some(Enclosure::CasePatterns)) {
+                    self.open.push(Enclosure::Paren);
+                }
+                self.mid_command = !start && matches!(kind, TokenKind::LeftParen);
+            }
+            TokenKind::DoubleSemicolon if matches!(top, Some(Enclosure::CaseBody)) => {
+                self.enter(Enclosure::CasePatterns);
+            }
+            TokenKind::Word(word) => self.word(word, start, top),
+            TokenKind::Newline
+            | TokenKind::Semicolon
+            | TokenKind::DoubleSemicolon
+            | TokenKind::Ampersand
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Pipe
+            | TokenKind::LeftBrace => self.mid_command = false,
+            TokenKind::RightBrace
+            | TokenKind::Redirect { .. }
+            | TokenKind::Duplicate { .. }
+            | TokenKind::Less
+            | TokenKind::HereDoc(_) => {}
+        }
+        false
+    }
+
+    fn enter(&mut self, enclosure: Enclosure) {
+        self.open.pop();
+        self.open.push(enclosure);
+        self.mid_command = false;
+    }
+
+    fn word(&mut self, word: &Word, start: bool, top: Option<Enclosure>) {
+        match (top, word.as_literal()) {
+            (Some(Enclosure::CaseHead), Some("in")) => self.enter(Enclosure::CasePatterns),
+            (Some(Enclosure::CasePatterns | Enclosure::CaseBody), Some("esac")) if start => {
+                self.open.pop();
+            }
+            (Some(Enclosure::CaseHead | Enclosure::CasePatterns), _) => {}
+            (_, Some("case")) if start => self.open.push(Enclosure::CaseHead),
+            (_, Some("if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!")) => {
+                self.mid_command = !start;
+            }
+            _ => self.mid_command = !start || split_assignment(word).is_none(),
+        }
+    }
+}
+
 struct Parser<'a> {
     source: &'a str,
     start_line: usize,
@@ -167,16 +242,18 @@ impl<'a> Parser<'a> {
 
     fn settle<T>(&mut self, result: Result<T, ParseError>) -> Result<T, ParseError> {
         let substitution = self.substitution;
-        let mut index = self.position;
+        let parsed = self.position;
+        let mut index = if result.is_ok() { parsed } else { 0 };
+        let mut enclosing = Enclosing::default();
         while self.lexer.bodies_pending() && self.lex_error.is_none() {
-            match self.token_at(index).map(|token| &token.kind) {
-                None => break,
-                Some(TokenKind::RightParen) if substitution => {
-                    self.lex_error = self.lexer.bodies_read().err();
-                    break;
-                }
-                Some(_) => index += 1,
+            let Some(token) = self.token_at(index) else {
+                break;
+            };
+            if enclosing.closes_substitution(&token.kind) && substitution && index >= parsed {
+                self.lex_error = self.lexer.bodies_read().err();
+                break;
             }
+            index += 1;
         }
         self.lex_error.take().map_or(result, Err)
     }
@@ -1310,6 +1387,8 @@ mod tests {
             "echo $(cat <<A <<B)`x`\na\nA\nb\nB\n",
             "echo \"$(cat <<A <<B |)\"\na\nA\nb\nB\n",
             "echo $(cat <<A })\na\nA\n",
+            "echo $(cat <<A <input; f() { true; })\na\nA\n",
+            "echo $(cat <<A <input; echo case x in y)\na\nA\n",
             "cat <<A <<B <input",
         ] {
             assert_eq!(
