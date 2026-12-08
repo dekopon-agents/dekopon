@@ -1,4 +1,4 @@
-use super::{Construct, ParseError, Refusal, parse};
+use super::{Construct, ParseError, Refusal, TooDeep, parse};
 use crate::lexer::{LexError, TokenKind};
 
 const MISSING_THEN: Refusal = Refusal::ExpectedReserved {
@@ -237,6 +237,45 @@ fn a_subscripts_expansions_are_checked_only_when_it_is_not_assigned() {
 fn a_substitution_in_a_subscript_is_parsed_once() {
     let nested = (0..24).fold(":".to_owned(), |inner, _| format!("a[$({inner})]"));
     parse(&nested).expect("nested subscripts that assign nothing are command words");
+}
+
+#[test]
+fn a_subscripts_nested_expansions_keep_their_own_quotes_newlines_and_substitutions() {
+    for script in [
+        "a[${i[0\n+0]}]=x",
+        "a[$(( $(echo 0 # )\n) + 1 ))]=x",
+        "a[\"$(( $(echo 0 # )\n) + 1 ))\"]+=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    assert_refusal_line("a[${i[$(if true)]}]=x", 1, MISSING_THEN);
+}
+
+#[test]
+fn nested_unassigned_subscripts_parse_in_linear_time() {
+    let wrap = |shape: &str, innermost: &str, depth: usize| {
+        (0..depth).fold(innermost.to_owned(), |inner, _| shape.replace('X', &inner))
+    };
+    let payload = "true; ".repeat(200);
+    let shapes = [
+        ("a[${x:-{}[}]$(X)]", 16),
+        ("a[\"${x:-'\"'\"\"}$(X)\"'}\"]", 11),
+        ("a[${x:-{}$(X)}}]", 11),
+    ];
+    let mut scripts = vec![wrap("a[${x:-{x}$(X)}]", ":", 10)];
+    scripts.extend(shapes.map(|(shape, limit)| wrap(shape, &payload, limit)));
+    for script in scripts {
+        parse(&script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
+    }
+    for (shape, _) in &shapes[1..] {
+        assert_eq!(
+            parse(&wrap(shape, &payload, 16)).expect_err(shape),
+            ParseError::TooDeep {
+                line: 1,
+                refusal: TooDeep::Parameter
+            }
+        );
+    }
 }
 
 #[test]

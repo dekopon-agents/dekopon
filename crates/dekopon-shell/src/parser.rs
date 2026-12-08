@@ -882,15 +882,17 @@ fn literal_pattern_metacharacter(word: &Word) -> Option<char> {
     })
 }
 
+pub(crate) fn is_name_start(character: char) -> bool {
+    character.is_ascii_alphabetic() || character == '_'
+}
+
+pub(crate) fn is_name_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
 pub(crate) fn is_valid_name(name: &str) -> bool {
     let mut characters = name.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+    characters.next().is_some_and(is_name_start) && characters.all(is_name_character)
 }
 
 pub(crate) fn parameter_pattern(word: Word, line: usize) -> Result<Pattern, ParseError> {
