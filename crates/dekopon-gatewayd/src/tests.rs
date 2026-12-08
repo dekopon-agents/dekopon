@@ -17928,14 +17928,29 @@ async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
         declared: true,
     })
     .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the narrowed grant no longer sees chat-asset:1"
+    );
     assert_eq!(requests[0][0].derived.as_deref(), Some([].as_slice()));
-    for rows in &requests[1..] {
-        assert!(
-            rows.iter()
-                .all(|row| row.derived.as_deref().is_none_or(<[_]>::is_empty)),
-            "{rows:?}"
-        );
-    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [_, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(repeated[0].derived.as_ref().map(Vec::len), Some(1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -170,13 +170,11 @@ fn authorized(capability: &str, input: Value) -> AuthorizedInvocation {
         .unwrap()
 }
 
-async fn invoke(
-    registry: &BrokerProviderRegistry,
-    capability: &str,
+fn source_inputs(
+    mut inputs: dekopon_broker_host::asset::AssetInputs,
     source: u64,
     offered: Vec<DerivedAsset>,
-) -> (BrokerInvocationOutput, Vec<u8>) {
-    let (mut inputs, stdout) = fixture::piped_stdout();
+) -> dekopon_broker_host::asset::AssetInputs {
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().write_all(b"source pixels").unwrap();
     inputs.rows = vec![AssetRow {
@@ -189,7 +187,16 @@ async fn invoke(
         derived: Some(offered),
     }];
     inputs.descriptors = vec![std::fs::File::open(file.path()).unwrap().into()];
-    let output = registry
+    inputs
+}
+
+async fn invoke_into(
+    registry: &BrokerProviderRegistry,
+    capability: &str,
+    source: u64,
+    inputs: dekopon_broker_host::asset::AssetInputs,
+) -> Result<BrokerInvocationOutput, String> {
+    registry
         .invoke(
             authorized(
                 capability,
@@ -199,19 +206,82 @@ async fn invoke(
             inputs,
         )
         .await
+        .map_err(|failure| failure.error.to_string())
+}
+
+async fn invoke(
+    registry: &BrokerProviderRegistry,
+    capability: &str,
+    source: u64,
+    offered: Vec<DerivedAsset>,
+) -> (BrokerInvocationOutput, Vec<u8>) {
+    let (inputs, stdout) = fixture::piped_stdout();
+    let inputs = source_inputs(inputs, source, offered);
+    let output = invoke_into(registry, capability, source, inputs)
+        .await
         .unwrap();
     (output, stdout.bytes())
+}
+
+fn closed_stdout() -> dekopon_broker_host::asset::AssetInputs {
+    let (host, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    dekopon_broker_host::asset::AssetInputs {
+        streams: Some(dekopon_broker_host::Streams {
+            stdin: None,
+            stdout: host.into(),
+        }),
+        ..Default::default()
+    }
+}
+
+async fn registry(
+    root: &std::path::Path,
+    component: &tempfile::NamedTempFile,
+) -> BrokerProviderRegistry {
+    let mut registry =
+        BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
+            .await
+            .unwrap();
+    registry.set_assets(AssetDirectory::new(root.to_owned(), 1024));
+    registry
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_stdout_reader_went_away_records_no_receipt_to_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let component = component();
+    let registry = registry(root.path(), &component).await;
+    let inputs = source_inputs(closed_stdout(), 3, Vec::new());
+    let output = invoke_into(&registry, "stand-in.convert", 3, inputs)
+        .await
+        .unwrap();
+    let [converted] = output.assets.attached.as_slice() else {
+        panic!("the call still converts: {:?}", output.assets.attached);
+    };
+    assert_eq!(converted.derivation, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_into_a_closed_stdout_exits_as_a_broken_pipe() {
+    let root = tempfile::tempdir().unwrap();
+    let component = component();
+    let registry = registry(root.path(), &component).await;
+    let (first, _) = invoke(&registry, "stand-in.convert", 3, Vec::new()).await;
+    let derivation = first.assets.attached[0].derivation.clone().unwrap();
+    let offered = vec![DerivedAsset { id: 4, derivation }];
+    let inputs = source_inputs(closed_stdout(), 3, offered);
+    let error = invoke_into(&registry, "stand-in.convert", 3, inputs)
+        .await
+        .unwrap_err();
+    assert!(error.contains("status 141"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declared_derivation_runs_once_and_a_repeat_on_the_same_source_replays_without_running() {
     let root = tempfile::tempdir().unwrap();
     let component = component();
-    let mut registry =
-        BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
-            .await
-            .unwrap();
-    registry.set_assets(AssetDirectory::new(root.path().to_owned(), 1024));
+    let registry = registry(root.path(), &component).await;
 
     let (first, stdout) = invoke(&registry, "stand-in.convert", 3, Vec::new()).await;
     assert_eq!(stdout, STDOUT.as_bytes());
