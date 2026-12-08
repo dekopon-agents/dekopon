@@ -58,11 +58,17 @@ fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program
     parser.settle(result)
 }
 
+pub(crate) struct Substitution {
+    pub(crate) program: Program,
+    pub(crate) end: usize,
+    pub(crate) line: usize,
+}
+
 pub(crate) fn parse_substitution(
     source: &str,
     depth: Depth,
     line: usize,
-) -> Result<(Program, usize, usize), ParseError> {
+) -> Result<Substitution, ParseError> {
     #[cfg(test)]
     SUBSTITUTION_PARSES.set(SUBSTITUTION_PARSES.get() + 1);
     let depth = depth.substitution(line)?;
@@ -71,7 +77,7 @@ pub(crate) fn parse_substitution(
     let result = parser.parse_program(&[]).and_then(|program| {
         parser
             .close_substitution(line)
-            .map(|(end, end_line)| (program, end, end_line))
+            .map(|(end, line)| Substitution { program, end, line })
     });
     parser.settle(result)
 }

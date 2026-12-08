@@ -367,6 +367,8 @@ pub(crate) struct Lexer<'a> {
     assignment: Option<PendingAssignment>,
     literal_is_name: bool,
     refusals: Refusals,
+    angle: Option<usize>,
+    arithmetic: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -388,6 +390,8 @@ impl<'a> Lexer<'a> {
             assignment: None,
             literal_is_name: false,
             refusals: Refusals::Raised,
+            angle: None,
+            arithmetic: false,
         }
     }
 
@@ -633,12 +637,10 @@ impl<'a> Lexer<'a> {
     fn read_bracketed(&mut self, unterminated: LexError) -> Result<(), ParseError> {
         let opened = self.line;
         let mut depth = 0_usize;
-        let mut paired = false;
         loop {
             let Some((index, character)) = self.chars.next() else {
                 return Err(ParseError::lexical(opened, unterminated));
             };
-            let pairs = std::mem::take(&mut paired);
             match character {
                 ']' if depth == 0 => {
                     self.push_literal(']');
@@ -649,14 +651,8 @@ impl<'a> Lexer<'a> {
                 '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 '`' => self.read_backtick()?,
-                '<' | '>' if !pairs && self.eat_joined("(") => {
-                    self.refusals
-                        .refuse(ParseError::refused(self.line, Refusal::ProcessSubstitution))?;
-                    self.read_substitution()?;
-                }
-                '<' | '>' => {
-                    paired = !pairs;
-                    self.push_literal(character);
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
                 }
                 other => {
                     match other {
@@ -669,6 +665,32 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn opens_process_substitution(&mut self, index: usize) -> bool {
+        if self.arithmetic {
+            return false;
+        }
+        let paired = self.angle.take().is_some_and(|end| {
+            self.source.as_bytes()[end..index]
+                .chunks(2)
+                .all(|pair| pair == b"\\\n")
+        });
+        if paired {
+            return false;
+        }
+        if self.eat_joined("(") {
+            return true;
+        }
+        self.angle = Some(index + 1);
+        false
+    }
+
+    fn read_process_substitution(&mut self) -> Result<(), ParseError> {
+        self.refusals
+            .refuse(ParseError::refused(self.line, Refusal::ProcessSubstitution))?;
+        self.read_substitution()?;
         Ok(())
     }
 
@@ -751,6 +773,7 @@ impl<'a> Lexer<'a> {
         enclosure: Enclosure,
     ) -> Result<Vec<WordPart>, ParseError> {
         let opened = self.line;
+        let arithmetic = std::mem::take(&mut self.arithmetic);
         let escapable: &[char] = if terminator == Some('"') {
             &['"', '\\', '$', '`']
         } else {
@@ -808,6 +831,7 @@ impl<'a> Lexer<'a> {
         if !literal.is_empty() {
             parts.push(WordPart::Literal(literal));
         }
+        self.arithmetic = arithmetic;
         Ok(parts)
     }
 
@@ -1003,6 +1027,7 @@ impl<'a> Lexer<'a> {
                     .refuse(ParseError::lexical(line, LexError::BracketArithmetic))?;
                 self.chars.next();
                 self.in_parameter_lexer(line, |lexer| {
+                    lexer.arithmetic = true;
                     lexer.read_bracketed(LexError::BracketArithmetic)
                 })?;
                 Ok(Some(WordPart::Literal(String::new())))
@@ -1071,10 +1096,10 @@ impl<'a> Lexer<'a> {
 
     fn read_substitution(&mut self) -> Result<Program, ParseError> {
         let start = self.offset();
-        let (program, consumed, line) =
+        let substitution =
             parser::parse_substitution(&self.source[start..], self.depth, self.line)?;
-        self.resume(start + consumed, line);
-        Ok(program)
+        self.resume(start + substitution.end, substitution.line);
+        Ok(substitution.program)
     }
 
     fn skip_ansi_c_quoted(&mut self) -> Result<(), ParseError> {
@@ -1431,6 +1456,7 @@ impl<'a> Lexer<'a> {
         read: impl FnOnce(&mut Lexer<'a>) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
         let mut lexer = Lexer::new(self.source, self.depth.parameter(line)?, self.line);
+        lexer.arithmetic = self.arithmetic;
         lexer.chars = self.chars.clone();
         lexer.refusals = std::mem::take(&mut self.refusals);
         let result = read(&mut lexer);
@@ -1490,6 +1516,9 @@ impl<'a> Lexer<'a> {
                     self.read_dollar(index, enclosure)?;
                 }
                 '`' => self.read_backtick()?,
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
+                }
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.refuse_operator(line, character)?,
                 other => {
                     match other {
@@ -1597,6 +1626,9 @@ impl<'a> Lexer<'a> {
                 '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 '`' => self.read_backtick()?,
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
+                }
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.refuse_operator(line, character)?,
                 other => {
                     match other {
@@ -1655,11 +1687,14 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 '"' => {
-                    self.read_interpolated(
-                        Some('"'),
-                        LexError::UnterminatedDoubleQuoted,
-                        Enclosure::DoubleQuoted,
-                    )?;
+                    let line = self.line;
+                    self.in_parameter_lexer(line, |lexer| {
+                        lexer.read_interpolated(
+                            Some('"'),
+                            LexError::UnterminatedDoubleQuoted,
+                            Enclosure::DoubleQuoted,
+                        )
+                    })?;
                 }
                 '`' => self.read_backtick()?,
                 '$' if self.chars.peek().is_some_and(|(_, next)| *next == '\'') => {
@@ -1721,17 +1756,21 @@ impl<'a> Lexer<'a> {
         // treating it as an ordinary word would redirect the command's own output where the script
         // never asked.
         let mut source = Stream::Stdout;
-        let descriptor = matches!(grammar, Grammar::Command)
-            && matches!(character, '<' | '>')
-            && self.word_started
-            && self.assignment.is_none()
-            && self.parts.is_empty()
-            && !self.literal.is_empty()
-            && self.literal.chars().all(|digit| {
-                #[cfg(test)]
-                VISITS.set(VISITS.get() + 1);
-                digit.is_ascii_digit()
-            });
+        let descriptor = match grammar {
+            Grammar::Command => {
+                matches!(character, '<' | '>')
+                    && self.word_started
+                    && self.assignment.is_none()
+                    && self.parts.is_empty()
+                    && !self.literal.is_empty()
+                    && self.literal.chars().all(|digit| {
+                        #[cfg(test)]
+                        VISITS.set(VISITS.get() + 1);
+                        digit.is_ascii_digit()
+                    })
+            }
+            Grammar::Expression => false,
+        };
         if descriptor {
             let digits = std::mem::take(&mut self.literal);
             self.word_started = false;
@@ -1763,20 +1802,23 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 TokenKind::AndAnd
             }
-            ('&', Some('>')) => {
-                self.chars.next();
-                if self.chars.peek().map(|(_, character)| *character) == Some('&') {
-                    return Err(ParseError::lexical(self.line, LexError::BothDuplication));
-                }
-                let append = self.chars.peek().map(|(_, character)| *character) == Some('>');
-                if append {
+            ('&', Some('>')) => match grammar {
+                Grammar::Command => {
                     self.chars.next();
+                    if self.chars.peek().map(|(_, character)| *character) == Some('&') {
+                        return Err(ParseError::lexical(self.line, LexError::BothDuplication));
+                    }
+                    let append = self.chars.peek().map(|(_, character)| *character) == Some('>');
+                    if append {
+                        self.chars.next();
+                    }
+                    TokenKind::Redirect {
+                        source: Stream::Both,
+                        append,
+                    }
                 }
-                TokenKind::Redirect {
-                    source: Stream::Both,
-                    append,
-                }
-            }
+                Grammar::Expression => TokenKind::Ampersand,
+            },
             ('&', _) => TokenKind::Ampersand,
             (';', Some(';')) => {
                 self.chars.next();
@@ -1789,13 +1831,19 @@ impl<'a> Lexer<'a> {
                 return Err(ParseError::lexical(self.line, LexError::CaseFallthrough));
             }
             (';', _) => TokenKind::Semicolon,
-            ('>', Some('>')) => {
-                self.chars.next();
-                TokenKind::Redirect {
-                    source,
-                    append: true,
+            ('>', Some('>')) => match grammar {
+                Grammar::Command => {
+                    self.chars.next();
+                    TokenKind::Redirect {
+                        source,
+                        append: true,
+                    }
                 }
-            }
+                Grammar::Expression => TokenKind::Redirect {
+                    source,
+                    append: false,
+                },
+            },
             ('>', _) => TokenKind::Redirect {
                 source,
                 append: false,

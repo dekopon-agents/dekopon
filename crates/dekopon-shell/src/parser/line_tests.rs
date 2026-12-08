@@ -329,6 +329,120 @@ fn a_subscripts_refused_constructs_end_where_their_own_grammar_ends_them() {
 }
 
 #[test]
+fn a_line_continuation_keeps_angle_brackets_paired() {
+    for pair in ["<<", "<>", "><", ">>"] {
+        let (first, second) = pair.split_at(1);
+        for joined in ["\\\n", "\\\n\\\n"] {
+            let script = format!("a[{first}{joined}{second}(if true)]=x");
+            assert_refusal_line(&script, 1, ELEMENT);
+        }
+        assert_refusal_line(&format!("a[[{first}\\\n{second}(if true)]]=x"), 1, ELEMENT);
+        assert_refusal_line(
+            &format!("a[{first}\\\n{second}(echo ])]=x"),
+            2,
+            Refusal::UnexpectedRightParen,
+        );
+    }
+    assert_refusal_line("a[<\\\n<\\\n<\\\n<(if true)]=x", 1, ELEMENT);
+    for script in [
+        "a[<\\\n<\\\n<(if true)]=x",
+        "a[<\\\n<<(if true)]=x",
+        "a[<\\\n(if true)]=x",
+    ] {
+        assert_refusal_line(script, script.lines().count(), MISSING_THEN);
+    }
+}
+
+#[test]
+fn bracket_arithmetic_reads_angle_brackets_as_expression_text() {
+    for script in [
+        "a[$[<(if true)]]=x",
+        "a[$[>(if true)]]=x",
+        "a[$[1<(2*(3))]]=x",
+        "a[${x:-$[<(if true)]}]=x",
+        "a[\"$[<(if true)]\"]=x",
+        "a[${x[$[<(if true)]]}]=x",
+        "a[$[$[<(if true)]]]=x",
+        "a[$(( \"$[<(if true)]\" ))]=x",
+        "a[$[ ${x:-<(if true)} ]]=x",
+        "a[$[ ${x[<(if true)]} ]]=x",
+        "a[$[ ${x:-${y:-<(if true)}} ]]=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    for script in [
+        "a[$[ \"${x:-<(if true)}\" ]]=x",
+        "a[$[ ${x:-\"${y:-<(if true)}\"} ]]=x",
+        "a[$[ $(( \"${x:-<(if true)}\" )) ]]=x",
+    ] {
+        assert_refusal_line(script, 1, MISSING_THEN);
+    }
+    assert_eq!(
+        parse("a[$[<(echo ])]]=x").expect_err("the bracket closes at its first `]`"),
+        ParseError::lexical(1, LexError::BracketArithmetic)
+    );
+}
+
+#[test]
+fn a_process_substitution_in_a_parameter_is_parsed_as_a_nested_command() {
+    for modifier in [
+        "x:-", "x-", "x:=", "x:?", "x:+", "x#", "x%", "x/", "x^", "x,", "x@", "x:", "!x", "#x",
+    ] {
+        for script in [
+            format!("a[${{{modifier}<(if true)}}]=x"),
+            format!("a[\"${{{modifier}<(if true)}}\"]=x"),
+            format!("a[${{{modifier}>(if true)}}]=x"),
+        ] {
+            assert_refusal_line(&script, 1, MISSING_THEN);
+        }
+    }
+    for script in [
+        "a[${x[<(if true)]}]=x",
+        "a[${x:-<<<(if true)}]=x",
+        "a[${x:->><(if true)}]=x",
+        "a[${x:->&<(if true)}]=x",
+        "a[${x:-&>(if true)}]=x",
+        "a[${x[&>(if true)]}]=x",
+        "a[${x:-|>(if true)}]=x",
+        "a[${x:->>>(if true)}]=x",
+        "a[${x[<>>(if true)]}]=x",
+        "a[${x:-<>>(if true)}]=x",
+        "a[${x:-\\<<(if true)}]=x",
+    ] {
+        assert_refusal_line(script, 1, MISSING_THEN);
+    }
+    for script in [
+        "a[${x:-<(echo })]}]=x",
+        "a[${x:-<(echo # '\n)}]=x",
+        "a[${x:-<<(if true)}]=x",
+        "a[${x:-&>>(if true)}]=x",
+        "a[${x:->>>>(if true)}]=x",
+        "a[${x:->|(if true)}]=x",
+        "a[${x:-<\\\n<(if true)}]=x",
+        "a[${x:-\"<(if true)\"}]=x",
+    ] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    for script in ["echo ${x:-<(if true)}", "echo ${x[>(if true)]}"] {
+        assert_refusal_line(script, 1, Refusal::ProcessSubstitution);
+    }
+}
+
+#[test]
+fn a_double_quote_in_arithmetic_is_charged_to_the_nesting_depth() {
+    let nested = wrap("$((\"X\"))", "1", 40);
+    for script in [format!("echo {nested}"), format!("a[{nested}]=x")] {
+        assert_eq!(
+            parse(&script).expect_err("forty quoted arithmetic levels are too deep"),
+            ParseError::TooDeep {
+                line: 1,
+                refusal: TooDeep::Parameter
+            }
+        );
+    }
+}
+
+#[test]
 fn each_substitution_in_nested_subscripts_is_parsed_once() {
     let ten = wrap("a[${x:-{x}$(X)}]", ":", 10);
     assert_eq!(ten.len(), 151);
@@ -366,6 +480,9 @@ fn a_subscript_reads_each_character_a_bounded_number_of_times() {
         format!("a[${{x:-{ones}{less}}}]=x"),
         format!("a[${{x[{ones}{less}]}}]=x"),
         format!("a[${{x:-{threes}{more}}}]=x"),
+        format!("a[{}]=x", "<\\\n".repeat(2_000)),
+        format!("a[${{x:-{}}}]=x", "<\\\n".repeat(2_000)),
+        format!("a[${{x:-{less}{more}}}]=x"),
     ] {
         match parse(&script) {
             Ok(_) => {}
