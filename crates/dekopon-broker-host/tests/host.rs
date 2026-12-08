@@ -2412,6 +2412,41 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_caught_stream_transport_failure_is_the_guests_to_handle() {
+    use dekopon_capability::AssetConstraints;
+    use dekopon_http_host::asset::AssetDirectory;
+    let root = tempfile::tempdir().unwrap();
+    let mut registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .unwrap();
+    registry.set_assets(AssetDirectory::new(root.path().to_owned(), 64 * 1024));
+    let server = LoopbackServer::once(b"");
+    let mut constraints = http_constraints(server.authority().to_owned(), "POST");
+    constraints.asset = Some(AssetConstraints {
+        attach: true,
+        ..Default::default()
+    });
+    let (piped, stdout) = fixture::piped_stdout();
+    registry
+        .invoke(
+            authorized(
+                "http-probe.fetch".parse().unwrap(),
+                json!({"assetMode": "stream", "references": [], "uri": server.url(), "catch_stream_error": true}),
+                constraints,
+            ),
+            None,
+            piped,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stdout.json(), json!({"caught": true}));
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn real_guest_asset_effects_exist_only_on_success_and_caught_denials_stay_terminal() {
     use dekopon_capability::AssetConstraints;
     use dekopon_http_host::asset::AssetDirectory;

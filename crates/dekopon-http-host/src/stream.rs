@@ -687,6 +687,7 @@ impl BufferedHttpClient {
     }
 
     pub(super) fn asset_error(&mut self, error: AssetIoError) -> HttpError {
+        self.asset_spool_failed = true;
         if matches!(error, AssetIoError::OverBudget) {
             self.asset_over_budget = true;
         }
@@ -1046,9 +1047,29 @@ mod tests {
                 }
             );
             assert_eq!(client.asset_over_budget(), !encoding);
+            assert_eq!(client.asset_spool_failed(), !encoding);
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
             server.join();
         }
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_leaves_the_spool_unblamed() {
+        let root = tempfile::tempdir().unwrap();
+        let server = LoopbackServer::once(b"");
+        let mut client = client(server.authority(), 1024, None);
+        let error = client
+            .stream(
+                request(&server, vec![]),
+                &AssetDirectory::new(root.path().to_owned(), 1024),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_ne!(error.code, ErrorCode::Internal);
+        assert!(!client.asset_spool_failed());
+        assert!(!client.asset_over_budget());
+        server.join();
     }
 
     #[test]

@@ -613,11 +613,13 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.assets.reject(if self.http.client.asset_over_budget() {
-                    bindings::dekopon::asset::asset::ErrorCode::OverBudget
-                } else {
-                    bindings::dekopon::asset::asset::ErrorCode::Io
-                });
+                if self.http.client.asset_over_budget() {
+                    self.assets
+                        .reject(bindings::dekopon::asset::asset::ErrorCode::OverBudget);
+                } else if self.http.client.asset_spool_failed() {
+                    self.assets
+                        .reject(bindings::dekopon::asset::asset::ErrorCode::Io);
+                }
                 return Ok(Err(http::map_error(error)));
             }
         };
