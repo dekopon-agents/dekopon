@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Real daemon fixture; only the OpenAI-compatible model is a loopback stand-in."""
+import argparse
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render  # noqa: E402
+
+STAND_IN_KEY = "SMOKE_MODEL_KEY"
+CREDENTIAL = "native-readonly-loopback-credential"
+UNMAPPED = "drn:tel:number::15550000002"
+REMEMBER = "Earlier you said HELLO."
+
+
+class Failed(Exception):
+    pass
+
+
+def expect(condition, message):
+    if not condition:
+        raise Failed(message)
+
+
+def workspace_version():
+    text = (render.HERE.parents[1] / "Cargo.toml").read_text()
+    section = text.split("[workspace.package]", 1)[1]
+    return re.search(r'^version\s*=\s*"([^"]+)"', section, re.M).group(1)
+
+
+def tree(directory):
+    digest = {}
+    for path in sorted(directory.rglob("*")):
+        info = path.lstat()
+        body = path.read_bytes() if stat.S_ISREG(info.st_mode) else b""
+        digest[str(path)] = (stat.S_IMODE(info.st_mode), hashlib.sha256(body).hexdigest())
+    return digest
+
+
+class Model:
+    """Loopback OpenAI-compatible stand-in that scripts one tool call per turn."""
+
+    def __init__(self):
+        self.calls = []
+        self.failures = []
+        model = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                try:
+                    self.connection.settimeout(10)
+                    expect(self.path == "/v1/chat/completions", "unexpected model path")
+                    expect(self.headers.get("Authorization") == "Bearer " + CREDENTIAL,
+                           "stand-in key missing")
+                    size = int(self.headers.get("Content-Length", "0"))
+                    expect(0 < size <= 4 * 1048576, "model request bound")
+                    request = json.loads(self.rfile.read(size))
+                    model.calls.append(request)
+                    message = model.answer(request["messages"])
+                    body = json.dumps({"choices": [{"message": message}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception as error:
+                    model.failures.append(f"{type(error).__name__}: {error}")
+                    self.send_error(500, "stand-in rejected request")
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def answer(messages):
+        last = messages[-1]
+        if last.get("role") == "tool":
+            content = last.get("content") or ""
+            expect("HELLO" in content, "cli-probe output missing from the tool result")
+            return {"role": "assistant", "content": "HELLO", "tool_calls": []}
+        text = last.get("content") or ""
+        if "remember" in text:
+            history = json.dumps(messages[:-1])
+            expect("HELLO" in history, "the earlier turn did not survive the restart")
+            return {"role": "assistant", "content": REMEMBER, "tool_calls": []}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": f"call-{len(messages)}", "type": "function", "function": {
+                "name": "bash", "arguments": json.dumps({"command": "probe upper --text hello"})}}]}
+
+    def models_block(self):
+        return f"""\
+  - name: stand-in
+    kind: openaiCompatible
+    model: stand-in
+    endpoint: http://127.0.0.1:{self.server.server_port}/v1
+    apiKeyEnv: {STAND_IN_KEY}
+    timeoutMs: 30000
+    stream: false
+    classes: [reasoning]
+"""
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=12)
+
+
+class Run:
+    def __init__(self, binaries, directory):
+        self.binaries = binaries
+        self.directory = directory
+        self.processes = []
+        self.results = []
+
+    def step(self, name, action):
+        started = time.monotonic()
+        try:
+            detail = action()
+        except Exception as error:
+            self.results.append((name, "FAIL", f"{type(error).__name__}: {error}"))
+            print(f"FAIL  {name}: {type(error).__name__}: {error}", flush=True)
+            raise
+        seconds = time.monotonic() - started
+        self.results.append((name, "PASS", detail or ""))
+        print(f"PASS  {name} ({seconds:.1f}s){' ' + detail if detail else ''}", flush=True)
+
+    def binary(self, name):
+        return str(self.binaries / name)
+
+    def env(self, extra=None):
+        env = {"PATH": os.defpath, "HOME": str(self.directory)}
+        env.update(extra or {})
+        return env
+
+    def start(self, name, config, log, env=None):
+        stderr = os.fdopen(os.open(self.directory / "logs" / f"{log}.stderr",
+                                   os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
+        process = subprocess.Popen(
+            [self.binary(name), "--config", str(config),
+             "--log-file", str(self.directory / "logs" / f"{log}.log")],
+            env=self.env(env), stdout=subprocess.DEVNULL, stderr=stderr)
+        stderr.close()
+        self.processes.append(process)
+        return process
+
+    def ready(self, process, path, deadline=120):
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            expect(process.poll() is None, f"daemon exited {process.returncode} before {path.name}")
+            if path.exists():
+                info = path.lstat()
+                expect(stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600,
+                       f"{path.name} is not a private socket")
+                expect(info.st_uid == os.getuid(), f"{path.name} owner mismatch")
+                return
+            time.sleep(0.1)
+        raise Failed(f"{path.name} never appeared")
+
+    def refused(self, process, deadline=60):
+        try:
+            code = process.wait(timeout=deadline)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            raise Failed("daemon kept running instead of refusing")
+        expect(code != 0, "daemon exited 0 instead of refusing")
+        return code
+
+    def stop(self, process):
+        process.terminate()
+        try:
+            process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            raise Failed("daemon missed its shutdown deadline")
+        expect(process.returncode == 0, f"daemon stopped with {process.returncode}")
+
+    def log(self, name):
+        return (self.directory / "logs" / name).read_text(errors="replace")
+
+    def kill_all(self):
+        for process in reversed(self.processes):
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def ask(path, subject, text):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(120)
+        client.connect(str(path))
+        client.sendall((json.dumps({"subject": subject, "text": text}) + "\n").encode())
+        with client.makefile("rb") as reader:
+            line = reader.readline(65537)
+    expect(line.endswith(b"\n"), "no complete reply line")
+    return json.loads(line)
+
+
+def interrupted(_signum, _frame):
+    raise Failed("interrupted")
+
+
+def validate(binaries, directory):
+    run = Run(binaries, directory)
+    model = Model()
+    version = workspace_version()
+    smoke = directory / "smoke-gatewayd.yaml"
+    wrong_uid = directory / "smoke-wrong-server-uid.yaml"
+    broker_config = directory / "broker.yaml"
+    gateway_config = directory / "gatewayd.yaml"
+    local = directory / "local.sock"
+    broker_sock = directory / "broker.sock"
+    stand_in = {STAND_IN_KEY: CREDENTIAL}
+    state = {}
+
+    def records(name):
+        return [json.loads(line) for line in run.log(name).splitlines() if line.startswith("{")]
+
+    def versions():
+        for name in ("dekopon-brokerd", "dekopon-gatewayd"):
+            out = subprocess.run([run.binary(name), "--version"], capture_output=True, text=True,
+                                 check=True).stdout.split()
+            expect(out[-1] == version, f"{name} is {out[-1]}; this checkout's cli-probe needs {version}")
+        return version
+
+    def rendered():
+        out = subprocess.run([sys.executable, str(render.HERE / "render.py"), str(directory)],
+                             capture_output=True, text=True)
+        expect(out.returncode == 0, out.stderr.strip())
+        expect(out.stdout.splitlines()[0] == render.SCOPE, "first output line is not the scope")
+        expect(stat.S_IMODE(directory.stat().st_mode) == 0o700, "setup directory is not 0700")
+        uid = os.getuid()
+        render.write(smoke, render.gatewayd_yaml(directory, uid, model.models_block()))
+        render.write(wrong_uid, render.gatewayd_yaml(directory, uid + 1, model.models_block()))
+
+    def existing_untouched():
+        before = tree(directory)
+        out = subprocess.run([sys.executable, str(render.HERE / "render.py"), str(directory)],
+                             capture_output=True, text=True)
+        expect(out.returncode != 0, "render.py overwrote an existing directory")
+        expect(tree(directory) == before, "render.py changed an existing directory")
+
+    def checks():
+        for name, config in (("dekopon-brokerd", broker_config), ("dekopon-gatewayd", gateway_config),
+                             ("dekopon-gatewayd", smoke)):
+            out = subprocess.run([run.binary(name), "check", str(config)], capture_output=True,
+                                 text=True, env=run.env())
+            expect(out.returncode == 0, f"{name} check {config.name}: {out.stdout}{out.stderr}")
+
+    def unsafe_mode():
+        policy = directory / "policies.cedar"
+        policy.chmod(0o664)
+        try:
+            run.refused(run.start("dekopon-brokerd", broker_config, "refused-unsafe-mode"))
+        finally:
+            policy.chmod(0o600)
+        reason = run.log("refused-unsafe-mode.stderr")
+        expect("policies.cedar" in reason and "group/world writable" in reason,
+               f"refused for another reason: {reason}")
+        expect(not broker_sock.exists(), "broker bound a socket over an unsafe policy file")
+
+    def start_broker():
+        state["broker"] = run.start("dekopon-brokerd", broker_config, "brokerd")
+        run.ready(state["broker"], broker_sock)
+        out = subprocess.run([run.binary("dekopon-brokerd"), "probe", "--socket", str(broker_sock)],
+                             capture_output=True, text=True, env=run.env(), timeout=60)
+        expect(out.returncode == 0, f"probe: {out.stdout}{out.stderr}")
+
+    def missing_key(value):
+        def refusal():
+            env = {} if value is None else {render.MODEL_KEY_ENV: value}
+            run.refused(run.start("dekopon-gatewayd", gateway_config, "refused-key", env))
+            reason = "is not set" if value is None else "is set to an empty value"
+            expect(f"{render.MODEL_KEY_ENV} {reason}" in run.log("refused-key.log"),
+                   "refusal does not name the key variable")
+            expect(not local.exists(), "gateway bound its socket without a model key")
+        return refusal
+
+    def wrong_server_uid():
+        run.refused(run.start("dekopon-gatewayd", wrong_uid, "refused-server-uid", stand_in))
+        expect("unsafe permissions or ownership" in run.log("refused-server-uid.log"),
+               "gateway refused for a reason other than the broker's UID")
+        expect(not model.calls, "model contacted despite the wrong serverUid")
+
+    def start_gateway():
+        state["gateway"] = run.start("dekopon-gatewayd", smoke, "gatewayd", stand_in)
+        run.ready(state["gateway"], local)
+
+    def unmapped():
+        before = len(model.calls)
+        reply = ask(local, UNMAPPED, "shout hello")
+        expect(len(model.calls) == before, "model contacted for an unmapped subject")
+        expect("HELLO" not in json.dumps(reply), "unmapped subject got an answer")
+        expect(any(r.get("reason") == "unmapped-subject" and r.get("subject") == UNMAPPED
+                   for r in records("brokerd.log")), "the broker did not refuse the unmapped subject")
+        return f"reply {json.dumps(reply)[:120]}"
+
+    def hello():
+        before = len(model.calls)
+        reply = ask(local, render.SUBJECT, "shout hello")
+        expect(not model.failures, "; ".join(model.failures))
+        expect(len(model.calls) - before == 2, f"{len(model.calls) - before} model calls, wanted 2")
+        expect(reply.get("reply") == "HELLO", f"unexpected reply {reply}")
+        expect(any(r.get("audit.event") == "broker.execution" and r.get("capability.id") == "cli-probe.upper"
+                   and r.get("outcome") == "Succeeded" and r.get("principal") == render.PRINCIPAL
+                   for r in records("brokerd.log")), "no successful cli-probe.upper execution in the broker audit")
+
+    def journal_exists():
+        files = list((directory / "journal" / render.AGENT).glob("*.jsonl"))
+        expect(any("HELLO" in p.read_text() for p in files), "the HELLO turn is not in the journal")
+        expect((directory / "state" / "state.sqlite").is_file(), "durable state missing")
+        state["journal"] = {str(p): p.stat().st_size for p in files}
+
+    def stop_both():
+        run.stop(state.pop("gateway"))
+        run.stop(state.pop("broker"))
+        expect(not local.exists() and not broker_sock.exists(), "a socket outlived its daemon")
+
+    def survived():
+        for path, size in state["journal"].items():
+            expect(Path(path).is_file() and Path(path).stat().st_size >= size, f"{path} lost data")
+        expect((directory / "state" / "state.sqlite").is_file(), "durable state lost")
+        before = len(model.calls)
+        reply = ask(local, render.SUBJECT, "remember what you said?")
+        expect(not model.failures, "; ".join(model.failures))
+        expect(len(model.calls) - before == 1 and reply.get("reply") == REMEMBER,
+               f"unexpected reply after restart {reply}")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        run.step("binaries match the checkout version", versions)
+        run.step("render a new 0700 setup", rendered)
+        run.step("refuse: existing setup directory left untouched", existing_untouched)
+        run.step("both checks pass", checks)
+        run.step("refuse: unsafe path mode", unsafe_mode)
+        run.step("broker starts and probe answers", start_broker)
+        run.step("refuse: missing model key at boot", missing_key(None))
+        run.step("refuse: blank model key at boot", missing_key(""))
+        run.step("refuse: wrong serverUid", wrong_server_uid)
+        run.step("gateway starts on the loopback stand-in", start_gateway)
+        run.step("refuse: unmapped subject before the model", unmapped)
+        run.step("hello comes back HELLO through the broker", hello)
+        run.step("both stop cleanly", stop_both)
+        run.step("journal and state exist", journal_exists)
+        run.step("broker restarts and probe answers", start_broker)
+        run.step("gateway restarts", start_gateway)
+        run.step("journal and state survive the restart", survived)
+        run.step("both stop cleanly after restart", stop_both)
+    except Exception:
+        run.kill_all()
+        return 1
+    finally:
+        model.close()
+    print(f"OK: {len(run.results)} steps passed against {version} in {directory}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Render the native read-only starter into NEW_DIR and smoke-test it against "
+                    "release binaries: both checks, broker probe, a hello turn through the real "
+                    "broker with a loopback model stand-in, restart persistence, and refusals. "
+                    "Loopback only; no paid model calls. " + render.SCOPE)
+    parser.add_argument("binaries", type=Path, help="directory holding dekopon-brokerd and dekopon-gatewayd")
+    parser.add_argument("dir", type=Path, help="new setup directory; an existing path is refused")
+    args = parser.parse_args()
+    directory = Path(os.path.abspath(args.dir))
+    if directory.exists():
+        parser.error(f"{directory} exists")
+    return validate(args.binaries.resolve(), directory)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
