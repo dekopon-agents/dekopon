@@ -19,9 +19,9 @@ it replays that stdout and names the retained asset instead of running the capab
 
 Each capability declares its `Needs`: handles the SDK constructs only inside an authorized call.
 They are `Http`, `Clock`, `Monotonic`, `Random`, `Settings<T>`, `Storage<Jsonl>`,
-`Storage<DurableFiles>`, `Assets`, and `Spawn`, which runs a child script through the gateway under
-the same person, agent and budget. The host links no WASI, so a provider has no filesystem,
-sockets or environment beyond these.
+`Storage<DurableFiles>`, `Storage<Workspace>`, `Assets`, and `Spawn`, which runs a child script
+through the gateway under the same person, agent and budget. The host links no WASI, so a provider
+has no filesystem, sockets or environment beyond these.
 
 Never set an `Authorization` header. The broker's HTTP engine refuses one from the guest, holds each
 request to the operator's grant and a Cedar check, then adds the operator's credential for that
@@ -44,8 +44,9 @@ wasm-tools component new target/wasm32-unknown-unknown/release/my_provider.wasm 
 ## Test
 
 Add `dekopon-provider-sdk-testkit` as a dev-dependency at exactly the SDK's version. `Native::<P>`
-runs a capability in-process against scripted HTTP, clocks and children. `Harness::<P>::get(path)`
-runs the built component on the real broker host against a loopback HTTPS script.
+runs a capability in-process against scripted HTTP, clocks, children and a workspace pool on the
+real broker host. `Harness::<P>::get(path)` runs the built component on the real broker host
+against a loopback HTTPS script.
 `conformance::<P>(path)` checks that the component's manifest, help, imports and input schemas match
 the Rust declaration.
 
