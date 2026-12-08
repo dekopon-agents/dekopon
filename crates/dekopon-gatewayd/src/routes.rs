@@ -31,6 +31,7 @@ pub(crate) struct BoundRoute {
     pub description: String,
     pub model_class: Option<String>,
     pub instructions: Option<String>,
+    pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
     pub limits: PromptLimits,
@@ -187,6 +188,7 @@ impl RoutingTable {
                     (Some(shared), None) => Some(shared.clone()),
                     (None, agent) => agent.clone(),
                 },
+                private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
                 limits: PromptLimits {

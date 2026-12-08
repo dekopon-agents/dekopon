@@ -180,6 +180,7 @@ fn settings_openapi() -> serde_json::Value {
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                 "403": {"description": "The conversation is outside the settings scope"},
                 "404": {"description": "No route for the authorized agent and conversation"},
+                "409": {"description": "The operator has not enabled private prompt overrides"},
                 "413": {"description": "The settings patch is too large"},
                 "415": {"description": "The settings patch must be JSON"},
                 "503": {"description": "Personal settings are unavailable"}
