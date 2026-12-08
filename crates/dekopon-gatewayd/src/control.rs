@@ -18,11 +18,10 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, RequestBody, SETTINGS_PATH,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, Refusal, RequestBody, SETTINGS_PATH,
     VerifiedAssertion, Verifier,
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
-use rustls::ServerConfig;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinSet;
@@ -43,7 +42,8 @@ pub struct ControlConfig {
 #[derive(Clone, Debug)]
 pub struct ResolvedControl {
     bind: SocketAddr,
-    tls: Arc<ServerConfig>,
+    cert_file: PathBuf,
+    key_file: PathBuf,
     issuer: String,
     audience: String,
     key: [u8; 32],
@@ -77,11 +77,13 @@ impl ControlConfig {
             .map_err(|_error| ConfigError::Key)?
             .try_into()
             .map_err(|_bytes| ConfigError::Key)?;
-        let tls = server_only_config(&resolve_path(self.cert_file), &resolve_path(self.key_file))
-            .map_err(ConfigError::Tls)?;
+        let cert_file = resolve_path(self.cert_file);
+        let key_file = resolve_path(self.key_file);
+        server_only_config(&cert_file, &key_file).map_err(ConfigError::Tls)?;
         Ok(ResolvedControl {
             bind: self.bind,
-            tls,
+            cert_file,
+            key_file,
             issuer: self.issuer,
             audience: self.audience,
             key,
@@ -96,7 +98,8 @@ impl ResolvedControl {
         durable: Option<Arc<DurableStore>>,
         tasks: &mut JoinSet<()>,
     ) -> Result<(), ListenError> {
-        let listener = Listener::bind_server(self.bind, self.tls).await?;
+        let listener =
+            Listener::bind_server_files(self.bind, self.cert_file, self.key_file).await?;
         let app = router(
             generation,
             Verifier::new(self.issuer, self.audience, self.key),
@@ -216,6 +219,34 @@ fn clock() -> Result<Duration, StatusCode> {
         .map_err(|_error| StatusCode::SERVICE_UNAVAILABLE)
 }
 
+#[derive(Clone, Copy)]
+enum Refused {
+    Missing,
+    Duplicate,
+    Assertion(Refusal),
+    DigestMismatch,
+}
+
+impl Refused {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Duplicate => "duplicate",
+            Self::Assertion(refusal) => refusal.reason(),
+            Self::DigestMismatch => "digest mismatch",
+        }
+    }
+}
+
+fn refuse(refused: Refused) -> StatusCode {
+    tracing::warn!(
+        event = "gateway_control_assertion_refused",
+        reason = refused.reason(),
+        "gateway.control.assertion.refused"
+    );
+    StatusCode::UNAUTHORIZED
+}
+
 fn verify(
     state: &Control,
     request: &Request<Body>,
@@ -226,17 +257,22 @@ fn verify(
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut headers = request.headers().get_all(AUTHORIZATION).iter();
-    let bearer = headers
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let (Some(bearer), None) = (bearer, headers.next()) else {
-        return Err(StatusCode::UNAUTHORIZED);
+    let header = match (headers.next(), headers.next()) {
+        (Some(header), None) => header,
+        (None, _) => return Err(refuse(Refused::Missing)),
+        (Some(_), Some(_)) => return Err(refuse(Refused::Duplicate)),
+    };
+    let Some(bearer) = header
+        .to_str()
+        .ok()
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return Err(refuse(Refused::Assertion(Refusal::Malformed)));
     };
     state
         .verifier
         .verify_http(bearer, operation, clock()?.as_secs(), body)
-        .map_err(|_error| StatusCode::UNAUTHORIZED)
+        .map_err(|refusal| refuse(Refused::Assertion(refusal)))
 }
 
 async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
