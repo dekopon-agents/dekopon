@@ -712,6 +712,52 @@ async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
+    let directory = temporary();
+    let (broker, mut observed) =
+        host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let models = ModelScript::new([answer("it merged")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 1)).expect("sole owner");
+    runner.wakes = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let held = runner
+        .gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .expect("the first session is admitted");
+    let driver = Arc::new(RecordingDriver::default());
+    let deliver = |delivery: crate::wake::Delivery| {
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            wake_route(),
+            delivery.fired.into_inbound(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+    };
+    let due = |at: SystemTime| store.take_due(at).expect("readable").fired;
+
+    deliver(due(now + Duration::from_secs(2)).pop().expect("due")).await;
+
+    assert!(driver.replies().is_empty(), "{:?}", driver.replies());
+    assert_eq!(models.requests(), 0);
+    let deadline = store.next_at().expect("the refused wake is scheduled");
+    assert!(due(deadline - Duration::from_millis(1)).is_empty());
+    let mut reoffered = due(deadline);
+    assert_eq!(reoffered.len(), 1);
+    drop(held);
+
+    deliver(reoffered.pop().expect("re-offered")).await;
+
+    assert_eq!(driver.replies(), ["it merged"]);
+    assert_eq!(triggers(&mut observed), [Trigger::Wake]);
+    assert!(due(deadline + Duration::from_secs(120)).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());

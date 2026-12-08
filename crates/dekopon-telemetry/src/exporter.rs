@@ -71,12 +71,19 @@ impl ExporterSettings {
                 &endpoint[index..index + 1]
             )));
         }
-        let endpoint_authority = endpoint
-            .split_once("://")
-            .map_or(endpoint, |(_, rest)| rest)
-            .split('/')
-            .next()
-            .unwrap_or_default();
+        let (scheme, rest) = endpoint.split_once("://").unwrap_or_default();
+        let endpoint_authority = rest.split('/').next().unwrap_or_default();
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || endpoint_authority.is_empty()
+            || endpoint_authority.starts_with(':')
+            || !["traces", "logs"]
+                .iter()
+                .all(|signal| transport_accepts(&signal_endpoint(endpoint, signal)))
+        {
+            return Err(TelemetryError::Configuration(
+                "OTLP endpoint must be an absolute http:// or https:// URL with a host".to_owned(),
+            ));
+        }
         if endpoint_authority.contains('@') {
             return Err(TelemetryError::Configuration(
                 "OTLP endpoint must not contain username/password userinfo; use OTEL_EXPORTER_OTLP_HEADERS"
@@ -218,6 +225,21 @@ fn read_ca_certificate(path: &Path) -> Result<Vec<u8>, TelemetryError> {
 
 fn signal_endpoint(base: &str, signal: &str) -> String {
     format!("{}/v1/{signal}", base.trim_end_matches('/'))
+}
+
+fn transport_accepts(endpoint: &str) -> bool {
+    let uri = |text: &str| {
+        Request::builder()
+            .uri(text)
+            .body(())
+            .ok()
+            .map(|request| request.uri().to_string())
+    };
+    uri(endpoint)
+        .and_then(|uri| reqwest::Url::parse(&uri).ok())
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
+        .and_then(|url| uri(url.as_str()))
+        .is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -573,6 +595,39 @@ mod tests {
                     .is_err(),
                 "accepted endpoint userinfo in {endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_reject_endpoints_the_http_transport_cannot_use() {
+        let timeout = Duration::from_secs(5);
+        for endpoint in [
+            "/collector",
+            "collector:4318",
+            "ftp://collector",
+            "http:///collector",
+            "http://:4318",
+            "http://collector:65536",
+            "http://collector:abc",
+            "http://collector:-1",
+            "http://[::1/base",
+            "http://coll ector",
+            "http://collector/a b",
+            &format!("http://collector/{}", "{".repeat(22_000)),
+        ] {
+            assert!(
+                ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                    .is_err(),
+                "accepted {endpoint}"
+            );
+        }
+        for endpoint in [
+            "http://collector",
+            "HTTPS://collector:4318/base/",
+            "http://[::1]:65535",
+        ] {
+            ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                .expect(endpoint);
         }
     }
 

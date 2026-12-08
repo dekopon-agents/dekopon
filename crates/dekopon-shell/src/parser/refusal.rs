@@ -137,6 +137,7 @@ pub(crate) enum Refusal {
         literal: String,
     },
     ExpectedArithmeticVariable,
+    BracedArithmeticVariable,
     ArithmeticCharacter {
         character: char,
     },
@@ -209,6 +210,7 @@ impl std::fmt::Display for Refusal {
             Self::InvalidArithmeticLiteral { literal } => write!(formatter, "invalid arithmetic literal {literal:?}"),
             Self::ArithmeticLiteralOutOfRange { literal } => write!(formatter, "arithmetic literal {literal:?} is out of range"),
             Self::ExpectedArithmeticVariable => formatter.write_str("expected a variable name after `$` in an arithmetic expansion"),
+            Self::BracedArithmeticVariable => formatter.write_str("`${name}` is not supported inside an arithmetic expansion; write `$name` or `name`"),
             Self::ArithmeticCharacter { character } => write!(formatter, "unsupported character {character:?} in an arithmetic expansion"),
             Self::EmptyArithmetic => formatter.write_str("empty arithmetic expansion"),
             Self::TrailingArithmeticTokens => formatter.write_str("trailing tokens in an arithmetic expansion"),

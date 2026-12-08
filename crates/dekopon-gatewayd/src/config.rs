@@ -358,6 +358,8 @@ pub struct GatewaydConfig {
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
     #[serde(default)]
+    pub private_prompt_overrides: bool,
+    #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -1253,6 +1255,7 @@ pub struct ResolvedConfig {
     pub source: PathBuf,
     pub catalog_path: PathBuf,
     pub system_instructions: Option<String>,
+    pub private_prompt_overrides: bool,
     pub broker: ResolvedBroker,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -1678,6 +1681,7 @@ impl GatewaySources {
             ("extraCABundles", "extraCABundles"),
             ("routes", "routes"),
             ("systemInstructions", "routes"),
+            ("privatePromptOverrides", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -1784,6 +1788,27 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
         native.changes(&other).unwrap().restart_required,
         ["sessions"]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn the_private_prompt_switch_reloads_without_a_restart() {
+    let snapshot = |yaml: &str| GatewaySources {
+        config: SourceSnapshot(BTreeMap::from([(
+            PathBuf::from("gateway.yaml"),
+            yaml.as_bytes().to_owned(),
+        )])),
+        catalog: SourceSnapshot(BTreeMap::new()),
+        ca_bundles: BTreeMap::new(),
+    };
+    let omitted = snapshot("systemInstructions: Shared.");
+    let enabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: true");
+    let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
+    for (before, after) in [(&omitted, &enabled), (&enabled, &disabled)] {
+        let changes = before.changes(after).unwrap();
+        assert_eq!(changes.swap, ["routes"]);
+        assert!(changes.restart_required.is_empty());
+    }
 }
 
 fn effective_value<'a>(
@@ -1991,7 +2016,18 @@ fn record_loaded<'a>(
     }
 }
 
-async fn read_source_entry(path: PathBuf, expected_uid: u32) -> Result<Vec<u8>, ConfigError> {
+pub(crate) async fn read_source_entry(
+    path: PathBuf,
+    expected_uid: u32,
+) -> Result<Vec<u8>, ConfigError> {
+    read_source_entry_on(path, expected_uid, Projection::mounted_read_only).await
+}
+
+async fn read_source_entry_on(
+    path: PathBuf,
+    expected_uid: u32,
+    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+) -> Result<Vec<u8>, ConfigError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let metadata = std::fs::symlink_metadata(&path).map_err(|source| ConfigError::Read {
         path: path.clone(),
@@ -2000,11 +2036,17 @@ async fn read_source_entry(path: PathBuf, expected_uid: u32) -> Result<Vec<u8>, 
     if metadata.file_type().is_symlink()
         && std::fs::metadata(&path).is_ok_and(|target| target.is_dir())
     {
-        let projection = Projection::resolve(&path, expected_uid).map_err(projection_refusal)?;
+        let projection =
+            Projection::resolve_with(&path, expected_uid, read_only).map_err(projection_refusal)?;
         return read_projected_listing(&path, &projection);
     }
     if !metadata.is_dir() {
         return read_config_file(path, expected_uid).await;
+    }
+    if Projection::is_root(&path) {
+        let projection = Projection::resolve_root_with(&path, expected_uid, read_only)
+            .map_err(projection_refusal)?;
+        return read_projected_listing(&path, &projection);
     }
     let read_only = rustix::fs::statvfs(&path)
         .map_err(|source| ConfigError::Read {
@@ -3142,6 +3184,7 @@ fn resolve_with_service(
                 source,
                 catalog_path: resolve_path(config.catalog_path),
                 system_instructions: config.system_instructions,
+                private_prompt_overrides: config.private_prompt_overrides,
                 broker: ResolvedBroker {
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
@@ -3893,6 +3936,41 @@ mod tests {
          \x20   model: q\n\
          \x20   timeoutMs: 1000\n\
          \x20   classes: [reasoning]\n";
+
+    #[tokio::test]
+    async fn a_read_only_configmap_root_and_its_nested_entry_list_their_generation() {
+        use std::{fs, os::unix::fs::symlink};
+        let mount = tempfile::tempdir().unwrap();
+        let root = mount.path().join("pull-request-review");
+        let generation = root.join("..2026_12_08");
+        fs::create_dir_all(generation.join("references")).unwrap();
+        fs::write(generation.join("SKILL.md"), "body").unwrap();
+        fs::write(generation.join("references/review.md"), "review").unwrap();
+        symlink("..2026_12_08", root.join("..data")).unwrap();
+        for key in ["SKILL.md", "references"] {
+            symlink(format!("..data/{key}"), root.join(key)).unwrap();
+        }
+        let listing = |names: &[&str]| {
+            names
+                .iter()
+                .flat_map(|name| {
+                    let length = u32::try_from(name.len()).unwrap().to_be_bytes();
+                    length.into_iter().chain(name.bytes())
+                })
+                .collect::<Vec<_>>()
+        };
+        for (path, names) in [
+            (root.clone(), &["SKILL.md", "references"][..]),
+            (root.join("references"), &["review.md"][..]),
+        ] {
+            assert_eq!(
+                super::read_source_entry_on(path, crate::current_uid(), |_| Ok(true))
+                    .await
+                    .unwrap(),
+                listing(names)
+            );
+        }
+    }
 
     #[test]
     fn model_ca_bundle_defaults_and_authored_fields_are_strict() {

@@ -884,7 +884,7 @@ where
     let _session = session_span.enter();
     let session_started = Instant::now();
     let mut script_calls = 0_u32;
-    let mut capability_invocations = 0_u32;
+    let calls_before = runtime.capability_calls_used();
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -1168,7 +1168,7 @@ where
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
-                capability_invocations,
+                capability_invocations: runtime.capability_calls_used(),
                 suggestions,
             });
         }
@@ -1204,7 +1204,8 @@ where
                     decline_reply_argument(&call.function.name, &call.function.arguments)?;
                 }
             }
-            if reply_mode.permits_decline(capability_invocations) {
+            let capability_invocations = runtime.capability_calls_used();
+            if reply_mode.permits_decline(capability_invocations.saturating_sub(calls_before)) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
                     Seal::Stopped => return Err(PromptError::Cancelled),
@@ -1253,6 +1254,7 @@ where
             continue;
         }
 
+        let mut media = Vec::new();
         for (position, call) in turn.tool_calls.into_iter().enumerate() {
             check_cancelled(cancellation)?;
             if call.id.as_str().trim().is_empty() {
@@ -1346,14 +1348,18 @@ where
                 && let Some(source) = assets
             {
                 let start = messages.len();
-                let outcome =
-                    fetch_asset_into(&mut messages, source, &call, model_turns, &mut asset_bytes)?;
-                if messages[start..]
-                    .iter()
-                    .any(|message| message.parts().is_some())
-                {
+                let (outcome, shown) = fetch_asset_into(
+                    &mut messages,
+                    &media,
+                    source,
+                    &call,
+                    model_turns,
+                    &mut asset_bytes,
+                )?;
+                if let Some(shown) = shown {
                     let id = asset_argument(&call.function.name, &call.function.arguments)?;
                     record.exchange(&call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
+                    media.push(shown);
                 } else {
                     record.result(&call, &messages[start..], outcome);
                 }
@@ -1439,11 +1445,11 @@ where
             };
             check_cancelled(cancellation)?;
             script_calls = script_calls.saturating_add(1);
-            capability_invocations = runtime.capability_calls_used();
             let text = format_script_outcome(&outcome);
             record.exchange(&call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
             messages.push(ModelMessage::tool(call.id, text));
         }
+        messages.extend(media);
     }
 }
 
@@ -1856,11 +1862,12 @@ struct AssetBytes {
 
 fn fetch_asset_into(
     messages: &mut Vec<ModelMessage>,
+    pending_media: &[ModelMessage],
     source: &dyn AssetSource,
     call: &ModelToolCall,
     model_turn: u32,
     asset_bytes: &mut AssetBytes,
-) -> Result<RecordedOutcome, PromptError> {
+) -> Result<(RecordedOutcome, Option<ModelMessage>), PromptError> {
     let id = match asset_argument(&call.function.name, &call.function.arguments) {
         Ok(id) => id,
         Err(error) => {
@@ -1878,6 +1885,7 @@ fn fetch_asset_into(
     // Carried assets stay pinned across the fetch so its admission cannot evict them.
     let carried: Vec<_> = messages
         .iter()
+        .chain(pending_media)
         .filter_map(ModelMessage::parts)
         .flatten()
         .filter_map(|part| match part {
@@ -1896,7 +1904,7 @@ fn fetch_asset_into(
                 "agent.asset.refused"
             );
             messages.push(ModelMessage::tool(call.id.clone(), reason));
-            return Ok(RecordedOutcome::Refused);
+            return Ok((RecordedOutcome::Refused, None));
         }
     };
     let (text, truncated) = if is_textual(&asset.mime) {
@@ -1905,7 +1913,7 @@ fn fetch_asset_into(
             Ok(Textual::Truncated(text)) => (Some(text), true),
             Err(error) => {
                 messages.push(ModelMessage::tool(call.id.clone(), error.to_string()));
-                return Ok(RecordedOutcome::Failed);
+                return Ok((RecordedOutcome::Failed, None));
             }
         }
     } else {
@@ -1922,7 +1930,7 @@ fn fetch_asset_into(
             "agent.asset.refused"
         );
         messages.push(ModelMessage::tool(call.id.clone(), reason));
-        return Ok(RecordedOutcome::Refused);
+        return Ok((RecordedOutcome::Refused, None));
     }
     asset_bytes.total += bytes;
     if text.is_some() {
@@ -1943,7 +1951,7 @@ fn fetch_asset_into(
     );
     if let Some(text) = text {
         messages.push(ModelMessage::tool(call.id.clone(), text));
-        return Ok(RecordedOutcome::Exit(0));
+        return Ok((RecordedOutcome::Exit(0), None));
     }
     messages.push(ModelMessage::tool(
         call.id.clone(),
@@ -1961,11 +1969,13 @@ fn fetch_asset_into(
             data: asset.data,
         }
     };
-    messages.push(ModelMessage::user_with_parts(vec![
-        ContentPart::Text(format!("chat-asset:{id}:")),
-        part,
-    ]));
-    Ok(RecordedOutcome::Exit(0))
+    Ok((
+        RecordedOutcome::Exit(0),
+        Some(ModelMessage::user_with_parts(vec![
+            ContentPart::Text(format!("chat-asset:{id}:")),
+            part,
+        ])),
+    ))
 }
 
 enum Textual {
@@ -5207,6 +5217,87 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn media_fetched_by_parallel_calls_follows_every_tool_result() {
+        let image = || FetchedAsset {
+            name: "image.png".into(),
+            mime: "image/png".into(),
+            data: dekopon_model::asset::DiskBlob::from_bytes(b"media")
+                .unwrap()
+                .into(),
+        };
+        let assets = FixedAssets(vec![image(), image()]);
+        let fetch = |id: u64| ModelToolCall {
+            id: format!("fetch-{id}").into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: ASSET_TOOL_NAME.to_owned(),
+                arguments: json!({ "id": id }).to_string(),
+            },
+        };
+        let bash = script_call("bash-1", "true").tool_calls.remove(0);
+        for (calls, roles, media) in [
+            (
+                vec![fetch(1), fetch(2)],
+                vec!["tool", "tool", "user", "user"],
+                vec!["chat-asset:1:", "chat-asset:2:"],
+            ),
+            (
+                vec![fetch(1), bash.clone()],
+                vec!["tool", "tool", "user"],
+                vec!["chat-asset:1:"],
+            ),
+        ] {
+            let ids = calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>();
+            let model = ScriptedModel::new([AssistantTurn::new(None, calls, None), answer("done")]);
+            run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("fetch", limits(2, 8)).with_assets(&assets),
+                &[],
+            )
+            .0
+            .unwrap();
+            let requests = model.observed_messages.lock();
+            let last = requests.last().unwrap();
+            let assistant = last
+                .iter()
+                .position(|message| message.role() == "assistant")
+                .unwrap();
+            let after = &last[assistant + 1..];
+            assert_eq!(
+                after.iter().map(ModelMessage::role).collect::<Vec<_>>(),
+                roles
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .filter_map(|message| {
+                        if let ModelMessage::ToolResults { tool_call_id, .. } = message {
+                            Some(tool_call_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .filter_map(ModelMessage::parts)
+                    .map(|parts| {
+                        let super::ContentPart::Text(text) = &parts[0] else {
+                            panic!("media opens with its label")
+                        };
+                        text.as_str()
+                    })
+                    .collect::<Vec<_>>(),
+                media
+            );
+        }
     }
 
     #[test]

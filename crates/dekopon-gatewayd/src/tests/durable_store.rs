@@ -490,6 +490,46 @@ fn upgrading_a_v1_store_for_settings_preserves_pending_wakes_and_jobs() {
 }
 
 #[test]
+fn a_gateway_from_before_private_prompts_refuses_the_store_that_can_hold_one() {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let before = &STEPS[..2];
+    let prior = acquire_with(&settings(&path), &LegacyInputs::default(), before).unwrap();
+    assert_eq!(prior.report.schema, SchemaVersion::new(2));
+    drop(prior);
+    let (owner, agent) = ("alice".parse().unwrap(), "reviewer".parse().unwrap());
+    {
+        let upgraded = acquire(&path);
+        assert_eq!(
+            upgraded.report.migration.unwrap().from,
+            SchemaVersion::new(2)
+        );
+        let patch = serde_json::from_value(serde_json::json!(
+            {"set": {"promptInstructions": "Private."}}
+        ))
+        .unwrap();
+        upgraded
+            .store
+            .patch_settings(&owner, &agent, patch)
+            .unwrap();
+    }
+    assert!(matches!(
+        acquire_with(&settings(&path), &LegacyInputs::default(), before),
+        Err(StoreError::SchemaTooNew { found, known })
+            if found == SchemaVersion::CURRENT && known == SchemaVersion::new(2)
+    ));
+    let reopened = acquire(&path);
+    assert_eq!(
+        reopened
+            .store
+            .settings(&owner, &agent)
+            .unwrap()
+            .prompt_instructions(),
+        Some("Private.")
+    );
+}
+
+#[test]
 fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
@@ -519,6 +559,53 @@ fn a_failed_migration_keeps_the_backup_and_names_the_one_line_restore() {
     fs::rename(&backup, &path).unwrap();
     let acquired = acquire(&path);
     assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
+}
+
+fn migrated_backup_restores_one_wake(stale: impl FnOnce(&Path, &Path)) {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    {
+        let acquired = acquire(&path);
+        let (store, _replay) = restored(&acquired, now);
+        once(&store, anchor(), "current", now);
+    }
+    let existing = directory.path().join(format!(
+        "state.sqlite.schema-{}.bak",
+        SchemaVersion::CURRENT
+    ));
+    stale(directory.path(), &existing);
+    let mut steps = STEPS.to_vec();
+    steps.push(later_step(
+        SchemaVersion::CURRENT.number() + 1,
+        "CREATE TABLE later (id INTEGER) STRICT;",
+    ));
+    let migrated = acquire_with(&settings(&path), &LegacyInputs::default(), &steps).unwrap();
+    let backup = migrated
+        .report
+        .migration
+        .as_ref()
+        .map(|migration| migration.backup.clone())
+        .expect("the migration reports its backup");
+    drop(migrated);
+    assert_eq!(backup, existing);
+    fs::rename(&backup, &path).unwrap();
+    let acquired = acquire(&path);
+    assert_eq!(acquired.store.restore(now).unwrap().wakes.len(), 1);
+}
+
+#[test]
+fn a_stale_backup_is_replaced_at_the_next_migration() {
+    migrated_backup_restores_one_wake(|directory, existing| {
+        let older = directory.join("older.sqlite");
+        drop(acquire(&older));
+        fs::rename(&older, existing).unwrap();
+    });
+}
+
+#[test]
+fn a_torn_backup_is_replaced() {
+    migrated_backup_restores_one_wake(|_, existing| fs::write(existing, b"torn").unwrap());
 }
 
 #[test]
@@ -742,6 +829,62 @@ fn an_interrupted_job_is_reported_with_its_deadline_within_one_boot() {
     assert_eq!(replay.jobs[0].row.id, JobId::new(4));
     assert_eq!(replay.jobs[0].row.deadline_ms, deadline_ms);
     assert_eq!(store.reserved_job_ids(), Some(JobId::new(4)));
+}
+
+fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let now = SystemTime::now();
+    {
+        let acquired = acquire(&path);
+        let jobs = Arc::new(
+            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4))
+                .with_durable(Some(Arc::clone(&acquired.store)), None),
+        );
+        let message = wakes::slack_message("anchor");
+        let admitted = jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&message),
+                    message.received_at.into_std(),
+                ),
+                anchor(),
+                None,
+                Arc::from("sleep 600"),
+                &dekopon_test_support::shell_threads(),
+            )
+            .expect("the job is admitted");
+        acquired
+            .store
+            .commit(vec![(
+                anchor().key(),
+                Change::JobStarted(job(&anchor(), 1, crate::store::millis(now) + 60_000)),
+            )])
+            .unwrap();
+        if owner_stops_first {
+            assert!(jobs.cancel_owner(&crate::transport::CancelRequest {
+                transport: message.transport.clone(),
+                conversation_id: message.conversation.key(),
+                subject: message.subject.name().canonical(),
+                via: dekopon_agent::CancelVia::StopReply,
+            }));
+        }
+        jobs.seal();
+        drop(admitted);
+    }
+    let acquired = acquire(&path);
+    let (_store, replay) = restored(&acquired, now);
+    replay.jobs.len()
+}
+
+#[test]
+fn a_job_stopped_by_shutdown_is_reported_at_the_next_boot() {
+    assert_eq!(surviving_jobs_after_shutdown(false), 1);
+}
+
+#[test]
+fn a_job_cancelled_by_its_owner_leaves_no_row() {
+    assert_eq!(surviving_jobs_after_shutdown(true), 0);
 }
 
 #[test]

@@ -9,13 +9,31 @@ use thiserror::Error;
 use crate::progress::ProgressDetail;
 
 const PROGRESS_DETAIL: &str = "progressDetail";
+const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
+const MAX_PROMPT_CHARS: usize = 2_000;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-#[schemars(description = "Personal settings for this agent in Slack direct messages.")]
-pub(crate) struct Table {
-    #[schemars(description = "Choose how much progress the agent shows while working.")]
+#[derive(Clone, Copy, Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Defaults {
     pub(crate) progress_detail: ProgressDetail,
+    pub(crate) has_authored_prompt: bool,
+    pub(crate) private_prompt_overrides: bool,
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Effective {
+    progress_detail: ProgressDetail,
+    prompt_instructions_source: PromptSource,
+}
+
+#[derive(Debug, JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum PromptSource {
+    Authored,
+    Override,
+    Removed,
+    Unset,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -29,10 +47,40 @@ pub(crate) struct Patch {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schemars(description = "Personal settings for this agent in Slack direct messages.")]
 struct Values {
     #[serde(default, deserialize_with = "present_string_enum")]
-    #[schemars(with = "ProgressDetail", skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        with = "ProgressDetail",
+        skip_serializing_if = "Option::is_none",
+        description = "Choose how much progress the agent shows while working."
+    )]
     progress_detail: Option<ProgressDetail>,
+    #[serde(default, deserialize_with = "present_prompt_instructions")]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "Option::is_none",
+        length(max = MAX_PROMPT_CHARS),
+        description = "Replace the authored instructions for your private Slack turns while the operator enables private prompt overrides. An empty string removes that portion of the prompt. At most 2000 characters, in a request body of at most 4096 bytes."
+    )]
+    prompt_instructions: Option<String>,
+}
+
+fn present_prompt_instructions<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    if valid_prompt_instructions(&text) {
+        return Ok(Some(text));
+    }
+    Err(D::Error::custom(
+        "promptInstructions exceeds the character limit",
+    ))
+}
+
+fn valid_prompt_instructions(text: &str) -> bool {
+    text.chars().count() <= MAX_PROMPT_CHARS
 }
 
 fn deserialize_values<'de, D>(deserializer: D) -> Result<Values, D::Error>
@@ -64,6 +112,7 @@ where
 #[schemars(rename_all = "camelCase")]
 enum Property {
     ProgressDetail,
+    PromptInstructions,
 }
 
 impl<'de> Deserialize<'de> for Property {
@@ -71,28 +120,39 @@ impl<'de> Deserialize<'de> for Property {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             PROGRESS_DETAIL => Ok(Self::ProgressDetail),
-            _ => Err(D::Error::unknown_variant(&value, &[PROGRESS_DETAIL])),
+            PROMPT_INSTRUCTIONS => Ok(Self::PromptInstructions),
+            _ => Err(D::Error::unknown_variant(
+                &value,
+                &[PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
+            )),
         }
     }
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum PatchError {
-    #[error("progressDetail appears in both set and reset")]
-    SetAndResetProgressDetail,
+    #[error("{0} appears in both set and reset")]
+    SetAndReset(&'static str),
     #[error("could not encode a validated setting")]
     Encode(#[from] serde_json::Error),
 }
 
 impl Patch {
+    pub(crate) fn touches_prompt(&self) -> bool {
+        self.set.prompt_instructions.is_some() || self.reset.contains(&Property::PromptInstructions)
+    }
+
     pub(crate) fn validate(self) -> Result<ValidatedPatch, PatchError> {
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
         if let Some(value) = self.set.progress_detail {
-            if reset.contains(&PROGRESS_DETAIL) {
-                return Err(PatchError::SetAndResetProgressDetail);
-            }
             set.insert(PROGRESS_DETAIL.to_owned(), serde_json::to_value(value)?);
+        }
+        if let Some(value) = self.set.prompt_instructions {
+            set.insert(PROMPT_INSTRUCTIONS.to_owned(), Value::String(value));
+        }
+        if let Some(name) = reset.iter().find(|name| set.contains_key(**name)) {
+            return Err(PatchError::SetAndReset(name));
         }
         Ok(ValidatedPatch { set, reset })
     }
@@ -102,6 +162,7 @@ impl Property {
     const fn key(self) -> &'static str {
         match self {
             Self::ProgressDetail => PROGRESS_DETAIL,
+            Self::PromptInstructions => PROMPT_INSTRUCTIONS,
         }
     }
 }
@@ -148,29 +209,53 @@ impl Overrides {
         deserialize_string_enum(self.0.get(PROGRESS_DETAIL)?).ok()
     }
 
-    pub(crate) fn view(self, defaults: Table) -> View {
-        let active = self.progress_detail();
-        let effective = Table {
-            progress_detail: active.unwrap_or(defaults.progress_detail),
+    pub(crate) fn prompt_instructions(&self) -> Option<&str> {
+        self.0
+            .get(PROMPT_INSTRUCTIONS)?
+            .as_str()
+            .filter(|text| valid_prompt_instructions(text))
+    }
+
+    pub(crate) fn applied_prompt(&self, enabled: bool) -> Option<&str> {
+        self.prompt_instructions().filter(|_| enabled)
+    }
+
+    pub(crate) fn view(self, defaults: Defaults) -> View {
+        let progress = self.progress_detail();
+        let prompt = self.applied_prompt(defaults.private_prompt_overrides);
+        let prompt_status = match (
+            self.prompt_instructions().is_some(),
+            defaults.private_prompt_overrides,
+        ) {
+            (true, true) => OverrideStatus::Active,
+            (true, false) => OverrideStatus::Dormant,
+            (false, _) => OverrideStatus::InvalidValue,
+        };
+        let effective = Effective {
+            progress_detail: progress.unwrap_or(defaults.progress_detail),
+            prompt_instructions_source: match prompt {
+                Some("") => PromptSource::Removed,
+                Some(_) => PromptSource::Override,
+                None if defaults.has_authored_prompt => PromptSource::Authored,
+                None => PromptSource::Unset,
+            },
         };
         let overrides = self
             .0
             .into_iter()
             .map(|(name, value)| {
-                let status = if name == PROGRESS_DETAIL {
-                    if active.is_some() {
-                        OverrideStatus::Active
-                    } else {
-                        OverrideStatus::InvalidValue
-                    }
-                } else {
-                    OverrideStatus::UnknownProperty
+                let status = match name.as_str() {
+                    PROGRESS_DETAIL if progress.is_some() => OverrideStatus::Active,
+                    PROGRESS_DETAIL => OverrideStatus::InvalidValue,
+                    PROMPT_INSTRUCTIONS => prompt_status,
+                    _ => OverrideStatus::UnknownProperty,
                 };
+                let value = (name != PROMPT_INSTRUCTIONS).then_some(value);
                 (name, StoredOverride { value, status })
             })
             .collect();
         View {
-            schema: schemars::schema_for!(Table),
+            schema: schemars::schema_for!(Values),
             defaults,
             effective,
             overrides,
@@ -183,21 +268,23 @@ impl Overrides {
 pub(crate) struct View {
     #[schemars(with = "serde_json::Value")]
     schema: schemars::Schema,
-    defaults: Table,
-    effective: Table,
+    defaults: Defaults,
+    effective: Effective,
     overrides: std::collections::BTreeMap<String, StoredOverride>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
 struct StoredOverride {
-    value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
     status: OverrideStatus,
 }
 
-#[derive(Debug, JsonSchema, Serialize)]
+#[derive(Clone, Copy, Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum OverrideStatus {
     Active,
+    Dormant,
     InvalidValue,
     UnknownProperty,
 }
@@ -227,8 +314,10 @@ mod tests {
             );
         }
 
-        let defaults = Table {
+        let defaults = Defaults {
             progress_detail: ProgressDetail::Plain,
+            has_authored_prompt: false,
+            private_prompt_overrides: false,
         };
         let mut overrides = Overrides::default();
         let set: Patch =
@@ -240,7 +329,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             contradictory.validate(),
-            Err(PatchError::SetAndResetProgressDetail)
+            Err(PatchError::SetAndReset(PROGRESS_DETAIL))
         ));
         assert_eq!(overrides.progress_detail(), Some(ProgressDetail::Detailed));
         let reset: Patch = serde_json::from_value(json!({"reset": ["progressDetail"]})).unwrap();
@@ -253,11 +342,122 @@ mod tests {
     }
 
     #[test]
+    fn the_table_schema_describes_the_same_private_prompt_limit_as_the_decoder() {
+        let authored = Defaults {
+            progress_detail: ProgressDetail::Plain,
+            has_authored_prompt: true,
+            private_prompt_overrides: true,
+        };
+        let view = json!(Overrides::default().view(authored));
+        let schema = &view["schema"]["properties"]["promptInstructions"];
+        assert_eq!(schema["type"], "string");
+        assert_eq!(schema["maxLength"], MAX_PROMPT_CHARS);
+        let description = schema["description"].as_str().unwrap();
+        for limit in [
+            MAX_PROMPT_CHARS,
+            dekopon_broker_protocol::gateway_control::MAX_SETTINGS_BODY_BYTES,
+        ] {
+            assert!(description.contains(&limit.to_string()), "{description}");
+        }
+        assert_eq!(view["defaults"]["hasAuthoredPrompt"], true);
+        assert_eq!(view["effective"]["promptInstructionsSource"], "authored");
+        assert!(view["defaults"].get("promptInstructions").is_none());
+        for valid in ["".to_owned(), "é".repeat(MAX_PROMPT_CHARS)] {
+            assert!(
+                serde_json::from_value::<Patch>(json!({"set": {"promptInstructions": valid}}),)
+                    .is_ok()
+            );
+        }
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!("a".repeat(MAX_PROMPT_CHARS + 1)),
+        ] {
+            assert!(
+                serde_json::from_value::<Patch>(json!({"set": {"promptInstructions": invalid}}),)
+                    .is_err()
+            );
+        }
+        let overlap: Patch = serde_json::from_value(json!({
+            "set":{"progressDetail":"detailed", "promptInstructions":"Private."},
+            "reset":["promptInstructions"]
+        }))
+        .unwrap();
+        assert!(matches!(
+            overlap.validate(),
+            Err(PatchError::SetAndReset(PROMPT_INSTRUCTIONS))
+        ));
+    }
+
+    #[test]
+    fn prompt_state_reports_its_source_and_never_includes_the_stored_text() {
+        let defaults = Defaults {
+            progress_detail: ProgressDetail::Plain,
+            has_authored_prompt: true,
+            private_prompt_overrides: true,
+        };
+        for (raw, source, status) in [
+            (json!("personal text"), "override", "active"),
+            (json!(""), "removed", "active"),
+            (json!(false), "authored", "invalidValue"),
+            (
+                json!("a".repeat(MAX_PROMPT_CHARS + 1)),
+                "authored",
+                "invalidValue",
+            ),
+        ] {
+            let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
+            let view = json!(Overrides::from_value(stored).view(defaults));
+            assert_eq!(view["defaults"]["privatePromptOverrides"], true);
+            assert_eq!(view["effective"]["promptInstructionsSource"], source);
+            assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
+            assert!(
+                view["overrides"]["promptInstructions"]
+                    .get("value")
+                    .is_none()
+            );
+            assert!(view["effective"].get("promptInstructions").is_none());
+        }
+    }
+
+    #[test]
+    fn a_disabled_switch_reports_a_saved_prompt_dormant_behind_the_authored_source() {
+        for (authored, source) in [(true, "authored"), (false, "unset")] {
+            let defaults = Defaults {
+                progress_detail: ProgressDetail::Plain,
+                has_authored_prompt: authored,
+                private_prompt_overrides: false,
+            };
+            for (raw, status) in [
+                (json!("personal text"), "dormant"),
+                (json!(""), "dormant"),
+                (json!(false), "invalidValue"),
+            ] {
+                let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
+                let overrides = Overrides::from_value(stored);
+                assert_eq!(overrides.applied_prompt(false), None);
+                let view = json!(overrides.view(defaults));
+                assert_eq!(view["defaults"]["privatePromptOverrides"], false);
+                assert_eq!(view["effective"]["promptInstructionsSource"], source);
+                assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
+                assert!(
+                    view["overrides"]["promptInstructions"]
+                        .get("value")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_stored_value_outside_the_current_schema_remains_visible_and_inactive() {
         let stored = json!({"progressDetail": {"detailed": null}, "other": true});
         let overrides = Overrides::from_value(stored.as_object().unwrap().clone());
-        let defaults = Table {
+        let defaults = Defaults {
             progress_detail: ProgressDetail::Off,
+            has_authored_prompt: false,
+            private_prompt_overrides: false,
         };
         let view = serde_json::to_value(overrides.view(defaults)).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");

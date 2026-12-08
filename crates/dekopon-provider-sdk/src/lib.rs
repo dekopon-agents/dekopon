@@ -136,6 +136,28 @@ pub struct ProviderCapability {
     pub effect: EffectKind,
     pub risk: RiskLevel,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Reuse::is_never")]
+    pub reuse: Reuse,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Reuse {
+    #[default]
+    Never,
+    // The result depends only on the input, the one input asset's bytes, the settings and the
+    // artifact, so the broker may replay a retained result instead of running the capability.
+    Derived,
+}
+
+impl Reuse {
+    #[must_use]
+    pub const fn is_never(&self) -> bool {
+        match self {
+            Self::Never => true,
+            Self::Derived => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

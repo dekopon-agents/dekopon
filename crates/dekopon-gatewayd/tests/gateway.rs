@@ -801,6 +801,7 @@ struct Timing {
     grant_progress: Option<bool>,
     route_seen_only: bool,
     keep_alive: Option<Value>,
+    max_concurrent_sessions: Option<usize>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
     first_delta_hold: Option<ModelHold>,
@@ -986,6 +987,9 @@ async fn boot_with(
         progress_detail,
         stream,
     );
+    if let Some(max_concurrent) = timing.max_concurrent_sessions {
+        config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);

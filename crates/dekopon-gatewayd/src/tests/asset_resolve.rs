@@ -109,6 +109,7 @@ fn received(bytes: &[u8], encoding: AssetEncoding) -> (OwnedFd, NewAsset) {
             encoding,
             bytes: bytes.len() as u64,
             sha256: "0".repeat(64),
+            derivation: None,
         },
     )
 }
@@ -344,7 +345,7 @@ async fn a_cancel_racing_a_completion_never_publishes_twice_or_strands_a_downloa
 #[tokio::test]
 async fn an_idle_one_shot_releases_its_bytes_before_a_live_resident_is_evicted() {
     let store = store(6);
-    let expired = AssetAccess::one_shot(access("expired").key.conversation);
+    let expired = AssetAccess::one_shot(access("expired").key.conversation, String::new());
     let live = access("live");
     let kept = register(&store, &live, Some(3));
     drop(store.admit(&live, kept, b"kkk").unwrap());

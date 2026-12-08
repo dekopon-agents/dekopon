@@ -804,6 +804,54 @@ fn a_projected_skill_directory_snapshots_the_listing_of_its_data_generation() {
 }
 
 #[tokio::test]
+async fn a_whole_configmap_skill_root_snapshots_its_data_generation_and_sees_the_next() {
+    let root = temporary();
+    let skill = root.path().join("pull-request-review");
+    let publish = |generation: &str, names: &[&str]| {
+        let directory = skill.join(generation);
+        fs::create_dir_all(&directory).unwrap();
+        for name in names {
+            fs::write(directory.join(name), name.as_bytes()).unwrap();
+        }
+        std::os::unix::fs::symlink(generation, skill.join("..next")).unwrap();
+        fs::rename(skill.join("..next"), skill.join("..data")).unwrap();
+    };
+    let listing = |names: &[&str]| {
+        let mut bytes = Vec::new();
+        for name in names {
+            bytes.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes
+    };
+    publish("..2026_10_16", &["SKILL.md"]);
+    std::os::unix::fs::symlink("..data/SKILL.md", skill.join("SKILL.md")).unwrap();
+    let verify = || dekopon_config::Projection::verify_root(&skill, crate::current_uid(), true);
+
+    let first = verify().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            config::read_projected_listing(&skill, &first).unwrap(),
+            listing(&["SKILL.md"])
+        );
+    }
+
+    publish("..2026_10_17", &["SKILL.md", "notes.md"]);
+    assert!(matches!(
+        config::read_projected_listing(&skill, &first),
+        Err(ConfigError::ChangedDuringLoad)
+    ));
+    assert_eq!(
+        config::read_projected_listing(&skill, &verify().unwrap()).unwrap(),
+        listing(&["SKILL.md", "notes.md"])
+    );
+    assert!(matches!(
+        config::read_source_entry(skill.clone(), crate::current_uid()).await,
+        Err(ConfigError::InsecureProjection { path }) if path == skill
+    ));
+}
+
+#[tokio::test]
 async fn a_writable_projection_is_refused_even_when_its_target_is_valid() {
     let root = temporary();
     let generation = root.path().join("..2026_10_15");
@@ -4711,6 +4759,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         description: "Reviews things".to_owned(),
         model_class: Some("reasoning".to_owned()),
         instructions: Some("Answer briefly.".to_owned()),
+        private_prompt_overrides: false,
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
         limits: PromptLimits {
@@ -5405,6 +5454,7 @@ fn asset_response(bytes: &[u8], label: &str) -> (ResponseEnvelope, Vec<std::os::
         encoding: dekopon_broker_protocol::AssetEncoding::Identity,
         bytes: bytes.len() as u64,
         sha256: "0".repeat(64),
+        derivation: None,
     };
     (
         ResponseEnvelope::invocation(record_success(), vec![metadata], Vec::new(), Vec::new()),
@@ -7031,6 +7081,80 @@ fn inspection_responses(outcome: InvocationOutcome) -> Vec<ResponseEnvelope> {
         vec![],
     ));
     responses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    for (enabled, expected) in [(true, PRIVATE), (false, AUTHORED)] {
+        let directory = temporary();
+        let store = crate::store::DurableStore::acquire(
+            &crate::store::DurableSettings {
+                path: directory.path().join("settings.sqlite"),
+                sync: crate::store::SyncMode::Normal,
+            },
+            &crate::store::LegacyInputs::default(),
+        )
+        .unwrap()
+        .store;
+        store
+            .patch_settings(
+                &"alice".parse().unwrap(),
+                &"reviewer".parse().unwrap(),
+                serde_json::from_value(json!({"set": {"promptInstructions": PRIVATE}})).unwrap(),
+            )
+            .unwrap();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            vec![
+                ResponseEnvelope::chat_capabilities(
+                    vec![
+                        capability("cli-probe.upper"),
+                        capability(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY),
+                    ],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    None,
+                    Some("alice".parse().unwrap()),
+                ),
+                ResponseEnvelope::invocation(
+                    record_result(InvocationOutcome::Succeeded, None),
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([inspect_agent_config(), answer("Done.")]);
+        let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+        runner.durable = Some(store);
+        let mut route = route(model_config());
+        route.instructions = Some(AUTHORED.to_owned());
+        route.private_prompt_overrides = enabled;
+        let mut message = owned_slack_message("inspect", false);
+        message.conversation.kind = ConversationKind::DirectMessage;
+        message.conversation.id = "d0123abc".to_owned();
+        message.conversation.thread = None;
+        message.reply = ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        };
+        message.thread_continuation = None;
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&tool_message(&models, 1)).unwrap();
+        assert_eq!(
+            result["prompt"]["instructions"], expected,
+            "enabled {enabled}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -11309,6 +11433,321 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
     }
 }
 
+fn as_wake(message: &mut InboundMessage) {
+    message.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: "scheduled".into(),
+        origin: crate::wake::WakeOrigin::Scheduled,
+    };
+}
+
+fn as_job(message: &mut InboundMessage) {
+    message.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: "reviewer".parse().unwrap(),
+    };
+}
+
+fn as_local(message: &mut InboundMessage) {
+    message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Local;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const UPDATED: &str = "Use the current authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let open_store = || {
+        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+            .unwrap()
+            .store
+    };
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let patch = |store: &crate::store::DurableStore, value| {
+        store
+            .patch_settings(&owner, &agent, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    {
+        let store = open_store();
+        patch(&store, json!({"set": {"promptInstructions": PRIVATE}}));
+    }
+    let store = open_store();
+
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        principal_listings(&[
+            "alice", "alice", "alice", "alice", "bob", "alice", "alice", "alice", "alice", "alice",
+            "alice", "alice",
+        ]),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
+    )
+    .await;
+    let models = ModelScript::new((0..12).map(|_| answer("Done.")));
+    let driver = Arc::new(RecordingDriver::default());
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let mut route = route(model_config());
+    route.instructions = Some(AUTHORED.to_owned());
+    route.private_prompt_overrides = true;
+    let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
+        [|_| {}, as_wake, as_job, as_local];
+
+    let (dm, group, thread) = (
+        Some(ConversationKind::DirectMessage),
+        Some(ConversationKind::GroupDirectMessage),
+        None,
+    );
+    let cases = [
+        ("u9xyz", dm, "reviewer", native, Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", wake, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", job, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", local, Some(AUTHORED), PRIVATE),
+        ("u7abc", dm, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", thread, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", group, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "writer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", native, Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", native, None, AUTHORED),
+        ("u9xyz", dm, "reviewer", native, Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", native, Some(UPDATED), PRIVATE),
+    ];
+    for (index, (user, kind, bound, shape, expected, excluded)) in cases.into_iter().enumerate() {
+        match index {
+            8 => {
+                let value = json!({"set":{"promptInstructions":false,"progressDetail":"off"}});
+                assert!(serde_json::from_value::<crate::settings::Patch>(value).is_err());
+                assert!(
+                    store
+                        .settings(&owner, &agent)
+                        .unwrap()
+                        .progress_detail()
+                        .is_none()
+                );
+            }
+            9 => {
+                patch(&store, json!({"set": {"promptInstructions":""}}));
+            }
+            10 => {
+                route.instructions = Some(UPDATED.to_owned());
+                patch(&store, json!({"reset": ["promptInstructions"]}));
+            }
+            11 => {
+                store
+                    .hold_for_test()
+                    .execute(
+                        "INSERT INTO personal_settings VALUES ('alice','reviewer',?1)",
+                        [r#"{"promptInstructions":true}"#],
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut message = owned_slack_message("Handle this.", false);
+        message.subject = dekopon_core::AttestedSubject::one(
+            format!("drn:slack:user:t0123abc:{user}").parse().unwrap(),
+        )
+        .unwrap();
+        if let Some(kind) = kind {
+            message.conversation.kind = kind;
+            message.conversation.id = format!(
+                "{}0123abc",
+                if kind == ConversationKind::DirectMessage {
+                    "d"
+                } else {
+                    "g"
+                }
+            );
+            message.reply = ReplyTarget::Slack {
+                channel: message.conversation.id.clone(),
+                thread_ts: message.conversation.thread.clone(),
+            };
+            message.thread_continuation = None;
+        }
+        shape(&mut message);
+        let mut bound_route = route.clone();
+        bound_route.agent = bound.parse().unwrap();
+        run_session(
+            Arc::clone(&runner),
+            bound_route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = models.prompt(index);
+        let (role, content) = &prompt[0];
+        assert_eq!(role, "system");
+        if let Some(expected) = expected {
+            assert!(content.contains(expected), "request {index}: {content}");
+        }
+        assert!(!content.contains(excluded), "request {index}: {content}");
+        assert!(
+            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
+            "runtime guidance missing from {content}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_turn() {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_test_support::BrokerFixture;
+    const AUTHORED: &str = "Answer briefly and never claim authority.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["routes"][0]["memory"] = json!({"mode": "persistent"});
+    let path = write_config(root.path(), &document);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let _broker = BrokerFixture::scripted(root.path(), |request, _| {
+        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: BrokerResponse::Generation {
+                    digest: "b".repeat(64),
+                    outcome: GenerationOutcome::Active,
+                },
+            }
+        } else {
+            principal_listings(&["alice"]).remove(0)
+        };
+        Some((response, Vec::new()))
+    });
+    let store = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: root.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    store
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &"reviewer".parse().unwrap(),
+            serde_json::from_value(json!({"set": {"promptInstructions": PRIVATE}})).unwrap(),
+        )
+        .unwrap();
+    let saved_row = || -> String {
+        store
+            .hold_for_test()
+            .query_row("SELECT overrides FROM personal_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let saved = saved_row();
+    let models = ModelScript::new((0..4).map(|_| answer("Done.")));
+    let mut runner = Arc::into_inner(runner(
+        candidate.config.broker.clone(),
+        Arc::clone(&models),
+        4,
+    ))
+    .unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
+    drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
+    let mut gateway = reloading_gateway(Arc::new(runner), path.clone(), candidate, drivers);
+    let dm = |ts: &str, text: &str| {
+        let mut message = owned_slack_message(text, false);
+        message.transport = "dev".to_owned();
+        message.message_id = MessageId::Native(ts.to_owned());
+        message.conversation.kind = ConversationKind::DirectMessage;
+        message.conversation.id = "d0123abc".to_owned();
+        message.conversation.thread = None;
+        message.reply = ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        };
+        message.thread_continuation = None;
+        message
+    };
+    let mut sessions = tokio::task::JoinSet::new();
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000010", "first question"),
+    );
+    while sessions.join_next().await.is_some() {}
+
+    let (locked, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _guard = store.hold_for_test();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000020", "second question"),
+    );
+    document["privatePromptOverrides"] = json!(true);
+    write_config(root.path(), &document);
+    gateway.reconcile().await;
+    assert_eq!(models.requests(), 1);
+    assert!(
+        gateway
+            .route_for_test(&dm("1700000000.000020", "probe"))
+            .unwrap()
+            .private_prompt_overrides
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    while sessions.join_next().await.is_some() {}
+
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000030", "third question"),
+    );
+    while sessions.join_next().await.is_some() {}
+    document["privatePromptOverrides"] = json!(false);
+    write_config(root.path(), &document);
+    gateway.reconcile().await;
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000040", "fourth question"),
+    );
+    while sessions.join_next().await.is_some() {}
+
+    for (index, expected, excluded) in [
+        (0, AUTHORED, PRIVATE),
+        (1, AUTHORED, PRIVATE),
+        (2, PRIVATE, AUTHORED),
+        (3, AUTHORED, PRIVATE),
+    ] {
+        let prompt = models.prompt(index);
+        let (role, system) = &prompt[0];
+        assert_eq!(role, "system");
+        assert!(system.contains(expected), "request {index}: {system}");
+        assert!(!system.contains(excluded), "request {index}: {system}");
+        if index > 0 {
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(role, content)| role == "user" && content.contains("first question")),
+                "request {index} lost the history: {prompt:?}"
+            );
+        }
+    }
+    assert_eq!(saved_row(), saved);
+}
+
 fn spawn_mute_socket_mock() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("socket mock binds");
     let address = listener.local_addr().expect("socket mock address");
@@ -12375,7 +12814,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             liveness,
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
-            silent_until_success: false,
+            visibility: crate::progress::Visibility::Normal,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),
@@ -17317,6 +17756,251 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
     }
 }
 
+struct DerivedTurns {
+    route: crate::routes::BoundRoute,
+    second_listing: Vec<&'static str>,
+    second_output: Option<&'static [u8]>,
+    retention: Option<usize>,
+    prompt_check: Option<&'static str>,
+    declared: bool,
+}
+
+const DERIVATION_STDOUT: &str = "{\"format\":\"png\"}\n";
+
+async fn derived_two_turns(
+    turns: DerivedTurns,
+) -> (Vec<Vec<dekopon_broker_protocol::AssetRow>>, Arc<AssetStore>) {
+    use crate::transport::whatsapp::tests_media::{
+        JPEG, MediaPeer, PNG, admitted_photo, bytes_reply, metadata,
+    };
+    use dekopon_broker_protocol::{BrokerResponse, Derivation, Reuse};
+
+    let peer = MediaPeer::new(|origin, index| match index {
+        0 => metadata(origin, "image/jpeg", JPEG),
+        1 => bytes_reply(JPEG),
+        _ => panic!("the retained photo should only be downloaded once"),
+    })
+    .await;
+    let (transport, inbound) = admitted_photo(&peer.origin, "image/jpeg", None).await;
+    let listing = |ids: &[&str]| {
+        let capabilities = ids
+            .iter()
+            .map(|id| {
+                let mut available = capability(id);
+                if *id == "convert.image" && turns.declared {
+                    available.capability.reuse = Reuse::Derived;
+                }
+                available
+            })
+            .collect();
+        ResponseEnvelope::capabilities(capabilities, vec!["convert".to_owned()], BTreeMap::new())
+    };
+    let proposal = ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": "convert.image",
+            "input": {"format":"png", "source":"chat-asset:1"}
+        }))
+        .unwrap(),
+    );
+    let converted = |bytes: &[u8], derived: bool| {
+        let (success, descriptors) = asset_response(bytes, "image/png");
+        let BrokerResponse::Invocation {
+            result,
+            mut attached,
+            ..
+        } = success.response
+        else {
+            panic!("expected an attachment response");
+        };
+        attached[0].derivation = derived.then(|| Derivation {
+            source: 1,
+            key: "a".repeat(64),
+            stdout: DERIVATION_STDOUT.to_owned(),
+        });
+        (
+            ResponseEnvelope::invocation(result, attached, vec![], vec![]),
+            descriptors,
+        )
+    };
+    let second = match turns.second_output {
+        Some(bytes) => converted(bytes, false),
+        None => plain_response(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        )),
+    };
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(listing(&["convert.image", "extra.read"])),
+            plain_response(proposal.clone()),
+            converted(PNG, true),
+            plain_response(listing(&turns.second_listing)),
+            plain_response(proposal),
+            second,
+        ],
+    )
+    .await;
+    let models = ModelScript::new((0..2).flat_map(|_| {
+        [
+            script_call("convert --format png chat-asset:1"),
+            answer("Converted."),
+        ]
+    }));
+    let mut runner = runner(broker, Arc::clone(&models), 4);
+    let unique = Arc::get_mut(&mut runner).expect("unique runner");
+    unique
+        .asset_fetchers
+        .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+    if let Some(budget) = turns.retention {
+        unique.assets = Arc::new(AssetStore::with_retention(
+            4,
+            Duration::from_secs(60 * 60),
+            budget,
+        ));
+    }
+
+    let mut route = turns.route;
+    route.transport = "wa".to_owned();
+    let driver = Arc::new(RecordingDriver::default());
+    let mut followup = inbound.clone();
+    followup.assets.clear();
+    followup.message_id = MessageId::Native("convert-followup".to_owned());
+    for message in [inbound, followup] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let mut requests = Vec::new();
+    while let Ok(request) = observed.try_recv() {
+        if let BrokerRequest::Run { assets, .. } = request.request {
+            requests.push(assets);
+        }
+    }
+    peer.finish().await;
+    if let Some(prompt) = turns.prompt_check {
+        assert!(
+            models
+                .prompt(2)
+                .iter()
+                .any(|(_, text)| text.contains(prompt))
+        );
+    }
+    (requests, Arc::clone(&runner.assets))
+}
+
+fn image_model() -> ModelConfig {
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    model
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_call_on_the_same_source_offers_the_derived_asset_to_the_broker() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [first, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(first[0].derived.as_deref(), Some([].as_slice()));
+    let [retained] = repeated[0].derived.as_deref().unwrap() else {
+        panic!("expected the derived attachment on the repeated call");
+    };
+    assert_eq!(retained.id, 2);
+    assert_eq!(retained.derivation.source, 1);
+    assert_eq!(retained.derivation.stdout, DERIVATION_STDOUT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offered_derived_asset_does_not_hold_the_room_a_new_output_needs() {
+    use crate::transport::whatsapp::tests_media::{JPEG, PNG};
+    let rebuilt: &[u8] = &[0x89; 22];
+    let (requests, store) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: Some(rebuilt),
+        retention: Some(JPEG.len() + PNG.len() + 1),
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(requests[1][0].derived.as_ref().map(Vec::len), Some(1));
+    assert_eq!(store.retained_bytes(), JPEG.len() + rebuilt.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_listing_no_derived_capability_offers_and_locks_nothing() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: false,
+    })
+    .await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|rows| rows.iter().all(|row| row.derived.is_none()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the narrowed grant no longer sees chat-asset:1"
+    );
+    assert_eq!(requests[0][0].derived.as_deref(), Some([].as_slice()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [_, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(repeated[0].derived.as_ref().map(Vec::len), Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
     use crate::transport::whatsapp::tests_media::{MediaPeer, admitted_photo};
@@ -17403,7 +18087,7 @@ async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
 
             let store = Arc::new(asset_store());
             let key = private_conversation_key("wa", "one", "drn:whatsapp:number::15550000001");
-            let access = AssetAccess::one_shot(key);
+            let access = AssetAccess::one_shot(key, String::new());
             let registered = store.assets_for_access(&access, inbound.assets, Instant::now());
             let [id] = registered.arrived[..] else {
                 panic!("one registered asset");
@@ -17716,11 +18400,10 @@ async fn whatsapp_asset_numbers_cannot_cross_conversations_or_retired_generation
     let registered = store.assets_for_access(&seed.assets, inbound.assets, Instant::now());
     assert_eq!(registered.arrived, vec![1]);
     let accesses = [
-        AssetAccess::one_shot(private_conversation_key(
-            "wa",
-            "other",
-            "drn:whatsapp:number::15550000001",
-        )),
+        AssetAccess::one_shot(
+            private_conversation_key("wa", "other", "drn:whatsapp:number::15550000001"),
+            String::new(),
+        ),
         seed.assets.clone(),
     ];
     assert!(
@@ -24430,6 +25113,83 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
     assert_eq!(driver.replies(), ["Bye."]);
     assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
     assert_eq!(*ownership.released.lock(), [claim]);
+    assert_eq!(
+        table.ticket(&key, SystemTime::now()),
+        crate::follow::FollowTicket::Absent
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim() {
+    let directory = temporary();
+    let leaving: AvailableCapability = serde_json::from_value(json!({
+        "provider": "dekopon-provider-follow",
+        "capability": {
+            "id": "dekopon-provider-follow.leave",
+            "description": "Leave the followed conversation",
+            "effect": "local-write", "risk": "Low",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+    }))
+    .expect("test-only provider declaration");
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            ResponseEnvelope::command_run(serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
+            })).unwrap()),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([script_call("follow leave"), answer("Bye.")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut message = owned_slack_message("<@u0botbot> answer once and leave", false);
+    message.slack_private_follow = true;
+    let claim = message
+        .thread_continuation
+        .as_ref()
+        .expect("Agent claim")
+        .claim
+        .clone();
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        &route.conversation,
+        &message.conversation.key(),
+    );
+    runner.follow = Some(Arc::clone(&table));
+    let ownership = Arc::new(RecordingThreadOwnership::default());
+    runner.thread_ownership.insert(
+        "scientist-slack".to_owned(),
+        Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
+    );
+    let driver = Arc::new(RecordingDriver::default());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ),
+    )
+    .await
+    .expect("leave session completes");
+
+    assert_eq!(driver.replies(), ["Bye."]);
+    assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
+    assert_eq!(*ownership.revoked.lock(), [claim]);
+    assert!(ownership.released.lock().is_empty());
     assert_eq!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent

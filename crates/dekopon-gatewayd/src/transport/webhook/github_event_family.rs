@@ -159,3 +159,89 @@ async fn a_null_family_key_does_not_obscure_a_signed_pull_request() {
     ticket.answer(Acked::Admitted);
     assert_eq!(request.await.status(), StatusCode::OK);
 }
+
+async fn admitted(events: Value, body: &Value, header: &str) -> bool {
+    let mut transport = github(events).await;
+    let body = serde_json::to_vec(body).expect("body");
+    let request = transport.request_for_test(signed(
+        &body,
+        b"secret",
+        "77777777-7777-7777-7777-777777777777",
+        header,
+    ));
+    tokio::pin!(request);
+    let event = tokio::select! {
+        biased;
+        _ = &mut request => return false,
+        event = transport.delivery_for_test() => event,
+    };
+    let TransportEvent::Delivery(_, ticket) = event else {
+        panic!("delivery ticket")
+    };
+    ticket.answer(Acked::Admitted);
+    assert_eq!(request.await.status(), StatusCode::OK);
+    true
+}
+
+fn actions_body(extra: Value) -> Value {
+    let mut body = json!({
+        "action": "completed",
+        "repository": {"id": 10, "owner": {"login": "Owner"}, "name": "Repo"},
+        "sender": {"id": 1, "login": "owner", "type": "User"},
+    });
+    for (key, value) in extra.as_object().expect("object") {
+        body[key] = value.clone();
+    }
+    body
+}
+
+#[tokio::test]
+async fn an_actions_deployment_status_keeps_its_family_beside_run_and_check_objects() {
+    let body = actions_body(json!({
+        "deployment": {"id": 7, "ref": "main", "sha": "a".repeat(40), "environment": "prod"},
+        "deployment_status": {"id": 8, "state": "success", "environment": "prod"},
+        "workflow_run": {"id": 9, "run_number": 1, "run_attempt": 1, "event": "push",
+            "status": "completed", "conclusion": "success", "head_sha": "a".repeat(40),
+            "pull_requests": []},
+        "check_run": {"id": 10, "app": {"id": 4}, "check_suite": {"id": 5},
+            "status": "completed", "head_sha": "a".repeat(40), "pull_requests": []},
+    }));
+    assert!(admitted(json!(["deployment_status"]), &body, "deployment_status").await);
+    for family in ["workflow_run", "check_run", "deployment"] {
+        assert!(
+            !admitted(json!([family]), &body, family).await,
+            "an Actions deployment_status body was admitted as {family}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_job_with_an_environment_keeps_its_family() {
+    let body = actions_body(json!({
+        "workflow_job": {"id": 11, "run_id": 9, "run_attempt": 1, "status": "completed",
+            "conclusion": "success", "head_sha": "a".repeat(40)},
+        "deployment": {"id": 7, "ref": "main", "sha": "a".repeat(40), "environment": "prod"},
+    }));
+    assert!(admitted(json!(["workflow_job"]), &body, "workflow_job").await);
+    assert!(
+        !admitted(json!(["deployment"]), &body, "deployment").await,
+        "a workflow_job body was admitted as deployment"
+    );
+}
+
+#[tokio::test]
+async fn any_other_two_marker_body_stays_unclassified() {
+    let body = actions_body(json!({
+        "workflow_run": {"id": 9, "run_number": 1, "run_attempt": 1, "event": "push",
+            "status": "completed", "conclusion": "success", "head_sha": "a".repeat(40),
+            "pull_requests": []},
+        "check_run": {"id": 10, "app": {"id": 4}, "check_suite": {"id": 5},
+            "status": "completed", "head_sha": "a".repeat(40), "pull_requests": []},
+    }));
+    for family in ["workflow_run", "check_run"] {
+        assert!(
+            !admitted(json!([family]), &body, family).await,
+            "a workflow_run and check_run body was admitted as {family}"
+        );
+    }
+}

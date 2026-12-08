@@ -994,7 +994,7 @@ mod tests {
             assert_eq!(tree.value_bytes(), 0, "{script}");
         }
         let streaming_limits = Limits {
-            max_value_bytes: 2 * 2 * 1024 * 1024 + 4096,
+            max_value_bytes: 2 * 2 * 1024 * 1024 + 1024 * 1024 + 4096,
             ..limits
         };
         let streaming_tree =

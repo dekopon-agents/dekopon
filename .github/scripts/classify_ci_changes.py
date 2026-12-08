@@ -77,7 +77,7 @@ RELEASE_METADATA_INPUTS = {
 }
 
 CRATE_INPUT = re.compile(
-    r"^crates/([^/]+)/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches|wit)/.+|"
+    r"^crates/([^/]+)/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches|wit|transcripts)/.+|"
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
@@ -118,6 +118,9 @@ def classify_path(path: str) -> dict[str, bool]:
     if (
         path.startswith("examples/conditional-write/")
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
+        or path.startswith("examples/standalone-gateways/")
+        or path.startswith("examples/whatsapp/")
+        or path == "examples/native-readonly/catalog.yaml"
         or path == "examples/providers/build-component.sh"
     ):
         flags["run_rust"] = True

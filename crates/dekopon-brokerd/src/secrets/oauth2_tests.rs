@@ -827,15 +827,25 @@ async fn two_invocations_of_one_record_share_one_refresh() {
     target.join();
 }
 
+fn block_record_save(path: &Path, backup: &Path) {
+    fs::rename(path, backup).unwrap();
+    fs::create_dir(path).unwrap();
+}
+
 #[tokio::test]
 async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     expired(&path);
-    let guard = dekopon_core::private_file::PrivateFileLock::acquire(&path).unwrap();
-    drop(guard);
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-    let api = TokenApi::serving(|_| success());
+    let backup = dir.path().join("record.backup");
+    let record_path = path.clone();
+    let saved_path = backup.clone();
+    let api = TokenApi::serving(move |count| {
+        if count == 1 {
+            block_record_save(&record_path, &saved_path);
+        }
+        success()
+    });
     let resolver = resolver(&path, &api.endpoint, &["one"]);
     let capture = CaptureLayer::new();
     let entry = resolver.entries.get(&drn("one")).unwrap();
@@ -843,7 +853,8 @@ async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
         .resolve_source(&entry.source, &entry.client)
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
     assert!(matches!(result, Err(SourceError::Io)));
     let errors = capture.events_where(
         "credential",
@@ -878,10 +889,12 @@ async fn restart_after_failed_save_can_seal_a_spent_predecessor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     expired(&path);
-    let guard = dekopon_core::private_file::PrivateFileLock::acquire(&path).unwrap();
-    drop(guard);
-    let api = TokenApi::serving(|count| {
+    let backup = dir.path().join("record.backup");
+    let record_path = path.clone();
+    let saved_path = backup.clone();
+    let api = TokenApi::serving(move |count| {
         if count == 1 {
+            block_record_save(&record_path, &saved_path);
             success()
         } else {
             (
@@ -891,12 +904,12 @@ async fn restart_after_failed_save_can_seal_a_spent_predecessor() {
         }
     });
     let original = resolver(&path, &api.endpoint, &["one"]);
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
     assert_eq!(
         original.resolve(&drn("one")).await.unwrap_err().category,
         "io"
     );
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
     let restarted = resolver(&path, &api.endpoint, &["one"]);
     assert_eq!(
         restarted.resolve(&drn("one")).await.unwrap_err().category,

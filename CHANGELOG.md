@@ -7,6 +7,141 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.111.0] - 2026-12-08
+
+### Added
+
+- Config: a skill directory that is a ConfigMap volume root loads through its ..data generation under the same projection trust checks.
+
+### Changed
+
+- Derived chat assets reuse a provider-declared conversion: a capability declares `Reuse::Derived` (SDK `Capability::REUSE`, manifest `reuse`) and the broker host replays its retained result for matching calls instead of converting again, so core names no provider (#1044). HEIC conversions are retained as derived chat assets. It adds the wire fields `AssetRow.derived` and `NewAsset.derivation`, so deploy gateway and broker from the same core version, and a provider declaring `reuse` needs a host from this release. Offered derived-asset candidates are not pinned for the length of a call.
+- **Breaking chart values.** `gateway.skills` is a map keyed by skill name, each entry `{configMap, items?}` mounted whole at `paths.skillsDir/<skill>`, and `configCheck.gateway.skills` takes the same shape; `gateway.skills.configMap`, `gateway.skills.items` and `configCheck.gateway.skillsConfigMap` are removed and fail the render by name. Migration: split the skills ConfigMap into one per skill, move each to a `gateway.skills.<skill>` entry, and list `items` only for nested files.
+
+### Fixed
+
+- Under set -e, a failing command inside $( ) no longer ends the script with status 2 and a false "exit inside $( )" refusal; the substitution's status reaches the assignment as in bash.
+- Under set -e, a failing command inside a compound or function pipeline stage ends that stage, as in bash.
+- > /dev/stderr and > /dev/stdout write to the script's streams instead of a buffer of that name.
+- With 2>&1, diagnostics written before an exit or return reach the pipe or value.
+- $(( )) reads an empty variable as integer 0 and refuses text that is not a number instead of reading it as 0.
+- ${#a[*]} counts the elements of an array instead of the characters of its joined text.
+- printf takes a leading -- as the end of options instead of printing it as the format.
+- printf formats and echo -e decode octal, hex, Unicode and control escapes to bytes instead of printing them as text.
+- base64 - reads stdin instead of encoding the text "-".
+- uniq -c prints nothing for empty input instead of a "0 " row.
+- printf and echo -e refuse \u and \U escapes that name no Unicode character instead of printing them as text.
+- the shell refuses `${#1}`, positional parameter modifiers such as `${1:-x}`, `$[...]`, and `$'...'` inside a double-quoted `${x:-...}` by name instead of reading them as other text.
+- grep refuses `\b`, `\w`, `\s` and the other GNU escape classes without `-E` instead of matching their letters, and a pattern with several lines matches any of them.
+- awk decodes `\ddd` and `\xHH` string escapes to bytes, so `"\342\234\223"` is ✓ and `"\x27"` is a quote.
+- sort -nu keeps one line per number, the first in input order, instead of every distinct line.
+- sed drops the backslash of an escaped character in a replacement, so `s/,/\./` writes `.`.
+- printf %d prints integers past 2^53 exactly.
+- shell stage telemetry counts input bytes once when a stage reads a line and then the rest of its input.
+- a wake that comes due while the gateway is saturated waits for its re-offer silently instead of posting the busy reply every 30 seconds.
+- in the console, a provider can remove an asset it was handed instead of every removal being refused for capacity.
+- a turn that fetches chat images alongside other tool calls sends every tool result before the fetched media, so chat-completions models accept it.
+- xargs skips blank input lines instead of running its command with an empty argument.
+- an agent that scheduled, watched or cancelled a wake can no longer decline to reply in the same session.
+- gatewayd rewrites the durable store's schema backup at every migration, so a rollback after an earlier rollback restores current state.
+- gatewayd fails boot on an unreadable or unwritable conversation journal instead of deleting it.
+- Shell arithmetic comparisons and test -eq, -lt and the like compare whole numbers exactly, so 64-bit ids past 2^53 no longer compare equal.
+- gatewayd delivers GitHub deployment_status and workflow_job webhooks sent for GitHub Actions deployments instead of ignoring them as unclassified.
+- gatewayd reports background jobs interrupted by a graceful restart to their chat, as it already did after a crash.
+- dekopon-brokerd provider storage starts on a freshly formatted ext4 volume whose root holds lost+found.
+- dekopon-brokerd scheduled OAuth2 refresh rotates a short-lived credential once per lifetime instead of on every five-minute tick.
+- Under set -e, the shell no longer exits on a failing command inside an && or || list or on a pipeline inverted with !, matching bash.
+- break and continue return status 0, an empty case clause returns 0, break or continue past the enclosing loops acts on the outermost loop instead of ending the script, and outside a loop they print a diagnostic and the script continues.
+- sed s///i replaces the matched text when lowercasing changes a character's length, and \\ in a replacement writes one backslash.
+- sort -n orders lines by their leading number, so the output of uniq -c sorts correctly, and lines with no leading number sort as zero.
+- The chart refuses to render when a state subdirectory (providerSet, journal, wakes, oauth2Records, or either ChatGPT credential directory) is named config-check, the directory the config-check hook writes its candidate lock to.
+- dekopon-brokerd check --store now deletes store blobs its candidate lock no longer references after each successful check, as provider sync does, so superseded blobs no longer accumulate in the chart's config-check store; a store already at its blob or byte ceiling can still refuse a candidate that needs a download until it is emptied once.
+- sort, tail -n, grep -B and jq -s charge each held line or document for its bookkeeping as well as its bytes, so a script of many short lines is refused by the value budget instead of exhausting gateway memory.
+- A config-check skill entry without `items` now inherits the live skill's `items`, and a null `items` or skill entry in a values override removes it.
+- A `..data` link with a trailing slash is refused as an untrusted projection.
+- The shell charges a parameter expansion's value against the script's value budget before building it, so a pattern replacement or a long word of repeated references is refused instead of exhausting gateway memory.
+- The shell names ${x} inside $(( )) and the indirect expansion ${!x} when it refuses them, instead of reporting a missing variable name or an empty reference.
+- printf reuses its format until every argument is consumed, so printf '%s\n' "$@" prints every argument instead of the first.
+- The HTTP host accepts responses labelled Content-Encoding: identity or x-gzip instead of refusing them.
+- dekopon-console reports an unreadable or non-PEM OTEL_EXPORTER_OTLP_CERTIFICATE by name instead of as invalid telemetry settings.
+- The shell refuses $'…' and $"…" quoting and the anchored replacements ${x/#p/r} and ${x/%p/r} by name instead of reading them as literal text.
+- local keeps a number's text as written, so local v=1.10 stores 1.10, not 1.1.
+- grep '^$' matches empty lines, so grep -v '^$' drops blank lines.
+
+## [dekopon-chart-0.98.0] - 2026-12-08
+
+### Added
+
+- Config: a skill directory that is a ConfigMap volume root loads through its ..data generation under the same projection trust checks.
+
+### Changed
+
+- Chart 0.98.0 targets core v0.111.0 and renders the `v0.111.0` image tag.
+- **Breaking chart values.** `gateway.skills` is a map keyed by skill name, each entry `{configMap, items?}` mounted whole at `paths.skillsDir/<skill>`, and `configCheck.gateway.skills` takes the same shape; `gateway.skills.configMap`, `gateway.skills.items` and `configCheck.gateway.skillsConfigMap` are removed and fail the render by name. Migration: split the skills ConfigMap into one per skill, move each to a `gateway.skills.<skill>` entry, and list `items` only for nested files.
+
+### Fixed
+
+- The chart refuses to render when a state subdirectory (providerSet, journal, wakes, oauth2Records, or either ChatGPT credential directory) is named config-check, the directory the config-check hook writes its candidate lock to.
+- A config-check skill entry without `items` now inherits the live skill's `items`, and a null `items` or skill entry in a values override removes it.
+- A `..data` link with a trailing slash is refused as an untrusted projection.
+
+## [0.110.0] - 2026-12-08
+
+### Added
+
+- operators turn private prompt overrides on with the gateway-wide `privatePromptOverrides` setting, off by default; while it is off, saved prompts stay dormant and a prompt settings change returns 409.
+- Standalone gateway examples for Slack, Discord, Telegram, WhatsApp, GitHub and local transports, each checked offline.
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+- examples/native-readonly renders a same-UID, read-only development setup on the cli-probe provider and smoke-tests it against the release binaries.
+- Personal prompt override and reset for Slack direct messages.
+
+### Changed
+
+- updated non-Wasm dependencies
+- an active private prompt override replaces the whole authored instruction slot, gateway-wide `systemInstructions` included; rolling back to a gateway older than schema v3 needs the `.schema-2.bak` store backup.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+- Unrecognised broker.d entries are refused at boot and at check instead of skipped.
+- The gateway store moves to schema 3; older gateways refuse it.
+
+### Removed
+
+- dekopon-brokerd provider verify; provider precompile now also refuses a component whose declared provider ID differs from its lock, and provider list still checks each blob's size and digest offline.
+- **Breaking Rust API.** dekopon_agent::grant removes GrantLedger, GrantRelease, GrantLedgerFailed, GrantRefusal::Ledger and SessionGrants::with_ledger, with the agent_grant_ledger_failed warning; no production code attached a ledger, and a durable grant row belongs at the spend governor's boundary.
+- **Breaking Rust API.** dekopon_config::CatalogProblem::Decode, InvalidName and DuplicateResource lose their kind field, and the never-constructed dekopon_config::ConfigError::Decode is removed. Catalog YAML and error text are unchanged.
+
+### Fixed
+
+- after a restart, Slack room journals resume interrupted summaries instead of leaving them stalled.
+- Show activity and failures in followed Slack group DMs and keep stale queued chatter as context instead of replying to every message.
+- provider sync and sync --locked now delete store blobs the active lock no longer references and report removedFiles and removedBytes, so a long-lived store no longer fills to its blob or byte ceiling and blocks every provider change; a store serves one lock, and a rollback re-downloads the old blobs.
+- The HTTP host appends dekopon/<version> and the project URL to every provider request's user agent, so crates.io no longer answers the curl provider with 403.
+- A command made only of a failed command substitution, such as $(false), now exits with the substitution's status instead of 0.
+
+## [dekopon-chart-0.97.0] - 2026-12-08
+
+### Added
+
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+
+### Changed
+
+- Chart 0.97.0 targets core v0.110.0 and renders the `v0.110.0` image tag.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+
+## [0.109.1] - 2026-12-07
+
+### Fixed
+
+- A successful follow leave ends sender-only continuation in a private Slack thread without an active invitation.
+
+## [dekopon-chart-0.96.1] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.1 targets core v0.109.1 and renders the `v0.109.1` image tag.
+
 ## [0.109.0] - 2026-12-07
 
 ### Added

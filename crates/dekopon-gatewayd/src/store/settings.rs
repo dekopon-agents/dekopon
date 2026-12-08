@@ -164,7 +164,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             invalid.validate(),
-            Err(PatchError::SetAndResetProgressDetail)
+            Err(PatchError::SetAndReset("progressDetail"))
         ));
         assert_eq!(
             load(&db, &alice, &agent).unwrap().progress_detail(),
@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn restarting_with_an_invalid_override_restores_the_authored_default() {
         use super::super::{DurableSettings, LegacyInputs, SyncMode};
-        use crate::settings::Table;
+        use crate::settings::Defaults;
 
         let directory = tempfile::tempdir().unwrap();
         let settings = DurableSettings {
@@ -207,8 +207,10 @@ mod tests {
 
         let acquired = DurableStore::acquire(&settings, &LegacyInputs::default()).unwrap();
         let saved = acquired.store.settings(&owner, &agent).unwrap();
-        let view = json!(saved.view(Table {
-            progress_detail: ProgressDetail::Plain
+        let view = json!(saved.view(Defaults {
+            progress_detail: ProgressDetail::Plain,
+            has_authored_prompt: false,
+            private_prompt_overrides: false,
         }));
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");

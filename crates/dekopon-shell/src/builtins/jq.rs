@@ -32,6 +32,8 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+type Slurped = (Value, dekopon_process::RetainedBytes);
+
 pub(crate) struct Options {
     filter: String,
     bindings: Vec<(String, String)>,
@@ -307,7 +309,8 @@ fn evaluate(
                                 None => break,
                             };
                             drop(source.charged.take());
-                            charges.push(retention.charge_value_bytes(weigh(&value))?);
+                            let weight = weigh(&value);
+                            charges.push(retention.charge_entry::<Slurped>(None, weight)?);
                             values.push(value);
                         }
                         if let Some(error) = source.failure {

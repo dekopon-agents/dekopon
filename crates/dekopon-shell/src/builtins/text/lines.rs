@@ -98,6 +98,8 @@ fn flags(
     )
 }
 
+type KeptLine = (Vec<u8>, RetainedBytes);
+
 pub(crate) fn run(
     selection: Selection,
     reader: &mut PipeReader<StageObservation>,
@@ -123,8 +125,8 @@ pub(crate) fn run(
         return Ok(());
     }
     let mut pending = Vec::new();
-    let mut pending_charges = Vec::new();
-    let mut kept: VecDeque<(Vec<u8>, Vec<RetainedBytes>)> = VecDeque::new();
+    let mut pending_charge = None;
+    let mut kept: VecDeque<KeptLine> = VecDeque::new();
     let mut line_number = 0usize;
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
@@ -148,9 +150,8 @@ pub(crate) fn run(
             {
                 kept.pop_front();
             }
-            let charge = budget.charge_value_bytes(part.len() as u64)?;
+            let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
             pending.extend_from_slice(part);
-            pending_charges.push(charge);
             rest = &rest[part.len()..];
             if end.is_some() {
                 line_number = line_number.saturating_add(1);
@@ -162,10 +163,8 @@ pub(crate) fn run(
                     }
                     Selection::Last(count) => {
                         if count > 0 {
-                            kept.push_back((
-                                std::mem::take(&mut pending),
-                                std::mem::take(&mut pending_charges),
-                            ));
+                            let charge = budget.charge_entry::<KeptLine>(Some(charge), 0)?;
+                            kept.push_back((std::mem::take(&mut pending), charge));
                             while kept.len() > count {
                                 kept.pop_front();
                             }
@@ -174,17 +173,19 @@ pub(crate) fn run(
                     Selection::From(_) | Selection::FirstBytes(_) => {}
                 }
                 pending.clear();
-                pending_charges.clear();
+            } else {
+                pending_charge = Some(charge);
             }
         }
     }
-    if !pending.is_empty() {
+    if let Some(charge) = pending_charge {
         match selection {
             Selection::First(_) => {
                 emit(&pending)?;
             }
             Selection::Last(count) if count > 0 => {
-                kept.push_back((pending, pending_charges));
+                let charge = budget.charge_entry::<KeptLine>(Some(charge), 0)?;
+                kept.push_back((pending, charge));
                 while kept.len() > count {
                     kept.pop_front();
                 }

@@ -1628,6 +1628,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                     bytes: Some(11),
                     origin: "provider:http-probe.purge".to_owned(),
                     sent: false,
+                    derived: None,
                 }],
                 descriptors: vec![file.into()],
                 sends_remaining: 1,
@@ -2494,6 +2495,7 @@ async fn the_guest_parses_argv_with_references_as_text() {
             bytes: Some(0),
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         }],
         descriptors: vec![fs::File::open(file.path()).unwrap().into()],
         ..Default::default()
@@ -2584,6 +2586,7 @@ async fn an_invoke_over_the_row_bound_is_refused() {
             bytes: None,
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         })
         .collect();
     assert!(assets.descriptors.is_empty());

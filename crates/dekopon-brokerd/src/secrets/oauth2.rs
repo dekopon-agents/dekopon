@@ -438,10 +438,7 @@ async fn refresh(
             else {
                 return Err(SourceError::ReauthorizationRequired);
             };
-            clock()
-                >= last_refresh
-                    .saturating_add(CYCLE)
-                    .min(expires_at.saturating_sub(BUFFER))
+            clock() >= scheduled_due_at(*last_refresh, *expires_at)
         } else {
             clock() >= expires_at.saturating_sub(60)
         };
@@ -646,17 +643,19 @@ pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) -> Rec
     }
 }
 
+fn scheduled_due_at(last_refresh: u64, expires_at: u64) -> u64 {
+    last_refresh
+        .saturating_add(CYCLE)
+        .min(expires_at.saturating_sub(BUFFER.min(expires_at.saturating_sub(last_refresh) / 2)))
+}
+
 pub(crate) fn due_at(path: &Path, uid: u32) -> Result<Option<u64>, SourceError> {
     match read_record(path, uid) {
         Ok(OAuth2Record::Live {
             expires_at,
             last_refresh,
             ..
-        }) => Ok(Some(
-            last_refresh
-                .saturating_add(CYCLE)
-                .min(expires_at.saturating_sub(BUFFER)),
-        )),
+        }) => Ok(Some(scheduled_due_at(last_refresh, expires_at))),
         Ok(OAuth2Record::Sealed { .. }) => Ok(None),
         Err(SourceError::Io)
             if std::fs::symlink_metadata(path)

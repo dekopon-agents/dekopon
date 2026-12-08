@@ -30,6 +30,11 @@ pub(crate) fn literal_pattern(command: &str, pattern: &str) -> Result<String, Co
     while let Some(character) = characters.next() {
         if character == '\\' {
             match characters.next() {
+                Some(escaped @ ('b' | 'B' | 's' | 'S' | 'w' | 'W' | '<' | '>')) => {
+                    return Err(CommandFailure::usage(format!(
+                        "{command}: {pattern:?} uses `\\{escaped}`, which is a word or space class in GNU regular expressions, not the character {escaped:?}; patterns here are literal text, so use `-E` for a regular expression"
+                    )));
+                }
                 Some(escaped) => literal.push(escaped),
                 None => literal.push('\\'),
             }
@@ -133,7 +138,7 @@ impl Pattern {
         if anchored_start {
             needle = &needle[1..];
         }
-        let anchored_end = needle.len() > 1 && ends_with_anchor(needle);
+        let anchored_end = (anchored_start || needle.len() > 1) && ends_with_anchor(needle);
         if anchored_end {
             needle = &needle[..needle.len() - 1];
         }
@@ -234,6 +239,15 @@ mod tests {
     }
 
     #[test]
+    fn caret_dollar_matches_only_the_empty_line() {
+        let pattern = compile("^$", false);
+        assert!(pattern.matches(""));
+        assert!(!pattern.matches("$5"));
+        assert!(!pattern.matches("a"));
+        assert!(compile(r"^\$", false).matches("$5"));
+    }
+
+    #[test]
     fn an_escaped_dollar_is_a_literal_rather_than_an_anchor() {
         let pattern = compile(r"price\$", false);
         assert!(pattern.matches("total price$ here"));
@@ -253,6 +267,18 @@ mod tests {
             assert!(message.contains("literal text"), "{pattern}: {message}");
             assert!(message.contains("`-E`"), "{pattern}: {message}");
         }
+    }
+
+    #[test]
+    fn gnu_escape_classes_are_refused_by_name() {
+        for pattern in [r"\bfoo\b", r"\<foo\>", r"o\s", r"foo\w"] {
+            let failure = Pattern::compile("grep", pattern, false, false)
+                .expect_err("an escape class is not its letter");
+            let message = format!("{failure:?}");
+            assert!(message.contains("`-E`"), "{pattern}: {message}");
+        }
+        assert!(compile(r"\[warn\]", false).matches("a [warn] line"));
+        assert!(compile(r"price\$", false).matches("total price$ here"));
     }
 
     #[test]

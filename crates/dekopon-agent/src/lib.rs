@@ -331,6 +331,7 @@ pub struct BrokerLeg {
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
+    reuse: dekopon_broker_protocol::Reuse,
     thread_asset_import: Option<Arc<dyn ThreadAssetImport>>,
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
@@ -363,6 +364,11 @@ impl BrokerLeg {
             principal,
             space,
         } = surface;
+        let reuse = available
+            .iter()
+            .map(|available| available.capability.reuse)
+            .find(|reuse| !reuse.is_never())
+            .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
             client,
@@ -380,6 +386,7 @@ impl BrokerLeg {
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
+            reuse,
             thread_asset_import: None,
             progress: None,
             notes_enabled: false,
@@ -843,7 +850,11 @@ impl BrokerLeg {
         sends_remaining: u8,
     ) -> Result<attachment::PreparedRun, ChatAssetRefusal> {
         match &self.asset_inputs {
-            Some(inputs) => inputs.prepare_run(argv, sends_remaining).await,
+            Some(inputs) => {
+                inputs
+                    .prepare_run_offering(argv, sends_remaining, self.reuse)
+                    .await
+            }
             None => {
                 let (argv, ids) = attachment::run_arguments(argv)?;
                 if !ids.is_empty() {
@@ -856,6 +867,7 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
+                    derivation_guard: None,
                 })
             }
         }
@@ -899,6 +911,7 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
+                derivation_guard: _derivation_guard,
             },
             output,
         ) = match prepared {
@@ -2265,6 +2278,7 @@ mod tests {
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,
+                reuse: dekopon_broker_protocol::Reuse::Never,
                 thread_asset_import: None,
                 progress: None,
                 notes_enabled: false,
@@ -3111,6 +3125,7 @@ mod tests {
                         encoding: AssetEncoding::Identity,
                         bytes: 15,
                         sha256: "0".repeat(64),
+                        derivation: None,
                     }],
                     vec![],
                     vec![],

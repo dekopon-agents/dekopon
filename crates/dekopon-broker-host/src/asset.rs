@@ -787,6 +787,7 @@ impl wit::Host for StoreState {
             encoding: wire_encoding(writer.encoding),
             bytes,
             sha256: digest,
+            derivation: None,
         });
         Ok(Ok(self.table.push(handle)?))
     }
@@ -927,6 +928,7 @@ mod tests {
                 bytes: Some(bytes),
                 origin: "chat".to_owned(),
                 sent,
+                derived: None,
             }],
             descriptors: vec![file.into()],
             sends_remaining: 1,
@@ -974,6 +976,7 @@ mod tests {
                         bytes,
                         origin: "chat".into(),
                         sent: false,
+                        derived: None,
                     })
                     .collect(),
                 ..Default::default()
@@ -1461,6 +1464,7 @@ mod tests {
                     bytes: Some(stored),
                     origin: "test".to_owned(),
                     sent: false,
+                    derived: None,
                 });
                 inputs
                     .descriptors
@@ -1783,6 +1787,7 @@ mod tests {
                 &mut store,
                 &capability,
                 r#"{"assetMode":"channel"}"#,
+                None,
                 &constraints,
                 Duration::from_secs(5),
                 None,
@@ -1812,6 +1817,7 @@ mod tests {
                     bytes: Some(0),
                     origin: "chat".to_owned(),
                     sent: false,
+                    derived: None,
                 })
                 .collect(),
             ..Default::default()

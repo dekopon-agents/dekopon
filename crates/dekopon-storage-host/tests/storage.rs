@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown, symlink},
     path::Path,
     sync::{Arc, Barrier, mpsc},
     thread,
@@ -1835,6 +1835,108 @@ fn initialized_root_never_recreates_missing_layout_entries_or_accepts_unknown_on
     let unknown = root.join("unknown-root-entry");
     fs::write(&unknown, b"unknown").expect("write unknown root entry");
     fs::set_permissions(&unknown, fs::Permissions::from_mode(0o600)).expect("unknown mode");
+    assert!(matches!(
+        StorageHost::open(&root, StorageLimits::default()),
+        Err(StorageHostError::CorruptLayout { .. })
+    ));
+}
+
+#[test]
+fn a_fresh_ext4_root_with_lost_and_found_initializes() {
+    let (_temporary, root) = fixture();
+    fs::create_dir(&root).expect("create root");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("root mode");
+    let lost_and_found = root.join("lost+found");
+    fs::create_dir(&lost_and_found).expect("create lost+found");
+    fs::set_permissions(&lost_and_found, fs::Permissions::from_mode(0o700))
+        .expect("lost+found mode");
+    if fs::metadata(&root).expect("root metadata").uid() == 0 {
+        chown(&lost_and_found, Some(65_534), Some(65_534)).expect("chown lost+found");
+    }
+    let before = fs::metadata(&lost_and_found).expect("lost+found metadata");
+    let limits = StorageLimits {
+        max_root_bytes: 4 * 4_096 - 1,
+        max_namespace_bytes: 8 * 1024,
+        max_file_bytes: 1,
+        max_files_per_namespace: 1,
+        startup_max_entries: 9,
+        ..StorageLimits::default()
+    };
+
+    drop(StorageHost::open(&root, limits.clone()).expect("fresh root initializes"));
+    drop(StorageHost::open(&root, limits.clone()).expect("initialized root reopens"));
+
+    let after = fs::metadata(&lost_and_found).expect("lost+found metadata");
+    assert!(after.is_dir());
+    assert_eq!(
+        (after.uid(), after.mode(), after.ino()),
+        (before.uid(), before.mode(), before.ino())
+    );
+    assert_eq!(
+        fs::read_dir(&lost_and_found)
+            .expect("read lost+found")
+            .count(),
+        0
+    );
+    let mut names = fs::read_dir(&root)
+        .expect("root entries")
+        .map(|entry| {
+            entry
+                .expect("root entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8")
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["layout", "lost+found", "namespaces", "writer.lock"]);
+
+    let unknown = root.join("unknown-root-entry");
+    fs::write(&unknown, b"unknown").expect("write unknown root entry");
+    fs::set_permissions(&unknown, fs::Permissions::from_mode(0o600)).expect("unknown mode");
+    assert!(matches!(
+        StorageHost::open(&root, StorageLimits::default()),
+        Err(StorageHostError::CorruptLayout { .. })
+    ));
+
+    let (_temporary, fresh) = fixture();
+    fs::create_dir(&fresh).expect("create fresh root");
+    fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700)).expect("fresh root mode");
+    fs::create_dir(fresh.join("lost+found")).expect("create lost+found");
+    fs::write(fresh.join("unknown-root-entry"), b"unknown").expect("write unknown root entry");
+    assert!(matches!(
+        StorageHost::open(&fresh, StorageLimits::default()),
+        Err(StorageHostError::CorruptLayout { .. })
+    ));
+}
+
+#[test]
+fn lost_and_found_must_be_a_directory() {
+    let (_temporary, root) = fixture();
+    fs::create_dir(&root).expect("create root");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("root mode");
+    fs::write(root.join("lost+found"), b"").expect("lost+found file");
+    assert!(matches!(
+        StorageHost::open(&root, StorageLimits::default()),
+        Err(StorageHostError::CorruptLayout { .. })
+    ));
+
+    let (temporary, root) = fixture();
+    fs::create_dir(&root).expect("create root");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("root mode");
+    let target = temporary.path().join("elsewhere");
+    fs::create_dir(&target).expect("symlink target");
+    symlink(&target, root.join("lost+found")).expect("lost+found symlink");
+    assert!(matches!(
+        StorageHost::open(&root, StorageLimits::default()),
+        Err(StorageHostError::CorruptLayout { .. })
+    ));
+
+    let (_temporary, root) = fixture();
+    drop(StorageHost::open(&root, StorageLimits::default()).expect("host"));
+    fs::write(root.join("lost+found"), b"").expect("lost+found file");
+    fs::set_permissions(root.join("lost+found"), fs::Permissions::from_mode(0o600))
+        .expect("lost+found mode");
     assert!(matches!(
         StorageHost::open(&root, StorageLimits::default()),
         Err(StorageHostError::CorruptLayout { .. })

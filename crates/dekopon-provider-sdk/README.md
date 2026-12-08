@@ -1,7 +1,8 @@
 # dekopon-provider-sdk
 
 Write a Dekopon provider: a Wasm component that gives agents new shell commands. The broker runs it
-once per authorized invocation, in a fresh memory-bounded store. Its stdout is the result; a failure
+once per authorized invocation, in a fresh memory-bounded store, unless it replays a derived result.
+Its stdout is the result; a failure
 exits with the capability's code and writes its message to stderr.
 
 ## The model
@@ -10,6 +11,11 @@ A `Provider` declares its command words, a clap grammar and a tuple of `Capabili
 model's script runs one of those words, `propose` turns the arguments into one capability proposal.
 It runs before authorization, so it reaches no host import. Only a call the broker authorizes reaches
 `Capability::run`.
+
+A capability whose stdout and one attached asset depend only on its input, its one input asset's
+bytes, its settings and the component declares `const REUSE: Reuse = Reuse::Derived`. The broker
+still authorizes every call, but when the gateway still holds an earlier result from the same bytes,
+it replays that stdout and names the retained asset instead of running the capability.
 
 Each capability declares its `Needs`: handles the SDK constructs only inside an authorized call.
 They are `Http`, `Clock`, `Monotonic`, `Random`, `Settings<T>`, `Storage<Jsonl>`,

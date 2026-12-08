@@ -126,9 +126,24 @@ struct FrontMatter {
 }
 
 pub fn load_skill(directory: impl AsRef<Path>) -> Result<Skill, SkillError> {
-    load_skill_with(directory.as_ref(), |entry| {
-        Projection::resolve(entry, rustix::process::geteuid().as_raw())
+    load_skill_on(directory.as_ref(), Projection::mounted_read_only)
+}
+
+fn load_skill_on(
+    directory: &Path,
+    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+) -> Result<Skill, SkillError> {
+    let uid = rustix::process::geteuid().as_raw();
+    load_skill_with(directory, |mount| match mount {
+        Mount::Entry(entry) => Projection::resolve_with(entry, uid, read_only),
+        Mount::Root(root) => Projection::resolve_root_with(root, uid, read_only),
     })
+}
+
+#[derive(Clone, Copy)]
+enum Mount<'a> {
+    Entry(&'a Path),
+    Root(&'a Path),
 }
 
 #[derive(Clone, Copy)]
@@ -151,7 +166,7 @@ impl Tree<'_> {
 
 fn load_skill_with(
     directory: &Path,
-    trust: impl FnOnce(&Path) -> Result<Projection, ProjectionError>,
+    trust: impl FnOnce(Mount<'_>) -> Result<Projection, ProjectionError>,
 ) -> Result<Skill, SkillError> {
     // A trailing separator makes symlink_metadata follow a projected entry past every check.
     let directory = directory.components().as_path();
@@ -159,14 +174,18 @@ fn load_skill_with(
         path: directory.to_path_buf(),
         source,
     })?;
-    if !metadata.file_type().is_symlink() {
+    let mount = if metadata.file_type().is_symlink() {
+        if !Projection::is_claimed(directory) {
+            return Err(SkillError::Symlink {
+                path: directory.to_path_buf(),
+            });
+        }
+        Mount::Entry(directory)
+    } else if metadata.is_dir() && Projection::is_root(directory) {
+        Mount::Root(directory)
+    } else {
         return load_tree(directory, directory, Tree::Plain);
-    }
-    if !Projection::is_claimed(directory) {
-        return Err(SkillError::Symlink {
-            path: directory.to_path_buf(),
-        });
-    }
+    };
     let refusal = |error| match error {
         ProjectionError::Untrusted { .. } => SkillError::InsecureProjection {
             path: directory.to_path_buf(),
@@ -176,7 +195,7 @@ fn load_skill_with(
         },
         ProjectionError::Io { path, source } => SkillError::Read { path, source },
     };
-    let projection = trust(directory).map_err(refusal)?;
+    let projection = trust(mount).map_err(refusal)?;
     let mut skill = load_tree(directory, projection.target(), Tree::Projected(&projection))?;
     skill.directories = skill
         .directories
@@ -558,10 +577,10 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::{
-        MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_RESOURCES, SKILL_FILE_NAME,
-        SkillError, load_skill, load_skill_with,
+        MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_RESOURCES, Mount,
+        SKILL_FILE_NAME, SkillError, load_skill, load_skill_on, load_skill_with,
     };
-    use crate::Projection;
+    use crate::{Projection, ProjectionError};
 
     fn uid() -> u32 {
         rustix::process::geteuid().as_raw()
@@ -630,8 +649,15 @@ mod tests {
         "---\nname: pull-request-review\ndescription: Use when reviewing a pull request.\n---\n";
 
     fn generation(root: &Path, name: &str, body: &str, resources: &[(&str, &str)]) {
-        let directory = root.join(name).join("pull-request-review");
-        fs::create_dir_all(&directory).expect("generation directory");
+        write_generation(
+            &root.join(name).join("pull-request-review"),
+            body,
+            resources,
+        );
+    }
+
+    fn write_generation(directory: &Path, body: &str, resources: &[(&str, &str)]) {
+        fs::create_dir_all(directory).expect("generation directory");
         fs::write(
             directory.join(SKILL_FILE_NAME),
             format!("{PROJECTED}{body}\n"),
@@ -663,8 +689,134 @@ mod tests {
         (root, entry)
     }
 
+    fn configmap_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let mount = tempfile::tempdir().expect("temporary directory");
+        let root = mount.path().join("pull-request-review");
+        write_generation(
+            &root.join("..2026_10_16_20_00_00.1"),
+            "first",
+            &[
+                ("checklist.md", "- read the tests\n"),
+                ("references/review.md", "- name the line\n"),
+            ],
+        );
+        publish(&root, "..2026_10_16_20_00_00.1");
+        for key in [SKILL_FILE_NAME, "checklist.md", "references"] {
+            symlink(format!("..data/{key}"), root.join(key)).expect("key link");
+        }
+        (mount, root)
+    }
+
+    fn verify(mount: Mount<'_>, uid: u32, read_only: bool) -> Result<Projection, ProjectionError> {
+        match mount {
+            Mount::Entry(entry) => Projection::verify(entry, uid, read_only),
+            Mount::Root(root) => Projection::verify_root(root, uid, read_only),
+        }
+    }
+
+    #[test]
+    fn a_whole_configmap_root_loads_through_its_data_generation() {
+        let (_mount, root) = configmap_root();
+
+        let skill = load_projected(&root, uid(), true)
+            .expect("a read-only ConfigMap root owned by this uid loads");
+
+        assert_eq!(skill.name().as_str(), "pull-request-review");
+        assert_eq!(skill.body(), "first");
+        assert_eq!(
+            skill
+                .resources()
+                .iter()
+                .map(|resource| (resource.path.as_str(), resource.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("checklist.md", "- read the tests\n"),
+                ("references/review.md", "- name the line\n"),
+            ]
+        );
+        assert_eq!(skill.source(), root);
+        assert_eq!(
+            skill.directories().keys().collect::<Vec<_>>(),
+            [&root, &root.join("references")]
+        );
+        assert_eq!(
+            skill.directories()[&root],
+            ["SKILL.md", "checklist.md", "references"]
+        );
+    }
+
+    #[test]
+    fn a_whole_configmap_root_on_a_writable_mount_owned_by_another_uid_or_escaping_is_refused() {
+        let (_mount, root) = configmap_root();
+        let uid = uid();
+        for (owner, read_only) in [(uid, false), (uid.wrapping_add(1), true)] {
+            assert!(matches!(
+                load_projected(&root, owner, read_only),
+                Err(SkillError::InsecureProjection { path }) if path == root
+            ));
+        }
+        assert!(matches!(
+            load_skill(&root),
+            Err(SkillError::InsecureProjection { path }) if path == root
+        ));
+
+        let generation = root.join("..2026_10_16_20_00_00.1");
+        fs::set_permissions(&generation, fs::Permissions::from_mode(0o777))
+            .expect("writable generation");
+        assert!(matches!(
+            load_projected(&root, uid, true),
+            Err(SkillError::InsecureProjection { .. })
+        ));
+        fs::set_permissions(&generation, fs::Permissions::from_mode(0o755))
+            .expect("generation mode");
+
+        let outside = tempfile::tempdir().expect("outside directory");
+        write_generation(outside.path(), "outside", &[]);
+        fs::remove_file(root.join("..data")).expect("data link");
+        symlink(outside.path(), root.join("..data")).expect("data escape");
+        assert!(matches!(
+            load_projected(&root, uid, true),
+            Err(SkillError::InsecureProjection { path }) if path == root
+        ));
+    }
+
+    #[test]
+    fn a_whole_configmap_root_loads_its_next_generation_and_refuses_a_mid_read_switch() {
+        let (_mount, root) = configmap_root();
+        let uid = uid();
+        write_generation(&root.join("..2026_10_16_20_05_00.2"), "second", &[]);
+        publish(&root, "..2026_10_16_20_05_00.2");
+        let skill = load_projected(&root, uid, true).expect("second generation loads");
+        assert_eq!(skill.body(), "second");
+        assert!(skill.resources().is_empty());
+
+        write_generation(&root.join("..2026_10_16_20_10_00.3"), "third", &[]);
+        let error = load_skill_with(&root, |mount| {
+            let projection = verify(mount, uid, true);
+            publish(&root, "..2026_10_16_20_10_00.3");
+            projection
+        })
+        .expect_err("a generation switch during the read is not one skill");
+        assert!(
+            matches!(&error, SkillError::ChangedDuringLoad { path } if *path == root),
+            "{error}"
+        );
+    }
+
     fn load_projected(entry: &Path, uid: u32, read_only: bool) -> Result<super::Skill, SkillError> {
-        load_skill_with(entry, |entry| Projection::verify(entry, uid, read_only))
+        load_skill_with(entry, |mount| verify(mount, uid, read_only))
+    }
+
+    #[test]
+    fn load_skill_takes_the_root_and_entry_constructors_on_a_read_only_mount() {
+        let (_mount, root) = configmap_root();
+        let (_root, entry) = atomic_writer_mount();
+        for declared in [&root, &entry] {
+            let skill = load_skill_on(declared, |_| Ok(true))
+                .expect("a read-only projection owned by this uid loads");
+            assert_eq!(skill.body(), "first");
+            assert_eq!(skill.source(), declared);
+        }
     }
 
     #[test]
@@ -717,8 +869,8 @@ mod tests {
         );
 
         generation(root.path(), "..2026_10_16_20_10_00.3", "third", &[]);
-        let error = load_skill_with(&entry, |entry| {
-            let projection = Projection::verify(entry, uid, true);
+        let error = load_skill_with(&entry, |mount| {
+            let projection = verify(mount, uid, true);
             publish(root.path(), "..2026_10_16_20_10_00.3");
             projection
         })
@@ -981,6 +1133,24 @@ mod tests {
         assert!(matches!(
             load_skill(&directory),
             Err(SkillError::Symlink { .. })
+        ));
+    }
+
+    #[test]
+    fn a_plain_directory_whose_skill_file_is_a_symlink_is_refused() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let outside = write_skill(root.path(), "outside", SKILL);
+        let directory = root.path().join("pull-request-review");
+        fs::create_dir(&directory).expect("skill directory");
+        symlink(
+            outside.join(SKILL_FILE_NAME),
+            directory.join(SKILL_FILE_NAME),
+        )
+        .expect("symlink");
+
+        assert!(matches!(
+            load_skill(&directory),
+            Err(SkillError::Symlink { path }) if path == directory.join(SKILL_FILE_NAME)
         ));
     }
 

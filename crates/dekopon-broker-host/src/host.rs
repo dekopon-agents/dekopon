@@ -430,6 +430,7 @@ mod tests {
                 effect,
                 risk: RiskLevel::Low,
                 input_schema: json!({"type": "object"}),
+                reuse: dekopon_provider_sdk::Reuse::Never,
             }],
         }
     }

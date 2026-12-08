@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset,
+    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
@@ -492,6 +492,14 @@ pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResolvedInput, ChatAssetRefusal>> + Send + 'a>>;
 pub trait ChatAssetSource: Send + Sync {
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
+
+    fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
+
+    fn derived_assets(&self, _source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
+        Vec::new()
+    }
 }
 
 pub trait ThreadAssetImport: Send + Sync {
@@ -508,6 +516,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
+    pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub struct ChatAssetInputs {
@@ -523,6 +532,16 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<PreparedRun, ChatAssetRefusal> {
+        self.prepare_run_offering(argv, sends_remaining, Reuse::Never)
+            .await
+    }
+
+    pub async fn prepare_run_offering(
+        &self,
+        argv: &[dekopon_shell::Arg],
+        sends_remaining: u8,
+        reuse: Reuse,
+    ) -> Result<PreparedRun, ChatAssetRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
             sends_remaining,
@@ -530,8 +549,13 @@ impl ChatAssetInputs {
         };
         let mut pins = Vec::with_capacity(ids.len());
         let mut total = 0;
+        let offering = match reuse {
+            Reuse::Derived => ids.len() == 1,
+            Reuse::Never => false,
+        };
+        let mut derivation_guard = None;
         for id in ids {
-            let ResolvedInput { row, blob } = self.source.resolve_input(id).await?;
+            let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
                 .decoded_len()
                 .map_err(ChatAssetRefusal::Storage)?;
@@ -539,10 +563,24 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
+            // A held lock means another stage, perhaps of this very pipeline, is deriving from
+            // the same bytes; waiting could deadlock, so this call runs without reuse.
+            if offering
+                && let Some(lock) = self.source.derivation_lock(id)
+                && let Ok(guard) = lock.try_lock_owned()
+            {
+                derivation_guard = Some(guard);
+                row.derived = Some(self.source.derived_assets(id));
+            }
             assets.rows.push(row);
             pins.push(blob);
         }
-        Ok(PreparedRun { argv, assets, pins })
+        Ok(PreparedRun {
+            argv,
+            assets,
+            pins,
+            derivation_guard,
+        })
     }
 }
 fn input_total(total: usize, bytes: usize) -> Result<usize, ChatAssetRefusal> {
@@ -624,6 +662,7 @@ mod tests {
             bytes: Some(blob.len() as u64),
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         }
     }
     impl ChatAssetSource for Source {
@@ -656,8 +695,9 @@ mod tests {
                 .map(|id| DiskBlob::from_bytes(&[id]).unwrap())
                 .collect(),
         }));
-        let PreparedRun { argv, assets, pins } =
-            inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
+        let PreparedRun {
+            argv, assets, pins, ..
+        } = inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
         assert_eq!(
             assets.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [7, 3]
@@ -682,6 +722,59 @@ mod tests {
                 rustix::fs::OFlags::RDONLY
             );
         }
+    }
+
+    struct Deriving {
+        source: Source,
+        lock: Arc<tokio::sync::Mutex<()>>,
+    }
+    impl ChatAssetSource for Deriving {
+        fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
+            self.source.resolve_input(id)
+        }
+        fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            Some(Arc::clone(&self.lock))
+        }
+        fn derived_assets(&self, source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
+            let derivation = dekopon_broker_protocol::Derivation {
+                source,
+                key: "a".repeat(64),
+                stdout: String::new(),
+            };
+            vec![dekopon_broker_protocol::DerivedAsset { id: 9, derivation }]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_derivation_already_in_progress_runs_the_next_stage_without_reuse() {
+        let inputs = ChatAssetInputs::new(Arc::new(Deriving {
+            source: Source {
+                blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
+            },
+            lock: Arc::default(),
+        }));
+        let first = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(first.derivation_guard.is_some());
+        assert_eq!(first.assets.rows[0].derived.as_ref().map(Vec::len), Some(1));
+        assert_eq!(first.pins.len(), 1);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            inputs.prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived),
+        )
+        .await
+        .expect("a pipeline's second stage must not wait for the first")
+        .unwrap();
+        assert!(second.derivation_guard.is_none());
+        assert_eq!(second.assets.rows[0].derived, None);
+        drop(first);
+        let third = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(third.derivation_guard.is_some());
     }
 
     #[test]
@@ -812,6 +905,7 @@ mod tests {
                 encoding: AssetEncoding::Identity,
                 bytes: 10,
                 sha256: String::new(),
+                derivation: None,
             };
             assert!(
                 queue

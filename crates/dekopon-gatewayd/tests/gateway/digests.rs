@@ -426,7 +426,22 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
         cancels,
         final_answer("Cancelled."),
     ]);
-    let fixture = boot_digests(&chat, temporary(), responses, vec![], None).await;
+    let fixture = boot_with(
+        temporary(),
+        responses,
+        None,
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            wakes: Some(vec![]),
+            // Each of the four turns can still hold its session permit after its reply is visible.
+            max_concurrent_sessions: Some(4),
+            ..Timing::default()
+        },
+    )
+    .await;
     let server = chat.server("acme");
     let root = server
         .user("ualice")

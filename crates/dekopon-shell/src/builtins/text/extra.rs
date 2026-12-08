@@ -31,30 +31,25 @@ pub(crate) fn run_parsed(
         }
     } else {
         let mut pending = Vec::new();
-        let mut charges = Vec::new();
+        let mut pending_charge = None;
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
             budget.charge_step()?;
             let mut rest = chunk.as_slice();
             while !rest.is_empty() {
                 let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
                 let part = &rest[..end.unwrap_or(rest.len())];
-                charges.push(budget.charge_value_bytes(part.len() as u64)?);
+                let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
                 pending.extend_from_slice(part);
                 rest = &rest[part.len()..];
-                if end.is_some()
-                    && !state.line(
-                        std::mem::take(&mut pending),
-                        std::mem::take(&mut charges),
-                        budget,
-                        &mut emit,
-                    )?
-                {
+                if end.is_none() {
+                    pending_charge = Some(charge);
+                } else if !state.line(std::mem::take(&mut pending), charge, budget, &mut emit)? {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
         }
-        if !pending.is_empty() {
-            state.line(pending, charges, budget, &mut emit)?;
+        if let Some(charge) = pending_charge {
+            state.line(pending, charge, budget, &mut emit)?;
         }
     }
     state.finish(budget, &mut emit)?;
@@ -222,12 +217,14 @@ fn flags(
     )
 }
 
+type SortedLine = (Vec<u8>, RetainedBytes);
+
 struct State {
     operation: Operation,
     previous: Vec<u8>,
-    previous_charges: Vec<RetainedBytes>,
+    previous_charge: Option<RetainedBytes>,
     run: usize,
-    sorted: Vec<(Vec<u8>, Vec<RetainedBytes>)>,
+    sorted: Vec<SortedLine>,
     lines: usize,
     words: usize,
     bytes: usize,
@@ -241,7 +238,7 @@ impl State {
         Self {
             operation,
             previous: Vec::new(),
-            previous_charges: Vec::new(),
+            previous_charge: None,
             run: 0,
             sorted: Vec::new(),
             lines: 0,
@@ -303,7 +300,7 @@ impl State {
     fn line(
         &mut self,
         bytes: Vec<u8>,
-        charges: Vec<RetainedBytes>,
+        charge: RetainedBytes,
         budget: &mut Budget,
 
         emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
@@ -332,14 +329,15 @@ impl State {
                 }
                 if self.run == 0 {
                     self.previous = bytes;
-                    self.previous_charges = charges;
+                    self.previous_charge = Some(charge);
                 }
                 self.run = self.run.saturating_add(1);
                 Ok(true)
             }
             Operation::Sort { .. } => {
                 self.ended = bytes.ends_with(b"\n");
-                self.sorted.push((bytes, charges));
+                let charge = budget.charge_entry::<SortedLine>(Some(charge), 0)?;
+                self.sorted.push((bytes, charge));
                 Ok(true)
             }
             Operation::Wc { .. } => unreachable!(),
@@ -360,6 +358,9 @@ impl State {
         else {
             return Ok(true);
         };
+        if self.run == 0 {
+            return Ok(true);
+        }
         if (!duplicates || self.run > 1) && (!unique || self.run == 1) {
             if count && !super::sed::emit_chunks(format!("{} ", self.run).as_bytes(), budget, emit)?
             {
@@ -370,7 +371,7 @@ impl State {
             }
         }
         drop(std::mem::take(&mut self.previous));
-        self.previous_charges.clear();
+        self.previous_charge = None;
         self.run = 0;
         Ok(true)
     }
@@ -394,11 +395,11 @@ impl State {
                     let left = left.strip_suffix(b"\n").unwrap_or(left);
                     let right = right.strip_suffix(b"\n").unwrap_or(right);
                     let compare = if numeric {
-                        match (number(left), number(right)) {
-                            (Some(a), Some(b)) => a.total_cmp(&b),
-                            (Some(_), None) => Ordering::Greater,
-                            (None, Some(_)) => Ordering::Less,
-                            (None, None) => left.cmp(right),
+                        let key = number(left).cmp(&number(right));
+                        if unique {
+                            key
+                        } else {
+                            key.then_with(|| left.cmp(right))
                         }
                     } else {
                         left.cmp(right)
@@ -409,7 +410,15 @@ impl State {
                 for (line, _charge) in &self.sorted {
                     budget.charge_step()?;
                     let line = line.strip_suffix(b"\n").unwrap_or(line);
-                    if unique && last == Some(line) {
+                    if unique
+                        && last.is_some_and(|last| {
+                            if numeric {
+                                number(last) == number(line)
+                            } else {
+                                last == line
+                            }
+                        })
+                    {
                         continue;
                     }
                     if last.is_some() && !super::sed::emit_chunks(b"\n", budget, emit)? {
@@ -513,13 +522,76 @@ fn emit_cut(
     Ok(true)
 }
 
-fn number(line: &[u8]) -> Option<f64> {
-    std::str::from_utf8(line.strip_suffix(b"\n").unwrap_or(line))
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| !value.is_nan())
+#[derive(PartialEq, Eq)]
+struct Key<'a> {
+    negative: bool,
+    whole: &'a [u8],
+    fraction: &'a [u8],
+}
+
+impl Ord for Key<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let magnitude = |a: &Self, b: &Self| {
+            a.whole
+                .len()
+                .cmp(&b.whole.len())
+                .then_with(|| a.whole.cmp(b.whole))
+                .then_with(|| a.fraction.cmp(b.fraction))
+        };
+        match (self.negative, other.negative) {
+            (false, true) => Ordering::Greater,
+            (true, false) => Ordering::Less,
+            (false, false) => magnitude(self, other),
+            (true, true) => magnitude(other, self),
+        }
+    }
+}
+
+impl PartialOrd for Key<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn number(line: &[u8]) -> Key<'_> {
+    let zero = Key {
+        negative: false,
+        whole: &[],
+        fraction: &[],
+    };
+    let start = line
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+        .unwrap_or(line.len());
+    let rest = &line[start..];
+    let negative = rest.first() == Some(&b'-');
+    let rest = &rest[usize::from(negative)..];
+    let digits = |text: &[u8]| text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let whole_len = digits(rest);
+    let whole = &rest[..whole_len];
+    let mut fraction: &[u8] = &[];
+    if rest.get(whole_len) == Some(&b'.') {
+        let tail = &rest[whole_len + 1..];
+        fraction = &tail[..digits(tail)];
+    }
+    if whole.is_empty() && fraction.is_empty() {
+        return zero;
+    }
+    let skip = whole.iter().take_while(|byte| **byte == b'0').count();
+    let whole = &whole[skip..];
+    let kept = fraction
+        .iter()
+        .rposition(|byte| *byte != b'0')
+        .map_or(0, |at| at + 1);
+    let fraction = &fraction[..kept];
+    if whole.is_empty() && fraction.is_empty() {
+        return zero;
+    }
+    Key {
+        negative,
+        whole,
+        fraction,
+    }
 }
 
 #[cfg(test)]
@@ -540,7 +612,7 @@ mod tests {
         });
         let charge = budget.charge_value_bytes(3).expect("one line fits");
         state.previous = b"aa\n".to_vec();
-        state.previous_charges.push(charge);
+        state.previous_charge = Some(charge);
         state.run = 1;
         assert!(
             state

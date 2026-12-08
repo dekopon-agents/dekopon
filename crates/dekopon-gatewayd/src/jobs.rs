@@ -47,6 +47,7 @@ impl JobOwner {
 enum Stop {
     Killed,
     Cancelled,
+    Shutdown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,10 +76,10 @@ struct Row {
 }
 
 impl Row {
-    fn stop_running(&mut self) -> bool {
+    fn stop_running(&mut self, stop: Stop) -> bool {
         match self.state {
             RowState::Running => {
-                self.stop.get_or_insert(Stop::Cancelled);
+                self.stop.get_or_insert(stop);
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
                 }
@@ -312,7 +313,7 @@ impl Jobs {
             }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
-                (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
+                (Some(Stop::Cancelled | Stop::Shutdown), _) => JobOutcome::Cancelled,
                 (None, Ending::Abandoned) => JobOutcome::Failed,
                 (None, Ending::Ran { .. }) if ended.exit == ExitCode::SUCCESS => {
                     JobOutcome::Succeeded
@@ -331,6 +332,7 @@ impl Jobs {
             row.cancel = None;
             row.waited |= row.waiters > 0;
             (
+                row.stop == Some(Stop::Shutdown),
                 outcome,
                 row.waited,
                 Arc::clone(&row.text),
@@ -339,9 +341,11 @@ impl Jobs {
         });
         drop(permit);
         drop(table);
-        self.record(&run.anchor, || crate::store::Change::JobEnded(id));
+        if !finished.as_ref().is_some_and(|(shutdown, ..)| *shutdown) {
+            self.record(&run.anchor, || crate::store::Change::JobEnded(id));
+        }
         self.ended.notify_all();
-        if let Some((outcome, waited, text, after)) = finished {
+        if let Some((_, outcome, waited, text, after)) = finished {
             let record = || {
                 tracing::info!(name: "job.finished", target: "job", {
                         job.id = %id,
@@ -483,7 +487,8 @@ impl Jobs {
                 .invitation
                 .as_ref()
                 .is_some_and(|current| current.key == key && current.id == invitation)
-                && (row.stop_running() || std::mem::take(&mut row.ended_by_invitation))
+                && (row.stop_running(Stop::Cancelled)
+                    || std::mem::take(&mut row.ended_by_invitation))
             {
                 tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
             }
@@ -499,7 +504,7 @@ impl Jobs {
                 && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject
             {
-                stopped |= row.stop_running();
+                stopped |= row.stop_running(Stop::Cancelled);
             }
         }
         stopped
@@ -509,7 +514,7 @@ impl Jobs {
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running();
+            row.stop_running(Stop::Shutdown);
         }
     }
 

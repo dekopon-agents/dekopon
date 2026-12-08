@@ -499,6 +499,28 @@ fn break_and_continue_respect_nesting_levels() {
         ),
         "11\n21"
     );
+    let continued = output("for i in 1; do nosuchcmd || continue; done; echo $?");
+    assert_eq!(continued.lines().last(), Some("0"), "{continued}");
+    let read_loop = run(
+        "set -e\nprintf 'a\\n' | while true; do read -r l || break; echo \"$l\"; done\necho done",
+    );
+    assert_eq!(
+        (read_loop.exit_code, read_loop.output.as_str()),
+        (ExitCode::SUCCESS, "a\ndone")
+    );
+    assert_eq!(code("nosuchcmd\ncase x in x) ;; esac"), 0);
+    assert_eq!(code("false; case x in x) exit $?;; esac"), 1);
+    assert_eq!(output("while break 2; do :; done; echo after"), "after");
+    assert_eq!(
+        output("for a in 1; do for b in 1; do break 3; done; done; echo after"),
+        "after"
+    );
+    let outside = run("echo a; break; echo b");
+    assert_eq!(outside.exit_code, ExitCode::SUCCESS);
+    assert!(outside.output.ends_with("\nb"), "{outside:?}");
+    let outside = run("set -e\ncontinue\necho after");
+    assert_eq!(outside.exit_code, ExitCode::SUCCESS);
+    assert!(outside.output.ends_with("\nafter"), "{outside:?}");
 }
 
 #[test]
@@ -673,6 +695,157 @@ fn xargs_refuses_expanded_argv_before_allocating_it() {
 }
 
 #[test]
+fn a_pattern_replacement_is_refused_when_its_result_would_exceed_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxx; t=${s//x/$s}; echo reached",
+        Limits {
+            max_value_bytes: 200,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
+fn a_pattern_replacement_within_the_value_budget_matches_bash() {
+    let limits = || Limits {
+        max_value_bytes: 512,
+        ..Limits::default()
+    };
+    for (script, expected) in [
+        ("s=xxxx; t=${s//x/ab}; echo \"$t\"", "abababab"),
+        ("s=a-b-c; t=${s/-/+}; echo \"$t\"", "a+b-c"),
+        ("s=abcabc; t=${s//abc}; echo \"[$t]\"", "[]"),
+        ("s=abcabc; t=${s//bc/}; echo \"$t\"", "aa"),
+        ("s=a-b; echo \"${s//-/$s}$s\"", "aa-bba-b"),
+    ] {
+        let outcome = run_with(script, limits());
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; y=\"$s$s$s$s$s$s$s$s$s$s$s$s\"; echo reached",
+        Limits {
+            max_value_bytes: 256,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
+fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_expansion() {
+    let s =
+        "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=$(printf '[\"x\"]')";
+    let replaced = "${s//x/x}".repeat(8);
+    let keyed = "${a[\"$s\"]}".repeat(16);
+    let empty = "${a[${s//x/x}][@]}".repeat(16);
+    for script in [
+        format!("{s}; true \"{replaced}\"; echo done"),
+        format!("{s}; true {keyed}; echo done"),
+        format!("{s}; y=\"{empty}\"; echo done"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
+fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    let replaced = "${s//x/x}".repeat(5);
+    let nested = format!("{}x{}", "${a[*]:+".repeat(4), "}".repeat(4));
+    let wide = "x".repeat(18_200);
+    for script in [
+        format!("{doubled}; true ${{unset:-{replaced}}}; echo done"),
+        format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); true {nested}; echo done"),
+        format!("s={wide}; case z in ${{s//x/x}}) echo hit;; *) echo done;; esac"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
+fn a_quoted_case_pattern_releases_each_discarded_replacement() {
+    let pattern = "${s//x/}".repeat(9);
+    let outcome = run_with(
+        &format!("s=xxxxxxxxxxxxxxxx; case \"\" in \"{pattern}\") echo done;; esac"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+}
+
+#[test]
+fn strip_and_replace_reuse_the_charge_of_a_joined_source() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    for expansion in [
+        "${a[*]#${a[*]}}",
+        "${a[*]%${a[*]}}",
+        "${a[*]/${a[*]}/x}",
+        "${a[*]//${a[*]}/x}",
+    ] {
+        let outcome = run_with(
+            &format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); y={expansion}; echo done"),
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{expansion}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, "done", "{expansion}");
+    }
+}
+
+#[test]
+fn unset_references_in_a_local_word_charge_nothing() {
+    let references = "$u".repeat(48);
+    let outcome = run_with(
+        &format!("f() {{ local y={references}; echo \"[$y]\"; }}; f"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[]");
+}
+
+#[test]
 fn a_discarded_function_does_not_retain_its_output() {
     let outcome = run_with(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",
@@ -792,18 +965,12 @@ fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
         limits,
     );
     assert_eq!(sorted.exit_code, ExitCode::SUCCESS, "{sorted:?}");
-    let long = format!(
-        "printf '%s' '{}' | sort",
-        "x".repeat(2 * 1024 * 1024 + 2048)
-    );
+    let long = format!("echo -n '{}' | sort", "x".repeat(2 * 1024 * 1024 + 2048));
     let refused = run_with(&long, limits);
     assert_ne!(refused.exit_code, ExitCode::SUCCESS, "{refused:?}");
     assert!(refused.output.contains("bytes of values"), "{refused:?}");
     let counted = run_with(
-        &format!(
-            "printf '%s' '{}' | wc -c",
-            "x".repeat(2 * 1024 * 1024 + 2048)
-        ),
+        &format!("echo -n '{}' | wc -c", "x".repeat(2 * 1024 * 1024 + 2048)),
         limits,
     );
     assert_eq!(counted.exit_code, ExitCode::SUCCESS, "{counted:?}");
@@ -1016,9 +1183,9 @@ fn line_selections_honor_named_buffer_redirection() {
 #[test]
 fn a_tail_replaces_an_affordable_line_before_charging_the_next() {
     let outcome = run_with(
-        "printf '12345678\\nabcdefgh\\n' | tail -n 1",
+        "echo -ne '12345678\\nabcdefgh\\n' | tail -n 1",
         Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 16,
+            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
             ..Limits::default()
         },
     );
@@ -1042,9 +1209,9 @@ fn line_selection_capture_is_charged_before_retaining_output() {
 #[test]
 fn tail_refuses_to_retain_lines_past_the_shared_value_budget() {
     let outcome = run_with(
-        "printf 'abcdefghij\\nabcdefghij\\n' | tail -n 2",
+        "echo -ne 'abcdefghij\\nabcdefghij\\n' | tail -n 2",
         Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 16,
+            max_value_bytes: STAGE_STACK + 16 + TAIL_ENTRY,
             ..Limits::default()
         },
     );
@@ -1106,6 +1273,32 @@ fn prefix_assignments_are_transient_and_applied_after_expansion() {
     );
     assert_eq!(output(r#"DEBUG=1 true; echo "[$DEBUG]""#), "[]");
     assert_eq!(output(r#"x=kept; echo "[$x]""#), "[kept]");
+}
+
+#[test]
+fn whole_number_comparisons_stay_exact_past_two_to_the_fifty_third() {
+    assert_eq!(
+        output(
+            "echo $(( 9007199254740993 > 9007199254740992 )) $(( 9007199254740993 == 9007199254740992 ))"
+        ),
+        "1 0"
+    );
+}
+
+#[test]
+fn whole_number_test_comparisons_stay_exact_past_two_to_the_fifty_third() {
+    assert_eq!(
+        output("[ 9007199254740993 -eq 9007199254740992 ] && echo eq || echo ne"),
+        "ne"
+    );
+    assert_eq!(
+        output("[[ 9007199254740993 -gt 9007199254740992 ]] && echo gt || echo le"),
+        "gt"
+    );
+    assert_eq!(
+        output("[ 1.5 -lt 2 ] && echo lt; [ 2.0 -eq 2 ] && echo eq"),
+        "lt\neq"
+    );
 }
 
 #[test]
@@ -1216,6 +1409,25 @@ fn an_assignment_condition_uses_the_last_substitution_status() {
 }
 
 #[test]
+fn a_bare_failed_substitution_exits_with_its_status() {
+    assert_eq!(output("$(false); echo $?"), "1");
+    assert_eq!(output("$(true); echo $?"), "0");
+}
+
+#[test]
+fn a_bare_failed_substitution_condition_takes_the_failure_branch() {
+    assert_eq!(
+        output("if $(false); then echo success; else echo failure; fi"),
+        "failure"
+    );
+}
+
+#[test]
+fn a_bare_substitution_status_belongs_to_its_own_command() {
+    assert_eq!(output("x=$(false); $(true); echo $?"), "0");
+}
+
+#[test]
 fn an_interpolated_substitution_still_reports_its_status() {
     assert_eq!(output("x=a$(false); echo $?"), "1");
     assert_eq!(output("x=$(false); echo $?"), "1");
@@ -1266,6 +1478,22 @@ fn arithmetic_expansion_covers_the_documented_operators() {
     assert_eq!(output("echo $(( 1 || 0 ))"), "1");
     assert_eq!(output("n=5; echo $(( n * 2 ))"), "10");
     assert_eq!(output("n=5; echo $(( $n - 1 ))"), "4");
+}
+
+#[test]
+fn arithmetic_reads_empty_as_zero_and_refuses_text_that_is_not_a_number() {
+    assert_eq!(output(r#"x=""; echo $(( (x + 7) / 2 ))"#), "3");
+    assert_eq!(output("n=null; echo $(( n + 1 ))"), "1");
+    assert_eq!(output("a=b; b=4; echo $(( a * 2 ))"), "8");
+    let outcome = run("size=12K; echo $(( size * 2 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
+    assert!(outcome.output.contains("12K"), "{outcome:?}");
+    assert!(
+        !outcome.output.lines().any(|line| line == "0"),
+        "{outcome:?}"
+    );
+    let outcome = run("a=a; echo $(( a + 1 ))");
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{outcome:?}");
 }
 
 #[test]
@@ -1598,6 +1826,31 @@ fn xargs_never_invokes_its_command_for_empty_input() {
         );
         assert_eq!(outcome.capability_calls, 0, "{script}: {outcome:?}");
         assert!(fixture.calls.lock().is_empty(), "{script}");
+    }
+}
+
+#[test]
+fn xargs_skips_blank_input_lines() {
+    for script in [
+        "printf 'a\\n\\nb\\n' | xargs -I{} probe upper --text {}",
+        "printf 'a\\n \\t\\nb\\n' | xargs -I{} probe upper --text {}",
+    ] {
+        let fixture = Fixture::default();
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &fixture);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.capability_calls, 2, "{script}: {outcome:?}");
+        assert_eq!(
+            *fixture.calls.lock(),
+            vec![
+                ("cli-probe.upper".to_owned(), json!({"text": "a"})),
+                ("cli-probe.upper".to_owned(), json!({"text": "b"})),
+            ],
+            "{script}"
+        );
     }
 }
 
@@ -2335,9 +2588,76 @@ fn errexit_leaves_a_tested_status_alone() {
         code("set -e\nwhile nosuchcmd; do echo body; done\necho after"),
         0
     );
+    for script in [
+        "set -e\nnosuchcmd && echo x\necho after",
+        "set -e\nfalse || false && echo x\necho after",
+        "set -e\n! true\necho after",
+        "set -e\n{ ! true; }\necho after",
+        "set -e\n{ false && echo x; }\necho after",
+        "set -e\ni=0\nwhile [ $i -lt 1 ]; do i=1; false && x; done\necho after",
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");
+        assert!(
+            outcome.output.contains("after"),
+            "{script}: {}",
+            outcome.output
+        );
+    }
+    for (script, status) in [
+        ("set -e\n[[ \"$(false && :)\" == x ]]\necho after", 1),
+        ("set -e\n{ :; } >$(false && :)\necho after", 2),
+        ("set -e\nf() { false && :; }\n{ f; }\necho after", 1),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+    }
     let outcome = run("set -e\ntrue && nosuchcmd\necho after");
     assert_eq!(outcome.exit_code.get(), 127);
     assert!(!outcome.output.contains("after"), "{outcome:?}");
+}
+
+#[test]
+fn errexit_does_not_reach_inside_a_command_substitution() {
+    let outcome = run("set -e\nx=$(false; echo inner)\necho \"[$x]\"");
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[inner]");
+    for (script, status) in [
+        ("set -e\nx=$(nosuchcmd)\necho after", 127),
+        ("set -e\nv=$(probe denied)\necho after", 126),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code.get(), status, "{script}: {outcome:?}");
+        assert!(!outcome.output.contains("after"), "{script}: {outcome:?}");
+        assert!(
+            !outcome.output.contains("inside $( )"),
+            "{script}: {outcome:?}"
+        );
+    }
+    let outcome = run("x=$(set -e; false; echo inner)\necho \"[$x] $?\"");
+    assert!(outcome.output.ends_with("[] 1"), "{outcome:?}");
+}
+
+#[test]
+fn errexit_ends_a_compound_or_function_pipeline_stage() {
+    let outcome = run("set -eo pipefail\n{ false; echo hi; } | cat\necho after");
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+    assert!(!outcome.output.contains("after"), "{outcome:?}");
+
+    let outcome = run("set -e\nf() { false; echo hi; }\nf | cat\necho after");
+    assert!(outcome.output.contains("after"), "{outcome:?}");
+    assert!(!outcome.output.contains("hi"), "{outcome:?}");
+
+    assert_eq!(
+        output("set -e\nif { false; echo hi; } | cat; then echo yes; fi"),
+        "hi\nyes"
+    );
+    assert_eq!(
+        output("set -e\n! { false; echo hi; } | cat\necho after"),
+        "hi\nafter"
+    );
 }
 
 #[test]
@@ -2372,6 +2692,10 @@ fn pipestatus_reports_every_stage() {
     assert_eq!(output("echo hi\necho ${PIPESTATUS[0]}"), "hi\n0");
     assert_eq!(
         output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[@]}"),
+        "1\n3"
+    );
+    assert_eq!(
+        output("echo 1 | jq . | wc -l\necho ${#PIPESTATUS[*]}"),
         "1\n3"
     );
 }
@@ -2711,6 +3035,30 @@ fn dev_null_discards_on_write_and_reads_empty() {
     assert_eq!(output("echo hi > /dev/null\necho after"), "after");
     assert_eq!(output("cat /dev/null"), "");
     assert!(output("cat nosuchbuffer").contains("no such buffer"));
+}
+
+#[test]
+fn dev_stderr_and_dev_stdout_are_the_script_s_streams() {
+    assert_eq!(output("echo oops > /dev/stderr; echo after"), "oops\nafter");
+    assert_eq!(output("echo kept > /dev/stdout"), "kept");
+    let outcome = run("x=$(echo oops > /dev/stderr; echo kept)\necho \"[$x]\"");
+    assert!(outcome.output.ends_with("[kept]"), "{outcome:?}");
+    assert!(outcome.output.contains("oops"), "{outcome:?}");
+}
+
+#[test]
+fn two_to_one_carries_diagnostics_written_before_an_exit_or_return() {
+    let outcome = run(r#"f() { echo "fatal: bad" >&2; exit 1; }; f 2>&1 | grep -c fatal"#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "1");
+    assert_eq!(
+        output(r#"g() { { echo "warn: x" >&2; return 2; } 2>&1 | grep -c warn; }; g"#),
+        "1"
+    );
+    assert_eq!(
+        output("f() { echo w >&2; return 1; }\nf > out 2>&1\ncat out"),
+        "w"
+    );
 }
 
 #[test]
@@ -3547,6 +3895,7 @@ fn cat_passes_an_unending_stream_through_until_its_reader_closes() {
 }
 
 const STAGE_STACK: u64 = 2 * 1024 * 1024;
+const TAIL_ENTRY: u64 = size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
 
 #[test]
 fn a_stage_writing_pipestatus_is_charged_for_its_copy_of_the_globals() {
@@ -3657,7 +4006,8 @@ fn non_final_return_and_break_do_not_escape_to_the_parent() {
     assert_eq!(returned.output, "after 7 0");
     assert_eq!(
         output("for n in 1 2; do { break; } | cat; echo $n; done"),
-        "1\n2"
+        "dekopon-shell: break: only meaningful in a for, while or until loop\n1\n\
+         dekopon-shell: break: only meaningful in a for, while or until loop\n2"
     );
 }
 

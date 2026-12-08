@@ -117,6 +117,26 @@ async fn scheduled_refresh_forces_at_hour_22_with_long_lived_access() {
     );
 }
 
+#[test]
+fn a_one_hour_token_is_not_due_again_on_the_next_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    for (expires_at, due) in [(13_600, 11_800), (17_200, 13_600), (17_501, 13_751)] {
+        fs::write(
+            &path,
+            json!({"version":2, "state":"live", "access":"old-access-private-sentinel", "refresh":OLD_REFRESH, "expiresAt":expires_at, "lastRefresh":10_000}).to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            super::super::oauth2::due_at(&path, rustix::process::geteuid().as_raw()).unwrap(),
+            Some(due),
+            "expiresAt {expires_at}"
+        );
+        assert!(due > 10_300 && due < expires_at);
+    }
+}
+
 #[tokio::test]
 async fn scheduled_and_authorized_use_share_the_record_lock() {
     let dir = tempfile::tempdir().unwrap();
