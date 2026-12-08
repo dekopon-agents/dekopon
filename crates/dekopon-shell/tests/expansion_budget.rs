@@ -14,6 +14,7 @@ struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MARK: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[expect(
@@ -72,6 +73,19 @@ impl CapabilityInvoker for Invoker {
     fn granted(&self) -> Vec<String> {
         Vec::new()
     }
+    fn command_words(&self) -> Vec<String> {
+        vec!["mark".to_owned()]
+    }
+    fn run(
+        &self,
+        _call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        _tree: &dekopon_process::TreeContext,
+    ) -> dekopon_shell::RunResult {
+        MARK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        dekopon_shell::render_command(streams, "", String::new(), 0)
+    }
     fn invoke(
         &self,
         _: dekopon_shell::CommandProposal,
@@ -92,10 +106,12 @@ fn peak_growth(script: &str) -> (dekopon_shell::ScriptOutcome, usize) {
         },
         threads,
     );
-    let before = LIVE.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
+    MARK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+    PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     let outcome = interpreter.run(script, &Invoker);
-    let growth = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    let growth = PEAK
+        .load(Ordering::Relaxed)
+        .saturating_sub(MARK.load(Ordering::Relaxed));
     (outcome, growth)
 }
 
@@ -121,4 +137,53 @@ fn a_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
     assert!(!outcome.output.contains("reached"), "{outcome:?}");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+fn doubled(times: u32) -> String {
+    format!("s=x; i=0; while [ \"$i\" -lt {times} ]; do s=\"$s$s\"; i=$((i+1)); done")
+}
+
+#[test]
+fn a_default_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
+    let references = "$s".repeat(64);
+    let (outcome, growth) = peak_growth(&format!(
+        "{}; y=${{unset:-{references}}}; echo reached",
+        doubled(18)
+    ));
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn a_local_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
+    let references = "$s".repeat(64);
+    let (outcome, growth) = peak_growth(&format!(
+        "{}; f() {{ local y={references}; }}; f; echo reached",
+        doubled(18)
+    ));
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn nested_alternate_expansions_do_not_hold_a_copy_of_the_source_per_level() {
+    let nested = format!("{}x{}", "${s:+".repeat(20), "}".repeat(20));
+    let (outcome, growth) = peak_growth(&format!("{}; y={nested}; echo \"$y\"", doubled(18)));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "x");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn quoting_an_array_renders_into_one_buffer() {
+    let (outcome, growth) = peak_growth(&format!(
+        "{}; a=$(printf '[{}]' {}); mark; y=\"$a\"; echo reached",
+        doubled(15),
+        ["\"%s\""; 8].join(","),
+        "\"$s\" ".repeat(8),
+    ));
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(growth < 3 * 256 * 1024, "peak heap growth {growth} bytes");
 }

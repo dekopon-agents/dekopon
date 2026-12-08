@@ -724,6 +724,30 @@ fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
 }
 
 #[test]
+fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_expansion() {
+    let s =
+        "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=$(printf '[\"x\"]')";
+    let replaced = "${s//x/x}".repeat(8);
+    let keyed = "${a[\"$s\"]}".repeat(16);
+    let empty = "${a[${s//x/x}][@]}".repeat(16);
+    for script in [
+        format!("{s}; true \"{replaced}\"; echo done"),
+        format!("{s}; true {keyed}; echo done"),
+        format!("{s}; y=\"{empty}\"; echo done"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
 fn a_discarded_function_does_not_retain_its_output() {
     let outcome = run_with(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",
