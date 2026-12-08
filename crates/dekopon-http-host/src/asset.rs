@@ -11,7 +11,7 @@ use std::{
 use tempfile::TempPath;
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum AssetIoError {
     #[error("broker asset byte budget is exhausted")]
     OverBudget,

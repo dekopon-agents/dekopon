@@ -1044,6 +1044,7 @@ pub struct BufferedHttpClient {
     attempted: bool,
     policy_violation: Option<PolicyViolation>,
     asset_over_budget: bool,
+    asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
     egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
@@ -1152,6 +1153,7 @@ impl BufferedHttpClient {
             attempted: false,
             policy_violation: None,
             asset_over_budget: false,
+            asset_spool_failed: false,
             evidence: Vec::new(),
             egress_returns: Vec::new(),
             resolved: HashMap::new(),
@@ -1182,6 +1184,10 @@ impl BufferedHttpClient {
 
     pub fn asset_over_budget(&self) -> bool {
         self.asset_over_budget
+    }
+
+    pub fn asset_spool_failed(&self) -> bool {
+        self.asset_spool_failed
     }
 
     pub fn attempted(&self) -> bool {
