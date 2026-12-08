@@ -884,6 +884,7 @@ where
     let _session = session_span.enter();
     let session_started = Instant::now();
     let mut script_calls = 0_u32;
+    let calls_before = runtime.capability_calls_used();
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -1167,7 +1168,9 @@ where
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
-                capability_invocations: runtime.capability_calls_used(),
+                capability_invocations: runtime
+                    .capability_calls_used()
+                    .saturating_sub(calls_before),
                 suggestions,
             });
         }
@@ -1203,7 +1206,8 @@ where
                     decline_reply_argument(&call.function.name, &call.function.arguments)?;
                 }
             }
-            let capability_invocations = runtime.capability_calls_used();
+            let capability_invocations =
+                runtime.capability_calls_used().saturating_sub(calls_before);
             if reply_mode.permits_decline(capability_invocations) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {

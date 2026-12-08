@@ -334,3 +334,21 @@ fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
             .any(|message| message == DECLINE_AFTER_WORK_RESULT)
     );
 }
+
+#[test]
+fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
+    let runtime = AuthorizingRuntime(Mutex::new(1));
+    let model = ScriptedModel::new([decline(json!({}))]);
+
+    let outcome = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("side talk", limits(4, 4)).with_optional_reply(),
+        &[],
+    )
+    .0
+    .expect("a turn that ran nothing may decline");
+
+    assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
+    assert_eq!(outcome.capability_invocations, 0);
+}
