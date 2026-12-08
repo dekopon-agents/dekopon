@@ -1044,10 +1044,12 @@ fn tokenize_arithmetic(
                 index += 1;
             }
             if start == index {
-                return Err(ParseError::refused(
-                    line,
-                    Refusal::ExpectedArithmeticVariable,
-                ));
+                let refusal = if character == '$' && bytes.get(index) == Some(&b'{') {
+                    Refusal::BracedArithmeticVariable
+                } else {
+                    Refusal::ExpectedArithmeticVariable
+                };
+                return Err(ParseError::refused(line, refusal));
             }
             tokens.push((ArithToken::Name(source[start..index].to_owned()), line));
             continue;
@@ -1602,6 +1604,7 @@ mod tests {
                 },
             ),
             ("$", Refusal::ExpectedArithmeticVariable),
+            ("${x} + 1", Refusal::BracedArithmeticVariable),
             ("é", Refusal::ArithmeticCharacter { character: 'é' }),
             ("1 2", Refusal::TrailingArithmeticTokens),
             ("1 +", Refusal::ArithmeticEnded),
