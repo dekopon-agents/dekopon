@@ -749,6 +749,12 @@ impl<'a> Parser<'a> {
                     if words.is_empty() && self.peek_reserved().is_some() {
                         break;
                     }
+                    if words.is_empty()
+                        && let Some(refusal) = unsupported_assignment(&word)
+                    {
+                        let line = self.line();
+                        return Err(ParseError::refused(line, refusal));
+                    }
                     self.position += 1;
                     let assignment = if words.is_empty() {
                         split_assignment(&word)
@@ -876,6 +882,30 @@ fn is_valid_name(name: &str) -> bool {
         return false;
     }
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn unsupported_assignment(word: &Word) -> Option<Refusal> {
+    let WordPart::Literal(first) = word.parts.first()? else {
+        return None;
+    };
+    if let Some(equals) = first.find('=')
+        && let Some(name) = first[..equals].strip_suffix('+')
+        && is_valid_name(name)
+    {
+        return Some(Refusal::AppendAssignment);
+    }
+    let bracket = first.find('[')?;
+    if !is_valid_name(&first[..bracket]) {
+        return None;
+    }
+    let index_closed = |text: &str| text.contains("]=") || text.contains("]+=");
+    let closed = index_closed(&first[bracket..])
+        || word
+            .parts
+            .iter()
+            .skip(1)
+            .any(|part| matches!(part, WordPart::Literal(text) if index_closed(text)));
+    closed.then_some(Refusal::ElementAssignment)
 }
 
 fn split_assignment(word: &Word) -> Option<(String, Word)> {

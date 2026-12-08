@@ -59,3 +59,28 @@ fn arithmetic_scanning_preserves_the_offending_characters_line() {
 fn each_pending_here_document_uses_its_actual_body_line() {
     assert_refusal_line("cat <<A <<B\nx\nA\n\n$(if true)\nB\n", 5, MISSING_THEN);
 }
+
+#[test]
+fn append_assignment_is_refused_on_its_line() {
+    assert_refusal_line("out=\nout+=x", 2, Refusal::AppendAssignment);
+}
+
+#[test]
+fn array_append_is_refused_as_an_append() {
+    assert_refusal_line("arr+=(x)", 1, Refusal::AppendAssignment);
+}
+
+#[test]
+fn element_assignment_is_refused() {
+    assert_refusal_line("a[0]=x", 1, Refusal::ElementAssignment);
+}
+
+#[test]
+fn element_assignment_with_an_expanded_index_is_refused() {
+    assert_refusal_line("a[$i]=x", 1, Refusal::ElementAssignment);
+}
+
+#[test]
+fn append_text_in_an_argument_still_parses() {
+    parse("echo out+=x a[0]=x").expect("arguments are not assignments");
+}
