@@ -73,6 +73,7 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         shared_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,

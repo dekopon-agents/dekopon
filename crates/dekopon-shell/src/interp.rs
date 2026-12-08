@@ -646,6 +646,7 @@ pub(crate) fn run_with_tree(
         expansion_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
         script_stdin: stdin.is_some(),
         stdin: stdin.into_iter().collect(),
         stdout: None,
@@ -693,6 +694,7 @@ pub(crate) fn run_seed(
         expansion_charges: Vec::new(),
         options: scope.options,
         testing_status: 0,
+        loop_depth: 0,
         script_stdin: false,
         stdin: Vec::new(),
         stdout: None,
@@ -824,6 +826,7 @@ struct Evaluator<'a> {
     shared_charges: Vec<dekopon_process::RetainedBytes>,
     options: ShellOptions,
     testing_status: u32,
+    loop_depth: u32,
     stderr_capture: Vec<StderrCapture>,
     counters: telemetry::ScriptCounters,
     last_status: ExitCode,
@@ -1106,8 +1109,10 @@ impl<'a> Evaluator<'a> {
                 Ok(flow.unwrap_or(Flow::Normal))
             }
             Statement::If(statement) => self.execute_if(statement),
-            Statement::For(statement) => self.execute_for(statement),
-            Statement::While(statement) => self.execute_while(statement),
+            Statement::For(statement) => self.looping(|evaluator| evaluator.execute_for(statement)),
+            Statement::While(statement) => {
+                self.looping(|evaluator| evaluator.execute_while(statement))
+            }
             Statement::Case(statement) => self.execute_case(statement),
             Statement::Group(body) => self.execute_program(body),
             Statement::Conditional(expression) => {
@@ -1180,6 +1185,7 @@ impl<'a> Evaluator<'a> {
                     }
                 };
                 if matched {
+                    self.last_status = ExitCode::SUCCESS;
                     return self.execute_program(&clause.body);
                 }
             }
@@ -1288,6 +1294,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let last = list.rest.len().saturating_sub(1);
+        let mut final_ran = list.rest.is_empty() && !list.first.negated;
         for (index, (operator, pipeline)) in list.rest.iter().enumerate() {
             let should_run = match operator {
                 AndOr::And => status == ExitCode::SUCCESS,
@@ -1304,8 +1311,9 @@ impl<'a> Evaluator<'a> {
             if flow.is_some() {
                 return Ok((status, flow));
             }
+            final_ran = index == last && !pipeline.negated;
         }
-        if let Some(exit) = self.errexit_trip(status) {
+        if final_ran && let Some(exit) = self.errexit_trip(status) {
             return Ok((status, Some(exit)));
         }
         Ok((status, None))
@@ -1482,6 +1490,16 @@ impl<'a> Evaluator<'a> {
         self.global_charges
             .insert("PIPESTATUS".to_owned(), vec![charge]);
         Ok(())
+    }
+
+    fn looping(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<Flow, FatalError>,
+    ) -> Result<Flow, FatalError> {
+        self.loop_depth += 1;
+        let flow = body(self);
+        self.loop_depth -= 1;
+        flow
     }
 
     fn tested<T>(
@@ -1805,6 +1823,7 @@ impl<'a> Evaluator<'a> {
             expansion_charges: Vec::new(),
             options: self.options,
             testing_status: 0,
+            loop_depth: 0,
             script_stdin: false,
             stdin: Vec::new(),
             stdout: Some(writer),
@@ -2822,6 +2841,16 @@ impl<'a> Evaluator<'a> {
                     Ok(level) => level,
                     Err(failure) => return self.failed(failure).map(Some),
                 };
+                self.last_status = ExitCode::SUCCESS;
+                if self.loop_depth == 0 {
+                    self.write_line(&format!(
+                        "dekopon-shell: {command}: only meaningful in a for, while or until loop"
+                    ));
+                    return Ok(Some(Executed::Result(CommandResult::status(
+                        ExitCode::SUCCESS,
+                    ))));
+                }
+                let level = level.min(self.loop_depth);
                 Executed::Flow(if command == "break" {
                     Flow::Break(level)
                 } else {
@@ -2977,6 +3006,7 @@ impl<'a> Evaluator<'a> {
                 .flatten();
             let previous_discard = this.discard_capture_depth;
             let previous_diagnostics = this.diagnostics_depth;
+            let enclosing_loops = std::mem::take(&mut this.loop_depth);
             if *stdout_sink == Sink::Diagnostics {
                 this.diagnostics_depth = Some(this.captures.len());
             }
@@ -2986,6 +3016,7 @@ impl<'a> Evaluator<'a> {
                 Sink::Value => {}
             }
             let flow = this.execute_program(&body);
+            this.loop_depth = enclosing_loops;
             if *stdout_sink != Sink::Value {
                 this.stdout = saved_stdout;
             }
