@@ -2,7 +2,7 @@ use clap::{Arg, ArgAction, Command};
 
 use crate::builtins::{CommandFailure, parse_flags, text::lines::parse_count};
 
-use super::Pattern;
+use super::{Pattern, build_extended, check_extended_length};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GrepMode {
@@ -17,7 +17,7 @@ pub(crate) struct GrepConfig {
     pub(crate) mode: GrepMode,
     pub(crate) before: usize,
     pub(crate) after: usize,
-    pattern: Pattern,
+    patterns: Vec<Pattern>,
 }
 
 impl GrepConfig {
@@ -82,8 +82,7 @@ impl GrepConfig {
                 after: side("after")?,
                 invert: matches.get_flag("invert"),
                 number: matches.get_flag("number"),
-                pattern: Pattern::compile(
-                    "grep",
+                patterns: compile_patterns(
                     pattern,
                     matches.get_flag("ignore"),
                     matches.get_flag("extended"),
@@ -98,12 +97,50 @@ impl GrepConfig {
         line: &str,
         budget: &crate::limits::Budget,
     ) -> Result<bool, CommandFailure> {
-        Ok(self.pattern.matches_charged(line, budget)? != self.invert)
+        for pattern in &self.patterns {
+            if pattern.matches_charged(line, budget)? {
+                return Ok(!self.invert);
+            }
+        }
+        Ok(self.invert)
     }
 
     pub(crate) fn number(&self) -> bool {
         self.number
     }
+}
+
+fn compile_patterns(
+    pattern: &str,
+    ignore_case: bool,
+    extended: bool,
+) -> Result<Vec<Pattern>, CommandFailure> {
+    if !pattern.contains('\n') {
+        return Ok(vec![Pattern::compile(
+            "grep",
+            pattern,
+            ignore_case,
+            extended,
+        )?]);
+    }
+    if extended {
+        check_extended_length("grep", pattern)?;
+        let alternation = pattern
+            .split('\n')
+            .map(|line| format!("(?:{line})"))
+            .collect::<Vec<_>>()
+            .join("|");
+        return Ok(vec![Pattern::Extended(build_extended(
+            "grep",
+            &alternation,
+            pattern,
+            ignore_case,
+        )?)]);
+    }
+    pattern
+        .split('\n')
+        .map(|line| Pattern::compile("grep", line, ignore_case, false))
+        .collect()
 }
 
 #[cfg(test)]
@@ -146,6 +183,22 @@ mod tests {
             grep(&["-n", "o"], json!("foo\nbar\nboo")).value,
             json!("1:foo\n3:boo")
         );
+    }
+
+    #[test]
+    fn each_line_of_a_pattern_is_its_own_pattern() {
+        let input = json!("apple\nbanana\ncherry");
+        for flags in [&[][..], &["-E"][..]] {
+            let with = |extra: &[&'static str]| {
+                let mut arguments = flags.to_vec();
+                arguments.extend_from_slice(extra);
+                arguments.push("apple\ncherry");
+                grep(&arguments, input.clone()).value
+            };
+            assert_eq!(with(&[]), json!("apple\ncherry"), "{flags:?}");
+            assert_eq!(with(&["-c"]), json!(2), "{flags:?}");
+            assert_eq!(with(&["-v"]), json!("banana"), "{flags:?}");
+        }
     }
 
     #[test]
