@@ -36,12 +36,18 @@ const CAPABILITY: &str = "gateway-control.agent.inspect";
 const SECRET: &str = "drn:secret:control/assertion";
 
 pub(super) async fn routes() -> CurrentGeneration {
-    routes_with_authored_prompt("Answer briefly and never claim authority.").await
+    routes_with_authored_prompt("Answer briefly and never claim authority.", false).await
 }
 
-pub(super) async fn routes_with_authored_prompt(instructions: &str) -> CurrentGeneration {
+pub(super) async fn routes_with_authored_prompt(
+    instructions: &str,
+    private_prompt_overrides: bool,
+) -> CurrentGeneration {
     let directory = crate::tests::temporary();
     let mut document = crate::tests::document(directory.path());
+    if private_prompt_overrides {
+        document["privatePromptOverrides"] = json!(true);
+    }
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);

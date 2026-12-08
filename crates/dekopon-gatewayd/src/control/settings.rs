@@ -61,6 +61,7 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
                 .instructions
                 .as_ref()
                 .is_some_and(|text| !text.is_empty()),
+            private_prompt_overrides: route.private_prompt_overrides,
         },
     })
 }
@@ -144,6 +145,9 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if !target.defaults.private_prompt_overrides && patch.touches_prompt() {
+        return StatusCode::CONFLICT.into_response();
+    }
     match offload(move || {
         target
             .store

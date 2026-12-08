@@ -130,6 +130,19 @@ impl CurrentGeneration {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn replace_routes_for_test(&self, routes: Arc<RoutingTable>) {
+        let current = self.0.load();
+        self.0.store(Arc::new(ServingGeneration {
+            routes,
+            stop_words: Arc::clone(&current.stop_words),
+            proxy: current.proxy.clone(),
+            _sources: None,
+            _digest: String::new(),
+            _broker_digest: String::new(),
+        }));
+    }
+
     pub(crate) fn set_follow(&self, table: Option<Arc<follow::FollowTable>>) {
         self.1.get_or_init(|| table);
     }

@@ -210,6 +210,7 @@ mod tests {
         let view = json!(saved.view(Defaults {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: false,
+            private_prompt_overrides: false,
         }));
         assert_eq!(view["effective"]["progressDetail"], "plain");
         assert_eq!(view["overrides"]["progressDetail"]["value"], "retired");

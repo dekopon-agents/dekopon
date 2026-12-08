@@ -2856,11 +2856,19 @@ async fn session_turn(
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one.
     claim_thread_ownership(runner, route, message).await;
+    let principal = leg.principal().cloned();
+    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
+    let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
+    {
+        Some("") => None,
+        Some(prompt) => Some(prompt),
+        None => route.instructions.as_deref(),
+    };
     let agent_config = agent_config_view(
         route.agent.as_str(),
         &route.description,
         route.model_class.as_deref(),
-        route.instructions.as_deref(),
+        authored_instructions,
         &route.skills,
         route.limits,
         route.memory,
@@ -2868,8 +2876,6 @@ async fn session_turn(
     );
 
     let mut memory_facts = Vec::new();
-    let principal = leg.principal().cloned();
-    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
     let room_message = slack_history::source(message)
         .zip(message.slack_room_text.as_deref())
         .filter(|_| room_journal && principal.is_some());
@@ -3064,11 +3070,6 @@ async fn session_turn(
         crate::transport::ReplyTarget::Telegram { .. }
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
-    };
-    let authored_instructions = match personalization.prompt_instructions() {
-        Some("") => None,
-        Some(prompt) => Some(prompt),
-        None => route.instructions.as_deref(),
     };
     let instructions = [
         authored_instructions,
@@ -3707,9 +3708,6 @@ async fn session_turn(
                 .with_cancellation(&prompt_cancellation)
                 .with_steering(session_steers.as_ref())
                 .with_progress(Arc::clone(&progress_sink));
-            // Withholding the agent-config view here removes the structured dump but not the underlying
-            // instructions, which are still the system prompt, so this is not secrecy from a determined
-            // user.
             let memory_tools = memory_journal.as_ref().map(|journal| {
                 let tools = crate::memory::journal::JournalMemoryTools::new(
                     journal,
@@ -3741,6 +3739,7 @@ async fn session_turn(
             if let Some(cap) = capture_cap {
                 inputs = inputs.with_capture_cap(cap);
             }
+            // Withholding the view hides the dump, not the system prompt it shows.
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
