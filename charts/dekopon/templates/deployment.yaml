@@ -504,7 +504,7 @@ spec:
               readOnly: true
 {{- end }}
 {{- if .Values.gateway.control.tlsSecret }}
-            - name: control-tls
+            - name: {{ include "dekopon.unusedVolumeName" (dict "ctx" . "base" "control-tls") }}
               mountPath: /etc/dekopon-control-tls
               readOnly: true
 {{- end }}
@@ -571,7 +571,7 @@ spec:
         {{- end }}
       volumes:
 {{- if $projected }}
-        - name: {{ include "dekopon.brokerProjectionVolume" . }}
+        - name: {{ include "dekopon.unusedVolumeName" (dict "ctx" . "base" "broker-config-projection") }}
           projected:
             defaultMode: 292
             sources:
@@ -645,9 +645,9 @@ spec:
             secretName: {{ .Values.gateway.proxy.tlsSecret }}
 {{- end }}
 {{- if and .Values.gateway.enabled .Values.gateway.control.tlsSecret }}
-        - name: control-tls
+        - name: {{ include "dekopon.unusedVolumeName" (dict "ctx" . "base" "control-tls") }}
           secret:
-            secretName: {{ .Values.gateway.control.tlsSecret }}
+            secretName: {{ .Values.gateway.control.tlsSecret | quote }}
 {{- end }}
         # Chat payload leases use private scratch files, not pod memory.
         - name: gateway-tmp

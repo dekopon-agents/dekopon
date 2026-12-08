@@ -252,13 +252,13 @@ logic.
 {{- end }}
 {{- end -}}
 
-{{- define "dekopon.brokerProjectionVolume" -}}
+{{- define "dekopon.unusedVolumeName" -}}
 {{- $names := list -}}
-{{- range .Values.broker.secretSourceVolumes -}}
+{{- range .ctx.Values.broker.secretSourceVolumes -}}
 {{- $names = append $names .name -}}
 {{- end -}}
 {{- range $index := until (int (add1 (len $names))) -}}
-{{- $name := ternary "broker-config-projection" (printf "broker-config-projection-%d" $index) (eq $index 0) -}}
+{{- $name := ternary $.base (printf "%s-%d" $.base $index) (eq $index 0) -}}
 {{- if not (has $name $names) -}}
 {{- $name -}}
 {{- break -}}
@@ -933,7 +933,7 @@ Arguments: dict "ctx" $ "sidecar" bool
       mountPath: {{ $.Values.paths.configDir }}
       readOnly: true
 {{- if include "dekopon.brokerProjectedFiles" $ }}
-    - name: {{ include "dekopon.brokerProjectionVolume" $ }}
+    - name: {{ include "dekopon.unusedVolumeName" (dict "ctx" $ "base" "broker-config-projection") }}
       mountPath: {{ $.Values.paths.configDir }}/.@live
       readOnly: true
 {{- end }}

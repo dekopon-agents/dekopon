@@ -260,7 +260,7 @@ spec:
 {{- if and $check.gateway.configMap .Values.gateway.enabled .Values.gateway.control.tlsSecret }}
         - name: control-tls
           secret:
-            secretName: {{ .Values.gateway.control.tlsSecret }}
+            secretName: {{ .Values.gateway.control.tlsSecret | quote }}
 {{- end }}
         - name: check
           emptyDir:
