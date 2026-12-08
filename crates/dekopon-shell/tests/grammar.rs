@@ -673,6 +673,57 @@ fn xargs_refuses_expanded_argv_before_allocating_it() {
 }
 
 #[test]
+fn a_pattern_replacement_is_refused_when_its_result_would_exceed_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxx; t=${s//x/$s}; echo reached",
+        Limits {
+            max_value_bytes: 200,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
+fn a_pattern_replacement_within_the_value_budget_matches_bash() {
+    let limits = || Limits {
+        max_value_bytes: 512,
+        ..Limits::default()
+    };
+    for (script, expected) in [
+        ("s=xxxx; t=${s//x/ab}; echo \"$t\"", "abababab"),
+        ("s=a-b-c; t=${s/-/+}; echo \"$t\"", "a+b-c"),
+        ("s=abcabc; t=${s//abc}; echo \"[$t]\"", "[]"),
+        ("s=abcabc; t=${s//bc/}; echo \"$t\"", "aa"),
+        ("s=a-b; echo \"${s//-/$s}$s\"", "aa-bba-b"),
+    ] {
+        let outcome = run_with(script, limits());
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; y=\"$s$s$s$s$s$s$s$s$s$s$s$s\"; echo reached",
+        Limits {
+            max_value_bytes: 256,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
 fn a_discarded_function_does_not_retain_its_output() {
     let outcome = run_with(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",
