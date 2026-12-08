@@ -205,7 +205,7 @@ jobs:
           shared-key: workspace-tests-v1
           cache-bin: "false"
           save-if: "false"
-      - name: Fetch exact JSONPlaceholder, memory-chat, and gh test fixtures
+      - name: Fetch exact JSONPlaceholder, memory-chat, gh, and follow test fixtures
         run: ci/fetch-external-provider-components.sh examples/providers
       # Keep build and execution on this runner so the test step reuses linked binaries.
       # Retain Cargo's harness: process-per-test nextest scheduling regressed these tests.
@@ -240,7 +240,7 @@ jobs:
           bash -c '[[ ${BASH_VERSINFO[0]} == 5 && ${BASH_VERSINFO[1]} == 2 ]]'
       - name: Install Rust
         run: rustup toolchain install
-      - name: Fetch exact JSONPlaceholder, memory-chat, and gh test fixtures
+      - name: Fetch exact JSONPlaceholder, memory-chat, gh, and follow test fixtures
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test broker-host component boundaries
         run: cargo test -p dekopon-broker-host --test host --all-features --locked
@@ -252,7 +252,7 @@ jobs:
     name: broker-protocol descriptors (macOS)
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - name: Check out source

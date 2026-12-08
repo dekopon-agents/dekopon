@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     config::WakeBounds,
-    pull_request_links::PullRequestLinkTarget,
+    pr_subscription::PullRequestLinkTarget,
     store::{
         AnchorRow, Change, ConversationKey, Durability, DurableStore, JobRow, PendingDelivery,
         StoreFailed, WakeRow, WakeRowKind, WatchRow, millis,
@@ -350,9 +350,6 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
-    pub(crate) fn is_space(&self) -> bool {
-        self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
-    }
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
@@ -627,6 +624,7 @@ impl WakeStore {
         self.issue(wake)
     }
 
+    #[cfg(test)]
     pub(crate) fn subscribe(
         &self,
         anchor: Anchor,

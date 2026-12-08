@@ -187,9 +187,11 @@ async fn materialized_check_validates_persona_keys() {
     let path = secret_map(directory.path(), 300, "https://alpha.example.test", 0o640).await;
     let uid = rustix::process::geteuid().as_raw();
 
-    super::load_shapes(&path, uid, None).await.unwrap();
+    super::load_shapes(&path, uid, None, &mut Vec::new())
+        .await
+        .unwrap();
     let mut material_problems = Vec::new();
-    super::load_shapes(&path, uid, Some(&mut material_problems))
+    super::load_shapes(&path, uid, Some(&mut material_problems), &mut Vec::new())
         .await
         .unwrap();
 

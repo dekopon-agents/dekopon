@@ -219,6 +219,50 @@ fn write_gateway_fixture(path: &std::path::Path, contents: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
 }
 
+#[test]
+fn standalone_gateway_examples_pass_check_offline() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let catalog = root.join("examples/native-readonly/catalog.yaml");
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(root.join("examples/standalone-gateways")).expect("examples") {
+        let source = entry.expect("entry").path();
+        let copy = temporary
+            .path()
+            .join(source.file_name().expect("file name"));
+        write_gateway_fixture(
+            &copy,
+            &std::fs::read_to_string(&source).expect("read example"),
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+            .arg("check")
+            .arg(&copy)
+            .arg("--catalog")
+            .arg(&catalog)
+            .args(["--output", "json"])
+            .env_clear()
+            .output()
+            .expect("run gateway check");
+        assert!(
+            output.status.success(),
+            "{}: {}{}",
+            source.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("json report");
+        assert_eq!(
+            report["problems"],
+            serde_json::json!([]),
+            "{}",
+            source.display()
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "one example per transport kind");
+}
+
 fn gateway_diff(
     proposed: &std::path::Path,
     previous: &std::path::Path,
@@ -393,7 +437,7 @@ async fn gateway_diff_keeps_catalog_path_and_cause_without_document_values() {
         errors.as_slice(),
         [GatewaydError::Catalog(ConfigError::Invalid { path, problems })]
             if path == &catalog.to_string_lossy()
-                && matches!(problems.as_slice(), [CatalogProblem::Decode { kind: "Agent", .. }])
+                && matches!(problems.as_slice(), [CatalogProblem::Decode { .. }])
     ));
     let invalid = gateway_diff(&proposed, &previous, &["--output", "json"]);
     assert_eq!(invalid.status.code(), Some(1));

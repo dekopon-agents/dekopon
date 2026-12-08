@@ -172,7 +172,8 @@ struct ProviderArgs {
     /// Generated immutable provider activation lock.
     #[arg(long, value_name = "PATH", global = true)]
     lock_file: Option<PathBuf>,
-    /// Content-addressed provider store.
+    /// Content-addressed provider store. A store serves one lock: sync deletes blobs the active
+    /// lock does not reference, so a rollback to an older lock downloads them again.
     #[arg(long, value_name = "PATH", global = true)]
     store: Option<PathBuf>,
     /// Permit plain HTTP to this exact literal loopback registry authority.
@@ -201,7 +202,8 @@ enum OutputFormat {
 #[cfg(unix)]
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Resolve changed exact references, fetch missing blobs, validate, and activate.
+    /// Resolve changed exact references, fetch missing blobs, validate, activate, and delete
+    /// blobs the active lock does not reference.
     Sync {
         /// Refuse any resolution change and materialize only the existing lock.
         #[arg(long)]
@@ -209,7 +211,8 @@ enum ProviderCommand {
     },
     /// Show locked references and local verification state without network access.
     List,
-    /// Compile and repair locked components, then prune obsolete cwasm files.
+    /// Compile and repair locked components, prune obsolete cwasm files, and refuse a component
+    /// whose declared provider ID differs from its lock entry.
     Precompile,
     /// Export locked providers' embedded skills without network access.
     Skills {
@@ -217,8 +220,6 @@ enum ProviderCommand {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
-    /// Verify locked bytes and the complete provider set without network access.
-    Verify,
 }
 
 #[cfg(unix)]
@@ -604,8 +605,13 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
             .map_err(AppError::Provider)?;
             render(output, &report, || {
                 format!(
-                    "PROVIDERS\tFETCHED\tLOCK-CHANGED\tRESTART-REQUIRED\n{}\t{}\t{}\t{}",
-                    report.providers, report.fetched, report.lock_changed, report.restart_required
+                    "PROVIDERS\tFETCHED\tLOCK-CHANGED\tRESTART-REQUIRED\tREMOVED-FILES\tREMOVED-BYTES\n{}\t{}\t{}\t{}\t{}\t{}",
+                    report.providers,
+                    report.fetched,
+                    report.lock_changed,
+                    report.restart_required,
+                    report.removed_files,
+                    report.removed_bytes
                 )
             })?;
             if report.restart_required {
@@ -650,12 +656,6 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
                 }
                 table.pop();
                 table
-            })?;
-        }
-        ProviderCommand::Verify => {
-            let report = manager.verify().await.map_err(AppError::Provider)?;
-            render(output, &report, || {
-                format!("verified {} locked provider(s)", report.providers)
             })?;
         }
         ProviderCommand::Precompile => {

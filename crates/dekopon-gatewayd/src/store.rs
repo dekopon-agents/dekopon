@@ -347,6 +347,65 @@ impl DurableStore {
         })
     }
 
+    /// Remove every durable copy, including markers skipped at the resident ticket limit.
+    pub(crate) fn leave_follow(
+        &self,
+        follow: &str,
+        owner: Option<&ConversationKey>,
+    ) -> Result<(), StoreFailed> {
+        if self.fatal.first.lock().is_none() {
+            return Err(StoreFailed);
+        }
+        self.erase_follow(follow, owner).map_err(|error| {
+            self.failed(error);
+            StoreFailed
+        })
+    }
+
+    fn erase_follow(
+        &self,
+        follow: &str,
+        owner: Option<&ConversationKey>,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.connection.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut statement = transaction.prepare(
+            "SELECT key FROM conversations WHERE EXISTS (
+                SELECT 1 FROM json_each(snapshot, '$.follows') AS marker
+                WHERE json_extract(marker.value, '$.key') = ?1
+            )",
+        )?;
+        let mut homes = statement
+            .query_map([follow], |row| row.get::<_, String>(0))?
+            .map(|key| key.map(ConversationKey::stored))
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        if let Some(owner) = owner
+            && !homes.contains(owner)
+        {
+            homes.push(owner.clone());
+        }
+        let now = millis(SystemTime::now());
+        for home in homes {
+            if let Some(mut snapshot) = read_record(&transaction, &home)? {
+                let change = if Some(&home) == owner {
+                    Change::Leave {
+                        follow: follow.to_owned(),
+                    }
+                } else {
+                    Change::Unfollow {
+                        follow: follow.to_owned(),
+                    }
+                };
+                snapshot.apply(change);
+                write_record(&transaction, &home, &snapshot, now)?;
+            }
+        }
+        transaction.execute("DELETE FROM retained_follows WHERE key = ?1", [follow])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn forget_retained_follow(&self, key: &str) -> Result<(), StoreFailed> {
         let result = self
             .connection

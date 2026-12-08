@@ -115,7 +115,9 @@ impl ChatTransport for FauxlackTransport {
                 };
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
                     control_text: None,
-                    pull_request_links: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
+                    trigger_instructions: None,
                     transport: self.name.clone(),
                     transport_kind: ChatTransportKind::Fauxlack,
                     subject: dekopon_core::AttestedSubject::one(user.subject.clone())

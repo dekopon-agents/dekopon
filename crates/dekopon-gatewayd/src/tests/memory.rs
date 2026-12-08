@@ -159,7 +159,8 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         (Summarize, Summarize, None, Everything, vec![0, 0, 0, 0]),
         (Summarize, Summarize, Some(plan), ExchangesOnly, vec![]),
     ] {
-        let planned = plan.is_some() && keep == Everything;
+        let keeps_everything = matches!(keep, Everything);
+        let planned = plan.is_some() && keeps_everything;
         journal
             .append(
                 &stem,
@@ -189,7 +190,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         for asset in &head.arrived {
             assert!(asset.summaries.iter().all(|slot| *slot == Slot::Queued));
         }
-        if keep == Everything {
+        if keeps_everything {
             assert_eq!(
                 head.arrived
                     .iter()
@@ -1588,6 +1589,69 @@ impl opentelemetry_sdk::logs::LogExporter for MeterLogSink {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_only_restart_preserves_the_openrouter_history_prefix() {
+    use crate::config::memory::JournalProjection::NativeOnly;
+
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let vendor = vendor(vec![
+        router_answer("first answer"),
+        router_answer("second answer"),
+    ])
+    .await;
+    let router = Arc::new(Router::new(&vendor));
+    let mut route = router_route(recall_window(RecallSource::Journal));
+    let knobs = route.memory_knobs.as_mut().unwrap();
+    knobs.journal_projection = NativeOnly;
+    knobs.hot_turns = std::num::NonZeroUsize::MIN;
+    let driver = Arc::new(RecordingDriver::default());
+
+    for (index, text) in ["first question", "second question"]
+        .into_iter()
+        .enumerate()
+    {
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::<Router>::clone(&router),
+            journal_dir.path(),
+        );
+        if index == 0 {
+            let journal = runner.journal.as_ref().unwrap();
+            for original in ["older original", "newer original"] {
+                append_captured(
+                    journal,
+                    &dev_stem(),
+                    &["cli-probe.upper"],
+                    &captured(original, Some("saved answer")),
+                );
+            }
+        }
+        let mut inbound = message(text);
+        inbound.message_id = MessageId::Native(format!("native-restart-{index}"));
+        run_session(
+            runner,
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let bodies = vendor.bodies.lock();
+    let [first, second] = bodies.as_slice() else {
+        panic!("expected two OpenRouter requests");
+    };
+    let old = first["messages"].as_array().unwrap();
+    let new = second["messages"].as_array().unwrap();
+    assert_eq!(&old[..old.len() - 1], &new[..old.len() - 1]);
+    for text in ["older original", "newer original", "first answer"] {
+        assert!(new.iter().any(|message| message.to_string().contains(text)));
+    }
+    assert_eq!(driver.replies(), ["first answer", "second answer"]);
+}
+
 #[tokio::test]
 async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
     if std::env::var_os("DEKOPON_TEST_COMPLETION_SUBSCRIBER").is_none() {
@@ -2041,10 +2105,12 @@ async fn a_follow_left_mid_turn_is_not_revived() {
     let (runner, table) = followed(broker, Arc::new(factory), journal_dir.path());
     assert!(table_slot.set(Arc::clone(&table)).is_ok());
     let driver = Arc::new(RecordingDriver::default());
+    let mut inbound = message("please stay");
+    inbound.conversation.kind = ConversationKind::Channel;
     run_session(
         runner,
         route,
-        message("please stay"),
+        inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
@@ -2410,6 +2476,7 @@ async fn a_degrade_never_orphans_a_call() {
     let mut sent = 0;
     loop {
         let projected = crate::memory::project::project(&crate::memory::project::ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior: &[],
@@ -2505,7 +2572,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
         journal
             .recall(
                 &stem,
-                grant,
+                &crate::memory::journal::records::Audience::Grant(grant.clone()),
                 recall_window(RecallSource::Journal),
                 SystemTime::now(),
             )
@@ -2516,7 +2583,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             &journal,
             stem.clone(),
             crate::memory::journal::tools::Admission {
-                grant: grant.clone(),
+                audience: crate::memory::journal::records::Audience::Grant(grant.clone()),
                 horizon_ms: 0,
                 sealed_at_ms,
             },
@@ -2775,7 +2842,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         &world.journal,
         world.stem.clone(),
         Admission {
-            grant: fixture().grant,
+            audience: crate::memory::journal::records::Audience::Grant(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -2797,6 +2864,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     let snapshot = world.snapshot();
     let make_projection = |prior| {
         project(&ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior,

@@ -1,3 +1,18 @@
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await
+}
+
 use std::time::SystemTime;
 
 use dekopon_agent::wake::{WAKE_TOOL_NAME, WakeId, WakeRefusal};
@@ -40,6 +55,7 @@ pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Ar
             max_subscriptions_per_agent: 64,
             subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
             min_interval: Duration::from_secs(1),
+            watch_probe_max_runtime: Duration::from_secs(1),
             max_horizon: horizon,
         },
     )
@@ -104,9 +120,7 @@ fn anchor() -> Anchor {
 }
 
 fn wake_route() -> crate::routes::BoundRoute {
-    let mut route = route(model_config());
-    route.wakes = true;
-    route
+    route(model_config())
 }
 
 fn runner_with_wakes(
@@ -369,7 +383,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let wakes = crate::wake::SessionWakes::new(
-        anchor(),
+        (anchor(), std::time::Instant::now()),
         Arc::clone(&store),
         ResolvedBroker {
             socket_path: directory.path().join("absent.sock"),
@@ -582,7 +596,7 @@ async fn a_watch_carries_prev_between_read_only_ticks_and_fires_once() {
             BTreeMap::new(),
         )
     };
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![listing(), listing(), listing(), listing()],
     )
@@ -666,7 +680,7 @@ echo "after $PREV""#;
 async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
     let directory = temporary();
     let (broker, mut observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let store = wake_store(directory.path());
     let now = SystemTime::now();
     once(&store, "check the PR", now);
@@ -698,7 +712,7 @@ async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fired_wake_with_no_route_sends_only_the_orphan_notice() {
+async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());
     once(
@@ -734,28 +748,25 @@ async fn a_fired_wake_with_no_route_sends_only_the_orphan_notice() {
         crate::collection::Collector::new(&[], 4),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if !driver.replies().is_empty() {
-                break;
-            }
+        while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the due wake reaches its original chat");
+    .expect("the orphaned wake settles");
     shutdown_tx.send(()).expect("serving shutdown receiver");
     assert!(matches!(
         serving.await.expect("serving joins"),
         crate::ServeOutcome::Shutdown
     ));
-    assert_eq!(driver.replies(), ["check the PR"]);
+    assert!(driver.replies().is_empty());
     assert!(store.list(anchor().subject(), SystemTime::now()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_queues_until_the_running_conversation_finishes() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(

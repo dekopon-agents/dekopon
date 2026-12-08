@@ -30,9 +30,10 @@ fn result(prompt: Vec<(String, String)>) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn wake_reason_never_names_a_subject_or_conversation() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_action_responses(
         directory.path(),
         principal_listings(&["first", "ana", "ana"]),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
     )
     .await;
     let models = InterruptibleModel::new([
@@ -120,11 +121,18 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
             ))),
         ] {
             let directory = temporary();
-            let (broker, _observed) =
-                stub_broker(directory.path(), principal_listings(&["ana"])).await;
+            let mut capabilities = vec!["cli-probe.upper"];
+            if inspect {
+                capabilities.push(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY);
+            }
+            let (broker, _observed) = host_action_responses(
+                directory.path(),
+                listings(1, &capabilities),
+                &[crate::wake::DELIVER_WAKE_CAPABILITY],
+            )
+            .await;
             let models = ModelScript::new([call(), answer("done")]);
-            let mut route = route(model_config());
-            route.inspect_agent_config = inspect;
+            let route = route(model_config());
             let mut inbound = message("why?");
             match &id {
                 MessageId::Github(_) => {
@@ -138,7 +146,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                     inbound.conversation.thread = Some("repository".into());
                 }
                 MessageId::Native(_)
-                | MessageId::Follow(_)
+                | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => {}
             }
@@ -220,7 +228,7 @@ async fn wake_reason_distinguishes_fresh_follow_messages_from_dequeued_admission
     let mut route = route(model_config());
     route.follow = true;
     let inbound = InboundMessage {
-        message_id: MessageId::Follow("follow-id".into()),
+        message_id: MessageId::Follow("follow-id".into(), 0),
         ..message("follow")
     };
     let key = crate::follow::follow_key(
