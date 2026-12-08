@@ -116,6 +116,8 @@ struct Cli {
     model: Option<String>,
 
     /// Optional OTLP YAML configuration; ignored by --idle.
+    ///
+    /// Without it, OTEL_EXPORTER_OTLP_ENDPOINT (when set) exports as dekopon-console over HTTP.
     #[arg(long, value_name = "PATH")]
     telemetry: Option<PathBuf>,
 
@@ -598,7 +600,15 @@ fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
 fn run_console(cli: &Cli, mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
     let _entered = runtime.enter();
-    let telemetry = telemetry::initialize(cli.telemetry.as_deref(), cli.verbose, cli.no_color)?;
+    let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .ok()
+        .filter(|endpoint| !endpoint.is_empty());
+    let telemetry = telemetry::initialize(
+        cli.telemetry.as_deref(),
+        endpoint.as_deref(),
+        cli.verbose,
+        cli.no_color,
+    )?;
     let result = execute(cli, &runtime);
     let shutdown = telemetry
         .shutdown()

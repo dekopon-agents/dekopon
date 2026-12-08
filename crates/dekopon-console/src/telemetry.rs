@@ -54,6 +54,10 @@ fn settings(text: &str) -> Result<ExporterSettings, TelemetryError> {
     // Never include serde's diagnostic: it can contain the rejected value, including userinfo.
     let config: Config =
         serde_yaml::from_str(text).map_err(|_sensitive_error| TelemetryError::Parse)?;
+    exporter_settings(config)
+}
+
+fn exporter_settings(config: Config) -> Result<ExporterSettings, TelemetryError> {
     ExporterSettings::new(
         &config.endpoint,
         config.transport,
@@ -73,18 +77,35 @@ fn settings(text: &str) -> Result<ExporterSettings, TelemetryError> {
     })
 }
 
+/// The file wins; otherwise `endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`) with the file defaults.
+fn configured(
+    path: Option<&Path>,
+    endpoint: Option<&str>,
+) -> Result<Option<ExporterSettings>, TelemetryError> {
+    match (path, endpoint) {
+        (Some(path), _) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|_sensitive_error| TelemetryError::Read)?;
+            settings(&text).map(Some)
+        }
+        (None, Some(endpoint)) => exporter_settings(Config {
+            endpoint: endpoint.to_owned(),
+            transport: Transport::default(),
+            service_name: service_name(),
+            export_timeout_ms: timeout_ms(),
+        })
+        .map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
 pub fn initialize(
     path: Option<&Path>,
+    endpoint: Option<&str>,
     verbosity: u8,
     no_color: bool,
 ) -> Result<TelemetryGuard, TelemetryError> {
-    let settings = path
-        .map(|path| {
-            let text =
-                std::fs::read_to_string(path).map_err(|_sensitive_error| TelemetryError::Read)?;
-            settings(&text)
-        })
-        .transpose()?;
+    let settings = configured(path, endpoint)?;
     let level = match verbosity {
         0 => "warn",
         1 => "info",
@@ -145,6 +166,41 @@ mod tests {
         assert_eq!(explicit.timeout(), Duration::from_millis(1000));
     }
     #[test]
+    fn endpoint_without_a_file_uses_the_file_defaults() {
+        let settings = configured(None, Some("http://127.0.0.1:4318"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.endpoint(), "http://127.0.0.1:4318");
+        assert_eq!(settings.service_name(), "dekopon-console");
+        assert_eq!(settings.timeout(), Duration::from_millis(5000));
+    }
+    #[test]
+    fn file_wins_over_endpoint() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "endpoint: http://file:4318\nserviceName: fixture",
+        )
+        .unwrap();
+        let settings = configured(Some(file.path()), Some("http://variable:4318"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.endpoint(), "http://file:4318");
+        assert_eq!(settings.service_name(), "fixture");
+    }
+    #[test]
+    fn neither_file_nor_endpoint_configures_no_exporter() {
+        assert!(configured(None, None).unwrap().is_none());
+    }
+    #[test]
+    fn endpoint_with_userinfo_is_refused_without_echoing_it() {
+        let error = configured(None, Some("http://user:synthetic-secret@localhost"))
+            .err()
+            .unwrap();
+        assert!(matches!(error, TelemetryError::Settings));
+        assert!(!error.to_string().contains("synthetic-secret"));
+    }
+    #[test]
     fn telemetry_refuses_grpc_by_name() {
         assert!(matches!(
             settings("endpoint: http://127.0.0.1:4317\ntransport: grpc"),
@@ -179,7 +235,7 @@ mod local_context_tests {
     fn no_exporter_still_correlates_async_and_blocking_work() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let guard = initialize(None, 0, true).unwrap();
+        let guard = initialize(None, None, 0, true).unwrap();
         runtime.block_on(async {
             let root = dekopon_tui::run::console_turn_span("model");
             async {
