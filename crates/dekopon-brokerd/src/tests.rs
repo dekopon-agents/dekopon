@@ -5105,22 +5105,26 @@ async fn each_storage_fs_quota_conflict_fails_at_boot() {
     );
     fs::create_dir(directory.path().join("provider-storage")).expect("storage root");
     let developer = json!([{"match": {"agent": "scientist-developer"}, "maxBytes": 8}]);
-    for (fs_config, conflict) in [
+    for (fs_config, conflict, pool_over_total) in [
         (
-            json!({"maxTotalBytes": 4, "perPool": {"maxBytes": 8}}),
+            json!({"maxTotalBytes": 4, "perPool": {"maxBytes": 8, "maxFileBytes": 1}}),
             "pool over total",
+            true,
         ),
         (
             json!({"maxTotalBytes": 64, "perPool": {"maxBytes": 8, "maxFileBytes": 16}}),
             "file over pool",
+            false,
         ),
         (
             json!({"maxTotalBytes": 4, "perPool": {"maxBytes": 2, "maxFileBytes": 1}, "overrides": developer}),
             "override over total",
+            true,
         ),
         (
             json!({"maxTotalBytes": 64, "perPool": {"maxBytes": 32, "maxFileBytes": 16}, "overrides": developer}),
             "file over override",
+            false,
         ),
     ] {
         let mut document = attested_document(uid);
@@ -5133,15 +5137,21 @@ async fn each_storage_fs_quota_conflict_fails_at_boot() {
         document["storage"] = storage;
         write_config(&path, &document);
         let error = config::load(&path, uid).await.expect_err(conflict);
-        assert!(
+        let matched = if pool_over_total {
             matches!(
                 error,
                 config::ConfigError::InvalidStorage {
                     source: dekopon_storage_host::StorageConfigError::PoolCapOverTotal { .. }
-                        | dekopon_storage_host::StorageConfigError::FileCapOverPoolCap { .. }
                 }
-            ),
-            "{conflict}: {error}"
-        );
+            )
+        } else {
+            matches!(
+                error,
+                config::ConfigError::InvalidStorage {
+                    source: dekopon_storage_host::StorageConfigError::FileCapOverPoolCap { .. }
+                }
+            )
+        };
+        assert!(matched, "{conflict}: {error}");
     }
 }
