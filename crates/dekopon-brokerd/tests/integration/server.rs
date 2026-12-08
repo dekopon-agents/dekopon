@@ -6,7 +6,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc,
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::Path,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -38,13 +42,14 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal, Interpreter, JobControl, JobRefusal,
     JobSeed, Streams,
 };
-use dekopon_test_support::{provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, Record, provider_fixture, shutdown_on};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
     sync::oneshot,
 };
+use tracing_subscriber::layer::SubscriberExt as _;
 
 #[path = "../fixture/parked_component.rs"]
 mod parked_component;
@@ -52,6 +57,34 @@ mod parked_component;
 mod spawn_component;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
+
+static CAPTURE: OnceLock<CaptureLayer> = OnceLock::new();
+
+fn install_capture() {
+    CAPTURE.get_or_init(|| {
+        let capture = CaptureLayer::workspace();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(capture.clone()),
+        )
+        .expect("this test binary installs its dispatcher once");
+        capture
+    });
+}
+
+fn audit_records(key: (&str, &str)) -> Vec<Record> {
+    CAPTURE
+        .get()
+        .expect("the broker fixture installs the capture")
+        .events_where("dekopon_broker::audit", &[key])
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.field("audit.event"),
+                Some("broker.decision" | "broker.execution")
+            )
+        })
+        .collect()
+}
 
 fn context(principal: &str) -> AuthenticatedContext {
     AuthenticatedContext::new(
@@ -194,28 +227,50 @@ fn bind_fixture(path: &Path) -> UnixListener {
     listener
 }
 
-async fn broker() -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
-    broker_with(POLICY, 8).await
+async fn broker(broker_principal: &str) -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
+    broker_with(broker_principal, POLICY, 8).await
 }
 
-async fn broker_with(policies: &str, maximum: usize) -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
+async fn broker_with(
+    broker_principal: &str,
+    policies: &str,
+    maximum: usize,
+) -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
     let audit = Arc::new(InMemoryAuditLog::new(maximum).expect("valid audit bound"));
     (
-        broker_over(policies, Arc::new(AuditSink::InMemory(Arc::clone(&audit)))).await,
+        broker_over(
+            broker_principal,
+            policies,
+            Arc::new(AuditSink::InMemory(Arc::clone(&audit))),
+        )
+        .await,
         audit,
     )
 }
 
-async fn broker_over<A: AuditLog>(policies: &str, audit: Arc<A>) -> Arc<Broker<A>> {
-    broker_over_mapped(policies, audit, identities(), ["caller", "cpetersen"]).await
+async fn broker_over<A: AuditLog>(
+    broker_principal: &str,
+    policies: &str,
+    audit: Arc<A>,
+) -> Arc<Broker<A>> {
+    broker_over_mapped(
+        broker_principal,
+        policies,
+        audit,
+        identities(),
+        ["caller", "cpetersen"],
+    )
+    .await
 }
 
 async fn broker_over_mapped<'a, A: AuditLog>(
+    broker_principal: &str,
     policies: &str,
     audit: Arc<A>,
     mappings: IdentityDirectory,
     principals: impl IntoIterator<Item = &'a str>,
 ) -> Arc<Broker<A>> {
+    install_capture();
     dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
@@ -226,7 +281,7 @@ async fn broker_over_mapped<'a, A: AuditLog>(
     Arc::new(
         Broker::new(
             registry,
-            "broker-test"
+            broker_principal
                 .parse::<PrincipalId>()
                 .expect("valid broker principal"),
             probe_engine(policies, principals),
@@ -291,7 +346,7 @@ async fn console_real_scope_capabilities_name_the_sandbox_remedy() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker().await;
+    let broker = broker("broker-console-real-scope").await.0;
     let peers = BTreeMap::from([(
         uid,
         MappedPeer {
@@ -342,7 +397,7 @@ async fn console_real_scope_capabilities_name_the_sandbox_remedy() {
         .expect_err("unmapped subject refused");
     assert_eq!(unmapped_error.to_string(), error.to_string());
     assert!(
-        audit.records().is_empty(),
+        audit_records(("authorized.by", "broker-console-real-scope")).is_empty(),
         "refusal precedes policy and storage"
     );
     stop.send(()).expect("stop");
@@ -356,6 +411,7 @@ async fn a_direct_unix_peer_holds_no_capability_even_when_policy_names_it() {
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
     let (broker, audit) = broker_with(
+        "broker-direct-peer",
         &format!(
             "{POLICY}\n{}",
             r#"@id("caller-unconstrained") permit(principal == Dekopon::Principal::"caller", action, resource);"#
@@ -420,7 +476,7 @@ async fn unmapped_peer_receives_no_capability_information() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, _audit) = broker().await;
+    let (broker, _audit) = broker("broker-unmapped-peer").await;
     let limits = server_limits();
     let server = BrokerServer::new(broker, BTreeMap::new(), limits).expect("server starts");
     let (shutdown_send, shutdown_receive) = oneshot::channel::<()>();
@@ -650,7 +706,7 @@ async fn a_failed_terminal_audit_is_distinguishable_from_an_invocation_that_neve
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker_with(POLICY, 1).await;
+    let (broker, audit) = broker_with("broker-failed-terminal-audit", POLICY, 1).await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -726,7 +782,7 @@ async fn an_attested_invoke_over_the_socket_succeeds_for_an_attestor_peer() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker().await;
+    let (broker, audit) = broker("broker-attested-invoke").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -784,7 +840,12 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let broker = broker_over(POLICY, Arc::new(PanickingAudit)).await;
+    let broker = broker_over(
+        "broker-panicking-connection",
+        POLICY,
+        Arc::new(PanickingAudit),
+    )
+    .await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -922,7 +983,7 @@ async fn an_attested_invoke_from_a_peer_without_a_grant_is_denied_not_erred() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker().await;
+    let (broker, audit) = broker("broker-ungranted-peer").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -970,7 +1031,7 @@ async fn mismatched_attestation_binding_is_a_protocol_error() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker().await;
+    let (broker, audit) = broker("broker-mismatched-binding").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1032,7 +1093,7 @@ async fn unsolicited_upcall_result_is_an_invalid_request() {
     let directory = private_directory();
     let socket_path = directory.path().join("unsolicited.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, audit) = broker().await;
+    let (broker, audit) = broker("broker-unsolicited-upcall").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1080,7 +1141,7 @@ async fn attested_capabilities_over_the_socket() {
 
     let granted_path = directory.path().join("granted.sock");
     let granted_listener = bind_fixture(&granted_path);
-    let (granted_broker, _audit) = broker().await;
+    let (granted_broker, _audit) = broker("broker-granted-capabilities").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1118,7 +1179,7 @@ async fn attested_capabilities_over_the_socket() {
 
     let ungranted_path = directory.path().join("ungranted.sock");
     let ungranted_listener = bind_fixture(&ungranted_path);
-    let (ungranted_broker, _audit) = broker().await;
+    let (ungranted_broker, _audit) = broker("broker-ungranted-capabilities").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -1179,6 +1240,7 @@ permit(principal == Dekopon::Principal::"repo-principal",
 when { context.via == "caller" && context.agent == "chat-agent" };"#;
     let audit = Arc::new(InMemoryAuditLog::new(8).unwrap());
     let broker = broker_over_mapped(
+        "broker-github-mapping",
         policy,
         audit,
         mappings,
@@ -1265,7 +1327,7 @@ async fn mismatched_smoke_delivery_reaches_broker_denial_not_duplicate_socket_ca
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, _) = broker().await;
+    let (broker, _) = broker("broker-smoke-delivery").await;
     let mut peers = BTreeMap::new();
     peers.insert(
         uid,
@@ -1460,7 +1522,7 @@ async fn a_non_invoke_frame_with_descriptors_is_refused_without_a_broker_decisio
     let directory = tempfile::tempdir().unwrap();
     let socket_path = directory.path().join("broker.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
-    let (broker, audit) = broker().await;
+    let (broker, audit) = broker("broker-descriptor-frame").await;
     let identities = BTreeMap::from([(
         uid,
         MappedPeer {
@@ -1557,10 +1619,11 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     )])
     .unwrap();
     let audit = Arc::new(InMemoryAuditLog::new(16).unwrap());
+    install_capture();
     let broker = Arc::new(
         Broker::new(
             registry,
-            "broker-test".parse().unwrap(),
+            "broker-asset-descriptors".parse().unwrap(),
             engine,
             catalog,
             identities(),
@@ -1697,7 +1760,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while audit.records().len() < 8 {
+        while audit_records(("authorized.by", "broker-asset-descriptors")).len() < 8 {
             tokio::task::yield_now().await;
         }
     })
@@ -2324,7 +2387,7 @@ async fn a_connection_outliving_the_shutdown_deadline_fails_the_drain_at_that_de
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let (broker, _) = broker().await;
+    let (broker, _) = broker("broker-shutdown-deadline").await;
     let mut identities = BTreeMap::new();
     identities.insert(
         uid,
@@ -2369,11 +2432,11 @@ struct RunHarness {
 }
 
 impl RunHarness {
-    async fn start(principal: &str) -> Self {
-        Self::start_for(principal, false).await
+    async fn start(principal: &str, broker_principal: &str) -> Self {
+        Self::start_for(principal, broker_principal, false).await
     }
 
-    async fn start_for(principal: &str, memory_route: bool) -> Self {
+    async fn start_for(principal: &str, broker_principal: &str, memory_route: bool) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
         let uid = current_uid();
         let directory = private_directory();
@@ -2404,9 +2467,10 @@ impl RunHarness {
                 retention: Default::default(),
             });
             let audit = Arc::new(InMemoryAuditLog::new(8).unwrap());
+            install_capture();
             let broker = Broker::new(
                 registry,
-                "broker-test".parse().unwrap(),
+                broker_principal.parse().unwrap(),
                 probe_engine(POLICY, ["caller", "cpetersen"]),
                 ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)]).unwrap(),
                 identities(),
@@ -2416,7 +2480,7 @@ impl RunHarness {
             .unwrap();
             (Arc::new(broker), audit)
         } else {
-            broker().await
+            broker(broker_principal).await
         };
         let peers = BTreeMap::from([(
             uid,
@@ -2451,11 +2515,12 @@ struct SingleRun {
 }
 
 async fn single_run(
+    id: &str,
     word: &str,
     argv: Vec<dekopon_broker_protocol::Arg>,
     mut assets: dekopon_broker_protocol::InvokeAssets,
 ) -> SingleRun {
-    let harness = RunHarness::start("caller").await;
+    let harness = RunHarness::start("caller", id).await;
     let (stdout, mut reader) = UnixStream::pair().unwrap();
     assets.streams = Some(dekopon_broker_protocol::Streams {
         stdin: None,
@@ -2466,7 +2531,7 @@ async fn single_run(
         .run(
             Some(session()),
             dekopon_broker_protocol::RunRequest {
-                invocation: "single-run".parse().unwrap(),
+                invocation: id.parse().unwrap(),
                 trace_parent: TRACE_PARENT.parse().unwrap(),
                 word: word.to_owned(),
                 argv,
@@ -2511,6 +2576,7 @@ async fn the_guest_parses_argv_with_references_as_text() {
         output,
         audits,
     } = single_run(
+        "run-argv-references",
         "probe",
         vec![
             Arg::Text("upper".to_owned()),
@@ -2549,6 +2615,7 @@ async fn an_ungranted_proposal_answers_not_granted() {
         output,
         audits,
     } = single_run(
+        "run-ungranted-proposal",
         "probe",
         vec![
             Arg::Text("count".to_owned()),
@@ -2573,7 +2640,7 @@ async fn an_unknown_word_answers_not_found() {
         outcome,
         output,
         audits,
-    } = single_run("memory", Vec::new(), Default::default()).await;
+    } = single_run("run-unknown-word", "memory", Vec::new(), Default::default()).await;
     assert!(matches!(outcome, RunOutcome::NotFound));
     assert!(output.is_empty());
     assert_eq!(audits, 0);
@@ -2582,7 +2649,7 @@ async fn an_unknown_word_answers_not_found() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invoke_over_the_row_bound_is_refused() {
     use dekopon_broker_protocol::{AssetEncoding, AssetRow, MAX_ASSET_DESCRIPTORS, ProtocolError};
-    let harness = RunHarness::start("caller").await;
+    let harness = RunHarness::start("caller", "broker-row-bound").await;
     let (mut assets, output) = stdio(None);
     assets.rows = (1..=u64::try_from(MAX_ASSET_DESCRIPTORS + 1).unwrap())
         .map(|id| AssetRow {
@@ -2638,7 +2705,7 @@ async fn an_invoke_over_the_row_bound_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_console_scope_refusal_answers_before_the_guest_parses() {
     use dekopon_broker_protocol::{Arg, RunOutcome, RunRequest};
-    let harness = RunHarness::start("dekopon-console").await;
+    let harness = RunHarness::start("dekopon-console", "broker-console-scope-refusal").await;
     let claim = Attestation::for_chat(
         dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent("chat-agent"),
@@ -2715,7 +2782,7 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
             panic!("Run owns dispatch")
         }
     }
-    let harness = RunHarness::start_for("caller", true).await;
+    let harness = RunHarness::start_for("caller", "broker-memory-gate", true).await;
     let invoker = Memory(
         BrokerLeg::connect(harness.client.clone(), Some(session()))
             .await
