@@ -114,10 +114,14 @@ impl ChatTransport for FauxlackTransport {
                     }
                 };
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
-                    pull_request_links: None,
+                    control_text: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
+                    trigger_instructions: None,
                     transport: self.name.clone(),
                     transport_kind: ChatTransportKind::Fauxlack,
-                    subject: user.subject.clone(),
+                    subject: dekopon_core::AttestedSubject::one(user.subject.clone())
+                        .map_err(TransportError::Subject)?,
                     conversation,
                     message_id: MessageId::Native(event.id),
                     text: bound_inbound(&event.text),
@@ -135,6 +139,7 @@ impl ChatTransport for FauxlackTransport {
                         })
                         .collect(),
                     asset_overflow: false,
+                    input_refusal: None,
                     addressed,
                     thread_continuation: None,
                     reply: ReplyTarget::Fauxlack {
@@ -197,6 +202,10 @@ impl Driver {
 }
 #[async_trait]
 impl ChatDriver for Driver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
@@ -213,6 +222,7 @@ impl ChatDriver for Driver {
         if server != self.server.id() {
             return Err(TransportError::Response);
         }
+        let context = reply.footer.as_ref().map(|footer| footer.line().to_owned());
         let (text, files) = self.images(reply).await?;
         self.server
             .publish(Draft {
@@ -220,6 +230,7 @@ impl ChatDriver for Driver {
                 container,
                 thread: thread.as_deref(),
                 text: &text,
+                context: context.as_deref(),
                 files,
                 publication: Publication::Final,
             })
@@ -253,6 +264,7 @@ impl ProgressMessage for Driver {
                 container,
                 thread,
                 text: text.as_str(),
+                context: None,
                 files: Vec::new(),
                 publication: Publication::Progress,
             })
@@ -298,10 +310,14 @@ impl ProgressMessage for Driver {
                 code: "answer-has-attachments".into(),
             });
         }
-        if self
-            .server
-            .progress(&message.id, &reply.text, Progress::Finalize(Vec::new()))
-        {
+        if self.server.progress(
+            &message.id,
+            &reply.text,
+            Progress::Finalize {
+                files: Vec::new(),
+                context: reply.footer.as_ref().map(|footer| footer.line().to_owned()),
+            },
+        ) {
             Ok(())
         } else {
             Err(TransportError::Response)

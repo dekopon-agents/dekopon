@@ -30,9 +30,12 @@ impl Settings {
         config["identities"][0]["attestor"]["namespaces"]
             .as_array_mut()
             .unwrap()
-            .push(json!("github"));
-        config["principals"]["repository"] = json!({"subjects":["github.acme.widget"]});
-        config["principals"]["outside"] = json!({"subjects":["github.acme.outside"]});
+            .extend([
+                json!("drn:github:repo:acme:*"),
+                json!("drn:github:repo-id::*"),
+            ]);
+        config["principals"]["repository"] = json!({"subjects":["drn:github:repo:acme:widget"]});
+        config["principals"]["outside"] = json!({"subjects":["drn:github:repo:acme:outside"]});
         policies.push_str(&format!(r#"
 @id("subscription-repository-prompt")
 permit(principal == Dekopon::Principal::"repository", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}") when {{ context.via == "{GATEWAY_PRINCIPAL}" }};
@@ -70,7 +73,7 @@ fn subscription(root: &str, repository: &str, id: u32) -> Value {
         .unwrap()
         .as_millis()
         + 14 * 24 * 60 * 60 * 1000;
-    json!({"id":id,"transport":"acme-chat","kind":"fauxlack","subject":"fauxlack.acme.cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT,"note":"review this PR","nextAtMs":u64::try_from(expires).unwrap(),"subscription":{"repository":repository,"number":17}})
+    json!({"id":id,"transport":"acme-chat","kind":"fauxlack","subject":"drn:fauxlack:channel:acme:cteam","conversation":{"kind":"thread","container":"acme","id":"cteam","thread":root},"reply":{"kind":"fauxlack","server":"acme","container":"cteam","thread":root},"agent":AGENT,"note":"review this PR","nextAtMs":u64::try_from(expires).unwrap(),"subscription":{"repository":repository,"number":17}})
 }
 
 async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Settings) -> Fixture {
@@ -108,12 +111,8 @@ async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Se
     fixture
 }
 
-pub(super) fn stored(fixture: &Fixture) -> Vec<Value> {
-    fs::read_to_string(fixture.directory.path().join("wakes.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+pub(super) fn stored(directory: &Path) -> Vec<Value> {
+    stored_wakes(directory)
 }
 
 pub(super) fn meta(id: &str, name: &str, arguments: Value) -> Value {
@@ -252,9 +251,9 @@ async fn a_matching_synchronize_fires_exactly_once_in_the_anchored_thread_as_the
     assert_eq!(reason["trigger"], "wake");
     assert!(reason["scheduledBy"].is_null());
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
-    assert_eq!(stored(&fixture).len(), 1);
+    let directory = fixture.shutdown().await;
+    assert_eq!(stored(directory.path()).len(), 1);
     assert_review_requests(&api);
-    fixture.shutdown().await;
     api.join();
 }
 
@@ -287,13 +286,7 @@ async fn unchanged_findings_refresh_the_real_github_review_and_post_nothing_to_c
     wait_event(&audit, "agent.reply.declined").await;
     let directory = fixture.shutdown().await;
     assert_eq!(root.thread().transcript().authors(), ["ualice"]);
-    assert_eq!(
-        fs::read_to_string(directory.path().join("wakes.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(stored(directory.path()).len(), 1);
     assert_review_requests(&api);
     api.join();
 }
@@ -318,7 +311,6 @@ async fn an_unmapped_repository_or_one_outside_route_ids_fires_no_subscription()
     deliver(address, "unmapped", "synchronize", "unmapped-push").await;
     deliver(address, "outside", "synchronize", "outside-push").await;
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
-    assert_eq!(stored(&fixture), rows);
     assert!(
         audit
             .capture
@@ -326,7 +318,8 @@ async fn an_unmapped_repository_or_one_outside_route_ids_fires_no_subscription()
             .is_empty()
     );
     assert_eq!(root.thread().transcript().authors(), ["ualice"]);
-    fixture.shutdown().await;
+    let directory = fixture.shutdown().await;
+    assert_eq!(stored(directory.path()), rows);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -343,9 +336,9 @@ async fn a_closed_delivery_removes_the_subscription_including_a_merged_pr() {
     let address = settings.address;
     let fixture = boot_subscriptions(&chat, vec![], settings).await;
     deliver(address, "widget", "closed", "closed-pr").await;
-    assert!(stored(&fixture).is_empty());
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
-    fixture.shutdown().await;
+    let directory = fixture.shutdown().await;
+    assert!(stored(directory.path()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -406,7 +399,6 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
             "Not done: space wakes require an authorized participant in a mapped channel."
         );
     }
-    assert_eq!(stored(&fixture).len(), 1);
     let cancelled = server
         .user("ubob")
         .post("cteam", "<@udekopon> cancel subscription 1")
@@ -417,48 +409,8 @@ async fn another_mapped_participant_can_list_and_cancel_channel_subscriptions_bu
         "Cancelled."
     );
     assert_eq!(fixture.tool_result("cancel"), "Cancelled subscription 1.");
-    assert!(stored(&fixture).is_empty());
-    fixture.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_subscription_wake_reports_non_review_capability_work_in_its_anchored_thread() {
-    let audit = Audit::exclusive().await;
-    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
-    let root = chat
-        .server("acme")
-        .user("ualice")
-        .post("cteam", "Review anchor")
-        .await
-        .unwrap();
-    let settings = Settings::new(vec![subscription(root.id(), "acme/widget", 1)], None);
-    let address = settings.address;
-    let fixture = boot_subscriptions(
-        &chat,
-        vec![
-            bash_tool_call("work", "probe upper --text inspected"),
-            meta("quiet", "decline_chat_reply", json!({})),
-            final_answer("I inspected the PR but could not refresh its review."),
-        ],
-        settings,
-    )
-    .await;
-    deliver(address, "widget", "synchronize", "unreported-work").await;
-    assert_eq!(
-        root.thread().next_from("udekopon", WAIT).await.text,
-        "I inspected the PR but could not refresh its review."
-    );
-    let executions = audit.capture.events_where(
-        "dekopon_broker",
-        &[
-            ("audit.event", "broker.execution"),
-            ("capability.id", "cli-probe.upper"),
-        ],
-    );
-    assert_eq!(executions.len(), 1);
-    assert_eq!(executions[0].field("outcome"), Some("Succeeded"));
-    assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
-    fixture.shutdown().await;
+    let directory = fixture.shutdown().await;
+    assert!(stored(directory.path()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

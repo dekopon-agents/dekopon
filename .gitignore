@@ -9,6 +9,8 @@
 /examples/providers/memory-chat-provider.wasm.sha256
 /examples/providers/gh-provider.wasm
 /examples/providers/gh-provider.wasm.sha256
+/examples/providers/follow-provider.wasm
+/examples/providers/follow-provider.wasm.sha256
 .DS_Store
 *.swp
 *.swo
@@ -18,15 +20,9 @@
 coverage/
 __pycache__/
 
-# The conditional-write walkthrough tells a reader to copy the .example beside this path and paste
-# a live API bearer token into it. Ignoring it here means following the walkthrough cannot commit a
-# secret, which examples/conditional-write/README.md promises it cannot.
-/examples/conditional-write/broker-credentials.yaml
-
 # Code-review artifacts; system of record is the vagus vault, not git history.
 /docs/review-2026-07/
 
 # Container image build input, in case a release is ever extracted into the checkout rather than
-# into the scratch directory ci/stage-image-context.sh stages. Never repository content; see
-# docs/container-image.md.
+# into the scratch directory ci/stage-image-context.sh stages. Never repository content.
 /dist/

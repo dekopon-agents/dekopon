@@ -1,6 +1,3 @@
-//! Ingest credentials are read only from OTEL_EXPORTER_OTLP_HEADERS by the SDK itself; this crate
-//! never accepts a token as an argument or attaches one to a span or log field.
-
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![cfg_attr(
     test,
@@ -10,6 +7,8 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
+#[cfg(feature = "egress")]
+pub mod egress;
 #[cfg(feature = "exporter")]
 mod exporter;
 #[cfg(feature = "exporter")]
@@ -23,11 +22,15 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 #[cfg(feature = "exporter")]
 pub use exporter::{CA_CERTIFICATE_ENV, ExporterSettings, TelemetryError, Transport};
+#[cfg(all(unix, feature = "cli"))]
+pub use install::LogFileArgs;
 #[cfg(feature = "exporter")]
 pub use install::{
     Console, ConsoleFilter, ConsoleFormat, ConsoleWriter, Install, InstallError, ShutdownError,
-    TelemetryGuard, optional_logger_provider, optional_tracer_provider,
+    TelemetryGuard, optional_logger_provider,
 };
+#[cfg(all(unix, feature = "exporter"))]
+pub use install::{LogFile, LogFileError, LogFileOperation};
 
 #[derive(Clone, Debug)]
 pub struct EventStringArray<V = String> {
@@ -152,31 +155,43 @@ mod tests {
 }
 
 #[cfg(test)]
-mod aggregation_tests {
-    use opentelemetry::trace::TracerProvider as _;
+mod span_sink {
     use opentelemetry_sdk::{
         error::OTelSdkResult,
         trace::{SdkTracerProvider, SpanData, SpanExporter},
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
-    use tracing_subscriber::prelude::*;
 
     #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-    impl SpanExporter for Exported {
+    pub(crate) struct SpanSink(pub(crate) Arc<Mutex<Vec<SpanData>>>);
+
+    impl SpanExporter for SpanSink {
         async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
             self.0.lock().extend(batch);
             Ok(())
         }
     }
 
+    pub(crate) fn exporting_provider() -> (SdkTracerProvider, SpanSink) {
+        let sink = SpanSink::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(sink.clone())
+            .build();
+        (provider, sink)
+    }
+}
+
+#[cfg(test)]
+mod aggregation_tests {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    use crate::span_sink::exporting_provider;
+
     #[test]
     fn collected_execution_exports_lead_parent_and_every_constituent_link() {
-        let exported = Exported::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exported.clone())
-            .build();
+        let (provider, exported) = exporting_provider();
         let subscriber = tracing_subscriber::registry()
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("aggregation-test")));
         tracing::subscriber::with_default(subscriber, || {

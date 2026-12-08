@@ -86,10 +86,6 @@ Object names.
 {{- printf "%s-gateway-config" (include "dekopon.fullname" .) -}}
 {{- end -}}
 
-{{- define "dekopon.credentialsSecretName" -}}
-{{- printf "%s-credentials" (include "dekopon.fullname" .) -}}
-{{- end -}}
-
 {{- define "dekopon.catalogConfigMapName" -}}
 {{- printf "%s-catalog" (include "dekopon.fullname" .) -}}
 {{- end -}}
@@ -115,10 +111,6 @@ Whether each optional file has a source at all.
 */}}
 {{- define "dekopon.hasPolicies" -}}
 {{- if or .Values.broker.policies.inline .Values.broker.policies.existingSecret -}}true{{- end -}}
-{{- end -}}
-
-{{- define "dekopon.hasCredentials" -}}
-{{- if or .Values.broker.credentials.inline .Values.broker.credentials.existingSecret -}}true{{- end -}}
 {{- end -}}
 
 {{- define "dekopon.hasSecretMap" -}}
@@ -242,12 +234,7 @@ logic.
 {{- end }}
 {{- end -}}
 
-{{/*
-The files the init container turns into real owner-only regular files, as a YAML list of
-{file, secret, key}. The projected source volume and the init script both iterate this, so they
-cannot drift apart.
-*/}}
-{{- define "dekopon.managedFiles" -}}
+{{- define "dekopon.brokerProjectedFiles" -}}
 {{- if not .Values.broker.configDirectory.configMap }}
 - file: broker.yaml
   secret: {{ default (include "dekopon.configSecretName" .) .Values.broker.config.existingSecret }}
@@ -258,16 +245,28 @@ cannot drift apart.
   secret: {{ default (include "dekopon.configSecretName" .) .Values.broker.policies.existingSecret }}
   key: {{ if .Values.broker.policies.existingSecret }}{{ .Values.broker.policies.existingSecretKey }}{{ else }}policies.cedar{{ end }}
 {{- end }}
-{{- if include "dekopon.hasCredentials" . }}
-- file: broker-credentials.yaml
-  secret: {{ default (include "dekopon.credentialsSecretName" .) .Values.broker.credentials.existingSecret }}
-  key: {{ if .Values.broker.credentials.existingSecret }}{{ .Values.broker.credentials.existingSecretKey }}{{ else }}broker-credentials.yaml{{ end }}
-{{- end }}
 {{- if include "dekopon.hasSecretMap" . }}
 - file: secret-map.yaml
   secret: {{ default (include "dekopon.configSecretName" .) .Values.broker.secretMap.existingSecret }}
   key: {{ if .Values.broker.secretMap.existingSecret }}{{ .Values.broker.secretMap.existingSecretKey }}{{ else }}secret-map.yaml{{ end }}
 {{- end }}
+{{- end -}}
+
+{{- define "dekopon.brokerProjectionVolume" -}}
+{{- $names := list -}}
+{{- range .Values.broker.secretSourceVolumes -}}
+{{- $names = append $names .name -}}
+{{- end -}}
+{{- range $index := until (int (add1 (len $names))) -}}
+{{- $name := ternary "broker-config-projection" (printf "broker-config-projection-%d" $index) (eq $index 0) -}}
+{{- if not (has $name $names) -}}
+{{- $name -}}
+{{- break -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "dekopon.bootstrapFiles" -}}
 {{- range .Values.broker.secretBootstrapFiles }}
 - file: {{ .file }}
   secret: {{ .existingSecret }}
@@ -353,6 +352,49 @@ explicit drainBudget assumption rather than silently using the daemon's 120000 m
 {{- end -}}
 {{- end -}}
 
+{{/* A skill name becomes the mount path the gateway loads by name, so keys follow the SkillId
+grammar. */}}
+{{- define "dekopon.validateSkills" -}}
+{{- $problems := list -}}
+{{- if hasKey .Values.configCheck.gateway "skillsConfigMap" -}}
+{{- $problems = append $problems "configCheck.gateway.skillsConfigMap is removed; give each candidate skill its own ConfigMap as configCheck.gateway.skills.<skill>: {configMap, items?}" -}}
+{{- end -}}
+{{- range $name, $skills := dict "gateway.skills" .Values.gateway.skills "configCheck.gateway.skills" .Values.configCheck.gateway.skills -}}
+{{- $shape := printf "%s.<skill>: {configMap, items?}" $name -}}
+{{- if not (or (kindIs "map" $skills) (kindIs "invalid" $skills)) -}}
+{{- $problems = append $problems (printf "%s must be a map keyed by skill name, %s" $name $shape) -}}
+{{- else -}}
+{{- range $skill, $entry := $skills -}}
+{{- if kindIs "invalid" $entry -}}
+{{- else if or (eq $skill "configMap") (eq $skill "items") -}}
+{{- $problems = append $problems (printf "%s.%s is a removed single-ConfigMap key; give each skill its own ConfigMap as %s" $name $skill $shape) -}}
+{{- else if or (gt (len $skill) 64) (not (regexMatch "^[a-z0-9]+(-[a-z0-9]+)*$" $skill)) -}}
+{{- $problems = append $problems (printf "%s key %q is not a skill name: lowercase letters, digits and single inner hyphens, at most 64 characters" $name $skill) -}}
+{{- else if or (not (kindIs "map" $entry)) (not (kindIs "string" $entry.configMap)) (not $entry.configMap) -}}
+{{- $problems = append $problems (printf "%s.%s needs a non-empty configMap, %s" $name $skill $shape) -}}
+{{- else if not (or (kindIs "slice" $entry.items) (kindIs "invalid" $entry.items)) -}}
+{{- $problems = append $problems (printf "%s.%s.items must be a list of {key, path}, %s" $name $skill $shape) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $problems -}}
+{{- fail (printf "skills are misconfigured: %s" (join "; " $problems)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Volume names count over the sorted skill names: a 64-byte name plus a prefix would pass the
+63-byte volume-name limit. */}}
+{{- define "dekopon.skillVolumes" -}}
+{{- $volumes := list -}}
+{{- range $skill, $entry := . -}}
+{{- if not (kindIs "invalid" $entry) -}}
+{{- $volumes = append $volumes (dict "volume" (printf "skills-%d" (len $volumes)) "skill" $skill "configMap" $entry.configMap "items" (default (list) $entry.items)) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $volumes -}}
+{{- end -}}
+
 {{/*
 Startup guards. Every one of these is a configuration mistake whose only other symptom is a pod
 that starts and then refuses to serve, which is much harder to read than a template error.
@@ -406,9 +448,6 @@ that starts and then refuses to serve, which is much harder to read than a templ
 {{- if and .Values.broker.policies.inline .Values.broker.policies.existingSecret -}}
 {{- fail "broker.policies.inline and broker.policies.existingSecret are mutually exclusive" -}}
 {{- end -}}
-{{- if and .Values.broker.credentials.inline .Values.broker.credentials.existingSecret -}}
-{{- fail "broker.credentials.inline and broker.credentials.existingSecret are mutually exclusive" -}}
-{{- end -}}
 {{- if and .Values.broker.secretMap.inline .Values.broker.secretMap.existingSecret -}}
 {{- fail "broker.secretMap.inline and broker.secretMap.existingSecret are mutually exclusive" -}}
 {{- end -}}
@@ -417,9 +456,6 @@ that starts and then refuses to serve, which is much harder to read than a templ
 {{- if .Values.broker.config.inline -}}
 {{- if and (regexMatch "(?m)^[[:space:]]*policiesPath:" .Values.broker.config.inline) (not (include "dekopon.hasPolicies" .)) -}}
 {{- fail "broker.config.inline names policiesPath but no policy set was supplied; set broker.policies.inline or broker.policies.existingSecret" -}}
-{{- end -}}
-{{- if and (regexMatch "(?m)^[[:space:]]*credentialsPath:" .Values.broker.config.inline) (not (include "dekopon.hasCredentials" .)) -}}
-{{- fail "broker.config.inline names credentialsPath but no credentials were supplied; set broker.credentials.inline or broker.credentials.existingSecret" -}}
 {{- end -}}
 {{- if and (regexMatch "(?m)^[[:space:]]*secretMapPath:" .Values.broker.config.inline) (not (include "dekopon.hasSecretMap" .)) -}}
 {{- fail "broker.config.inline names secretMapPath but no secret map was supplied; set broker.secretMap.inline or broker.secretMap.existingSecret" -}}
@@ -510,6 +546,9 @@ answers every probe `unauthenticated`, and never becomes ready. */}}
 {{- if or (eq .Values.gateway.chatgpt.subdir ".") (eq .Values.gateway.chatgpt.subdir "..") -}}
 {{- fail "gateway.chatgpt.subdir must not be . or .." -}}
 {{- end -}}
+{{- if eq .Values.gateway.chatgpt.subdir "config-check" -}}
+{{- fail "gateway.chatgpt.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.gateway.chatgpt.fileName) -}}
 {{- fail (printf "gateway.chatgpt.fileName must be one path segment, got %q" .Values.gateway.chatgpt.fileName) -}}
 {{- end -}}
@@ -533,6 +572,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- end -}}
 {{- if or (eq .Values.broker.chatgpt.subdir ".") (eq .Values.broker.chatgpt.subdir "..") -}}
 {{- $problems = append $problems "broker.chatgpt.subdir must not be . or .." -}}
+{{- end -}}
+{{- if eq .Values.broker.chatgpt.subdir "config-check" -}}
+{{- $problems = append $problems "broker.chatgpt.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.broker.chatgpt.fileName) -}}
 {{- $problems = append $problems (printf "broker.chatgpt.fileName must be one path segment, got %q" .Values.broker.chatgpt.fileName) -}}
@@ -587,6 +629,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "gateway.journal.subdir must be one non-dot path segment joined onto paths.stateDir, got %q" $subdir) -}}
 {{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "gateway.journal.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- $taken := dict "gateway.chatgpt.subdir" (and (include "dekopon.chatgptEnabled" .) .Values.gateway.chatgpt.subdir) "broker.chatgpt.subdir" (and (include "dekopon.brokerChatgptEnabled" .) .Values.broker.chatgpt.subdir) "broker.providerSet.subdir" (and (include "dekopon.providerSetEnabled" .) .Values.broker.providerSet.subdir) -}}
 {{- range $name, $other := $taken -}}
 {{- if eq $other $subdir -}}
@@ -609,6 +654,9 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- $subdir := .Values.gateway.wakes.subdir -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "gateway.wakes.subdir must be one non-dot path segment joined onto paths.stateDir, got %q" $subdir) -}}
+{{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "gateway.wakes.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
 {{- end -}}
 {{- $taken := dict "gateway.journal.subdir" (and (include "dekopon.journalEnabled" .) .Values.gateway.journal.subdir) "gateway.chatgpt.subdir" (and (include "dekopon.chatgptEnabled" .) .Values.gateway.chatgpt.subdir) "broker.chatgpt.subdir" (and (include "dekopon.brokerChatgptEnabled" .) .Values.broker.chatgpt.subdir) "broker.providerSet.subdir" (and (include "dekopon.providerSetEnabled" .) .Values.broker.providerSet.subdir) -}}
 {{- range $name, $other := $taken -}}
@@ -638,6 +686,9 @@ same reason: an operator who fixes one only to be told about the next has to rol
 {{- $subdir := .Values.broker.providerSet.subdir -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9._-]+$" $subdir)) (eq $subdir ".") (eq $subdir "..") -}}
 {{- $problems = append $problems (printf "broker.providerSet.subdir must be one non-dot path segment joined onto paths.stateDir, got %q; the lock and the store have to live on the claim" $subdir) -}}
+{{- end -}}
+{{- if eq $subdir "config-check" -}}
+{{- $problems = append $problems "broker.providerSet.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate lock there and the running broker would restart onto it" -}}
 {{- end -}}
 {{- if and (include "dekopon.brokerChatgptEnabled" .) (eq $subdir .Values.broker.chatgpt.subdir) -}}
 {{- $problems = append $problems (printf "broker.providerSet.subdir and broker.chatgpt.subdir are both %q; they are separate subtrees of one claim and the broker would mount the same directory twice" $subdir) -}}
@@ -692,12 +743,7 @@ broker that lands mid-invocation. */}}
 {{- fail (printf "terminationGracePeriodSeconds is %d, but the containers stop in sequence: %s, and drainBudget.bufferSeconds adds %d s for SIGTERM delivery, telemetry flush, and the sidecar stop that only begins once the gateway's container is gone. That needs %d seconds. At %d the kubelet SIGKILLs whichever daemon is still draining, which for the broker is mid-invocation. Raise terminationGracePeriodSeconds to %d, or lower a shutdownGraceMs." $budgetSeconds $drains $bufferSeconds $requiredSeconds $budgetSeconds $requiredSeconds) -}}
 {{- end -}}
 
-{{- if and .Values.gateway.skills.configMap (not .Values.gateway.skills.items) -}}
-{{- fail "gateway.skills.configMap requires gateway.skills.items mapping keys to nested skill paths" -}}
-{{- end -}}
-{{- if and .Values.gateway.skills.items (not .Values.gateway.skills.configMap) -}}
-{{- fail "gateway.skills.items requires gateway.skills.configMap" -}}
-{{- end -}}
+{{- include "dekopon.validateSkills" . -}}
 
 {{- $chartPaths := dict "paths.skillsDir" .Values.paths.skillsDir "brokerAssets.rootPath" .Values.brokerAssets.rootPath "paths.gatewayConfigDir" .Values.paths.gatewayConfigDir "paths.configDir" .Values.paths.configDir "paths.runtimeDir" .Values.paths.runtimeDir "paths.stateDir" .Values.paths.stateDir "paths.catalogDir" .Values.paths.catalogDir -}}
 {{- range $name, $path := $chartPaths -}}
@@ -719,6 +765,9 @@ broker that lands mid-invocation. */}}
 {{- end -}}
 
 {{- $records := .Values.broker.oauth2Records -}}
+{{- if eq $records.subdir "config-check" -}}
+{{- fail "broker.oauth2Records.subdir must not be config-check, the broker config-check directory: the config-check hook writes its candidate output there" -}}
+{{- end -}}
 {{- if or (not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*$" $records.subdir)) (eq $records.subdir .Values.broker.chatgpt.subdir) (eq $records.subdir .Values.gateway.chatgpt.subdir) (eq $records.subdir .Values.broker.providerSet.subdir) (eq $records.subdir .Values.gateway.journal.subdir) (eq $records.subdir .Values.gateway.wakes.subdir) -}}
 {{- fail "broker.oauth2Records.subdir must be a distinct non-dot state-claim segment" -}}
 {{- end -}}
@@ -730,7 +779,7 @@ broker that lands mid-invocation. */}}
 {{- fail (printf "broker.oauth2Records.mountPath overlaps %s" $name) -}}
 {{- end -}}
 {{- end -}}
-{{- $bootstrapNames := dict "broker.yaml" true "policies.cedar" true "broker-credentials.yaml" true "secret-map.yaml" true "gatewayd.yaml" true "broker.d" true -}}
+{{- $bootstrapNames := dict "broker.yaml" true "policies.cedar" true "secret-map.yaml" true "gatewayd.yaml" true "broker.d" true -}}
 {{- range (include "dekopon.seedFiles" . | fromYamlArray) -}}
 {{- $_ := set $bootstrapNames .source true -}}
 {{- end -}}
@@ -747,7 +796,7 @@ broker that lands mid-invocation. */}}
 {{- $_ := set $bootstrapNames .file true -}}
 {{- end -}}
 
-{{- $secretSourceNames := dict "broker-config-directory" true "broker-assets" true "gateway-config" true "gateway-tmp" true "config-source" true "config" true "runtime" true "state" true "tmp" true "catalog" true "provider-storage" true "skills" true -}}
+{{- $secretSourceNames := dict "broker-config-directory" true "broker-assets" true "gateway-config" true "gateway-tmp" true "config-source" true "config" true "runtime" true "state" true "tmp" true "catalog" true "provider-storage" true -}}
 {{- range .Values.broker.privateFiles -}}
 {{- if or (not .file) (not .existingSecret) (not .existingSecretKey) (not (regexMatch "^[A-Za-z0-9_-][A-Za-z0-9._-]*$" .file)) -}}
 {{- fail "each broker.privateFiles entry requires a safe file segment, existingSecret and existingSecretKey" -}}
@@ -764,6 +813,9 @@ broker that lands mid-invocation. */}}
 {{- end -}}
 {{- if hasKey $secretSourceNames .name -}}
 {{- fail (printf "broker.secretSourceVolumes duplicates name %q" .name) -}}
+{{- end -}}
+{{- if regexMatch "^skills-[0-9]+$" .name -}}
+{{- fail (printf "broker.secretSourceVolumes name %q is reserved for skill volumes" .name) -}}
 {{- end -}}
 {{- $_ := set $secretSourceNames .name true -}}
 {{- if or (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" .name)) (gt (len .name) 63) -}}
@@ -846,6 +898,7 @@ Arguments: dict "ctx" $ "sidecar" bool
   {{- end }}
   image: {{ include "dekopon.image" $ }}
   imagePullPolicy: {{ $.Values.image.pullPolicy }}
+  terminationMessagePolicy: File
   # No ENTRYPOINT in the image: the command selects which of the four binaries runs.
   command: ["dekopon-brokerd"]
   args: ["--config", "{{ $.Values.paths.configDir }}/{{ if $.Values.broker.configDirectory.configMap }}broker.d{{ else }}broker.yaml{{ end }}"{{- range include "dekopon.runtimeArgs" (dict "ctx" $ "daemon" "broker") | fromJsonArray }}, {{ . | quote }}{{- end }}]
@@ -879,6 +932,11 @@ Arguments: dict "ctx" $ "sidecar" bool
     - name: config
       mountPath: {{ $.Values.paths.configDir }}
       readOnly: true
+{{- if include "dekopon.brokerProjectedFiles" $ }}
+    - name: {{ include "dekopon.brokerProjectionVolume" $ }}
+      mountPath: {{ $.Values.paths.configDir }}/.@live
+      readOnly: true
+{{- end }}
     - name: runtime
       mountPath: {{ $.Values.paths.runtimeDir }}
 {{- if include "dekopon.brokerChatgptEnabled" $ }}

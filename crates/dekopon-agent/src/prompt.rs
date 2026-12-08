@@ -60,8 +60,6 @@ pub const DECLINE_REPLY_TOOL_NAME: &str = "decline_chat_reply";
 const MAX_TOOL_CALLS_PER_TURN: usize = 10;
 
 const MAX_TEXTUAL_ASSET_BYTES: usize = dekopon_process::DEFAULT_MAX_OUTPUT_BYTES;
-/// Capped at the shell's own output limit so a larger asset would end the session with a provider
-/// context-length rejection instead of an answer.
 const OPTIONAL_REPLY_INSTRUCTION: &str = "This message was not addressed to you. Default to silence. Only if you can \
 help with a specific, useful contribution, reply. For thanks, side talk, or when you cannot help, call \
 `decline_chat_reply` before doing any capability work. After capability work, report what happened \
@@ -70,9 +68,13 @@ instead of declining, even if you requested to leave the conversation.";
 const DECLINE_AFTER_WORK_RESULT: &str = "Not declined: a capability already ran, so reply with what \
 happened. None of this turn's tool calls ran.";
 
-/// Returns no Result because a script failure is an outcome the model recovers from, like a nonzero
-/// exit code, not a reason to end the session.
+pub const INSPECT_AGENT_CONFIG_CAPABILITY: &str = "gateway-actions.inspect-agent-config";
+
 pub trait ScriptRuntime {
+    fn authorize_host_action(&self, _capability: &str, _input: Value) -> bool {
+        false
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome;
 
     fn capability_calls_used(&self) -> u32;
@@ -125,7 +127,6 @@ pub trait AssetSource {
         AssetRequest::default()
     }
 
-    /// Asked once per session; the answer fixes whether the session offers the fetch tool.
     fn offers_fetch(&self) -> bool;
 }
 
@@ -143,9 +144,7 @@ pub trait CancellationProbe: Send + Sync {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Steer {
-    /// `recorded` is what history keeps; `prompt` may add gateway notes that only this turn needs.
     Person { prompt: String, recorded: String },
-    /// Reaches the model but never the recorded turn: it is not the person's words.
     Notice(String),
 }
 
@@ -163,14 +162,10 @@ pub enum Handoff {
 }
 
 pub trait SteerSource: Send + Sync {
-    /// Moves every queued steer out, oldest first, as finished user text. Empty when none.
     fn take(&self) -> Vec<Steer>;
 
-    /// Takes queued steers, or seals when none are queued; the check and the seal are one step, so
-    /// no steer can arrive between them unread.
     fn seal_or_take(&self) -> Handoff;
 
-    /// Idempotent: a mailbox already sealed or stopped reports that outcome again.
     fn seal(&self) -> Seal;
 }
 
@@ -305,22 +300,21 @@ pub struct PromptOutcome {
     pub suggestions: Vec<ImprovementSuggestion>,
 }
 
-pub fn run_prompt<M, R>(
-    model: &M,
+pub fn run_prompt<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     prompt: &str,
     system: Option<&str>,
     limits: PromptLimits,
 ) -> Result<PromptOutcome, PromptError>
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     run_prompt_with_history(model, runtime, prompt, system, limits, &[]).0
 }
 
-pub fn run_prompt_with_history<M, R>(
-    model: &M,
+pub fn run_prompt_with_history<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     prompt: &str,
     system: Option<&str>,
@@ -328,7 +322,6 @@ pub fn run_prompt_with_history<M, R>(
     prior: &[ModelMessage],
 ) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     run_prompt_with_history_and_options(
@@ -346,8 +339,8 @@ where
     clippy::too_many_arguments,
     reason = "reshaped by the unit that next rewrites this"
 )]
-pub fn run_prompt_with_history_and_options<M, R>(
-    model: &M,
+pub fn run_prompt_with_history_and_options<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     prompt: &str,
     system: Option<&str>,
@@ -356,7 +349,6 @@ pub fn run_prompt_with_history_and_options<M, R>(
     options: &CompletionOptions,
 ) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     run_prompt_session(
@@ -426,6 +418,7 @@ pub struct SessionInputs<'a> {
     usage_observer: Option<&'a dyn ModelUsageObserver>,
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
+    authorize_agent_config: bool,
     wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
@@ -434,6 +427,7 @@ pub struct SessionInputs<'a> {
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
+    authorize_wakes: bool,
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
@@ -460,6 +454,7 @@ impl<'a> SessionInputs<'a> {
             usage_observer: None,
             agent: None,
             agent_config: None,
+            authorize_agent_config: false,
             wake_reason: None,
             cancellation: None,
             steering: None,
@@ -468,6 +463,7 @@ impl<'a> SessionInputs<'a> {
             skills: &[],
             progress_notes: false,
             wakes: None,
+            authorize_wakes: false,
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
@@ -499,6 +495,13 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
         self.recorded = Some(recorded);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_authorized_wakes(mut self, wakes: &'a dyn WakeRegistrar) -> Self {
+        self.wakes = Some(wakes);
+        self.authorize_wakes = true;
         self
     }
 
@@ -566,6 +569,13 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
+    pub const fn with_authorized_agent_config(mut self, config: &'a AgentConfigView) -> Self {
+        self.agent_config = Some(config);
+        self.authorize_agent_config = true;
+        self
+    }
+
+    #[must_use]
     pub const fn with_agent(mut self, agent: &'a str) -> Self {
         self.agent = Some(agent);
         self
@@ -616,6 +626,7 @@ struct SessionExtensions<'a> {
     usage_observer: Option<&'a dyn ModelUsageObserver>,
     agent: Option<&'a str>,
     agent_config: Option<&'a AgentConfigView>,
+    authorize_agent_config: bool,
     wake_reason: Option<&'a WakeReasonView>,
     cancellation: Option<&'a dyn CancellationProbe>,
     steering: Option<&'a dyn SteerSource>,
@@ -624,18 +635,18 @@ struct SessionExtensions<'a> {
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
+    authorize_wakes: bool,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     native_asset_bytes: usize,
 }
 
-pub fn run_prompt_session<M, R>(
-    model: &M,
+pub fn run_prompt_session<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     inputs: SessionInputs<'_>,
     prior: &[ModelMessage],
 ) -> (Result<PromptOutcome, PromptError>, Option<CapturedTurn>)
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     let SessionInputs {
@@ -649,6 +660,7 @@ where
         usage_observer,
         agent,
         agent_config,
+        authorize_agent_config,
         wake_reason,
         cancellation,
         steering,
@@ -657,6 +669,7 @@ where
         skills,
         progress_notes,
         wakes,
+        authorize_wakes,
         capture_cap,
         memory_tools,
         memory_notice,
@@ -682,17 +695,21 @@ where
         ReplyMode::Required => {}
         ReplyMode::Optional => messages.push(ModelMessage::system(OPTIONAL_REPLY_INSTRUCTION)),
         ReplyMode::QuietDigest => messages.push(ModelMessage::system(
-            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never Slack mentions."
+            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions."
         )),
         ReplyMode::QuietReview(_) => messages.push(ModelMessage::system(
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed."
         )),
     }
+    let stable_system = messages.len();
     if let Some(notice) = memory_notice {
         messages.push(ModelMessage::system(notice.text()));
     }
     messages.extend_from_slice(prior);
-    let options = options.clone().with_stable_prefix(messages.len());
+    let options = options
+        .clone()
+        .with_stable_prefix(messages.len())
+        .with_stable_system(stable_system);
     messages.push(ModelMessage::user(prompt));
 
     let mut record = RecordBuilder::new(recorded.unwrap_or(prompt), model.model_key(), capture_cap);
@@ -711,6 +728,7 @@ where
             usage_observer,
             agent,
             agent_config,
+            authorize_agent_config,
             wake_reason,
             cancellation,
             steering,
@@ -719,20 +737,20 @@ where
             skills,
             progress_notes,
             wakes,
+            authorize_wakes,
         },
     );
     (result, Some(record.finish()))
 }
 
-fn run_session<M, R>(
-    model: &M,
+fn run_session<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     messages: Vec<ModelMessage>,
     limits: PromptLimits,
     extensions: SessionExtensions<'_>,
 ) -> Result<PromptOutcome, PromptError>
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     let progress = extensions.progress;
@@ -772,8 +790,8 @@ fn emit(progress: Option<&dyn ProgressSink>, event: ProgressEvent) {
     }
 }
 
-fn run_turns<M, R>(
-    model: &M,
+fn run_turns<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     messages: Vec<ModelMessage>,
     limits: PromptLimits,
@@ -781,7 +799,6 @@ fn run_turns<M, R>(
     mut lease: MailboxLease<'_>,
 ) -> Result<PromptOutcome, PromptError>
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     let result = turns(model, runtime, messages, limits, extensions, &mut lease);
@@ -795,8 +812,8 @@ where
     clippy::too_many_lines,
     reason = "reshaped by the unit that next rewrites this"
 )]
-fn turns<M, R>(
-    model: &M,
+fn turns<R>(
+    model: &dyn ChatModel,
     runtime: &R,
     mut messages: Vec<ModelMessage>,
     limits: PromptLimits,
@@ -804,7 +821,6 @@ fn turns<M, R>(
     lease: &mut MailboxLease<'_>,
 ) -> Result<PromptOutcome, PromptError>
 where
-    M: ChatModel + ?Sized,
     R: ScriptRuntime + ?Sized,
 {
     let SessionExtensions {
@@ -815,6 +831,7 @@ where
         usage_observer,
         agent,
         agent_config,
+        authorize_agent_config,
         wake_reason,
         cancellation,
         steering: _,
@@ -823,6 +840,7 @@ where
         skills,
         progress_notes,
         wakes,
+        authorize_wakes,
         memory_tools,
         native_asset_bytes,
     } = extensions;
@@ -866,7 +884,7 @@ where
     let _session = session_span.enter();
     let session_started = Instant::now();
     let mut script_calls = 0_u32;
-    let mut capability_invocations = 0_u32;
+    let calls_before = runtime.capability_calls_used();
     let mut tool_calls = 0_u32;
     let mut transcribed = Vec::new();
     let mut asset_bytes = AssetBytes {
@@ -878,6 +896,7 @@ where
     let mut skill_reads = SkillReads::default();
     let mut suggestions = Vec::new();
 
+    let mut models = Vec::new();
     let mut completed_turns = 0;
     loop {
         if completed_turns == limits.max_steps {
@@ -919,6 +938,10 @@ where
             source.prepare_request(&mut request_messages, asset_bytes.text)
         });
         let inventory = asset_request.inventory;
+        let upstream = model.model_key().upstream().to_owned();
+        if !models.contains(&upstream) {
+            models.push(upstream);
+        }
         let completion = {
             let mut on_event = |event| stream.observe(event);
             model.complete(&request_messages, &model_tools, options, &mut on_event)
@@ -1133,6 +1156,7 @@ where
             emit(
                 progress,
                 ProgressEvent::Finished {
+                    models,
                     outcome: SessionOutcome::Answered,
                     elapsed: session_started.elapsed(),
                     turns: model_turns,
@@ -1144,7 +1168,7 @@ where
                 disposition: ReplyDisposition::Send,
                 model_turns,
                 script_calls,
-                capability_invocations,
+                capability_invocations: runtime.capability_calls_used(),
                 suggestions,
             });
         }
@@ -1180,7 +1204,8 @@ where
                     decline_reply_argument(&call.function.name, &call.function.arguments)?;
                 }
             }
-            if reply_mode.permits_decline(capability_invocations) {
+            let capability_invocations = runtime.capability_calls_used();
+            if reply_mode.permits_decline(capability_invocations.saturating_sub(calls_before)) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
                     Seal::Stopped => return Err(PromptError::Cancelled),
@@ -1197,6 +1222,7 @@ where
                 emit(
                     progress,
                     ProgressEvent::Finished {
+                        models,
                         outcome: SessionOutcome::Declined,
                         elapsed: session_started.elapsed(),
                         turns: model_turns,
@@ -1228,6 +1254,7 @@ where
             continue;
         }
 
+        let mut media = Vec::new();
         for (position, call) in turn.tool_calls.into_iter().enumerate() {
             check_cancelled(cancellation)?;
             if call.id.as_str().trim().is_empty() {
@@ -1237,14 +1264,19 @@ where
             if call.function.name == AGENT_CONFIG_TOOL_NAME
                 && let Some(config) = agent_config
             {
-                inspect_agent_config_into(
+                let outcome = inspect_agent_config_into(
                     &mut messages,
                     config,
                     &call,
                     model_turns,
                     &mut agent_config_shown,
+                    || {
+                        !authorize_agent_config
+                            || runtime
+                                .authorize_host_action(INSPECT_AGENT_CONFIG_CAPABILITY, json!({}))
+                    },
                 )?;
-                record.result(&call, &messages, RecordedOutcome::Exit(0));
+                record.result(&call, &messages, outcome);
                 continue;
             }
             if call.function.name == WAKE_REASON_TOOL_NAME
@@ -1299,7 +1331,16 @@ where
             if call.function.name == WAKE_TOOL_NAME
                 && let Some(registrar) = wakes
             {
-                let outcome = wake::wake_into(&mut messages, registrar, &call, model_turns)?;
+                let outcome = wake::wake_into(
+                    &mut messages,
+                    registrar,
+                    &call,
+                    model_turns,
+                    &mut first_rejected_turn,
+                    |capability| {
+                        !authorize_wakes || runtime.authorize_host_action(capability, json!({}))
+                    },
+                )?;
                 record.result(&call, &messages, outcome);
                 continue;
             }
@@ -1307,14 +1348,18 @@ where
                 && let Some(source) = assets
             {
                 let start = messages.len();
-                let outcome =
-                    fetch_asset_into(&mut messages, source, &call, model_turns, &mut asset_bytes)?;
-                if messages[start..]
-                    .iter()
-                    .any(|message| message.parts().is_some())
-                {
+                let (outcome, shown) = fetch_asset_into(
+                    &mut messages,
+                    &media,
+                    source,
+                    &call,
+                    model_turns,
+                    &mut asset_bytes,
+                )?;
+                if let Some(shown) = shown {
                     let id = asset_argument(&call.function.name, &call.function.arguments)?;
                     record.exchange(&call, &format!("chat-asset:{id} was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again."), RecordedOutcome::Exit(0));
+                    media.push(shown);
                 } else {
                     record.result(&call, &messages[start..], outcome);
                 }
@@ -1400,11 +1445,11 @@ where
             };
             check_cancelled(cancellation)?;
             script_calls = script_calls.saturating_add(1);
-            capability_invocations = runtime.capability_calls_used();
             let text = format_script_outcome(&outcome);
             record.exchange(&call, &text, RecordedOutcome::Exit(outcome.exit_code.get()));
             messages.push(ModelMessage::tool(call.id, text));
         }
+        messages.extend(media);
     }
 }
 
@@ -1570,7 +1615,7 @@ fn unknown_tool_feedback(tools: &[ModelTool]) -> String {
     )
 }
 
-fn feed_back_rejection(
+pub(crate) fn feed_back_rejection(
     messages: &mut Vec<ModelMessage>,
     first_rejected_turn: &mut Option<u32>,
     model_turn: u32,
@@ -1688,10 +1733,18 @@ fn inspect_agent_config_into(
     call: &ModelToolCall,
     model_turn: u32,
     already_shown: &mut bool,
-) -> Result<(), PromptError> {
+    authorize: impl FnOnce() -> bool,
+) -> Result<RecordedOutcome, PromptError> {
     if let Err(error) = agent_config_argument(&call.function.name, &call.function.arguments) {
         reject_tool_call(model_turn, call.id.as_str(), error.telemetry_kind(), false);
         return Err(error);
+    }
+    if !authorize() {
+        messages.push(ModelMessage::tool(
+            call.id.clone(),
+            "Configuration inspection is not authorized.".to_owned(),
+        ));
+        return Ok(RecordedOutcome::Refused);
     }
     let result = if *already_shown {
         AGENT_CONFIG_ALREADY_SHOWN.to_owned()
@@ -1711,7 +1764,7 @@ fn inspect_agent_config_into(
     );
     *already_shown = true;
     messages.push(ModelMessage::tool(call.id.clone(), result));
-    Ok(())
+    Ok(RecordedOutcome::Exit(0))
 }
 
 fn decline_reply_argument(tool: &str, arguments: &str) -> Result<(), PromptError> {
@@ -1801,8 +1854,6 @@ fn asset_tool() -> ModelTool {
     }
 }
 
-/// A tool result cannot carry an attachment on either wire format, so the asset always arrives as a
-/// following message; this shape must not be simplified.
 #[derive(Default)]
 struct AssetBytes {
     total: usize,
@@ -1811,11 +1862,12 @@ struct AssetBytes {
 
 fn fetch_asset_into(
     messages: &mut Vec<ModelMessage>,
+    pending_media: &[ModelMessage],
     source: &dyn AssetSource,
     call: &ModelToolCall,
     model_turn: u32,
     asset_bytes: &mut AssetBytes,
-) -> Result<RecordedOutcome, PromptError> {
+) -> Result<(RecordedOutcome, Option<ModelMessage>), PromptError> {
     let id = match asset_argument(&call.function.name, &call.function.arguments) {
         Ok(id) => id,
         Err(error) => {
@@ -1833,6 +1885,7 @@ fn fetch_asset_into(
     // Carried assets stay pinned across the fetch so its admission cannot evict them.
     let carried: Vec<_> = messages
         .iter()
+        .chain(pending_media)
         .filter_map(ModelMessage::parts)
         .flatten()
         .filter_map(|part| match part {
@@ -1851,24 +1904,21 @@ fn fetch_asset_into(
                 "agent.asset.refused"
             );
             messages.push(ModelMessage::tool(call.id.clone(), reason));
-            return Ok(RecordedOutcome::Refused);
+            return Ok((RecordedOutcome::Refused, None));
         }
     };
-    let text = if is_textual(&asset.mime) {
-        match asset.data.read() {
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+    let (text, truncated) = if is_textual(&asset.mime) {
+        match textual_asset(&asset.data) {
+            Ok(Textual::Whole(text)) => (Some(text), false),
+            Ok(Textual::Truncated(text)) => (Some(text), true),
             Err(error) => {
                 messages.push(ModelMessage::tool(call.id.clone(), error.to_string()));
-                return Ok(RecordedOutcome::Failed);
+                return Ok((RecordedOutcome::Failed, None));
             }
         }
     } else {
-        None
+        (None, false)
     };
-    let truncated = text
-        .as_ref()
-        .is_some_and(|text| text.len() > MAX_TEXTUAL_ASSET_BYTES);
-    let text = text.map(clamp_textual_asset);
     let bytes = text.as_ref().map_or(asset.data.len(), String::len);
     if bytes > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES.saturating_sub(asset_bytes.total) {
         let reason = format!(
@@ -1880,7 +1930,7 @@ fn fetch_asset_into(
             "agent.asset.refused"
         );
         messages.push(ModelMessage::tool(call.id.clone(), reason));
-        return Ok(RecordedOutcome::Refused);
+        return Ok((RecordedOutcome::Refused, None));
     }
     asset_bytes.total += bytes;
     if text.is_some() {
@@ -1901,7 +1951,7 @@ fn fetch_asset_into(
     );
     if let Some(text) = text {
         messages.push(ModelMessage::tool(call.id.clone(), text));
-        return Ok(RecordedOutcome::Exit(0));
+        return Ok((RecordedOutcome::Exit(0), None));
     }
     messages.push(ModelMessage::tool(
         call.id.clone(),
@@ -1919,25 +1969,38 @@ fn fetch_asset_into(
             data: asset.data,
         }
     };
-    messages.push(ModelMessage::user_with_parts(vec![
-        ContentPart::Text(format!("chat-asset:{id}:")),
-        part,
-    ]));
-    Ok(RecordedOutcome::Exit(0))
+    Ok((
+        RecordedOutcome::Exit(0),
+        Some(ModelMessage::user_with_parts(vec![
+            ContentPart::Text(format!("chat-asset:{id}:")),
+            part,
+        ])),
+    ))
 }
 
-fn clamp_textual_asset(mut text: String) -> String {
-    let total = text.len();
-    if total <= MAX_TEXTUAL_ASSET_BYTES {
-        return text;
+enum Textual {
+    Whole(String),
+    Truncated(String),
+}
+
+fn textual_asset(
+    data: &dekopon_model::asset::BlobReference,
+) -> Result<Textual, dekopon_model::asset::BlobError> {
+    let total = data.len();
+    let prefix = data.read_prefix(MAX_TEXTUAL_ASSET_BYTES)?;
+    let lossy = String::from_utf8_lossy(&prefix);
+    if total <= MAX_TEXTUAL_ASSET_BYTES && lossy.len() <= MAX_TEXTUAL_ASSET_BYTES {
+        return Ok(Textual::Whole(lossy.into_owned()));
     }
-    let mut end = MAX_TEXTUAL_ASSET_BYTES;
-    while !text.is_char_boundary(end) {
+    let mut end = lossy.len().min(MAX_TEXTUAL_ASSET_BYTES);
+    while !lossy.is_char_boundary(end) {
         end -= 1;
     }
-    text.truncate(end);
-    text.push_str(&format!("\n[truncated at {end} bytes of {total}]"));
-    text
+    let notice = format!("\n[truncated at {end} bytes of {}]", total.max(lossy.len()));
+    let mut text = String::with_capacity(end + notice.len());
+    text.push_str(&lossy[..end]);
+    text.push_str(&notice);
+    Ok(Textual::Truncated(text))
 }
 
 #[expect(
@@ -2020,7 +2083,7 @@ Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments,
 tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
 `[exit code: N]` trailer.
 
-- Capabilities are reached only through this tool. Do the whole job in one script; send another \
+- Batch provider commands in one Bash script; send another \
 only when the next step needs a result you do not have yet.
 - Provider command words are programs inside the script, like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. A \
@@ -2152,7 +2215,10 @@ fn tool_calls_json(tool_calls: &[ModelToolCall]) -> String {
 }
 
 #[cfg(test)]
+#[path = "prompt"]
 mod tests {
+    mod wake_rejection_tests;
+
     use parking_lot::Mutex;
     use std::{
         collections::{BTreeMap, VecDeque},
@@ -2191,23 +2257,31 @@ mod tests {
         MAX_TEXTUAL_ASSET_BYTES, MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, PromptError,
         PromptLimits, PromptOutcome, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_DESCRIPTION,
         SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal, SessionInputs, Steer, SteerSource,
-        agent_config_tool, asset_argument, format_script_outcome, reject_tool_call, run_prompt,
-        run_prompt_session, run_prompt_with_history, run_prompt_with_history_and_options,
-        script_argument, script_tool, unknown_tool_feedback,
+        Textual, agent_config_tool, asset_argument, format_script_outcome, reject_tool_call,
+        run_prompt, run_prompt_session, run_prompt_with_history,
+        run_prompt_with_history_and_options, script_argument, script_tool, textual_asset,
+        unknown_tool_feedback,
     };
 
     struct ScriptedModel {
+        models: Vec<dekopon_model::model::ModelKey>,
         turns: Mutex<VecDeque<AssistantTurn>>,
         observed_tools: Mutex<Vec<Vec<ModelTool>>>,
         observed_messages: Mutex<Vec<Vec<ModelMessage>>>,
+        observed_options: Mutex<Vec<CompletionOptions>>,
     }
 
     impl ScriptedModel {
         fn new(turns: impl IntoIterator<Item = AssistantTurn>) -> Self {
             Self {
+                models: vec![dekopon_model::model::ModelKey::new(
+                    dekopon_model::model::Backend::OpenAiCompatible,
+                    "portable",
+                )],
                 turns: Mutex::new(turns.into_iter().collect()),
                 observed_tools: Mutex::new(Vec::new()),
                 observed_messages: Mutex::new(Vec::new()),
+                observed_options: Mutex::new(Vec::new()),
             }
         }
 
@@ -2243,15 +2317,25 @@ mod tests {
     }
 
     impl ChatModel for ScriptedModel {
+        fn model_key(&self) -> dekopon_model::model::ModelKey {
+            self.models[self
+                .observed_messages
+                .lock()
+                .len()
+                .min(self.models.len() - 1)]
+            .clone()
+        }
+
         fn complete(
             &self,
             messages: &[ModelMessage],
             tools: &[ModelTool],
-            _options: &CompletionOptions,
+            options: &CompletionOptions,
             _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         ) -> Result<AssistantTurn, InferenceError> {
             self.observed_tools.lock().push(tools.to_vec());
             self.observed_messages.lock().push(messages.to_vec());
+            self.observed_options.lock().push(options.clone());
             self.turns
                 .lock()
                 .pop_front()
@@ -2259,6 +2343,38 @@ mod tests {
                     dekopon_model::error::ProtocolFailure::NoChoices,
                 ))
         }
+    }
+
+    #[test]
+    fn a_finished_turn_lists_distinct_configured_models_in_first_use_order() {
+        use dekopon_model::model::{Backend, ModelKey};
+        let mut model = ScriptedModel::new([
+            script_call("a", "true"),
+            script_call("b", "true"),
+            answer("done"),
+        ]);
+        model.models = ["model-b", "model-a", "model-b"]
+            .into_iter()
+            .map(|id| {
+                ModelKey::new(Backend::OpenAiCompatible, id)
+                    .with_reported(Some("reported-model".to_owned()))
+            })
+            .collect();
+        let (sink, progress) = recording_sink();
+        run_prompt_session(
+            &model,
+            &RecordingRuntime::new(0),
+            SessionInputs::new("work", limits(3, 3)).with_progress(progress),
+            &[],
+        )
+        .0
+        .unwrap();
+        let events = sink.events.lock();
+        let Some(ProgressEvent::Finished { models, turns, .. }) = events.last() else {
+            panic!("the session finished");
+        };
+        assert_eq!(models, &["model-b", "model-a"]);
+        assert_eq!(*turns, 3);
     }
 
     struct RecordingRuntime {
@@ -2412,6 +2528,26 @@ mod tests {
                 (Some(3), "user".to_owned(), "msg2".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn the_memory_notice_follows_the_stable_system_prefix() {
+        let model = ScriptedModel::new([answer("one")]);
+        let notice =
+            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        run_prompt_session(
+            &model,
+            &RecordingRuntime::new(0),
+            SessionInputs::new("msg", limits(1, 1))
+                .with_system(Some("rules"))
+                .with_memory_notice(Some(&notice)),
+            &[],
+        )
+        .0
+        .expect("answered");
+        let stable = model.observed_options.lock()[0].stable_system();
+        assert_eq!(stable, Some(1));
+        assert_eq!(model.first_request()[1].content(), Some(notice.text()));
     }
 
     #[test]
@@ -4081,11 +4217,12 @@ mod tests {
             },
         );
         with_agent.expect("prompt session succeeds");
-        assert!(
-            capture.saw(r#"agent="reviewer""#),
-            "{}",
-            capture.events_text()
+        let events = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "accounting.model.turn")],
         );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("agent"), Some("reviewer"));
 
         capture.clear();
         let model = ScriptedModel::new([answer("done")]);
@@ -4102,11 +4239,12 @@ mod tests {
             },
         );
         without_agent.expect("prompt session succeeds");
-        assert!(
-            !capture.saw("agent="),
-            "no agent supplied should mean no field: {}",
-            capture.events_text()
+        let events = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "accounting.model.turn")],
         );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("agent"), None);
     }
 
     #[test]
@@ -5082,6 +5220,87 @@ mod tests {
     }
 
     #[test]
+    fn media_fetched_by_parallel_calls_follows_every_tool_result() {
+        let image = || FetchedAsset {
+            name: "image.png".into(),
+            mime: "image/png".into(),
+            data: dekopon_model::asset::DiskBlob::from_bytes(b"media")
+                .unwrap()
+                .into(),
+        };
+        let assets = FixedAssets(vec![image(), image()]);
+        let fetch = |id: u64| ModelToolCall {
+            id: format!("fetch-{id}").into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: ASSET_TOOL_NAME.to_owned(),
+                arguments: json!({ "id": id }).to_string(),
+            },
+        };
+        let bash = script_call("bash-1", "true").tool_calls.remove(0);
+        for (calls, roles, media) in [
+            (
+                vec![fetch(1), fetch(2)],
+                vec!["tool", "tool", "user", "user"],
+                vec!["chat-asset:1:", "chat-asset:2:"],
+            ),
+            (
+                vec![fetch(1), bash.clone()],
+                vec!["tool", "tool", "user"],
+                vec!["chat-asset:1:"],
+            ),
+        ] {
+            let ids = calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>();
+            let model = ScriptedModel::new([AssistantTurn::new(None, calls, None), answer("done")]);
+            run_prompt_session(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("fetch", limits(2, 8)).with_assets(&assets),
+                &[],
+            )
+            .0
+            .unwrap();
+            let requests = model.observed_messages.lock();
+            let last = requests.last().unwrap();
+            let assistant = last
+                .iter()
+                .position(|message| message.role() == "assistant")
+                .unwrap();
+            let after = &last[assistant + 1..];
+            assert_eq!(
+                after.iter().map(ModelMessage::role).collect::<Vec<_>>(),
+                roles
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .filter_map(|message| {
+                        if let ModelMessage::ToolResults { tool_call_id, .. } = message {
+                            Some(tool_call_id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .filter_map(ModelMessage::parts)
+                    .map(|parts| {
+                        let super::ContentPart::Text(text) = &parts[0] else {
+                            panic!("media opens with its label")
+                        };
+                        text.as_str()
+                    })
+                    .collect::<Vec<_>>(),
+                media
+            );
+        }
+    }
+
+    #[test]
     fn the_offered_tool_set_is_fixed_for_the_whole_session_while_assets_change() {
         use dekopon_test_support::CaptureLayer;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -5223,12 +5442,19 @@ mod tests {
             .with(capture.clone())
             .set_default();
         let photos = (1..=8)
-            .map(|id| FetchedAsset {
-                name: format!("photo-{id}.png"),
-                mime: "image/png".into(),
-                data: dekopon_model::asset::DiskBlob::from_bytes(&[id; 32])
-                    .unwrap()
-                    .into(),
+            .map(|id| {
+                let (extension, mime) = if id == 8 {
+                    ("jpg", "image/jpeg")
+                } else {
+                    ("png", "image/png")
+                };
+                FetchedAsset {
+                    name: format!("photo-{id}.{extension}"),
+                    mime: mime.into(),
+                    data: dekopon_model::asset::DiskBlob::from_bytes(&[id; 32])
+                        .unwrap()
+                        .into(),
+                }
             })
             .collect();
         let assets = FixedAssets(photos);
@@ -5258,7 +5484,11 @@ mod tests {
             capture
                 .events_where(
                     "dekopon_agent::audit",
-                    &[("audit.event", "agent.asset.fetched"), ("asset.id", "8")]
+                    &[
+                        ("audit.event", "agent.asset.fetched"),
+                        ("asset.id", "8"),
+                        ("asset.mime", "image/jpeg"),
+                    ]
                 )
                 .len(),
             1
@@ -5407,6 +5637,50 @@ mod tests {
         assert!(messages[0].ends_with(&trailer), "no truncation trailer");
         assert_eq!(messages[0].len(), retained + trailer.len());
         assert!(messages[0].starts_with('☃'));
+    }
+
+    #[test]
+    fn repeated_fetches_of_a_large_text_attachment_retain_only_the_textual_ceiling() {
+        struct PrefixOnly(Mutex<Vec<usize>>);
+        impl dekopon_model::asset::BlobSource for PrefixOnly {
+            fn pin(
+                &self,
+            ) -> Result<dekopon_model::asset::DiskBlob, dekopon_model::asset::BlobError>
+            {
+                panic!("a textual fetch pinned the whole document")
+            }
+            fn read(&self) -> Result<Vec<u8>, dekopon_model::asset::BlobError> {
+                panic!("a textual fetch read the whole document")
+            }
+            fn read_prefix(
+                &self,
+                limit: usize,
+            ) -> Result<Vec<u8>, dekopon_model::asset::BlobError> {
+                self.0.lock().push(limit);
+                Ok(vec![0xff; limit])
+            }
+        }
+        let source = Arc::new(PrefixOnly(Mutex::new(Vec::new())));
+        let document = dekopon_model::asset::BlobReference::new(
+            Arc::clone(&source) as Arc<dyn dekopon_model::asset::BlobSource>,
+            dekopon_model::asset::MAX_ATTACHMENT_BYTES,
+            1,
+        );
+        let retained: Vec<_> = (0..7)
+            .map(|_| match textual_asset(&document).unwrap() {
+                Textual::Truncated(text) => text,
+                Textual::Whole(_) => panic!("a 100 MiB document was not truncated"),
+            })
+            .collect();
+        for text in &retained {
+            assert!(text.len() <= text.capacity());
+            assert!(
+                text.capacity() <= MAX_TEXTUAL_ASSET_BYTES + 64,
+                "{}",
+                text.capacity()
+            );
+        }
+        assert_eq!(*source.0.lock(), [MAX_TEXTUAL_ASSET_BYTES; 7]);
     }
 
     #[test]

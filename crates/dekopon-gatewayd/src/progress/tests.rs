@@ -349,6 +349,13 @@ struct TestDriver {
 
 #[async_trait]
 impl ChatDriver for TestDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
@@ -440,6 +447,7 @@ fn liveness_with(stream: bool, keep_alive: KeepAlive) -> Arc<ResolvedLiveness> {
         },
         keep_alive,
         templates: templates(),
+        strangers: crate::config::StrangerReply::default(),
     })
 }
 
@@ -461,6 +469,27 @@ fn start_with(
     min_edit_interval: Duration,
     max_duration: Option<Duration>,
 ) -> Harness {
+    let (recorder, driver) = test_driver(offers, min_edit_interval);
+    let cancellation = SessionCancellation::new();
+    let (policy, sink) = ProgressPolicy::start(inputs(
+        driver,
+        detail,
+        liveness,
+        cancellation.clone(),
+        max_duration,
+    ));
+    Harness {
+        policy,
+        sink,
+        recorder,
+        cancellation,
+    }
+}
+
+fn test_driver(
+    offers: Offers,
+    min_edit_interval: Duration,
+) -> (Arc<Recorder>, Arc<dyn ChatDriver>) {
     let recorder = Arc::new(Recorder::default());
     let driver = Arc::new(TestDriver {
         recorder: Arc::clone(&recorder),
@@ -471,8 +500,17 @@ fn start_with(
         },
         offers,
     });
-    let cancellation = SessionCancellation::new();
-    let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+    (recorder, driver)
+}
+
+fn inputs(
+    driver: Arc<dyn ChatDriver>,
+    detail: ProgressDetail,
+    liveness: Arc<ResolvedLiveness>,
+    cancellation: SessionCancellation,
+    max_duration: Option<Duration>,
+) -> ProgressInputs {
+    ProgressInputs {
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
         reply: ReplyTarget::Local { connection: 1 },
@@ -481,15 +519,9 @@ fn start_with(
         settings: liveness.settings,
         keep_alive: liveness.keep_alive.clone(),
         liveness,
-        cancellation: cancellation.clone(),
-        max_duration,
-        silent_until_success: false,
-    });
-    Harness {
-        policy,
-        sink,
-        recorder,
         cancellation,
+        max_duration,
+        visibility: crate::progress::Visibility::Normal,
     }
 }
 
@@ -752,7 +784,7 @@ fn status_harness(keep_alive: KeepAlive) -> Harness {
 }
 
 #[tokio::test]
-async fn an_available_status_text_surface_still_requires_transport_opt_in() {
+async fn a_note_posts_without_switching_to_status_text_when_status_text_is_off() {
     let note = note_event("waiting", None).await;
     tokio::time::pause();
     let mut config = ticking();
@@ -768,7 +800,10 @@ async fn an_available_status_text_surface_still_requires_transport_opt_in() {
     harness.sink.emit(started());
     harness.sink.emit(note);
     settle().await;
-    assert_eq!(harness.recorder.calls(), [Call::Status(Status::Working)]);
+    assert_eq!(
+        harness.recorder.calls(),
+        [Call::Status(Status::Working), Call::Post("waiting…".into())],
+    );
     harness.policy.terminal(Terminal::Silent).await;
 }
 
@@ -874,46 +909,27 @@ async fn every_terminal_clears_status_text_before_delivery_and_native_cleanup() 
     reason = "reshaped by the unit that next rewrites this"
 )]
 async fn a_delivered_answers_idle_write_precedes_the_next_runs_working_status() {
-    let recorder = Arc::new(Recorder::default());
-    let driver: Arc<dyn ChatDriver> = Arc::new(TestDriver {
-        recorder: Arc::clone(&recorder),
-        surfaces: Surfaces {
-            recorder: Arc::clone(&recorder),
-            min_edit_interval: Duration::from_secs(3),
-            min_stream_interval: Duration::from_secs(2),
-        },
-        offers: Offers::default(),
-    });
-    let target = LivenessTarget::Local { connection: 1 };
-    let reply = ReplyTarget::Local { connection: 1 };
-    let liveness = liveness(false);
-    let inputs = |driver: Arc<dyn ChatDriver>| ProgressInputs {
-        driver,
-        target: Some(target.clone()),
-        reply: reply.clone(),
-        transport: "local".to_owned(),
-        detail: ProgressDetail::Plain,
-        settings: liveness.settings,
-        keep_alive: liveness.keep_alive.clone(),
-        liveness: Arc::clone(&liveness),
-        cancellation: SessionCancellation::new(),
-        max_duration: None,
-        silent_until_success: false,
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
+    let run = || {
+        ProgressPolicy::start(inputs(
+            Arc::clone(&driver),
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        ))
     };
 
-    // Run A starts and then finishes; its cleanup's Idle write is delayed, standing in for a
-    // real Slack round trip.
-    let (mut run_a, sink_a) = ProgressPolicy::start(inputs(Arc::clone(&driver)));
+    let (mut run_a, sink_a) = run();
     sink_a.emit(started());
     settle().await;
     recorder.stall_status.store(1, Ordering::Relaxed);
     let delivered = run_a
         .terminal(Terminal::Answered(OutboundReply::text("done")))
         .await;
-    assert!(delivered, "the answer still reaches the person");
+    assert!(delivered.accepted(), "the answer still reaches the person");
 
-    // Run B is the next turn admitted in the same thread, right after run A's acknowledgment.
-    let (mut run_b, sink_b) = ProgressPolicy::start(inputs(Arc::clone(&driver)));
+    let (mut run_b, sink_b) = run();
     sink_b.emit(started());
     settle().await;
     advance(Duration::from_secs(1)).await;
@@ -954,7 +970,7 @@ async fn a_stop_after_handover_clears_status_text_before_the_stopped_reply() {
             Call::Status(Status::Idle)
         ]
     );
-    assert!(!harness.policy.terminal(Terminal::Silent).await);
+    assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
 }
 
 #[tokio::test]
@@ -1002,74 +1018,62 @@ async fn status_off_suppresses_native_writes_during_note_handover_and_restore() 
 }
 
 #[tokio::test]
-async fn two_status_text_failures_restore_native_working_once_and_stop_showing() {
+async fn two_failures_or_the_last_tick_restore_native_working_once_without_a_refresh_timer() {
     let note = note_event("waiting", None).await;
     let (capture, _guard) = capture();
     tokio::time::pause();
-    let mut harness = status_harness(KeepAlive::default());
-    harness
-        .recorder
-        .refuse_status_text
-        .store(2, Ordering::Relaxed);
-    harness.sink.emit(started());
-    harness.sink.emit(note);
-    settle().await;
-    advance(Duration::from_secs(16)).await;
-    let calls = harness.recorder.calls();
-    assert_eq!(
-        calls,
-        [
-            Call::Status(Status::Working),
-            Call::Status(Status::Idle),
-            Call::StatusText("waiting…".to_owned()),
-            Call::StatusText("waiting…".to_owned()),
-            Call::Status(Status::Working)
-        ]
-    );
-    advance(Duration::from_secs(31)).await;
-    assert_eq!(harness.recorder.calls(), calls);
-    let degraded = events_named(&capture, "gateway_progress_degraded");
-    assert_eq!(degraded.len(), 1);
-    assert!(
-        degraded[0].contains("primitive=\"status_text\"")
-            && degraded[0].contains("category=\"response\"")
-    );
-    harness.policy.terminal(Terminal::Silent).await;
-}
-
-#[tokio::test]
-async fn the_last_status_tick_restores_working_without_adding_a_refresh_timer() {
-    let note = note_event("waiting", None).await;
-    tokio::time::pause();
-    let mut harness = status_harness(KeepAlive {
-        max: 1,
-        ..KeepAlive::default()
-    });
-    harness.sink.emit(started());
-    harness.sink.emit(note.clone());
-    settle().await;
-    advance(Duration::from_secs(16)).await;
-    let calls = harness.recorder.calls();
-    assert_eq!(
-        calls,
-        [
-            Call::Status(Status::Working),
-            Call::Status(Status::Idle),
-            Call::StatusText("waiting…".to_owned()),
-            Call::StatusText("waiting…".to_owned()),
-            Call::Status(Status::Working)
-        ]
-    );
-    advance(Duration::from_secs(120)).await;
-    assert_eq!(harness.recorder.calls(), calls);
-    harness.sink.emit(note);
-    settle().await;
-    assert_eq!(harness.recorder.calls().len(), calls.len() + 1);
-    assert_eq!(
-        harness.recorder.calls().last(),
-        Some(&Call::StatusText("waiting…".to_owned()))
-    );
-    harness.policy.terminal(Terminal::Silent).await;
+    for (failures, keep_alive, quiet) in [
+        (2, KeepAlive::default(), 31),
+        (
+            0,
+            KeepAlive {
+                max: 1,
+                ..KeepAlive::default()
+            },
+            120,
+        ),
+    ] {
+        let mut harness = status_harness(keep_alive);
+        harness
+            .recorder
+            .refuse_status_text
+            .store(failures, Ordering::Relaxed);
+        harness.sink.emit(started());
+        harness.sink.emit(note.clone());
+        settle().await;
+        advance(Duration::from_secs(16)).await;
+        let calls = harness.recorder.calls();
+        assert_eq!(
+            calls,
+            [
+                Call::Status(Status::Working),
+                Call::Status(Status::Idle),
+                Call::StatusText("waiting…".to_owned()),
+                Call::StatusText("waiting…".to_owned()),
+                Call::Status(Status::Working)
+            ],
+            "failures: {failures}"
+        );
+        advance(Duration::from_secs(quiet)).await;
+        assert_eq!(harness.recorder.calls(), calls, "failures: {failures}");
+        if failures > 0 {
+            let degraded = events_named(&capture, "gateway_progress_degraded");
+            assert_eq!(degraded.len(), 1);
+            assert!(
+                degraded[0].contains("primitive=\"status_text\"")
+                    && degraded[0].contains("category=\"response\"")
+            );
+        } else {
+            harness.sink.emit(note.clone());
+            settle().await;
+            assert_eq!(harness.recorder.calls().len(), calls.len() + 1);
+            assert_eq!(
+                harness.recorder.calls().last(),
+                Some(&Call::StatusText("waiting…".to_owned()))
+            );
+        }
+        harness.policy.terminal(Terminal::Silent).await;
+    }
 }
 
 #[tokio::test]
@@ -1269,7 +1273,7 @@ async fn the_twenty_fifth_note_is_neither_recorded_nor_queued() {
     for _ in 0..25 {
         harness.sink.emit(note.clone());
     }
-    assert!(!harness.policy.terminal(Terminal::Silent).await);
+    assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
     let terminals = events_named(&capture, "gateway.progress")
         .into_iter()
         .filter(|record| record.contains(" kind=\"terminal_silent\""))
@@ -1297,6 +1301,7 @@ fn answered_with_tool(turn: u32) -> ProgressEvent {
 
 fn finished() -> ProgressEvent {
     ProgressEvent::Finished {
+        models: vec!["model-a".to_owned()],
         outcome: SessionOutcome::Answered,
         elapsed: Duration::from_millis(900),
         turns: 1,
@@ -1334,7 +1339,7 @@ async fn a_one_turn_answer_posts_no_progress_message() {
         .policy
         .terminal(Terminal::Answered(OutboundReply::text("done")))
         .await;
-    assert!(delivered);
+    assert!(delivered.accepted());
     assert!(
         harness
             .recorder
@@ -1343,57 +1348,6 @@ async fn a_one_turn_answer_posts_no_progress_message() {
         "with no surface to finalize, the answer is a plain reply: {:?}",
         harness.recorder.calls()
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn native_reaction_off_does_not_send_even_with_no_other_indicator() {
-    let mut liveness = liveness(false);
-    Arc::get_mut(&mut liveness)
-        .expect("fresh fixture")
-        .settings
-        .working = crate::config::WorkingReaction::Off;
-    let harness = start(Offers::default(), ProgressDetail::Plain, liveness);
-    harness.sink.emit(started());
-    settle().await;
-    assert!(
-        !harness
-            .recorder
-            .calls()
-            .iter()
-            .any(|call| matches!(call, Call::Reaction(_)))
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn working_auto_reacts_only_without_status_or_typing() {
-    for (offers, reaction) in [
-        (Offers::default(), false),
-        (
-            Offers {
-                status: false,
-                typing: false,
-                ..Offers::default()
-            },
-            true,
-        ),
-    ] {
-        let mut liveness = liveness(false);
-        Arc::get_mut(&mut liveness)
-            .expect("fresh fixture")
-            .settings
-            .progress = ProgressSurface::Auto;
-        let harness = start(offers, ProgressDetail::Plain, liveness);
-        harness.sink.emit(started());
-        settle().await;
-        assert_eq!(
-            harness
-                .recorder
-                .calls()
-                .iter()
-                .any(|call| matches!(call, Call::Reaction(true))),
-            reaction
-        );
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1428,7 +1382,7 @@ async fn the_ladder_runs_at_started_and_a_tool_call_posts_the_surface() {
         .policy
         .terminal(Terminal::Answered(OutboundReply::text("a picture")))
         .await;
-    assert!(delivered);
+    assert!(delivered.accepted());
     assert_eq!(
         harness.recorder.writes().last(),
         Some(&Call::Finalize("a picture".to_owned())),
@@ -1513,7 +1467,7 @@ async fn edits_inside_the_interval_coalesce_to_the_latest_state() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn keep_alive_ticks_at_fifteen_forty_five_then_every_sixty_seconds() {
+async fn keep_alive_ticks_at_fifteen_forty_five_then_every_sixty_seconds_up_to_ten() {
     let harness = start(Offers::default(), ProgressDetail::Plain, ticking());
     harness.sink.emit(started());
     settle().await;
@@ -1538,18 +1492,10 @@ async fn keep_alive_ticks_at_fifteen_forty_five_then_every_sixty_seconds() {
         1,
         "a keep-alive is an edit of one message, never a second post"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_keep_alive_budget_stops_at_ten_ticks() {
-    let harness = start(Offers::default(), ProgressDetail::Plain, ticking());
-    harness.sink.emit(started());
-    settle().await;
 
     for _ in 0..20 {
         advance(Duration::from_secs(60)).await;
     }
-
     assert_eq!(
         harness.recorder.texts().len(),
         10,
@@ -1584,52 +1530,16 @@ async fn the_edit_budget_stops_at_sixty_edits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_is_the_surface_and_no_progress_message_is_posted() {
-    let offers = Offers {
-        stream: true,
-        ..Offers::default()
-    };
-    let mut harness = start(offers, ProgressDetail::Plain, liveness(true));
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    assert!(
-        harness.recorder.texts().is_empty(),
-        "a capability call must not post a second message beside the stream: {:?}",
-        harness.recorder.calls()
-    );
-
-    let text = recorded_delta();
-    harness.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
-        cumulative_chars: text.as_str().chars().count(),
-        text: text.clone(),
-    });
-    settle().await;
-    assert_eq!(
-        harness.recorder.texts(),
-        vec![text.as_str().to_owned()],
-        "the stream is the one surface: {:?}",
-        harness.recorder.calls()
-    );
-
-    harness.policy.seal();
-    let delivered = harness
-        .policy
-        .terminal(Terminal::Answered(OutboundReply::text("hello there")))
-        .await;
-    assert!(delivered);
-    assert_eq!(
-        harness.recorder.writes().last(),
-        Some(&Call::StreamFinalize("hello there".to_owned())),
-        "the stream becomes the answer in place: {:?}",
-        harness.recorder.calls()
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn auto_selects_existing_indicators_and_only_falls_back_to_supported_messages() {
     for (name, status, typing, reaction, progress, expected) in [
+        (
+            "every-indicator",
+            true,
+            true,
+            true,
+            true,
+            Some(Call::Status(Status::Working)),
+        ),
         (
             "slack-agent",
             true,
@@ -1698,6 +1608,7 @@ async fn auto_selects_existing_indicators_and_only_falls_back_to_supported_messa
                 .policy
                 .terminal(Terminal::Answered(OutboundReply::text("done")))
                 .await
+                .accepted()
         );
         settle().await;
         assert_eq!(
@@ -1713,12 +1624,14 @@ async fn auto_selects_existing_indicators_and_only_falls_back_to_supported_messa
 }
 
 #[tokio::test(start_paused = true)]
-async fn answer_streaming_is_independent_of_progress_and_detail_off() {
-    for progress in [
-        ProgressSurface::Auto,
-        ProgressSurface::Off,
-        ProgressSurface::Message,
+async fn answer_streaming_is_independent_of_progress_and_detail() {
+    for (progress, detail) in [
+        (ProgressSurface::Auto, ProgressDetail::Off),
+        (ProgressSurface::Off, ProgressDetail::Off),
+        (ProgressSurface::Message, ProgressDetail::Off),
+        (ProgressSurface::Message, ProgressDetail::Plain),
     ] {
+        let case = format!("{progress:?}/{detail:?}");
         let mut config = liveness(true);
         Arc::get_mut(&mut config)
             .expect("unshared fixture")
@@ -1729,13 +1642,13 @@ async fn answer_streaming_is_independent_of_progress_and_detail_off() {
                 stream: true,
                 ..Offers::default()
             },
-            ProgressDetail::Off,
+            detail,
             config,
         );
         harness.sink.emit(started());
         harness.sink.emit(answered_with_tool(1));
         settle().await;
-        assert!(harness.recorder.writes().is_empty());
+        assert!(harness.recorder.writes().is_empty(), "{case}");
         let text = recorded_delta();
         harness.sink.emit(ProgressEvent::TextDelta {
             turn: 1,
@@ -1745,17 +1658,22 @@ async fn answer_streaming_is_independent_of_progress_and_detail_off() {
         settle().await;
         assert_eq!(
             harness.recorder.writes(),
-            vec![Call::Stream(text.as_str().to_owned())]
+            vec![Call::Stream(text.as_str().to_owned())],
+            "{case}"
         );
+        harness.policy.seal();
         assert!(
             harness
                 .policy
                 .terminal(Terminal::Answered(OutboundReply::text("done")))
                 .await
+                .accepted(),
+            "{case}"
         );
         assert_eq!(
             harness.recorder.writes().last(),
-            Some(&Call::StreamFinalize("done".to_owned()))
+            Some(&Call::StreamFinalize("done".to_owned())),
+            "{case}"
         );
     }
 }
@@ -1805,6 +1723,7 @@ async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
             .policy
             .terminal(Terminal::Answered(OutboundReply::text("done")))
             .await
+            .accepted()
     );
 }
 
@@ -1827,7 +1746,7 @@ async fn a_silent_terminal_after_steering_never_sends_an_empty_edit() {
     });
     settle().await;
     harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    assert!(!harness.policy.terminal(Terminal::Silent).await);
+    assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
     assert_eq!(
         harness.recorder.writes(),
         [Call::Stream(text.as_str().to_owned())]
@@ -1867,6 +1786,7 @@ async fn auto_preserves_explicit_buttons_and_disabled_liveness() {
                 .policy
                 .terminal(Terminal::Answered(OutboundReply::text("done")))
                 .await
+                .accepted()
         );
     }
 }
@@ -1908,290 +1828,210 @@ async fn a_stream_past_the_surface_ceiling_is_cut_and_marked() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_steer_staged_after_the_progress_post_gets_its_answer_below_it() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    assert_eq!(harness.recorder.writes().len(), 1);
-    assert!(matches!(harness.recorder.writes()[0], Call::Post(_)));
-    for _ in 0..EVENT_QUEUE {
-        harness.sink.emit(answered_with_tool(1));
+async fn the_answer_moves_below_the_progress_post_only_when_a_steer_lands_after_it_began() {
+    #[derive(Debug)]
+    enum Steer {
+        Never,
+        BeforePost,
+        AfterPost,
+        DuringPost,
     }
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    let writes = harness.recorder.writes();
-    assert_eq!(&writes[1..], [Call::Delete, Call::Reply("done".to_owned())]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_steer_staged_while_the_progress_post_is_in_flight_gets_its_answer_below_it() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.recorder.slow_post.store(1, Ordering::Relaxed);
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    advance(Duration::from_millis(500)).await;
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    let writes = harness.recorder.writes();
-    assert!(matches!(writes[0], Call::Post(_)));
-    assert_eq!(&writes[1..], [Call::Delete, Call::Reply("done".to_owned())]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_steer_staged_while_the_stream_post_is_in_flight_gets_its_answer_below_it() {
-    let mut harness = start(
-        Offers {
-            stream: true,
-            typing: false,
-            status: false,
-            reaction: false,
-            ..Offers::default()
-        },
-        ProgressDetail::Off,
-        liveness(true),
-    );
-    harness.recorder.slow_post.store(1, Ordering::Relaxed);
-    harness.sink.emit(started());
-    let text = recorded_delta();
-    harness.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
-        cumulative_chars: text.as_str().chars().count(),
-        text: text.clone(),
-    });
-    settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    advance(Duration::from_millis(500)).await;
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    assert_eq!(
-        harness.recorder.calls(),
-        [
-            Call::Stream(text.as_str().to_owned()),
-            Call::StreamDiscard,
-            Call::Reply("done".to_owned())
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_unsteered_turn_still_finalizes_in_place() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    let writes = harness.recorder.writes();
-    assert!(matches!(writes[0], Call::Post(_)));
-    assert_eq!(&writes[1..], [Call::Finalize("done".to_owned())]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_steer_staged_before_the_progress_post_still_finalizes_in_place() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    let writes = harness.recorder.writes();
-    assert!(matches!(writes[0], Call::Post(_)));
-    assert_eq!(&writes[1..], [Call::Finalize("done".to_owned())]);
+    let finalized = || vec![Call::Finalize("done".to_owned())];
+    let below = || vec![Call::Delete, Call::Reply("done".to_owned())];
+    for (steer, tail) in [
+        (Steer::Never, finalized()),
+        (Steer::BeforePost, finalized()),
+        (Steer::AfterPost, below()),
+        (Steer::DuringPost, below()),
+    ] {
+        let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
+        match steer {
+            Steer::BeforePost => harness.sink.emit(ProgressEvent::Steered { turn: 1 }),
+            Steer::DuringPost => harness.recorder.slow_post.store(1, Ordering::Relaxed),
+            Steer::Never | Steer::AfterPost => {}
+        }
+        harness.sink.emit(started());
+        harness.sink.emit(answered_with_tool(1));
+        settle().await;
+        match steer {
+            Steer::AfterPost => {
+                assert_eq!(harness.recorder.writes().len(), 1);
+                for _ in 0..EVENT_QUEUE {
+                    harness.sink.emit(answered_with_tool(1));
+                }
+                harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+            }
+            Steer::DuringPost => {
+                harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+                advance(Duration::from_millis(500)).await;
+            }
+            Steer::Never | Steer::BeforePost => {}
+        }
+        assert!(
+            harness
+                .policy
+                .terminal(Terminal::Answered(OutboundReply::text("done")))
+                .await
+                .accepted(),
+            "{steer:?}"
+        );
+        let writes = harness.recorder.writes();
+        assert!(matches!(writes[0], Call::Post(_)), "{steer:?}: {writes:?}");
+        assert_eq!(&writes[1..], tail, "{steer:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer() {
-    let mut harness = start(
-        Offers {
-            stream: true,
-            ..Offers::default()
-        },
-        ProgressDetail::Off,
-        liveness(true),
-    );
-    harness.sink.emit(started());
     let text = recorded_delta();
-    let delta = || ProgressEvent::TextDelta {
-        turn: 1,
-        text: text.clone(),
-        cumulative_chars: text.as_str().chars().count(),
-    };
-    harness.sink.emit(delta());
-    settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
-    harness.sink.emit(delta());
-    advance(Duration::from_secs(2)).await;
-    assert!(
-        harness
-            .policy
-            .terminal(Terminal::Answered(OutboundReply::text("done")))
-            .await
-    );
-    let calls: Vec<_> = harness
-        .recorder
-        .calls()
-        .into_iter()
-        .filter(|call| !matches!(call, Call::Reaction(_) | Call::Typing | Call::Status(_)))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            Call::Stream(text.as_str().to_owned()),
-            Call::Stream(text.as_str().to_owned()),
-            Call::StreamDiscard,
-            Call::Reply("done".to_owned())
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_refused_finalize_deletes_the_surface_and_replies() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.recorder.refuse_finalize.store(1, Ordering::Relaxed);
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-
-    let delivered = harness
-        .policy
-        .terminal(Terminal::Answered(OutboundReply::text("the answer")))
-        .await;
-    assert!(delivered, "the fallback is what delivered it");
-    let writes = harness.recorder.writes();
-    assert_eq!(
-        writes[writes.len() - 2..].to_vec(),
-        vec![Call::Delete, Call::Reply("the answer".to_owned())],
-        "delete then reply, in that order: {:?}",
-        harness.recorder.calls()
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_consecutive_failures_stop_the_surface_for_the_session() {
-    let (capture, _guard) = capture();
-    let harness = start_with(
-        Offers::default(),
-        ProgressDetail::Plain,
-        liveness(false),
-        Duration::ZERO,
-        None,
-    );
-    harness.recorder.refuse_progress.store(3, Ordering::Relaxed);
-    harness.sink.emit(started());
-    for turn in 1..=3 {
-        harness.sink.emit(answered_with_tool(turn));
+    let streamed = Call::Stream(text.as_str().to_owned());
+    let reply = Call::Reply("done".to_owned());
+    for (in_flight, expected) in [
+        (
+            true,
+            vec![streamed.clone(), Call::StreamDiscard, reply.clone()],
+        ),
+        (
+            false,
+            vec![
+                streamed.clone(),
+                streamed.clone(),
+                Call::StreamDiscard,
+                reply.clone(),
+            ],
+        ),
+    ] {
+        let offers = if in_flight {
+            Offers {
+                stream: true,
+                typing: false,
+                status: false,
+                reaction: false,
+                ..Offers::default()
+            }
+        } else {
+            Offers {
+                stream: true,
+                ..Offers::default()
+            }
+        };
+        let mut harness = start(offers, ProgressDetail::Off, liveness(true));
+        if in_flight {
+            harness.recorder.slow_post.store(1, Ordering::Relaxed);
+        }
+        harness.sink.emit(started());
+        let delta = || ProgressEvent::TextDelta {
+            turn: 1,
+            text: text.clone(),
+            cumulative_chars: text.as_str().chars().count(),
+        };
+        harness.sink.emit(delta());
         settle().await;
+        harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+        if in_flight {
+            advance(Duration::from_millis(500)).await;
+        } else {
+            harness.sink.emit(delta());
+            advance(Duration::from_secs(2)).await;
+        }
+        assert!(
+            harness
+                .policy
+                .terminal(Terminal::Answered(OutboundReply::text("done")))
+                .await
+                .accepted(),
+            "stream post in flight: {in_flight}"
+        );
+        let calls: Vec<_> = harness
+            .recorder
+            .calls()
+            .into_iter()
+            .filter(|call| !matches!(call, Call::Reaction(_) | Call::Typing | Call::Status(_)))
+            .collect();
+        assert_eq!(calls, expected, "stream post in flight: {in_flight}");
     }
-
-    assert!(
-        harness.recorder.texts().is_empty(),
-        "two refusals trip the rung, so the third call is never made: {:?}",
-        harness.recorder.calls()
-    );
-    assert_eq!(
-        harness.recorder.refuse_progress.load(Ordering::Relaxed),
-        1,
-        "one injected refusal was left unspent, which is the call that was not attempted"
-    );
-    let degraded = events_named(&capture, "gateway_progress_degraded");
-    assert_eq!(
-        degraded.len(),
-        1,
-        "the rung stops once and says so once: {degraded:?}"
-    );
-    assert!(
-        degraded[0].contains("primitive=\"progress\"")
-            && degraded[0].contains("category=\"response\""),
-        "the record names the rung that stopped and the cause that stopped it: {degraded:?}"
-    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_creating_post_that_misses_its_deadline_stops_the_surface_at_the_first_failure() {
-    let (capture, _guard) = capture();
-    let harness = start_with(
-        Offers::default(),
-        ProgressDetail::Plain,
-        liveness(false),
-        Duration::ZERO,
-        None,
-    );
-    harness.recorder.stall_progress.store(1, Ordering::Relaxed);
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    advance(CALL_DEADLINE + Duration::from_secs(1)).await;
-
-    harness.sink.emit(answered_with_tool(2));
-    settle().await;
-    assert_eq!(
-        harness.recorder.post_attempts.load(Ordering::Relaxed),
-        1,
-        "a second trigger posted beside a message that may already exist: {:?}",
-        harness.recorder.calls()
-    );
-    let degraded = events_named(&capture, "gateway_progress_degraded");
-    assert_eq!(
-        degraded.len(),
-        1,
-        "one miss on a creating call is the whole budget: {degraded:?}"
-    );
-    assert!(
-        degraded[0].contains("primitive=\"progress\"")
-            && degraded[0].contains("category=\"deadline\""),
-        "the record says the deadline stopped it, not a refusal: {degraded:?}"
-    );
+async fn a_refused_finalize_deletes_the_surface_but_one_that_missed_its_deadline_does_not() {
+    let reply = || Call::Reply("the answer".to_owned());
+    for (refused, tail) in [(true, vec![Call::Delete, reply()]), (false, vec![reply()])] {
+        let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
+        harness.sink.emit(started());
+        harness.sink.emit(answered_with_tool(1));
+        settle().await;
+        if refused {
+            harness.recorder.refuse_finalize.store(1, Ordering::Relaxed);
+        } else {
+            harness.recorder.stall_finalize.store(1, Ordering::Relaxed);
+        }
+        let delivered = harness
+            .policy
+            .terminal(Terminal::Answered(OutboundReply::text("the answer")))
+            .await;
+        assert!(
+            delivered.accepted(),
+            "refused: {refused}: the fallback is what delivered it"
+        );
+        let writes = harness.recorder.writes();
+        assert!(
+            matches!(writes[0], Call::Post(_)),
+            "refused: {refused}: {writes:?}"
+        );
+        assert_eq!(&writes[1..], tail, "refused: {refused}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_finalize_that_misses_its_deadline_replies_rather_than_deleting_the_surface() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-    harness.recorder.stall_finalize.store(1, Ordering::Relaxed);
-
-    let delivered = harness
-        .policy
-        .terminal(Terminal::Answered(OutboundReply::text("the answer")))
-        .await;
-
-    assert!(delivered, "the fallback reply is what delivered it");
-    let writes = harness.recorder.writes();
-    assert!(
-        !writes.contains(&Call::Delete),
-        "a finalize that may have landed must not have its message deleted: {writes:?}"
-    );
-    assert_eq!(
-        writes.last(),
-        Some(&Call::Reply("the answer".to_owned())),
-        "the answer is posted beside the surface instead: {writes:?}"
-    );
+async fn two_refusals_or_one_missed_creating_deadline_stop_the_surface_for_the_session() {
+    for (refused, category) in [(true, "response"), (false, "deadline")] {
+        let (capture, _guard) = capture();
+        let harness = start_with(
+            Offers::default(),
+            ProgressDetail::Plain,
+            liveness(false),
+            Duration::ZERO,
+            None,
+        );
+        harness.sink.emit(started());
+        if refused {
+            harness.recorder.refuse_progress.store(3, Ordering::Relaxed);
+            for turn in 1..=3 {
+                harness.sink.emit(answered_with_tool(turn));
+                settle().await;
+            }
+            assert!(
+                harness.recorder.texts().is_empty(),
+                "two refusals trip the rung, so the third call is never made: {:?}",
+                harness.recorder.calls()
+            );
+            assert_eq!(
+                harness.recorder.refuse_progress.load(Ordering::Relaxed),
+                1,
+                "one injected refusal was left unspent, which is the call that was not attempted"
+            );
+        } else {
+            harness.recorder.stall_progress.store(1, Ordering::Relaxed);
+            harness.sink.emit(answered_with_tool(1));
+            settle().await;
+            advance(CALL_DEADLINE + Duration::from_secs(1)).await;
+            harness.sink.emit(answered_with_tool(2));
+            settle().await;
+            assert_eq!(
+                harness.recorder.post_attempts.load(Ordering::Relaxed),
+                1,
+                "a second trigger posted beside a message that may already exist: {:?}",
+                harness.recorder.calls()
+            );
+        }
+        let degraded = events_named(&capture, "gateway_progress_degraded");
+        assert_eq!(degraded.len(), 1, "{category}: {degraded:?}");
+        assert!(
+            degraded[0].contains("primitive=\"progress\"")
+                && degraded[0].contains(&format!("category=\"{category}\"")),
+            "the record names the rung and the cause that stopped it: {degraded:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2220,7 +2060,7 @@ async fn a_failed_streamed_session_closes_the_stream_under_the_partial_answer() 
         .terminal(Terminal::Failed(FAILURE_REPLY.to_owned()))
         .await;
 
-    assert!(delivered);
+    assert!(delivered.accepted());
     let writes = harness.recorder.writes();
     assert_eq!(
         writes.last(),
@@ -2304,7 +2144,7 @@ async fn a_cancel_renders_the_stopped_line_before_the_session_unwinds() {
             },
         )))
         .await;
-    assert!(!delivered, "the ending had already been written");
+    assert!(!delivered.accepted(), "the ending had already been written");
     assert_eq!(
         harness
             .recorder
@@ -2354,7 +2194,10 @@ async fn a_stop_after_the_loop_sealed_leaves_the_answer_as_the_only_terminal_wri
         .policy
         .terminal(Terminal::Answered(OutboundReply::text(ANSWER.to_owned())))
         .await;
-    assert!(delivered, "the session's answer still reaches the person");
+    assert!(
+        delivered.accepted(),
+        "the session's answer still reaches the person"
+    );
     assert_eq!(
         harness
             .recorder
@@ -2369,31 +2212,37 @@ async fn a_stop_after_the_loop_sealed_leaves_the_answer_as_the_only_terminal_wri
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_wall_clock_budget_cancels_the_session_from_started() {
-    let harness = start_with(
-        Offers::default(),
-        ProgressDetail::Plain,
-        liveness(false),
-        Duration::from_secs(3),
-        Some(Duration::from_secs(30)),
-    );
-    harness.sink.emit(started());
-    settle().await;
+async fn the_wall_clock_budget_cancels_the_session_from_the_first_started() {
+    for restarted in [false, true] {
+        let harness = start_with(
+            Offers::default(),
+            ProgressDetail::Plain,
+            liveness(false),
+            Duration::from_secs(3),
+            Some(Duration::from_secs(30)),
+        );
+        harness.sink.emit(started());
+        settle().await;
 
-    advance(Duration::from_secs(20)).await;
-    assert!(
-        harness.cancellation.source().is_none(),
-        "the budget must not fire before it is spent"
-    );
+        advance(Duration::from_secs(20)).await;
+        assert!(
+            harness.cancellation.source().is_none(),
+            "restarted: {restarted}: the budget must not fire before it is spent"
+        );
+        if restarted {
+            harness.sink.emit(started());
+            settle().await;
+        }
 
-    advance(Duration::from_secs(11)).await;
-    assert_eq!(
-        harness.cancellation.source(),
-        Some(CancelSource::Budget {
-            limit: BudgetLimit::WallClock
-        }),
-        "the wall-clock budget cancels with its own origin"
-    );
+        advance(Duration::from_secs(11)).await;
+        assert_eq!(
+            harness.cancellation.source(),
+            Some(CancelSource::Budget {
+                limit: BudgetLimit::WallClock
+            }),
+            "restarted: {restarted}: the original deadline has fired by 31 seconds"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2416,7 +2265,7 @@ async fn an_answer_one_millisecond_before_the_deadline_writes_no_stop() {
         .terminal(Terminal::Answered(OutboundReply::text(ANSWER.to_owned())))
         .await;
     assert!(
-        delivered,
+        delivered.accepted(),
         "the answer beat the deadline and reached the person"
     );
 
@@ -2435,53 +2284,6 @@ async fn an_answer_one_millisecond_before_the_deadline_writes_no_stop() {
             .collect::<Vec<_>>(),
         vec![Call::Reply(ANSWER.to_owned())],
         "the answer is the only terminal write: {:?}",
-        harness.recorder.calls()
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_second_started_keeps_the_wall_clock_deadline() {
-    let harness = start_with(
-        Offers::default(),
-        ProgressDetail::Plain,
-        liveness(false),
-        Duration::from_secs(3),
-        Some(Duration::from_secs(30)),
-    );
-    harness.sink.emit(started());
-    settle().await;
-
-    advance(Duration::from_secs(20)).await;
-    harness.sink.emit(started());
-    settle().await;
-
-    advance(Duration::from_secs(11)).await;
-    assert_eq!(
-        harness.cancellation.source(),
-        Some(CancelSource::Budget {
-            limit: BudgetLimit::WallClock
-        }),
-        "the original deadline has fired by 31 seconds"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_failed_session_removes_the_surface_and_replies_the_fixed_line() {
-    let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
-    harness.sink.emit(started());
-    harness.sink.emit(answered_with_tool(1));
-    settle().await;
-
-    let delivered = harness
-        .policy
-        .terminal(Terminal::Failed(FAILURE_REPLY.to_owned()))
-        .await;
-    assert!(delivered);
-    let writes = harness.recorder.writes();
-    assert_eq!(
-        writes[writes.len() - 2..].to_vec(),
-        vec![Call::Delete, Call::Reply(FAILURE_REPLY.to_owned())],
-        "the surface is removed before the sentence replaces it: {:?}",
         harness.recorder.calls()
     );
 }
@@ -2512,7 +2314,7 @@ async fn detail_off_renders_typing_status_and_reaction_and_nothing_else() {
 }
 
 #[test]
-fn detail_levels_differ_only_by_the_counters_they_append() {
+fn a_tool_line_appends_counters_only_when_detailed_and_shortens_a_long_word() {
     let templates = templates();
     let mut state = RenderState {
         turn: 2,
@@ -2524,27 +2326,31 @@ fn detail_levels_differ_only_by_the_counters_they_append() {
         note: None,
     };
     state.set_word("gpt-image");
-
-    assert_eq!(
-        templates.tool(ProgressDetail::Plain, &state).as_str(),
-        "Running gpt-image…"
-    );
-    assert_eq!(
-        templates.tool(ProgressDetail::Detailed, &state).as_str(),
-        "Running gpt-image… · turn 2 of 8 · 3 of 16 calls · 41 s"
-    );
-}
-
-#[test]
-fn a_long_command_word_is_shortened_before_it_is_rendered() {
-    let mut state = RenderState::default();
-    state.set_word(&"x".repeat(100));
-    let rendered = templates().tool(ProgressDetail::Plain, &state);
-    assert_eq!(
-        rendered.as_str(),
-        format!("Running {}……", "x".repeat(32)),
-        "thirty-two characters and a marker, never the whole word"
-    );
+    let mut long = RenderState::default();
+    long.set_word(&"x".repeat(100));
+    for (detail, state, expected) in [
+        (
+            ProgressDetail::Plain,
+            &state,
+            "Running gpt-image…".to_owned(),
+        ),
+        (
+            ProgressDetail::Detailed,
+            &state,
+            "Running gpt-image… · turn 2 of 8 · 3 of 16 calls · 41 s".to_owned(),
+        ),
+        (
+            ProgressDetail::Plain,
+            &long,
+            format!("Running {}……", "x".repeat(32)),
+        ),
+    ] {
+        assert_eq!(
+            templates.tool(detail, state).as_str(),
+            expected,
+            "{detail:?}"
+        );
+    }
 }
 
 #[test]
@@ -2603,7 +2409,7 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
                 .write_all(
                     format!(
                         "{}\n",
-                        json!({"subject": "tel.16034700182", "text": "hello"})
+                        json!({"subject": "drn:tel:number::16034700182", "text": "hello"})
                     )
                     .as_bytes(),
                 )
@@ -2618,17 +2424,16 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
                 panic!("message")
             };
             let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
-                driver: transport.driver(),
                 target: inbound.liveness.clone(),
                 reply: inbound.reply.clone(),
                 transport: "dev".to_owned(),
-                detail: ProgressDetail::Plain,
-                settings: config.settings,
-                keep_alive: config.keep_alive.clone(),
-                liveness: config,
-                cancellation: SessionCancellation::new(),
-                max_duration: None,
-                silent_until_success: false,
+                ..inputs(
+                    transport.driver(),
+                    ProgressDetail::Plain,
+                    config,
+                    SessionCancellation::new(),
+                    None,
+                )
             });
             sink.emit(started());
             if stream {
@@ -2668,7 +2473,7 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
             } else {
                 OutboundReply::text("done")
             };
-            assert!(policy.terminal(Terminal::Answered(reply)).await);
+            assert!(policy.terminal(Terminal::Answered(reply)).await.accepted());
             transport
                 .driver()
                 .reply(&inbound.reply, OutboundReply::text("end marker"))
@@ -2721,4 +2526,292 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
             }
         }
     }
+}
+
+#[test]
+fn a_finished_footer_survives_a_full_progress_queue() {
+    let (adapter, _events, counters) = note_adapter();
+    for _ in 0..EVENT_QUEUE {
+        adapter.emit(started());
+    }
+    adapter.emit(finished());
+    assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "model-a · 1 step · 1 s"
+    );
+    assert!(adapter.take_footer().is_none());
+}
+
+#[test]
+fn cancelled_failed_and_declined_turns_have_no_footer() {
+    for event in [
+        ProgressEvent::Cancelled {
+            by: CancelSource::Operator,
+        },
+        ProgressEvent::Failed {
+            class: dekopon_agent::FailureClass::Model,
+        },
+        ProgressEvent::Finished {
+            models: vec!["model".into()],
+            outcome: SessionOutcome::Declined,
+            elapsed: Duration::ZERO,
+            turns: 1,
+            tool_calls: 0,
+        },
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.emit(event);
+        assert!(adapter.take_footer().is_none());
+    }
+}
+
+#[test]
+fn a_finished_audit_record_carries_a_scoped_structured_model_list() {
+    use tracing_subscriber::prelude::*;
+    #[derive(Clone, Default)]
+    struct Arrays(Arc<Mutex<Vec<Option<Vec<String>>>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Arrays {
+        fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            self.0.lock().push(
+                opentelemetry::Context::current()
+                    .get::<dekopon_telemetry::EventStringArray>()
+                    .map(|array| {
+                        assert_eq!(array.name, "models");
+                        array.values.clone()
+                    }),
+            );
+        }
+    }
+    let arrays = Arrays::default();
+    let _guard = tracing_subscriber::registry()
+        .with(arrays.clone())
+        .set_default();
+    super::adapter::record(&finished());
+    super::adapter::record(&started());
+    assert_eq!(*arrays.0.lock(), [Some(vec!["model-a".to_owned()]), None]);
+}
+
+#[tokio::test]
+async fn a_follow_activity_surface_stays_quiet_until_a_tool_or_three_seconds() {
+    let tool_start = producer_events("note", None, Some("probe"))
+        .await
+        .into_iter()
+        .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+        .expect("tool-start event from the real producer");
+    tokio::time::pause();
+    for tool in [true, false] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        let delta = recorded_delta();
+        sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: delta.as_str().chars().count(),
+            text: delta,
+        });
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        advance(Duration::from_secs(2)).await;
+        assert!(recorder.calls().is_empty());
+        if tool {
+            sink.emit(tool_start.clone());
+            settle().await;
+            assert_eq!(recorder.texts(), ["Running probe…"]);
+        } else {
+            // Tokio's timer wheel rounds a non-aligned start up to the next millisecond.
+            advance(Duration::from_millis(1_001)).await;
+            assert_eq!(recorder.texts(), ["Working on it…"]);
+        }
+        policy.seal();
+        assert!(
+            policy
+                .terminal(Terminal::Failed("Couldn't finish.".into()))
+                .await
+                .accepted()
+        );
+        assert_eq!(
+            recorder.writes().last(),
+            Some(&Call::Finalize("Couldn't finish.".into()))
+        );
+        assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_activity_timer_does_not_post_after_an_earlier_terminal_event() {
+    for budget in [None, Some(Duration::from_secs(3))] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            budget,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let cancellation = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        if budget.is_some() {
+            advance(Duration::from_millis(3_001)).await;
+            assert_eq!(
+                cancellation.source(),
+                Some(CancelSource::Budget {
+                    limit: BudgetLimit::WallClock
+                })
+            );
+            assert!(
+                recorder.calls().is_empty(),
+                "a timeout before activity is silent"
+            );
+        }
+        assert!(!policy.terminal(Terminal::Silent).await.accepted());
+        assert_eq!(recorder.posts.load(Ordering::Relaxed), 0);
+        assert!(recorder.calls().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_follow_declines_clear_activity_and_visible_stops_end_it() {
+    for stop in [false, true] {
+        let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = crate::progress::Visibility::FollowActivity;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        advance(Duration::from_millis(3_001)).await;
+        assert_eq!(recorder.texts(), ["Working on it…"]);
+        let terminal = if stop {
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::User {
+                via: CancelVia::NativeStop,
+            }))
+        } else {
+            Terminal::Silent
+        };
+        assert_eq!(policy.terminal(terminal).await.accepted(), stop);
+        assert_eq!(
+            policy.accepted_text().as_deref(),
+            stop.then_some(STOPPED_REPLY)
+        );
+        let expected = if stop {
+            Call::Finalize(STOPPED_REPLY.into())
+        } else {
+            Call::Delete
+        };
+        assert_eq!(recorder.writes().last(), Some(&expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.visibility = crate::progress::Visibility::FollowActivity;
+    let cancellation = input.cancellation.clone();
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    settle().await;
+    advance(Duration::from_millis(3_001)).await;
+    assert_eq!(recorder.texts(), ["Working on it…"]);
+    assert!(cancellation.cancel(CancelSource::User {
+        via: CancelVia::NativeStop,
+    }));
+    settle().await;
+    let requested = policy
+        .terminal(Terminal::Stopped(StopCause::Cancelled(
+            CancelSource::User {
+                via: CancelVia::NativeStop,
+            },
+        )))
+        .await;
+    assert!(!requested.accepted(), "the worker already sent the stop");
+    assert_eq!(policy.accepted_text().as_deref(), Some(STOPPED_REPLY));
+    assert_eq!(
+        recorder.writes().last(),
+        Some(&Call::Finalize(STOPPED_REPLY.into()))
+    );
+    assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and_terminal() {
+    let offers = Offers {
+        stream: true,
+        ..Offers::default()
+    };
+    let mut harness = start(offers, ProgressDetail::Plain, liveness(true));
+    harness.sink.emit(started());
+    let byte = recorded_delta().truncated(1);
+    assert_eq!(byte.len(), 1, "the fixture has to be one byte per delta");
+    super::policy::CUMULATIVE_COPIES.with(|copies| copies.set(0));
+    let mut whole = ModelText::default();
+    let mut expected = Vec::new();
+    for delta in 1..=8192 {
+        whole.push(&byte);
+        harness.sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            text: byte.clone(),
+            cumulative_chars: whole.len(),
+        });
+        settle().await;
+        if delta == 1 {
+            expected.push(whole.as_str().to_owned());
+        }
+        if delta % 1024 == 0 {
+            advance(Duration::from_secs(2)).await;
+            expected.push(format!(
+                "{}{TRUNCATION_MARKER}",
+                whole.truncated(STREAM_CEILING).as_str()
+            ));
+        }
+    }
+
+    assert_eq!(
+        harness.recorder.texts(),
+        expected,
+        "8,192 observed deltas render nine times, once per cooldown"
+    );
+    assert!(
+        harness
+            .policy
+            .terminal(Terminal::Failed(FAILURE_REPLY.to_owned()))
+            .await
+            .accepted()
+    );
+    assert_eq!(
+        harness.recorder.writes().last(),
+        Some(&Call::StreamFinalize(format!(
+            "{}\n\n{FAILURE_REPLY}",
+            whole.as_str()
+        ))),
+        "the terminal edit carries the whole answer"
+    );
+    assert_eq!(
+        super::policy::CUMULATIVE_COPIES.with(std::cell::Cell::get),
+        expected.len() + 1,
+        "8,192 observed deltas copy the cumulative text once per render and once at the terminal"
+    );
 }

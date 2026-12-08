@@ -7,20 +7,26 @@ pub(super) fn configure_broker(config: &mut Value, policies: &mut String, server
     config["identities"][0]["attestor"]["namespaces"] = json!(
         servers
             .iter()
-            .map(|server| format!("fauxlack.{server}"))
+            .map(|server| format!("drn:fauxlack:*:{server}:*"))
             .collect::<Vec<_>>()
     );
     config["principals"] = json!({
-        "alice": {"subjects": ["fauxlack.acme.ualice"]},
-        "bob": {"subjects": ["fauxlack.acme.ubob"]},
-        "carol": {"subjects": ["fauxlack.acme.ucarol"]},
-        "team": {"subjects": ["fauxlack.acme.cteam"]}
+        "alice": {"subjects": ["drn:fauxlack:user:acme:ualice"]},
+        "bob": {"subjects": ["drn:fauxlack:user:acme:ubob"]},
+        "carol": {"subjects": ["drn:fauxlack:user:acme:ucarol"]},
+        "team": {"subjects": ["drn:fauxlack:channel:acme:cteam"]}
     });
     if servers.len() > 1 {
-        config["principals"]["galice"] = json!({"subjects": ["fauxlack.globex.ualice"]});
-        config["principals"]["gteam"] = json!({"subjects": ["fauxlack.globex.cteam"]});
+        config["principals"]["galice"] = json!({"subjects": ["drn:fauxlack:user:globex:ualice"]});
+        config["principals"]["gteam"] = json!({"subjects": ["drn:fauxlack:channel:globex:cteam"]});
     }
-    config["providers"] = json!([provider("cli-probe"), provider("http-probe")]);
+    config["providers"] = json!([
+        provider("cli-probe"),
+        provider("http-probe"),
+        provider("clock-raw-probe")
+    ]);
+    config["capabilities"]["clock-probe"] =
+        json!({"constraints": {"timeoutMs": 30_000}, "capabilities": {"clock.now": {}}});
     config["capabilities"]["cli-probe"]["capabilities"]["cli-probe.reverse"] = json!({});
     config["capabilities"]["http-probe"] = json!({"constraints": {"timeoutMs": 30_000, "asset": {"attach": false, "send": true, "remove": false}}, "capabilities": {"http-probe.purge": {}}});
     *policies = String::new();
@@ -184,7 +190,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
         &audit,
         "cli-probe.upper",
         "alice",
-        "fauxlack.acme.ualice",
+        "drn:fauxlack:user:acme:ualice",
         Scope {
             server: "acme",
             id: "cteam",
@@ -197,7 +203,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
         &audit,
         "cli-probe.upper",
         "bob",
-        "fauxlack.acme.ubob",
+        "drn:fauxlack:user:acme:ubob",
         Scope {
             server: "acme",
             id: "cteam",
@@ -210,7 +216,7 @@ async fn sequential_turns_in_a_mapped_thread_each_run_as_their_asker_intersected
         &audit,
         "cli-probe.reverse",
         "alice",
-        "fauxlack.acme.ualice",
+        "drn:fauxlack:user:acme:ualice",
         Scope {
             server: "acme",
             id: "dalice",
@@ -234,7 +240,7 @@ async fn an_unauthorized_participant_is_refused_before_the_observed_control_call
         .unwrap();
     assert_eq!(
         refused.thread().next_from("udekopon", WAIT).await.text,
-        "Sorry carol, you don't have permission for this agent."
+        "You don't have access to this agent. Rules are rules, and I don't write them."
     );
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
     let control = server
@@ -340,7 +346,7 @@ async fn two_servers_keep_identical_ids_in_separate_authority_scopes_and_transcr
         &audit,
         "cli-probe.upper",
         "alice",
-        "fauxlack.acme.ualice",
+        "drn:fauxlack:user:acme:ualice",
         Scope {
             server: "acme",
             id: "cteam",
@@ -353,7 +359,7 @@ async fn two_servers_keep_identical_ids_in_separate_authority_scopes_and_transcr
         &audit,
         "cli-probe.upper",
         "galice",
-        "fauxlack.globex.ualice",
+        "drn:fauxlack:user:globex:ualice",
         Scope {
             server: "globex",
             id: "cteam",
@@ -431,8 +437,10 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::TransportsLost
             | dekopon_gatewayd::GatewaydError::Journal { .. }
             | dekopon_gatewayd::GatewaydError::CacheKeySecret(_)
-            | dekopon_gatewayd::GatewaydError::WakeStore(_)
+            | dekopon_gatewayd::GatewaydError::Store(_)
             | dekopon_gatewayd::GatewaydError::Proxy(_)
+            | dekopon_gatewayd::GatewaydError::ControlApi(_)
+            | dekopon_gatewayd::GatewaydError::ReloadTask(_)
             | dekopon_gatewayd::GatewaydError::Probe(_) => Vec::new(),
         })
         .collect()
@@ -551,9 +559,106 @@ async fn a_resident_fauxlack_attachment_answers_after_an_observed_route_reload()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutting_down_a_fixture_joins_a_model_with_unconsumed_responses() {
+async fn an_ungranted_provider_word_is_refused_in_a_fauxlack_turn() {
     let _audit = Audit::exclusive().await;
-    let fixture = boot(vec![final_answer("never requested")]).await;
-    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 0);
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let commands = [
+        "httpprobe --help",
+        "date --clock-in-run-command",
+        "httpprobe fetch --not-valid",
+        "date --help",
+        "certainly-uninstalled",
+        "probe upper --text granted | jq -r .text",
+    ];
+    let script = commands
+        .map(|command| format!("{command}; printf 'status=%s\\n' \"$?\""))
+        .join("\n");
+    let fixture = boot_fauxlack(
+        &chat,
+        vec![
+            bash_tool_call("refusals", &script),
+            final_answer("Checked."),
+        ],
+        &["acme"],
+    )
+    .await;
+    let root = chat
+        .server("acme")
+        .user("ubob")
+        .post("cteam", "<@udekopon> check the command refusals")
+        .await
+        .unwrap();
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Checked."
+    );
+    let result = fixture.tool_result("refusals");
+    let expected = [
+        "dekopon-shell: httpprobe: not granted in this conversation",
+        "status=127",
+        "dekopon-shell: date: not granted in this conversation",
+        "status=127",
+        "dekopon-shell: httpprobe: not granted in this conversation",
+        "status=127",
+        "dekopon-shell: date: not granted in this conversation",
+        "status=127",
+        "dekopon-shell: certainly-uninstalled: command not found",
+        "status=127",
+        "GRANTED",
+        "status=0",
+        "[exit code: 0]",
+    ]
+    .join("\n");
+    assert_eq!(result.trim(), expected);
+    let _directory = fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_names_its_models_and_the_next_prompt_has_no_footer() {
+    let _audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_with(
+        temporary(),
+        vec![
+            final_answer("First answer."),
+            final_answer("Second answer."),
+        ],
+        None,
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            fauxlack_memory: true,
+            ..Timing::default()
+        },
+    )
+    .await;
+    let alice = chat.server("acme").user("ualice");
+    let root = alice.post("dalice", "first question").await.unwrap();
+    let first = root.thread().next_from("udekopon", WAIT).await;
+    assert_eq!(first.text, "First answer.");
+    let footer = first.context.as_deref().unwrap();
+    let seconds = footer
+        .strip_prefix("test-model · 1 step · ")
+        .unwrap()
+        .strip_suffix(" s")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert_eq!(footer, format!("test-model · 1 step · {seconds} s"));
+    alice.reply(&root, "second question").await.unwrap();
+    let second = root.thread().next_from("udekopon", WAIT).await;
+    assert_eq!(second.text, "Second answer.");
+    let prompt = fixture.prompt(1);
+    assert_eq!(
+        prompt
+            .iter()
+            .filter(|(role, _)| role == "assistant")
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["First answer."]
+    );
+    assert!(prompt.iter().all(|(_, text)| !text.contains(footer)));
     let _directory = fixture.shutdown().await;
 }

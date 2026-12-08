@@ -15,8 +15,8 @@ use std::{
 };
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, CredentialStore, IdentityDirectory, InMemoryAuditLog,
+    Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
+    CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog,
     InvocationRequest, PolicyEngine, PolicyWorld, SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -128,9 +128,7 @@ impl Drop for TokenApi {
 }
 
 fn drn(suffix: &str) -> SecretDrn {
-    format!("drn:com.xrl:secret:test:oauth/{suffix}")
-        .parse()
-        .expect("DRN")
+    format!("drn:secret:oauth/{suffix}").parse().expect("DRN")
 }
 
 fn source(path: &Path, endpoint: &str) -> SecretSource {
@@ -166,6 +164,8 @@ fn resolver(path: &Path, endpoint: &str, suffixes: &[&str]) -> MapResolver {
                         source: source(path, endpoint),
                         projection: Projection::default(),
                         client: client.clone(),
+                        minted: None,
+                        record_invalid: Default::default(),
                     },
                 )
             })
@@ -509,15 +509,15 @@ async fn concurrent_resolutions_of_one_record_spend_one_refresh() {
 
 fn map(path: &Path, endpoint: &str, bootstrap: Option<&Path>) -> SecretMapFile {
     let mut secrets = vec![
-        json!({"drn":drn("one"), "source":source_value(path,endpoint),"bindings":[{
-            "id":"first","capability":"vm.session.create","sink":"httpBearer","allowedHosts":["runner.example"],"allowedMethods":["POST"],"allowedPaths":[{"match":"exact","path":"/v1/sessions"}]
+        json!({"drn":drn("one"), "destinations":["runner.example"], "source":source_value(path,endpoint),"bindings":[{
+            "id":"first","capabilities":["vm.session.create"],"sink":"httpBearer","allowedHosts":["runner.example"],"allowedMethods":["POST"],"allowedPaths":[{"match":"exact","path":"/v1/sessions"}]
         }]}),
     ];
     if let Some(bootstrap) = bootstrap {
         secrets.push(json!({"drn":drn("bootstrap"),"source":{"kind":"onePasswordConnect","endpoint":"https://example.org", "tokenFile":bootstrap,"vault":"a","item":"b","field":"c"},"bindings":[]}));
     } else {
-        secrets.push(json!({"drn":drn("two"), "source":source_value(path,endpoint),"bindings":[{
-            "id":"second","capability":"vm.session.create","sink":"httpBearer","allowedHosts":["runner.example"],"allowedMethods":["POST"],"allowedPaths":[{"match":"exact","path":"/v1/sessions"}]
+        secrets.push(json!({"drn":drn("two"), "destinations":["runner.example"], "source":source_value(&path.with_file_name("record-two.json"),endpoint),"bindings":[{
+            "id":"second","capabilities":["vm.session.create"],"sink":"httpBearer","allowedHosts":["runner.example"],"allowedMethods":["POST"],"allowedPaths":[{"match":"exact","path":"/v1/sessions"}]
         }]}));
     }
     serde_json::from_value(json!({"apiVersion":"dekopon.dev/secret-map/v1alpha1","mapRevision":"test","secrets":secrets})).unwrap()
@@ -634,15 +634,8 @@ fn oauth_policy() -> PolicyEngine {
                action == Dekopon::Action::"secret.use",
                resource == Dekopon::Secret::"{}")
         when {{ context.capability == "http-probe.fetch"
-             && context.provider == "http-probe" && context.sink == "httpBearer" }};
-        @id("use-two")
-        permit(principal == Dekopon::Principal::"caller",
-               action == Dekopon::Action::"secret.use",
-               resource == Dekopon::Secret::"{}")
-        when {{ context.capability == "http-probe.fetch"
              && context.provider == "http-probe" && context.sink == "httpBearer" }};"#,
-        drn("one"),
-        drn("two")
+        drn("one")
     );
     let world = PolicyWorld::new(
         ["caller".parse::<PrincipalId>().unwrap()],
@@ -652,7 +645,7 @@ fn oauth_policy() -> PolicyEngine {
         )],
     )
     .unwrap()
-    .with_secrets([drn("one"), drn("two")]);
+    .with_secrets([drn("one")]);
     PolicyEngine::new(&policy, &world).unwrap()
 }
 
@@ -661,7 +654,7 @@ fn oauth_policy() -> PolicyEngine {
     clippy::too_many_lines,
     reason = "one concurrent credential rotation scenario"
 )]
-async fn two_drns_over_one_record_share_one_refresh() {
+async fn two_invocations_of_one_record_share_one_refresh() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     expired(&path);
@@ -681,9 +674,11 @@ async fn two_drns_over_one_record_share_one_refresh() {
     );
     let authority = target.authority().to_owned();
     let mut file = map(&path, &api.endpoint, None);
+    file.secrets.pop();
     for entry in &mut file.secrets {
+        entry.destinations = vec![authority.clone()];
         for binding in &mut entry.bindings {
-            binding.capability = "http-probe.fetch".parse().unwrap();
+            binding.capabilities = ["http-probe.fetch".parse().unwrap()].into();
             binding.allowed_hosts = vec![authority.clone()];
             binding.allowed_methods = vec!["GET".to_owned()];
             binding.allowed_paths = vec![HttpPathRule::Exact {
@@ -691,14 +686,15 @@ async fn two_drns_over_one_record_share_one_refresh() {
             }];
         }
     }
-    let (catalog, _) = validate_map(
+    let catalog = validate_map(
         file,
         &dir.path().join("map.json"),
         rustix::process::geteuid().as_raw(),
     )
     .await
     .unwrap();
-    assert_eq!(catalog.drns().count(), 2);
+    let catalog = catalog.catalog;
+    assert_eq!(catalog.drns().count(), 1);
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("http-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -708,12 +704,12 @@ async fn two_drns_over_one_record_share_one_refresh() {
     let constraints = ConstraintCatalog::new([(
         "http-probe.fetch".parse().unwrap(),
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "http-probe".parse().unwrap(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            credential: None,
             constraints: ExecutionConstraints {
                 asset: None,
                 timeout_ms: 5_000,
@@ -740,13 +736,14 @@ async fn two_drns_over_one_record_share_one_refresh() {
             "broker-test".parse().unwrap(),
             oauth_policy(),
             constraints,
-            CredentialStore::empty(),
             IdentityDirectory::new([(
-                "slack.t0123abc.u9xyz".parse().unwrap(),
+                "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
                 "caller".parse().unwrap(),
             )])
             .unwrap(),
-            Arc::new(InMemoryAuditLog::new(16).unwrap()),
+            Arc::new(AuditSink::InMemory(Arc::new(
+                InMemoryAuditLog::new(16).unwrap(),
+            ))),
             BrokerLimits::default(),
         )
         .unwrap()
@@ -775,7 +772,10 @@ async fn two_drns_over_one_record_share_one_refresh() {
             )
             .unwrap();
             let attestation = Attestation::for_subject(
-                "slack.t0123abc.u9xyz".parse().unwrap(),
+                dekopon_core::AttestedSubject::one(
+                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+                )
+                .unwrap(),
                 "agent".parse::<AgentId>().unwrap(),
             )
             .bound_to(id);
@@ -805,7 +805,7 @@ async fn two_drns_over_one_record_share_one_refresh() {
         })
     };
     let a = invoke("invoke-oauth-one", drn("one"));
-    let b = invoke("invoke-oauth-two", drn("two"));
+    let b = invoke("invoke-oauth-two", drn("one"));
     for task in [a, b] {
         let result = tokio::time::timeout(Duration::from_secs(30), task)
             .await
@@ -827,15 +827,25 @@ async fn two_drns_over_one_record_share_one_refresh() {
     target.join();
 }
 
+fn block_record_save(path: &Path, backup: &Path) {
+    fs::rename(path, backup).unwrap();
+    fs::create_dir(path).unwrap();
+}
+
 #[tokio::test]
 async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     expired(&path);
-    let guard = dekopon_core::private_file::PrivateFileLock::acquire(&path).unwrap();
-    drop(guard);
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-    let api = TokenApi::serving(|_| success());
+    let backup = dir.path().join("record.backup");
+    let record_path = path.clone();
+    let saved_path = backup.clone();
+    let api = TokenApi::serving(move |count| {
+        if count == 1 {
+            block_record_save(&record_path, &saved_path);
+        }
+        success()
+    });
     let resolver = resolver(&path, &api.endpoint, &["one"]);
     let capture = CaptureLayer::new();
     let entry = resolver.entries.get(&drn("one")).unwrap();
@@ -843,7 +853,8 @@ async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
         .resolve_source(&entry.source, &entry.client)
         .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
         .await;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
     assert!(matches!(result, Err(SourceError::Io)));
     let errors = capture.events_where(
         "credential",
@@ -878,10 +889,12 @@ async fn restart_after_failed_save_can_seal_a_spent_predecessor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     expired(&path);
-    let guard = dekopon_core::private_file::PrivateFileLock::acquire(&path).unwrap();
-    drop(guard);
-    let api = TokenApi::serving(|count| {
+    let backup = dir.path().join("record.backup");
+    let record_path = path.clone();
+    let saved_path = backup.clone();
+    let api = TokenApi::serving(move |count| {
         if count == 1 {
+            block_record_save(&record_path, &saved_path);
             success()
         } else {
             (
@@ -891,12 +904,12 @@ async fn restart_after_failed_save_can_seal_a_spent_predecessor() {
         }
     });
     let original = resolver(&path, &api.endpoint, &["one"]);
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
     assert_eq!(
         original.resolve(&drn("one")).await.unwrap_err().category,
         "io"
     );
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
     let restarted = resolver(&path, &api.endpoint, &["one"]);
     assert_eq!(
         restarted.resolve(&drn("one")).await.unwrap_err().category,
@@ -1007,7 +1020,7 @@ async fn no_token_or_oauth_error_body_reaches_the_trace() {
 }
 
 #[tokio::test]
-async fn a_shared_record_with_a_different_endpoint_or_client_is_refused() {
+async fn a_record_shared_by_three_entries_reports_all_three() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");
     let mut file = map(&path, "https://one.example/token", None);
@@ -1030,43 +1043,16 @@ async fn a_shared_record_with_a_different_endpoint_or_client_is_refused() {
     )
     .await
     else {
-        panic!("mismatched refresh sources cannot share a record");
-    };
-    assert_eq!(problems.len(), 3, "{problems:?}");
-    for (first, second) in [("one", "two"), ("one", "three"), ("two", "three")] {
-        assert!(
-            problems.iter().any(|problem| {
-                problem.contains(drn(first).as_str()) && problem.contains(drn(second).as_str())
-            }),
-            "{problems:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_shared_record_cannot_have_two_seed_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.json");
-    let mut file = map(&path, "https://example.org/token", None);
-    for (entry, name) in file.secrets.iter_mut().zip(["seed-one", "seed-two"]) {
-        let mut value = source_value(&path, "https://example.org/token");
-        value["seedPath"] = json!(dir.path().join(name));
-        entry.source = serde_json::from_value(value).unwrap();
-    }
-    let Err(SecretMapError::Validation { problems }) = validate_map(
-        file,
-        &dir.path().join("map.json"),
-        rustix::process::geteuid().as_raw(),
-    )
-    .await
-    else {
-        panic!("different seed path must refuse")
+        panic!("a record cannot serve multiple entries");
     };
     assert!(
-        problems
-            .iter()
-            .any(|problem| problem.contains(drn("one").as_str())
-                && problem.contains(drn("two").as_str()))
+        problems.iter().any(|problem| {
+            problem.contains(&path.display().to_string())
+                && ["one", "two", "three"]
+                    .iter()
+                    .all(|name| problem.contains(drn(name).as_str()))
+        }),
+        "{problems:?}"
     );
 }
 
@@ -1077,11 +1063,9 @@ async fn unsafe_present_seed_refuses_at_boot_but_missing_seed_allows_live_record
     let seed = dir.path().join("seed");
     write_record(&record, u64::MAX);
     let mut file = map(&record, "https://example.org/token", None);
-    for entry in &mut file.secrets {
-        let mut source = source_value(&record, "https://example.org/token");
-        source["seedPath"] = json!(seed);
-        entry.source = serde_json::from_value(source).unwrap();
-    }
+    let mut source = source_value(&record, "https://example.org/token");
+    source["seedPath"] = json!(seed);
+    file.secrets[0].source = serde_json::from_value(source).unwrap();
     let map_path = dir.path().join("map.json");
     assert!(
         validate_map(file.clone(), &map_path, rustix::process::geteuid().as_raw())

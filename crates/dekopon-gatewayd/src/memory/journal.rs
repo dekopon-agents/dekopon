@@ -15,26 +15,25 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::memory::{CapturedTurn, Item};
+use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 use dekopon_core::{AgentId, AssetNumber, asset::AssetKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use self::records::{Boot, Snapshot, admits, walk};
+use self::records::{Audience, Boot, Snapshot, walk};
 use super::record::{
-    ArrivedAsset, AssetRow, GrantDigest, RecordId, Slot, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, GrantDigest, RecordId, RoomMessage, Slot, SummaryPlan, TurnId,
+    TurnRecord,
 };
 use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
-    conversation::SealedConversation,
+    conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
 };
 
 const EXTENSION: &str = "jsonl";
 const SEAL_EXTENSION: &str = "sealed";
-const FOLLOW_EXTENSION: &str = "followed";
-const MAX_FOLLOW_BYTES: u64 = 4096;
 const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -61,8 +60,6 @@ impl JournalError {
     }
 }
 
-/// Only an unlocked reader that met a malformed line constructs one, so a reset is always one a
-/// reader asked for.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct CorruptStem(String);
 
@@ -101,10 +98,15 @@ pub(crate) struct Recalled {
     pub grant_boundary: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Keep {
     Everything,
     ExchangesOnly,
+    SlackRoom {
+        message: RoomMessage,
+        text: Kept,
+        steers: Vec<Kept>,
+        delivered_reply: Option<Kept>,
+    },
 }
 
 pub(crate) struct Entry<'a> {
@@ -121,6 +123,57 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
+        let plan = match &self.keep {
+            Keep::Everything | Keep::SlackRoom { .. } => self.plan.clone(),
+            Keep::ExchangesOnly => None,
+        };
+        let mut record = TurnRecord {
+            id,
+            turn: TurnId(mint_turn_id()),
+            at_ms: millis(self.at),
+            grant: self.grant.clone(),
+            room_message: None,
+            model: self.captured.model.clone(),
+            original: Vec::new(),
+            summaries: plan
+                .as_ref()
+                .map_or_else(Vec::new, |plan| vec![Slot::Queued; plan.parts.len()]),
+            plan,
+            assets: Vec::new(),
+            next_asset_id: 1,
+        };
+        let exchanges_only = match &self.keep {
+            Keep::Everything => false,
+            Keep::ExchangesOnly => true,
+            Keep::SlackRoom {
+                message,
+                text,
+                steers,
+                delivered_reply,
+            } => {
+                record.room_message = Some(message.clone());
+                record.original.push(Item::User(text.clone()));
+                let mut steers = steers.iter();
+                for item in &self.captured.original {
+                    match item {
+                        Item::Exchange(exchange) => {
+                            record.original.push(Item::Exchange(exchange.clone()))
+                        }
+                        Item::Steer(_) => record
+                            .original
+                            .extend(steers.next().cloned().map(Item::Steer)),
+                        Item::User(_)
+                        | Item::Assistant(_)
+                        | Item::Reasoning(_)
+                        | Item::Asset(_) => {}
+                    }
+                }
+                if let Some(reply) = delivered_reply {
+                    record.original.push(Item::Assistant(reply.clone()));
+                }
+                return Ok((record, Vec::new()));
+            }
+        };
         let inbound: HashMap<_, _> = self
             .inventory
             .iter()
@@ -128,7 +181,6 @@ impl Entry<'_> {
             .map(|asset| (asset.id, asset))
             .collect();
         let mut registrations = self.arrivals.iter();
-        let mut original = Vec::new();
         for item in &self.captured.original {
             let arrivals = match item {
                 Item::User(_) | Item::Steer(_) => registrations.next(),
@@ -136,21 +188,19 @@ impl Entry<'_> {
                     None
                 }
             };
-            let kept = match self.keep {
-                Keep::Everything => true,
-                Keep::ExchangesOnly => match item {
+            let kept = !exchanges_only
+                || match item {
                     Item::Exchange(_) => true,
                     Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
                     | Item::Asset(_) => false,
-                },
-            };
+                };
             if !kept {
                 continue;
             }
-            original.push(item.clone());
+            record.original.push(item.clone());
             for id in arrivals
                 .into_iter()
                 .flatten()
@@ -158,39 +208,23 @@ impl Entry<'_> {
             {
                 let number =
                     AssetNumber::try_from(*id).map_err(|_invalid| JournalError::Corrupt)?;
-                original.push(Item::Asset(number));
+                record.original.push(Item::Asset(number));
             }
         }
-        let plan = match self.keep {
-            Keep::Everything => self.plan.clone(),
-            Keep::ExchangesOnly => None,
-        };
-        let record = TurnRecord {
-            id,
-            turn: TurnId(mint_turn_id()),
-            at_ms: millis(self.at),
-            grant: self.grant.clone(),
-            model: self.captured.model.clone(),
-            original,
-            summaries: plan
-                .as_ref()
-                .map_or_else(Vec::new, |plan| vec![Slot::Queued; plan.parts.len()]),
-            plan,
-            assets: self
-                .inventory
-                .iter()
-                .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
-                .map(|asset| AssetRow {
-                    id: asset.id,
-                    at_ms: millis(asset.arrived),
-                    name: asset.name.clone(),
-                    mime: asset.mime.clone(),
-                    size: asset.size,
-                    source: asset.source.clone(),
-                })
-                .collect(),
-            next_asset_id: self.next_asset_id,
-        };
+        record.assets = self
+            .inventory
+            .iter()
+            .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
+            .map(|asset| AssetRow {
+                id: asset.id,
+                at_ms: millis(asset.arrived),
+                name: asset.name.clone(),
+                mime: asset.mime.clone(),
+                size: asset.size,
+                source: asset.source.clone(),
+            })
+            .collect();
+        record.next_asset_id = self.next_asset_id;
         let mut arrived = Vec::new();
         for (item, original) in record.original.iter().enumerate() {
             let number = match original {
@@ -381,7 +415,10 @@ impl Journal {
             .open(&temporary)?;
         serde_json::to_writer(&mut file, &Seal { at_ms: millis(at) }).map_err(io::Error::from)?;
         file.sync_all()?;
-        std::fs::rename(temporary, path)?;
+        std::fs::rename(&temporary, &path)?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -391,120 +428,6 @@ impl Journal {
         forget_after: Duration,
     ) -> Result<Option<SealedConversation>, JournalError> {
         self.read_seal(stem, forget_after)
-    }
-
-    fn follow_path(&self, key: &str) -> PathBuf {
-        self.dir.join(format!("{key}.{FOLLOW_EXTENSION}"))
-    }
-
-    pub(crate) fn write_follow(&self, key: &str, marker: FollowMarker) -> Result<(), JournalError> {
-        let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.follow_path(key))?;
-        serde_json::to_writer(&mut file, &marker).map_err(io::Error::from)?;
-        file.sync_all()?;
-        Ok(())
-    }
-
-    pub(crate) fn remove_follow(&self, key: &str) -> Result<(), JournalError> {
-        let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
-        match fs::remove_file(self.follow_path(key)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(crate) fn load_follow(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<(String, FollowMarker)>, JournalError> {
-        let _lock = self.lock.lock();
-        let _assets = AssetSync(self);
-        let mut markers = BTreeMap::new();
-        let mut overflow = 0usize;
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != FOLLOW_EXTENSION)
-            {
-                continue;
-            }
-            let Some(key) = path.file_stem().and_then(|name| name.to_str()) else {
-                remove(&path);
-                tracing::warn!(
-                    event = "gateway_follow",
-                    operation = "refused",
-                    reason = "corrupt",
-                    "gateway.follow"
-                );
-                continue;
-            };
-            if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                remove(&path);
-                tracing::warn!(
-                    event = "gateway_follow",
-                    operation = "refused",
-                    reason = "corrupt",
-                    "gateway.follow"
-                );
-                continue;
-            }
-            match read_follow_marker(&path)? {
-                Some(marker) => {
-                    markers.insert((marker.until_ms, key.to_owned()), marker);
-                    if markers.len() > limit {
-                        markers.pop_first();
-                        overflow += 1;
-                    }
-                }
-                None => {
-                    remove(&path);
-                    tracing::warn!(
-                        event = "gateway_follow",
-                        operation = "refused",
-                        reason = "corrupt",
-                        "gateway.follow"
-                    );
-                }
-            }
-        }
-        if overflow != 0 {
-            let retained: HashSet<_> = markers.keys().map(|(_, key)| key.as_str()).collect();
-            for entry in fs::read_dir(&self.dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == FOLLOW_EXTENSION)
-                    && let Some(key) = path.file_stem().and_then(|name| name.to_str())
-                    && key.len() == 64
-                    && key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && !retained.contains(key)
-                {
-                    remove(&path);
-                }
-            }
-            tracing::warn!(
-                event = "gateway_follow",
-                operation = "refused",
-                reason = "over-capacity",
-                count = overflow,
-                "gateway.follow"
-            );
-        }
-        Ok(markers
-            .into_iter()
-            .map(|((_, key), marker)| (key, marker))
-            .collect())
     }
 
     fn seal_path(&self, stem: &str) -> PathBuf {
@@ -536,7 +459,7 @@ impl Journal {
     pub fn recall(
         &self,
         stem: &str,
-        grant: &GrantDigest,
+        audience: &Audience,
         window: MemoryWindow,
         now: SystemTime,
     ) -> Result<Recalled, RecallFailure> {
@@ -571,13 +494,15 @@ impl Journal {
             .records
             .iter()
             .rev()
-            .take_while(|head| admits(&head.header, grant, horizon_ms.max(age_horizon_ms), seal_ms))
+            .take_while(|head| {
+                audience.admits(&head.header, horizon_ms.max(age_horizon_ms), seal_ms)
+            })
             .count();
         let grant_boundary = snapshot
             .records
             .len()
             .checked_sub(admitted + 1)
-            .is_some_and(|index| snapshot.records[index].header.grant != *grant);
+            .is_some_and(|index| !audience.matches(&snapshot.records[index].header));
         snapshot.records.drain(..snapshot.records.len() - admitted);
         let (assets, next_asset_id) = snapshot.records.last().map_or((Vec::new(), 1), |newest| {
             let assets = newest
@@ -624,8 +549,6 @@ impl Journal {
         );
     }
 
-    /// Builds the record from the captured turn and writes it; ids, the turn id, slots and assets
-    /// exist only here, under the lock.
     pub fn append(
         &self,
         stem: &str,
@@ -721,8 +644,6 @@ impl Journal {
         Ok(Some(header))
     }
 
-    /// The directory sweep, this stem's horizon and its agent's byte cap: every rewrite here
-    /// writes a new file and renames it, so readers holding the old inode keep their bytes.
     pub(crate) fn maintain(&self, stem: &str, now: SystemTime, next_asset_id: u64) {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
@@ -858,7 +779,7 @@ impl Journal {
     fn reset_legacy_files(&self) -> Result<(), JournalError> {
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
-            if is_journal_file(&path) && !path.with_extension(FOLLOW_EXTENSION).exists() {
+            if is_journal_file(&path) {
                 remove(&path);
                 tracing::warn!(
                     event = "gateway_journal_reset",
@@ -952,26 +873,11 @@ impl Journal {
                         }
                     }
                 }
-                Some(extension) if extension == FOLLOW_EXTENSION => read_follow_marker(&path)?
-                    .is_some_and(|marker| marker.until_ms <= millis(now))
-                    .then_some(Expiry::Follow),
                 _ => None,
             };
             if let Some(reason) = stale
                 && remove(&path)
             {
-                let follow = match reason {
-                    Expiry::Follow => true,
-                    Expiry::FileAge | Expiry::RecordAge | Expiry::AgentCap | Expiry::Seal => false,
-                };
-                if records && follow {
-                    tracing::info!(
-                        audit.event = "gateway.follow",
-                        operation = "banished",
-                        cause = "lapse",
-                        "gateway.follow"
-                    );
-                }
                 expired(&[], reason);
             }
         }
@@ -1028,21 +934,9 @@ fn is_journal_file(path: &Path) -> bool {
             .file_stem()
             .and_then(|name| name.to_str())
             .is_some_and(|stem| {
-                stem.len() == 64 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                let digest = stem.strip_prefix(ROOM_JOURNAL_PREFIX).unwrap_or(stem);
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
-}
-
-fn read_follow_marker(path: &Path) -> io::Result<Option<FollowMarker>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_FOLLOW_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FOLLOW_BYTES {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice::<FollowMarker>(&bytes)
-        .ok()
-        .filter(|marker| marker.at_ms < marker.until_ms))
 }
 
 fn parse_seal(file: File) -> Result<SealedConversation, JournalError> {
@@ -1125,12 +1019,11 @@ enum Expiry {
     RecordAge,
     AgentCap,
     Seal,
-    Follow,
 }
 
 fn expired(evicted: &[RecordId], reason: Expiry) {
     let whole_file = match reason {
-        Expiry::FileAge | Expiry::Seal | Expiry::Follow => true,
+        Expiry::FileAge | Expiry::Seal => true,
         Expiry::RecordAge | Expiry::AgentCap => false,
     };
     if evicted.is_empty() && !whole_file {
@@ -1147,7 +1040,6 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
                 Expiry::RecordAge => "record-age",
                 Expiry::AgentCap => "agent-cap",
                 Expiry::Seal => "seal",
-                Expiry::Follow => "follow",
             },
             "gateway.journal.expired"
         );

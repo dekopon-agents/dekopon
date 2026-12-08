@@ -15,7 +15,26 @@
 {{- fail "configCheck.broker.workflowsConfigMap requires configCheck.broker.providerSetConfigMap; the workflow check runs against the resolved provider set" }}
 {{- end }}
 {{- $peers := include "dekopon.configCheckPeers" . -}}
-{{- $skills := and $check.gateway.configMap $check.gateway.skillsConfigMap -}}
+{{- include "dekopon.validateSkills" . -}}
+{{- $skills := list -}}
+{{- if $check.gateway.configMap -}}
+{{- $live := .Values.gateway.skills | default dict -}}
+{{- $candidates := dict -}}
+{{- range $skill, $entry := $check.gateway.skills -}}
+{{- if not (kindIs "invalid" $entry) -}}
+{{- $candidate := $entry -}}
+{{- if kindIs "invalid" $entry.items -}}
+{{- $candidate = omit $entry "items" -}}
+{{- $from := get $live $skill -}}
+{{- if and (kindIs "map" $from) (not (kindIs "invalid" $from.items)) -}}
+{{- $_ := set $candidate "items" $from.items -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $candidates $skill $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- $skills = include "dekopon.skillVolumes" $candidates | fromYamlArray -}}
+{{- end -}}
 {{- $uid := .Values.podSecurityContext.runAsUser | int -}}
 {{- $gid := .Values.podSecurityContext.runAsGroup | int -}}
 {{- $storeDir := printf "%s/config-check" .Values.paths.stateDir -}}
@@ -221,9 +240,9 @@ spec:
               mountPath: /etc/dekopon-proxy-tls
               readOnly: true
 {{- end }}
-{{- if $skills }}
-            - name: skills
-              mountPath: {{ .Values.paths.skillsDir }}
+{{- range $skills }}
+            - name: {{ .volume }}
+              mountPath: {{ $.Values.paths.skillsDir }}/{{ .skill }}
               readOnly: true
 {{- end }}
 {{- end }}
@@ -291,13 +310,15 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if $skills }}
-        - name: skills
+{{- range $skills }}
+        - name: {{ .volume }}
           configMap:
-            name: {{ $check.gateway.skillsConfigMap }}
+            name: {{ .configMap }}
             defaultMode: 292
+{{- with .items }}
             items:
-              {{- toYaml .Values.gateway.skills.items | nindent 14 }}
+              {{- toYaml . | nindent 14 }}
+{{- end }}
 {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

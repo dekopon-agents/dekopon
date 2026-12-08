@@ -1,12 +1,10 @@
 use std::fmt;
 
-use dekopon_core::{ExternalSubject, SubjectSegment, SubjectService};
+use dekopon_core::{Namespace, Subject, SubjectKind};
 use serde::{Deserialize, Serialize};
 
 use crate::ChatTransportKind;
 
-/// A DM with a thread coordinate stays DirectMessage kind, since Slack roots a thread on every DM
-/// turn and a Thread kind there would make DMs unmatchable.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConversationKind {
@@ -61,9 +59,6 @@ impl fmt::Debug for Conversation {
 }
 
 impl Conversation {
-    /// This exact value fills every conversation_id slot, including cancel requests, session
-    /// registry, admission key, gateway key, and storage namespace, so they use one derivation
-    /// instead of several that could disagree.
     #[must_use]
     pub fn key(&self) -> String {
         match &self.thread {
@@ -72,9 +67,6 @@ impl Conversation {
         }
     }
 
-    /// Needs the transport kind since a Discord thread is itself a channel addressed directly,
-    /// while Slack addresses the channel plus a separate thread_ts; guessing wrong misdirects the
-    /// reply.
     #[must_use]
     pub fn api_channel(&self, kind: ChatTransportKind) -> &str {
         match (kind, &self.thread) {
@@ -90,14 +82,12 @@ impl Conversation {
             && self.thread.as_deref().is_none_or(bounded_scope_part)
     }
 
-    /// Slack ids skip the leading-letter check because multi-person DMs are G-prefixed on old
-    /// workspaces and C-prefixed on new ones, so a strict prefix rule would reject real traffic.
     #[must_use]
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    pub fn is_canonical_for(&self, kind: ChatTransportKind, subject: &ExternalSubject) -> bool {
+    pub fn is_canonical_for(&self, kind: ChatTransportKind, subject: &Subject) -> bool {
         if !self.is_bounded() || !kind.produces(self.kind) {
             return false;
         }
@@ -105,7 +95,7 @@ impl Conversation {
         let thread = self.thread.as_deref();
         match kind {
             ChatTransportKind::Fauxlack => {
-                subject.service() == SubjectService::Fauxlack
+                subject.namespace() == Namespace::Fauxlack
                     && container == subject.tenant()
                     && lowercase_token(&self.id)
                     && match self.kind {
@@ -118,7 +108,7 @@ impl Conversation {
                     }
             }
             ChatTransportKind::Slack => {
-                subject.service() == SubjectService::Slack
+                subject.namespace() == Namespace::Slack
                     && container.is_some_and(lowercase_token)
                     && lowercase_token(&self.id)
                     && match self.kind {
@@ -129,7 +119,7 @@ impl Conversation {
                     }
             }
             ChatTransportKind::Discord => {
-                subject.service() == SubjectService::Discord
+                subject.namespace() == Namespace::Discord
                     && canonical_unsigned_decimal(&self.id)
                     && match self.kind {
                         ConversationKind::DirectMessage => container.is_none() && thread.is_none(),
@@ -144,7 +134,7 @@ impl Conversation {
                     }
             }
             ChatTransportKind::Telegram => {
-                subject.service() == SubjectService::Telegram
+                subject.namespace() == Namespace::Telegram
                     && container.is_none()
                     && thread.is_none_or(canonical_positive_service_decimal)
                     && match self.kind {
@@ -152,8 +142,7 @@ impl Conversation {
                         // message claiming a different chat id is claiming someone else's
                         // conversation.
                         ConversationKind::DirectMessage => {
-                            canonical_positive_service_decimal(&self.id)
-                                && self.id == subject.subject()
+                            canonical_positive_service_decimal(&self.id) && self.id == subject.id()
                         }
                         ConversationKind::Channel => canonical_negative_decimal(&self.id),
                         ConversationKind::Thread => {
@@ -163,25 +152,21 @@ impl Conversation {
                     }
             }
             ChatTransportKind::Whatsapp => {
-                subject.service() == SubjectService::Whatsapp
+                subject.namespace() == Namespace::Whatsapp
                     && self.kind == ConversationKind::DirectMessage
                     && container.is_some_and(canonical_whatsapp_container)
                     && canonical_meta_decimal(&self.id)
                     // For WhatsApp, the sender is the conversation; an individual message can't be
                     // addressed to anything else.
-                    && self.id == subject.subject()
+                    && self.id == subject.id()
                     && thread.is_none()
             }
             ChatTransportKind::Github => {
-                subject.service() == SubjectService::Github
+                subject.kind() == SubjectKind::GithubRepo
                     && self.kind == ConversationKind::Thread
                     && container == subject.tenant()
                     && self.id
-                        == format!(
-                            "{}.{}",
-                            subject.tenant().unwrap_or_default(),
-                            subject.subject()
-                        )
+                        == format!("{}.{}", subject.tenant().unwrap_or_default(), subject.id())
                     && thread.is_some_and(|value| {
                         value.parse::<dekopon_core::github::GithubThread>().is_ok()
                     })
@@ -323,8 +308,6 @@ pub struct ConversationMatch {
 }
 
 impl ConversationMatch {
-    /// Never matches on the thread coordinate, since naming one specific thread in a grant is
-    /// deliberately impossible; kind: thread claims every thread under the parent id instead.
     #[must_use]
     pub fn matches(&self, conversation: &Conversation) -> bool {
         self.kind.contains(conversation.kind)
@@ -436,9 +419,7 @@ fn canonical_container_for(transport: ChatTransportKind, value: &str) -> bool {
             ChatTransportKind::Fauxlack | ChatTransportKind::Slack => lowercase_token(value),
             ChatTransportKind::Discord => canonical_unsigned_decimal(value),
             ChatTransportKind::Whatsapp => canonical_whatsapp_container(value),
-            ChatTransportKind::Github => {
-                SubjectService::Github.admits_segment(SubjectSegment::Tenant, value)
-            }
+            ChatTransportKind::Github => SubjectKind::GithubRepo.admits_tenant(value),
             ChatTransportKind::Local => lowercase_scope_value(value),
             ChatTransportKind::Telegram => false,
         }
@@ -446,12 +427,10 @@ fn canonical_container_for(transport: ChatTransportKind, value: &str) -> bool {
 
 fn canonical_github_id(value: &str) -> bool {
     value.split_once('.').is_some_and(|(owner, repo)| {
-        SubjectService::Github.admits_segment(SubjectSegment::Tenant, owner)
-            && SubjectService::Github.admits_segment(SubjectSegment::Subject, repo)
+        SubjectKind::GithubRepo.admits_tenant(owner) && SubjectKind::GithubRepo.admits_id(repo)
     })
 }
 
-/// `waba:phoneNumberId`, the pair Meta authenticates a Cloud API delivery under.
 pub(crate) fn canonical_whatsapp_container(value: &str) -> bool {
     let mut parts = value.split(':');
     parts.next().is_some_and(canonical_meta_decimal)
@@ -588,8 +567,8 @@ mod local_selector_tests {
     #[test]
     fn github_thread_is_bound_to_its_subject_owner_and_repo() {
         use super::Conversation;
-        use dekopon_core::ExternalSubject;
-        let subject = ExternalSubject::github("a", "x").unwrap();
+        use dekopon_core::Subject;
+        let subject = Subject::github_repo("a", "x").unwrap();
         let conversation = Conversation {
             kind: ConversationKind::Thread,
             container: Some("a".into()),
@@ -599,7 +578,7 @@ mod local_selector_tests {
         assert!(conversation.is_canonical_for(ChatTransportKind::Github, &subject));
         assert!(!conversation.is_canonical_for(
             ChatTransportKind::Github,
-            &ExternalSubject::github("b", "x").unwrap()
+            &Subject::github_repo("b", "x").unwrap()
         ));
         assert_ne!(
             conversation.key(),
@@ -622,8 +601,16 @@ mod local_selector_tests {
             ..conversation.clone()
         }));
         assert!(
+            ConversationMatch {
+                ids: Some(vec!["a.a.github.io".into()]),
+                ..selector.clone()
+            }
+            .validate(ChatTransportKind::Github)
+            .is_empty()
+        );
+        assert!(
             !ConversationMatch {
-                ids: Some(vec!["a.x.y".into()]),
+                ids: Some(vec!["a.x/y".into()]),
                 ..selector
             }
             .validate(ChatTransportKind::Github)

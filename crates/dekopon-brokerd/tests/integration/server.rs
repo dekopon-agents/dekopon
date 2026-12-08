@@ -12,10 +12,9 @@ use std::{
 
 use dekopon_agent::BrokerLeg;
 use dekopon_broker::{
-    AttestorGrant, AuditError, AuditEvent, AuditLog, AuthenticatedContext, Broker,
+    AttestorGrant, AuditError, AuditEvent, AuditLog, AuditSink, AuthenticatedContext, Broker,
     BrokerBuildError, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
-    CredentialStore, IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
-    PolicyWorld,
+    IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
@@ -31,8 +30,8 @@ use dekopon_brokerd::{
 };
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ExternalSubject, InvocationId, PrincipalId, ProviderId,
-    RiskLevel, SecretUseProposal,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel,
+    SecretUseProposal, Subject,
 };
 use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, JobWait, Limits, TreeContext};
 use dekopon_shell::{
@@ -82,6 +81,7 @@ when { context.via == "caller" && context.agent == "chat-agent" };
 
 fn probe_constraint_set() -> ConstraintSet {
     ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe"
@@ -89,7 +89,6 @@ fn probe_constraint_set() -> ConstraintSet {
             .expect("valid provider fixture"),
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints::default(),
     }
 }
@@ -195,16 +194,16 @@ fn bind_fixture(path: &Path) -> UnixListener {
     listener
 }
 
-async fn broker() -> (Arc<Broker<InMemoryAuditLog>>, Arc<InMemoryAuditLog>) {
+async fn broker() -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
     broker_with(POLICY, 8).await
 }
 
-async fn broker_with(
-    policies: &str,
-    maximum: usize,
-) -> (Arc<Broker<InMemoryAuditLog>>, Arc<InMemoryAuditLog>) {
+async fn broker_with(policies: &str, maximum: usize) -> (Arc<Broker>, Arc<InMemoryAuditLog>) {
     let audit = Arc::new(InMemoryAuditLog::new(maximum).expect("valid audit bound"));
-    (broker_over(policies, Arc::clone(&audit)).await, audit)
+    (
+        broker_over(policies, Arc::new(AuditSink::InMemory(Arc::clone(&audit)))).await,
+        audit,
+    )
 }
 
 async fn broker_over<A: AuditLog>(policies: &str, audit: Arc<A>) -> Arc<Broker<A>> {
@@ -232,7 +231,6 @@ async fn broker_over_mapped<'a, A: AuditLog>(
                 .expect("valid broker principal"),
             probe_engine(policies, principals),
             probe_catalog(),
-            CredentialStore::empty(),
             mappings,
             audit,
             BrokerLimits::default(),
@@ -241,11 +239,11 @@ async fn broker_over_mapped<'a, A: AuditLog>(
     )
 }
 
-const SLACK_SUBJECT: &str = "slack.t0123abc.u9xyz";
+const SLACK_SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
-fn subject() -> ExternalSubject {
+fn subject() -> Subject {
     SLACK_SUBJECT
-        .parse::<ExternalSubject>()
+        .parse::<Subject>()
         .expect("canonical subject fixture")
 }
 
@@ -264,12 +262,15 @@ fn agent(name: &str) -> AgentId {
 }
 
 fn session() -> Attestation {
-    Attestation::for_subject(subject(), agent("chat-agent"))
+    Attestation::for_subject(
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+        agent("chat-agent"),
+    )
 }
 
 fn attestor_grant() -> AttestorGrant {
     AttestorGrant {
-        namespaces: Some(vec!["slack.t0123abc".to_owned()]),
+        namespaces: Some(vec!["drn:slack:*:t0123abc:*".parse().unwrap()]),
     }
 }
 
@@ -304,7 +305,7 @@ async fn console_real_scope_capabilities_name_the_sandbox_remedy() {
     let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
     let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client");
     let real = Attestation::for_chat(
-        subject(),
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent("chat-agent"),
         ChatScopeClaim {
             participant: None,
@@ -327,7 +328,10 @@ async fn console_real_scope_capabilities_name_the_sandbox_remedy() {
         .expect_err("real scope refused");
     assert!(error.to_string().contains("dekopon sandbox:"), "{error}");
     let unknown = Attestation::for_chat(
-        "slack.t0123abc.unknown".parse().expect("subject"),
+        dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:unknown".parse().expect("subject"),
+        )
+        .expect("subject"),
         agent("chat-agent"),
         real.scope.expect("scope"),
     );
@@ -497,15 +501,16 @@ when { context.agent == "chat-agent" };
 @id("cpetersen-secret")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"secret.use",
-       resource == Dekopon::Secret::"drn:com.xrl:secret:test:api/token")
+       resource == Dekopon::Secret::"drn:secret:api/token")
 when { context.capability == "http-probe.fetch"
     && context.provider == "http-probe"
     && context.sink == "httpBearer" };
 "#;
     write_owner_only(&policies_path, policies.as_bytes());
     let secret_map = format!(
-        "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: service-test\nsecrets:\n  - drn: drn:com.xrl:secret:test:api/token\n    source: {{ kind: secureFile, path: {} }}\n    bindings:\n      - id: service-token\n        capability: http-probe.fetch\n        sink: httpBearer\n        allowedHosts: [{}]\n        allowedMethods: [GET]\n        allowedPaths: [{{ match: exact, path: /api/v1/thing }}]\n",
+        "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: service-test\nsecrets:\n  - drn: drn:secret:api/token\n    source: {{ kind: secureFile, path: {} }}\n    destinations: [{}]\n    bindings:\n      - id: service-token\n        capabilities: [http-probe.fetch]\n        sink: httpBearer\n        allowedHosts: [{}]\n        allowedMethods: [GET]\n        allowedPaths: [{{ match: exact, path: /api/v1/thing }}]\n",
         secret_value_path.display(),
+        authority,
         authority
     );
     write_owner_only(&secret_map_path, secret_map.as_bytes());
@@ -567,7 +572,7 @@ when { context.capability == "http-probe.fetch"
         capability: "http-probe.fetch".parse().expect("capability"),
         trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
         secret_use: Some(SecretUseProposal::HttpBearer {
-            secret: "drn:com.xrl:secret:test:api/token".parse().expect("DRN"),
+            secret: "drn:secret:api/token".parse().expect("DRN"),
         }),
         input: json!({
             "uri": format!("http://{authority}/api/v1/thing"),
@@ -828,7 +833,6 @@ async fn a_peer_hangup_during_parked_invoke_still_audits_and_closes_streams() {
             "broker-test".parse().unwrap(),
             probe_engine(POLICY, ["caller", "cpetersen"]),
             probe_catalog(),
-            CredentialStore::empty(),
             identities(),
             Arc::clone(&audit),
             BrokerLimits::default(),
@@ -984,7 +988,7 @@ async fn mismatched_attestation_binding_is_a_protocol_error() {
         .expect("connect to the fixture socket");
     let envelope = RequestEnvelope::invoke(
         Some(Attestation {
-            subject: subject(),
+            subjects: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent: agent("chat-agent"),
             scope: None,
             invocation: Some(
@@ -1146,18 +1150,18 @@ async fn attested_capabilities_over_the_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn github_repo_prompt_grant_is_enforced_on_the_broker_socket() {
+async fn an_id_only_github_mapping_names_its_principal_on_the_broker_socket() {
     let uid = current_uid();
     let directory = private_directory();
     let socket_path = directory.path().join("github.sock");
     let listener = bind_fixture(&socket_path);
     let mappings = IdentityDirectory::new([
         (
-            ExternalSubject::github("owner", "repo").unwrap(),
+            "drn:github:repo-id::7".parse().unwrap(),
             "repo-principal".parse().unwrap(),
         ),
         (
-            ExternalSubject::github("owner", "other").unwrap(),
+            Subject::github_repo("owner", "other").unwrap(),
             "other-principal".parse().unwrap(),
         ),
     ])
@@ -1186,7 +1190,10 @@ when { context.via == "caller" && context.agent == "chat-agent" };"#;
         MappedPeer {
             context: context("caller"),
             attestor: Some(AttestorGrant {
-                namespaces: Some(vec!["github.owner".into()]),
+                namespaces: Some(vec![
+                    "drn:github:repo:owner:*".parse().unwrap(),
+                    "drn:github:repo-id::*".parse().unwrap(),
+                ]),
             }),
         },
     );
@@ -1196,8 +1203,9 @@ when { context.via == "caller" && context.agent == "chat-agent" };"#;
     let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
     let client = BrokerClient::new(&socket_path, uid, limits.frame).unwrap();
     let github_claim = |repo: &str, thread: &str| {
+        let id = if repo == "repo" { 7 } else { 1 };
         Attestation::for_chat(
-            ExternalSubject::github("owner", repo).unwrap(),
+            dekopon_core::AttestedSubject::github_repository("owner", repo, id).unwrap(),
             agent("chat-agent"),
             ChatScopeClaim {
                 participant: None,
@@ -1270,7 +1278,7 @@ async fn mismatched_smoke_delivery_reaches_broker_denial_not_duplicate_socket_ca
     let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
     let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client");
     let attestation = Attestation::for_chat(
-        subject(),
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent("chat-agent"),
         ChatScopeClaim {
             participant: None,
@@ -1528,12 +1536,12 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     let catalog = ConstraintCatalog::new([(
         capability.clone(),
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider,
             effect: EffectKind::ExternalWrite,
             risk: RiskLevel::High,
-            credential: None,
             constraints: ExecutionConstraints {
                 asset: Some(AssetConstraints {
                     attach: true,
@@ -1552,7 +1560,6 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
             "broker-test".parse().unwrap(),
             engine,
             catalog,
-            CredentialStore::empty(),
             identities(),
             Arc::clone(&audit),
             BrokerLimits::default(),
@@ -1621,6 +1628,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                     bytes: Some(11),
                     origin: "provider:http-probe.purge".to_owned(),
                     sent: false,
+                    derived: None,
                 }],
                 descriptors: vec![file.into()],
                 sends_remaining: 1,
@@ -1807,7 +1815,6 @@ impl SpawnBroker {
                 "broker-test".parse().unwrap(),
                 spawn_policy(),
                 spawn_catalog(),
-                CredentialStore::empty(),
                 identities(),
                 Arc::clone(&audit),
                 BrokerLimits::default(),
@@ -1921,7 +1928,7 @@ async fn real_broker_probe_child_and_probe_started_job_refuse_write_on_same_leg(
     for script in ["probe", "probe & wait $!"] {
         let broker = SpawnBroker::start_for(4, script).await;
         let claim = Attestation::for_chat(
-            subject(),
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent("chat-agent"),
             ChatScopeClaim {
                 participant: None,
@@ -2010,7 +2017,7 @@ async fn real_broker_refuses_probe_and_job_child_writes_during_spawn_upcalls() {
     for trigger in [Trigger::Probe, Trigger::Job] {
         let broker = SpawnBroker::start(4).await;
         let claim = Attestation::for_chat(
-            subject(),
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent("chat-agent"),
             ChatScopeClaim {
                 participant: None,
@@ -2396,9 +2403,8 @@ impl RunHarness {
                 "broker-test".parse().unwrap(),
                 probe_engine(POLICY, ["caller", "cpetersen"]),
                 ConstraintCatalog::new([("cli-probe.upper".parse().unwrap(), set)]).unwrap(),
-                CredentialStore::empty(),
                 identities(),
-                Arc::clone(&audit),
+                Arc::new(AuditSink::InMemory(Arc::clone(&audit))),
                 BrokerLimits::default(),
             )
             .unwrap();
@@ -2489,6 +2495,7 @@ async fn the_guest_parses_argv_with_references_as_text() {
             bytes: Some(0),
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         }],
         descriptors: vec![fs::File::open(file.path()).unwrap().into()],
         ..Default::default()
@@ -2579,6 +2586,7 @@ async fn an_invoke_over_the_row_bound_is_refused() {
             bytes: None,
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         })
         .collect();
     assert!(assets.descriptors.is_empty());
@@ -2626,7 +2634,7 @@ async fn a_console_scope_refusal_answers_before_the_guest_parses() {
     use dekopon_broker_protocol::{Arg, RunOutcome, RunRequest};
     let harness = RunHarness::start("dekopon-console").await;
     let claim = Attestation::for_chat(
-        subject(),
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         agent("chat-agent"),
         ChatScopeClaim {
             participant: None,
@@ -2679,7 +2687,7 @@ async fn a_console_scope_refusal_answers_before_the_guest_parses() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_memory_word_refused_by_a_gate_is_not_found_and_refunded() {
+async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
     struct Memory(BrokerLeg);
     impl CapabilityInvoker for Memory {
         fn granted(&self) -> Vec<String> {
@@ -2720,7 +2728,10 @@ async fn a_memory_word_refused_by_a_gate_is_not_found_and_refunded() {
         .await
         .unwrap();
     assert_eq!(outcome.exit_code, ExitCode::NOT_FOUND);
-    assert_eq!(outcome.output, "dekopon-shell: probe: command not found");
+    assert_eq!(
+        outcome.output,
+        "dekopon-shell: probe: not granted in this conversation"
+    );
     assert_eq!(calls.used(), 0);
     assert!(harness.audit.records().is_empty());
     harness.stop().await;

@@ -1,0 +1,193 @@
+{
+  "bot": "UBOT123",
+  "cases": [
+    {
+      "case": "legacy",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000001",
+        "user": "UBOT123",
+        "text": "Answer. › model-a · 2 steps · 3 s",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:00000000-0000-4000-8000-000000000001", "elements": [{"type": "plain_text", "text": "› model-a · 2 steps · 3 s"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer."
+    },
+    {
+      "case": "mixed layout",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000002",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "divider"},
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer."
+    },
+    {
+      "case": "attachment only",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000003",
+        "user": "UBOT123",
+        "text": "Model A",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/1", "elements": [{"type": "plain_text", "text": "Model A"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": ""
+    },
+    {
+      "case": "ordinary fallback",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000004",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "human text",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000005",
+        "user": "UHUMAN",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "no file evidence",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000006",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "partial group",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000007",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "different group",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000008",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000002:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "marked section with extra text",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000009",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}], "text": {"type": "plain_text", "text": "extra"}}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "unknown version",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000010",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v3:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v3:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high Tokens: 1,234"
+    },
+    {
+      "case": "different flattened form",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000011",
+        "user": "UBOT123",
+        "text": "Answer. Model A Effort: high | Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Answer. Model A Effort: high | Tokens: 1,234"
+    },
+    {
+      "case": "same text inside answer",
+      "message": {
+        "type": "message",
+        "ts": "1700000000.000012",
+        "user": "UBOT123",
+        "text": "Quoted Model A Effort: high Tokens: 1,234 inside. Model A Effort: high Tokens: 1,234",
+        "blocks": [
+          {"type": "context", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:1/2", "elements": [{"type": "plain_text", "text": "Model A"}]},
+          {"type": "section", "block_id": "dekopon-footer:v2:00000000-0000-4000-8000-000000000001:2/2", "fields": [{"type": "plain_text", "text": "Effort: high"}, {"type": "plain_text", "text": "Tokens: 1,234"}]}
+        ],
+        "upload": true,
+        "files": [{"id": "F0PHOTO", "name": "cat.png", "mimetype": "image/png", "size": 42, "url_private_download": "https://slack.invalid/files/cat.png"}]
+      },
+      "answer": "Quoted Model A Effort: high Tokens: 1,234 inside."
+    }
+  ]
+}

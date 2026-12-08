@@ -23,7 +23,7 @@ dekopon-broker-host = { workspace = true, features = ["native-test"] }
 dekopon-provider-sdk = { workspace = true, features = ["native-test"] }
 dekopon-http-host = { workspace = true, features = ["native-test"] }
 dekopon-capability.workspace = true
-dekopon-core.workspace = true
+dekopon-core = { workspace = true, features = ["tokio-task"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -31,15 +31,14 @@ parking_lot.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26.4", default-features = false }
-wasmparser = { version = "=0.259.0", default-features = false, features = ["component-model"] }
+wasmparser = { version = "=0.262.0", default-features = false, features = ["component-model"] }
 
 [dev-dependencies]
 schemars = { version = "1.2.2", features = ["derive"] }
 clap = { workspace = true, features = ["derive"] }
 serde.workspace = true
-dekopon-test-support = { path = "../dekopon-test-support" }
 tokio.workspace = true
-wat = "=1.259.0"
+wat = "=1.262.0"
 
 [lints]
 workspace = true

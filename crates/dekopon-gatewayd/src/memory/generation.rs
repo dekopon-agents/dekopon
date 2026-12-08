@@ -1,6 +1,7 @@
 use std::{num::NonZeroU8, sync::Arc, time::SystemTime};
 
 use dekopon_agent::memory::CapturedTurn;
+use dekopon_core::offload;
 use tracing::Instrument as _;
 
 use super::{
@@ -30,8 +31,6 @@ pub(crate) struct PostReply {
     pub recalled: Option<journal::records::Snapshot>,
 }
 
-/// A turn's journal writes; nothing here touches disk until the session drains it after the
-/// reply's terminal is delivered.
 #[derive(Default)]
 pub(crate) struct Deferred {
     pub corrupt: Option<CorruptStem>,
@@ -128,7 +127,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let store = Arc::clone(&runner.assets);
-    let written = tokio::task::spawn_blocking(move || {
+    let written = offload(move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = span.enter();
             let journal = journal?;
@@ -149,8 +148,12 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 recalled,
             } = reply;
             let stem = key.journal_stem();
-            let next_asset_id = access.next_asset_id();
-            let inventory = store.inventory(&access);
+            let (next_asset_id, inventory) = match &keep {
+                Keep::SlackRoom { .. } => (1, Vec::new()),
+                Keep::Everything | Keep::ExchangesOnly => {
+                    (access.next_asset_id(), store.inventory(&access))
+                }
+            };
             let grant = GrantDigest::of(&granted);
             let planned = plan.is_some();
             let appended = journal.append(
@@ -239,7 +242,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         ),
     }
     if !follows.is_empty() {
-        let written = tokio::task::spawn_blocking(move || {
+        let written = offload(move || {
             for follow in follows {
                 follow.write();
             }

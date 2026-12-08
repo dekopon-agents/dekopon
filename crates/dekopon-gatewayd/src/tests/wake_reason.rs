@@ -30,9 +30,10 @@ fn result(prompt: Vec<(String, String)>) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn wake_reason_never_names_a_subject_or_conversation() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_action_responses(
         directory.path(),
         principal_listings(&["first", "ana", "ana"]),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
     )
     .await;
     let models = InterruptibleModel::new([
@@ -46,12 +47,16 @@ async fn wake_reason_never_names_a_subject_or_conversation() {
     let route = route(model_config());
     let driver = Arc::new(RecordingDriver::default());
     let mut first = wakes::slack_message("first");
-    first.subject = "slack.t0123abc.u1".parse().unwrap();
+    first.subject =
+        dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u1".parse().expect("subject"))
+            .unwrap();
     first.conversation.container = Some("t0123abc".into());
     first.conversation.id = "d0123abc".into();
     first.conversation.thread = Some("1750000000.000001".into());
     let mut follow = first.clone();
-    follow.subject = "slack.t0123abc.u2".parse().unwrap();
+    follow.subject =
+        dekopon_core::AttestedSubject::one("drn:slack:user:t0123abc:u2".parse().expect("subject"))
+            .unwrap();
     follow.message_id = MessageId::Native("1750000000.000002".into());
     follow.text = "follow-up".into();
     let held = tokio::spawn(run_session(
@@ -116,15 +121,24 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
             ))),
         ] {
             let directory = temporary();
-            let (broker, _observed) =
-                stub_broker(directory.path(), principal_listings(&["ana"])).await;
+            let mut capabilities = vec!["cli-probe.upper"];
+            if inspect {
+                capabilities.push(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY);
+            }
+            let (broker, _observed) = host_action_responses(
+                directory.path(),
+                listings(1, &capabilities),
+                &[crate::wake::DELIVER_WAKE_CAPABILITY],
+            )
+            .await;
             let models = ModelScript::new([call(), answer("done")]);
-            let mut route = route(model_config());
-            route.inspect_agent_config = inspect;
+            let route = route(model_config());
             let mut inbound = message("why?");
             match &id {
                 MessageId::Github(_) => {
-                    inbound.subject = "github.owner.repo".parse().unwrap();
+                    inbound.subject =
+                        dekopon_core::AttestedSubject::github_repository("owner", "repo", 1)
+                            .unwrap();
                     inbound.transport_kind = ChatTransportKind::Github;
                     inbound.conversation.kind = ConversationKind::Thread;
                     inbound.conversation.container = Some("owner".into());
@@ -132,7 +146,7 @@ async fn wake_reason_is_offered_on_every_gateway_session() {
                     inbound.conversation.thread = Some("repository".into());
                 }
                 MessageId::Native(_)
-                | MessageId::Follow(_)
+                | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => {}
             }
@@ -202,24 +216,19 @@ async fn wake_reason_counts_consumed_person_steers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wake_reason_distinguishes_fresh_follow_messages_from_dequeued_admission() {
     let directory = temporary();
-    let journal_dir = temporary();
     let (broker, _observed) = stub_broker(directory.path(), principal_listings(&["ana"])).await;
     let models = ModelScript::new([call(), answer("done")]);
     let mut runner =
         Arc::into_inner(runner(broker, Arc::clone(&models), 1)).expect("runner is uniquely owned");
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(86400),
-            Duration::from_secs(86400),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let mut route = route(model_config());
     route.follow = true;
     let inbound = InboundMessage {
-        message_id: MessageId::Follow("follow-id".into()),
+        message_id: MessageId::Follow("follow-id".into(), 0),
         ..message("follow")
     };
     let key = crate::follow::follow_key(
@@ -228,7 +237,9 @@ async fn wake_reason_distinguishes_fresh_follow_messages_from_dequeued_admission
         &route.conversation,
         &inbound.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
     runner.follow = Some(table);
     run_session(
         Arc::new(runner),

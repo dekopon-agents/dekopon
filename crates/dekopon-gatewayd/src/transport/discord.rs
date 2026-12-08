@@ -1,7 +1,3 @@
-//! Addressing is decided by the authenticated `mentions` and `mention_roles` arrays, never by
-//! message text, so the privileged Message Content intent is requested only when `messageContent`
-//! opts in and a mention of the bot's managed role can then carry its text.
-
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, OnceLock},
@@ -11,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
-use dekopon_core::{ExternalSubject, Redacted};
+use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
 use tokio::{
@@ -529,7 +525,7 @@ impl DiscordTransport {
         let why = reason.as_str();
         received.record("drop.reason", why);
         received.record("mention.roles", mention_roles);
-        let sender = origin.and_then(|(user, _)| ExternalSubject::discord(user).ok());
+        let sender = origin.and_then(|(user, _)| Subject::discord_user(user).ok());
         let subject = sender.as_ref().map(tracing::field::display);
         let channel = origin.map(|(_, channel)| channel);
         let transport = self.name.as_str();
@@ -672,10 +668,15 @@ impl DiscordTransport {
         let conversation_id = conversation.key();
 
         Ok(Some(InboundMessage {
-            pull_request_links: None,
+            control_text: None,
+            slack_private_follow: false,
+            slack_room_text: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Discord,
-            subject: ExternalSubject::discord(user_id).map_err(TransportError::Subject)?,
+            subject: Subject::discord_user(user_id)
+                .and_then(AttestedSubject::one)
+                .map_err(TransportError::Subject)?,
             conversation,
             message_id: MessageId::Native(message_id.to_owned()),
             text,
@@ -699,11 +700,10 @@ impl DiscordTransport {
             asset_overflow: message["attachments"]
                 .as_array()
                 .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
+            input_refusal: None,
         }))
     }
 
-    /// This never takes the driver's rest_lock, because that lock serializes replies and a 429 here
-    /// must not stall the reader that also sends heartbeats.
     async fn lookup(&self, path: &str, event: &'static str) -> Option<Value> {
         if self.driver.rest_cooldown().is_some() {
             tracing::debug!(
@@ -898,7 +898,7 @@ impl DiscordTransport {
             return Ok(None);
         }
         received.record("message.id", message_id);
-        let subject = ExternalSubject::discord(user_id).map_err(TransportError::Subject)?;
+        let subject = Subject::discord_user(user_id).map_err(TransportError::Subject)?;
         let press = CancelPress {
             target: LivenessTarget::Discord {
                 channel_id: channel_id.to_owned(),
@@ -1087,8 +1087,6 @@ pub(crate) struct DiscordDriver {
     token: Redacted<String>,
     http: reqwest::Client,
     production: bool,
-    /// This lock is held across one request only, because sleeping under it for a whole reply
-    /// blocked every other session's answer and any in-flight attachment fetch.
     rest_lock: Mutex<()>,
     rest_cooldown_until: parking_lot::Mutex<Option<Instant>>,
     liveness_cooldown_until: parking_lot::Mutex<Option<Instant>>,
@@ -1097,13 +1095,25 @@ pub(crate) struct DiscordDriver {
 
 #[async_trait]
 impl ChatDriver for DiscordDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        // Discord refuses an eleventh file on one message (error 30015).
+        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply { text, images } = reply;
-        super::hydration::validate_types(&images, super::hydration::AcceptedTypes::Files)?;
+        let OutboundReply {
+            text,
+            images,
+            footer,
+        } = reply;
+        let suffix = footer
+            .as_ref()
+            .map(|footer| format!("-# {}", footer.line()));
+        super::hydration::validate_file_types(&images)?;
         let mut images = super::hydration::ImageQueue::new(images);
         let ReplyTarget::Discord {
             channel_id,
@@ -1116,9 +1126,14 @@ impl ChatDriver for DiscordDriver {
             return Err(TransportError::Response);
         }
         let mut accepted = false;
-        for (index, chunk) in split_message(&text, MAX_MESSAGE_CHARS, TextUnit::Utf16)
-            .into_iter()
-            .enumerate()
+        for (index, chunk) in crate::progress::Footer::chunks(
+            &text,
+            suffix.as_deref(),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+        )
+        .into_iter()
+        .enumerate()
         {
             let mut body = json!({
                 "content": chunk,
@@ -1140,7 +1155,11 @@ impl ChatDriver for DiscordDriver {
             };
             match result {
                 Ok(()) => accepted = true,
-                Err(_) if accepted => return Err(TransportError::PartialDelivery),
+                Err(_) if accepted => {
+                    return Err(TransportError::PartialDelivery {
+                        failed_attachments: Vec::new(),
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1304,7 +1323,7 @@ impl DiscordDriver {
             id: message_id.to_owned(),
             from_bot: author == bot,
             author: author.to_owned(),
-            subject: ExternalSubject::discord(author).ok()?,
+            subject: Subject::discord_user(author).ok()?,
             text,
             assets,
             at: snowflake_instant(message_id)?,
@@ -1646,7 +1665,16 @@ impl DiscordDriver {
                 code: "answer-has-attachments".to_owned(),
             });
         }
-        let chunks = split_message(&reply.text, MAX_MESSAGE_CHARS, TextUnit::Utf16);
+        let suffix = reply
+            .footer
+            .as_ref()
+            .map(|footer| format!("-# {}", footer.line()));
+        let chunks = crate::progress::Footer::chunks(
+            &reply.text,
+            suffix.as_deref(),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+        );
         let [content] = chunks.as_slice() else {
             return Err(TransportError::Service {
                 code: "answer-too-long".to_owned(),
@@ -2011,8 +2039,6 @@ fn is_conversation_key(value: &str) -> bool {
     )
 }
 
-/// A Discord thread is itself a channel for REST purposes; always address the thread, never its
-/// parent, or calls fail.
 fn key_channel(conversation_id: &str) -> &str {
     conversation_id
         .split_once(':')
@@ -2076,8 +2102,6 @@ fn encode(body: &Value) -> Result<Vec<u8>, TransportError> {
     serde_json::to_vec(body).map_err(|_| TransportError::Response)
 }
 
-/// This deliberately avoids form_urlencoded, which encodes a space as a plus sign, a literal plus
-/// rather than a space in a URL path segment.
 fn percent_encoded(value: &str) -> String {
     value
         .bytes()
@@ -2213,7 +2237,7 @@ mod unit_tests {
     use dekopon_agent::{CancelVia, attachment::GeneratedImage};
     use dekopon_broker_protocol::ChatTransportKind;
     use dekopon_core::Redacted;
-    use dekopon_test_support::CaptureLayer;
+    use dekopon_test_support::{CaptureLayer, Record};
     use serde_json::{Value, json};
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -2723,7 +2747,7 @@ mod unit_tests {
             .expect("Discord has a stop button")
             .ack(&CancelPress {
                 target: target(),
-                subject: "discord.42".to_owned(),
+                subject: "drn:discord:user::42".to_owned(),
                 ack: AckToken::Discord {
                     interaction_id: "300".to_owned(),
                     interaction_token: "interaction-token-1".to_owned(),
@@ -2772,7 +2796,7 @@ mod unit_tests {
             let refused = button
                 .ack(&CancelPress {
                     target: target(),
-                    subject: "discord.42".to_owned(),
+                    subject: "drn:discord:user::42".to_owned(),
                     ack,
                 })
                 .await
@@ -2816,7 +2840,7 @@ mod unit_tests {
             .expect("this gateway's own button");
         assert_eq!(request.transport, "elote");
         assert_eq!(request.conversation_id, "100");
-        assert_eq!(request.subject, "discord.42");
+        assert_eq!(request.subject, "drn:discord:user::42");
         assert_eq!(request.via, CancelVia::Button);
         assert_eq!(pressed.subject, request.subject);
         assert_eq!(
@@ -2982,13 +3006,15 @@ mod unit_tests {
             assert!(routed.is_none(), "{dropped} routed");
             drop(span);
             assert_reason(&capture, reason);
-            let events = capture.events_text();
-            assert!(
-                events.contains(&format!("{level} dekopon_gatewayd::audit"))
-                    && events.contains("audit.event=\"gateway.message.dropped\"")
-                    && events.contains(&format!("drop.reason=\"{reason}\"")),
-                "expected a {level} gateway.message.dropped for {reason} in {events}"
+            let events = capture.events_where(
+                "dekopon_gatewayd::audit",
+                &[
+                    ("audit.event", "gateway.message.dropped"),
+                    ("drop.reason", reason),
+                ],
             );
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(matches!(&events[0], Record::Event { level: actual, .. } if *actual == level));
         }
 
         capture.clear();
@@ -3003,12 +3029,25 @@ mod unit_tests {
             .expect("a drop is not a transport failure");
         assert!(routed.is_none(), "a withheld role mention routed");
         drop(span);
-        assert!(capture.spans_text().contains("mention.roles=true"));
-        let events = capture.events_text();
-        assert!(
-            events.contains("mention.roles=true") && events.contains("subject="),
-            "{events}"
+        assert!(capture.records().iter().any(|record| {
+            matches!(
+                record,
+                Record::Span {
+                    name: "transport.receive",
+                    ..
+                }
+            ) && record.field("mention.roles") == Some("true")
+        }));
+        let events = capture.events_where(
+            "dekopon_gatewayd::audit",
+            &[
+                ("audit.event", "gateway.message.dropped"),
+                ("drop.reason", "content-withheld"),
+            ],
         );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].field("mention.roles"), Some("true"));
+        assert_eq!(events[0].field("subject"), Some("drn:discord:user::42"));
 
         let span = receive_span(ChatTransportKind::Discord);
         assert!(
@@ -3094,10 +3133,17 @@ mod unit_tests {
     }
 
     fn assert_reason(capture: &CaptureLayer, reason: &str) {
-        let spans = capture.spans_text();
         assert!(
-            spans.contains(&format!("drop.reason=\"{reason}\"")),
-            "expected drop.reason={reason} in {spans}"
+            capture.records().iter().any(|record| {
+                matches!(
+                    record,
+                    Record::Span {
+                        name: "transport.receive",
+                        ..
+                    }
+                ) && record.field("drop.reason") == Some(reason)
+            }),
+            "expected drop.reason={reason}"
         );
     }
 
@@ -3219,8 +3265,11 @@ mod unit_tests {
         assert_eq!(
             seen,
             [
-                ("1100000008388608000", "discord.43".to_owned()),
-                ("1100000012582912000", format!("discord.{BOT_USER}")),
+                ("1100000008388608000", "drn:discord:user::43".to_owned()),
+                (
+                    "1100000012582912000",
+                    format!("drn:discord:user::{BOT_USER}")
+                ),
             ]
         );
     }
@@ -3417,5 +3466,27 @@ mod unit_tests {
             .await;
 
         assert!(matches!(early, Err(TransportError::Closed)), "{early:?}");
+    }
+
+    #[tokio::test]
+    async fn a_finalized_answer_ends_with_its_footer_subtext() {
+        let (endpoint, server) = loopback(vec![(200, "{}".to_owned())]);
+        let driver = driver(&endpoint);
+        let reply = OutboundReply::text("done").with_footer(Some(crate::progress::Footer::new(
+            &["model-a".into()],
+            1,
+            Duration::from_millis(7999),
+        )));
+        driver
+            .progress()
+            .unwrap()
+            .finalize(&progress_message(), &reply)
+            .await
+            .unwrap();
+        let posted = server.await.unwrap();
+        assert_eq!(
+            posted[0].body["content"],
+            "done\n\n-# model-a · 1 step · 8 s"
+        );
     }
 }

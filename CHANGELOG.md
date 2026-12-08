@@ -7,6 +7,816 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.111.0] - 2026-12-08
+
+### Added
+
+- Config: a skill directory that is a ConfigMap volume root loads through its ..data generation under the same projection trust checks.
+
+### Changed
+
+- Derived chat assets reuse a provider-declared conversion: a capability declares `Reuse::Derived` (SDK `Capability::REUSE`, manifest `reuse`) and the broker host replays its retained result for matching calls instead of converting again, so core names no provider (#1044). HEIC conversions are retained as derived chat assets. It adds the wire fields `AssetRow.derived` and `NewAsset.derivation`, so deploy gateway and broker from the same core version, and a provider declaring `reuse` needs a host from this release. Offered derived-asset candidates are not pinned for the length of a call.
+- **Breaking chart values.** `gateway.skills` is a map keyed by skill name, each entry `{configMap, items?}` mounted whole at `paths.skillsDir/<skill>`, and `configCheck.gateway.skills` takes the same shape; `gateway.skills.configMap`, `gateway.skills.items` and `configCheck.gateway.skillsConfigMap` are removed and fail the render by name. Migration: split the skills ConfigMap into one per skill, move each to a `gateway.skills.<skill>` entry, and list `items` only for nested files.
+
+### Fixed
+
+- Under set -e, a failing command inside $( ) no longer ends the script with status 2 and a false "exit inside $( )" refusal; the substitution's status reaches the assignment as in bash.
+- Under set -e, a failing command inside a compound or function pipeline stage ends that stage, as in bash.
+- > /dev/stderr and > /dev/stdout write to the script's streams instead of a buffer of that name.
+- With 2>&1, diagnostics written before an exit or return reach the pipe or value.
+- $(( )) reads an empty variable as integer 0 and refuses text that is not a number instead of reading it as 0.
+- ${#a[*]} counts the elements of an array instead of the characters of its joined text.
+- printf takes a leading -- as the end of options instead of printing it as the format.
+- printf formats and echo -e decode octal, hex, Unicode and control escapes to bytes instead of printing them as text.
+- base64 - reads stdin instead of encoding the text "-".
+- uniq -c prints nothing for empty input instead of a "0 " row.
+- printf and echo -e refuse \u and \U escapes that name no Unicode character instead of printing them as text.
+- the shell refuses `${#1}`, positional parameter modifiers such as `${1:-x}`, `$[...]`, and `$'...'` inside a double-quoted `${x:-...}` by name instead of reading them as other text.
+- grep refuses `\b`, `\w`, `\s` and the other GNU escape classes without `-E` instead of matching their letters, and a pattern with several lines matches any of them.
+- awk decodes `\ddd` and `\xHH` string escapes to bytes, so `"\342\234\223"` is ✓ and `"\x27"` is a quote.
+- sort -nu keeps one line per number, the first in input order, instead of every distinct line.
+- sed drops the backslash of an escaped character in a replacement, so `s/,/\./` writes `.`.
+- printf %d prints integers past 2^53 exactly.
+- shell stage telemetry counts input bytes once when a stage reads a line and then the rest of its input.
+- a wake that comes due while the gateway is saturated waits for its re-offer silently instead of posting the busy reply every 30 seconds.
+- in the console, a provider can remove an asset it was handed instead of every removal being refused for capacity.
+- a turn that fetches chat images alongside other tool calls sends every tool result before the fetched media, so chat-completions models accept it.
+- xargs skips blank input lines instead of running its command with an empty argument.
+- an agent that scheduled, watched or cancelled a wake can no longer decline to reply in the same session.
+- gatewayd rewrites the durable store's schema backup at every migration, so a rollback after an earlier rollback restores current state.
+- gatewayd fails boot on an unreadable or unwritable conversation journal instead of deleting it.
+- Shell arithmetic comparisons and test -eq, -lt and the like compare whole numbers exactly, so 64-bit ids past 2^53 no longer compare equal.
+- gatewayd delivers GitHub deployment_status and workflow_job webhooks sent for GitHub Actions deployments instead of ignoring them as unclassified.
+- gatewayd reports background jobs interrupted by a graceful restart to their chat, as it already did after a crash.
+- dekopon-brokerd provider storage starts on a freshly formatted ext4 volume whose root holds lost+found.
+- dekopon-brokerd scheduled OAuth2 refresh rotates a short-lived credential once per lifetime instead of on every five-minute tick.
+- Under set -e, the shell no longer exits on a failing command inside an && or || list or on a pipeline inverted with !, matching bash.
+- break and continue return status 0, an empty case clause returns 0, break or continue past the enclosing loops acts on the outermost loop instead of ending the script, and outside a loop they print a diagnostic and the script continues.
+- sed s///i replaces the matched text when lowercasing changes a character's length, and \\ in a replacement writes one backslash.
+- sort -n orders lines by their leading number, so the output of uniq -c sorts correctly, and lines with no leading number sort as zero.
+- The chart refuses to render when a state subdirectory (providerSet, journal, wakes, oauth2Records, or either ChatGPT credential directory) is named config-check, the directory the config-check hook writes its candidate lock to.
+- dekopon-brokerd check --store now deletes store blobs its candidate lock no longer references after each successful check, as provider sync does, so superseded blobs no longer accumulate in the chart's config-check store; a store already at its blob or byte ceiling can still refuse a candidate that needs a download until it is emptied once.
+- sort, tail -n, grep -B and jq -s charge each held line or document for its bookkeeping as well as its bytes, so a script of many short lines is refused by the value budget instead of exhausting gateway memory.
+- A config-check skill entry without `items` now inherits the live skill's `items`, and a null `items` or skill entry in a values override removes it.
+- A `..data` link with a trailing slash is refused as an untrusted projection.
+- The shell charges a parameter expansion's value against the script's value budget before building it, so a pattern replacement or a long word of repeated references is refused instead of exhausting gateway memory.
+- The shell names ${x} inside $(( )) and the indirect expansion ${!x} when it refuses them, instead of reporting a missing variable name or an empty reference.
+- printf reuses its format until every argument is consumed, so printf '%s\n' "$@" prints every argument instead of the first.
+- The HTTP host accepts responses labelled Content-Encoding: identity or x-gzip instead of refusing them.
+- dekopon-console reports an unreadable or non-PEM OTEL_EXPORTER_OTLP_CERTIFICATE by name instead of as invalid telemetry settings.
+- The shell refuses $'…' and $"…" quoting and the anchored replacements ${x/#p/r} and ${x/%p/r} by name instead of reading them as literal text.
+- local keeps a number's text as written, so local v=1.10 stores 1.10, not 1.1.
+- grep '^$' matches empty lines, so grep -v '^$' drops blank lines.
+
+## [dekopon-chart-0.98.0] - 2026-12-08
+
+### Added
+
+- Config: a skill directory that is a ConfigMap volume root loads through its ..data generation under the same projection trust checks.
+
+### Changed
+
+- Chart 0.98.0 targets core v0.111.0 and renders the `v0.111.0` image tag.
+- **Breaking chart values.** `gateway.skills` is a map keyed by skill name, each entry `{configMap, items?}` mounted whole at `paths.skillsDir/<skill>`, and `configCheck.gateway.skills` takes the same shape; `gateway.skills.configMap`, `gateway.skills.items` and `configCheck.gateway.skillsConfigMap` are removed and fail the render by name. Migration: split the skills ConfigMap into one per skill, move each to a `gateway.skills.<skill>` entry, and list `items` only for nested files.
+
+### Fixed
+
+- The chart refuses to render when a state subdirectory (providerSet, journal, wakes, oauth2Records, or either ChatGPT credential directory) is named config-check, the directory the config-check hook writes its candidate lock to.
+- A config-check skill entry without `items` now inherits the live skill's `items`, and a null `items` or skill entry in a values override removes it.
+- A `..data` link with a trailing slash is refused as an untrusted projection.
+
+## [0.110.0] - 2026-12-08
+
+### Added
+
+- operators turn private prompt overrides on with the gateway-wide `privatePromptOverrides` setting, off by default; while it is off, saved prompts stay dormant and a prompt settings change returns 409.
+- Standalone gateway examples for Slack, Discord, Telegram, WhatsApp, GitHub and local transports, each checked offline.
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+- examples/native-readonly renders a same-UID, read-only development setup on the cli-probe provider and smoke-tests it against the release binaries.
+- Personal prompt override and reset for Slack direct messages.
+
+### Changed
+
+- updated non-Wasm dependencies
+- an active private prompt override replaces the whole authored instruction slot, gateway-wide `systemInstructions` included; rolling back to a gateway older than schema v3 needs the `.schema-2.bak` store backup.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+- Unrecognised broker.d entries are refused at boot and at check instead of skipped.
+- The gateway store moves to schema 3; older gateways refuse it.
+
+### Removed
+
+- dekopon-brokerd provider verify; provider precompile now also refuses a component whose declared provider ID differs from its lock, and provider list still checks each blob's size and digest offline.
+- **Breaking Rust API.** dekopon_agent::grant removes GrantLedger, GrantRelease, GrantLedgerFailed, GrantRefusal::Ledger and SessionGrants::with_ledger, with the agent_grant_ledger_failed warning; no production code attached a ledger, and a durable grant row belongs at the spend governor's boundary.
+- **Breaking Rust API.** dekopon_config::CatalogProblem::Decode, InvalidName and DuplicateResource lose their kind field, and the never-constructed dekopon_config::ConfigError::Decode is removed. Catalog YAML and error text are unchanged.
+
+### Fixed
+
+- after a restart, Slack room journals resume interrupted summaries instead of leaving them stalled.
+- Show activity and failures in followed Slack group DMs and keep stale queued chatter as context instead of replying to every message.
+- provider sync and sync --locked now delete store blobs the active lock no longer references and report removedFiles and removedBytes, so a long-lived store no longer fills to its blob or byte ceiling and blocks every provider change; a store serves one lock, and a rollback re-downloads the old blobs.
+- The HTTP host appends dekopon/<version> and the project URL to every provider request's user agent, so crates.io no longer answers the curl provider with 403.
+- A command made only of a failed command substitution, such as $(false), now exits with the substitution's status instead of 0.
+
+## [dekopon-chart-0.97.0] - 2026-12-08
+
+### Added
+
+- dekopon-console exports OTLP traces and logs to OTEL_EXPORTER_OTLP_ENDPOINT, with OTEL_EXPORTER_OTLP_HEADERS, when --telemetry is not given.
+- Chart: with otlp.caBundle.configMap set, the console container trusts the same CA bundle as the gateway and broker.
+
+### Changed
+
+- Chart 0.97.0 targets core v0.110.0 and renders the `v0.110.0` image tag.
+- dekopon-gatewayd, dekopon-brokerd and dekopon-console refuse at start an OTLP endpoint that is not an absolute http:// or https:// URL with a host; such an endpoint could never export.
+
+## [0.109.1] - 2026-12-07
+
+### Fixed
+
+- A successful follow leave ends sender-only continuation in a private Slack thread without an active invitation.
+
+## [dekopon-chart-0.96.1] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.1 targets core v0.109.1 and renders the `v0.109.1` image tag.
+
+## [0.109.0] - 2026-12-07
+
+### Added
+
+- Slack channel routes can start a turn using an explicit regex and optional instructions.
+
+### Changed
+
+- Use minWatchIntervalMs for recurring wake probes and meteredModels for budget filters.
+- Authorize gateway progress, inspection, wakes and background job actions through the broker, and separate job and wake probe runtime limits.
+- Replace built-in Slack pull-request link handling with operator-configured message regex triggers.
+
+### Removed
+
+- The built-in ambient.pullRequestLinks setting and implicit PR subscription creation.
+- Route follow toggle. Authorize the provider stay and leave actions explicitly in Cedar.
+- Route progressNotes. Register gateway-actions and authorize gateway-actions.progress in Cedar.
+
+### Fixed
+
+- Keep Slack room history and private-thread isolation independent of agent-selected follow.
+
+## [dekopon-chart-0.96.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.96.0 targets core v0.109.0 and renders the `v0.109.0` image tag.
+
+## [0.108.0] - 2026-12-07
+
+### Added
+
+- Support a native-only journal projection that preserves original history and explicit memory read-back.
+
+## [dekopon-chart-0.95.0] - 2026-12-07
+
+### Changed
+
+- Chart 0.95.0 targets core v0.108.0 and renders the `v0.108.0` image tag.
+
+## [0.107.0] - 2026-12-05
+
+### Added
+
+- `dekopon-brokerd check --materialized` and boot warn when a fine-grained PAT is bound to `gh.pull-request.status` or `gh.run.read`, which need Checks: Read (GitHub App only).
+
+## [dekopon-chart-0.94.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.94.0 targets core v0.107.0 and renders the `v0.107.0` image tag.
+
+## [0.106.0] - 2026-12-05
+
+### Added
+
+- Invited Slack group DMs and private threads can share participant messages, delivered answers and captured tool exchanges across speakers.
+
+### Changed
+
+- Ending a Slack invitation stops later tool requests from its turns and jobs while preserving sender cancellation of explicitly addressed work.
+
+### Security
+
+- Both the stock runtime and memory-optimized images use Wasmtime 50.0.4 to address fourteen runtime advisories.
+
+## [dekopon-chart-0.93.0] - 2026-12-05
+
+### Changed
+
+- Chart 0.93.0 targets core v0.106.0 and renders the `v0.106.0` image tag.
+
+## [0.105.0] - 2026-12-01
+
+### Added
+
+- Slack cold recall recognizes versioned reply trailers.
+- Personal Slack progress settings through mounted gateway control commands.
+- Optional broker-authorized HTTPS agent inspection and a mountable gateway-control provider.
+- Maintainers can generate the core release prep diff with scripts/release-prep.sh.
+- Release prep generates chart notes and requires a new chart version.
+
+### Fixed
+
+- Wake calls accept strict-mode placeholders for schedule, list, and cancel and return argument rejection details to the model.
+
+## [dekopon-chart-0.92.0] - 2026-12-01
+
+### Changed
+
+- Chart 0.92.0 targets core v0.105.0 and renders the `v0.105.0` image tag.
+
+## [0.104.0] - 2026-11-29
+
+### Added
+
+- Allow operator-configured Wasm fuel budgets for individual broker capabilities.
+- Import Slack attachments from an earlier message in the current thread.
+- Accept HEIC and HEIF image and document attachments from WhatsApp for use as chat assets.
+
+## [dekopon-chart-0.91.0] - 2026-11-29
+
+### Changed
+
+- Chart 0.91.0 targets core v0.104.0 and renders the `v0.104.0` image tag.
+
+## [0.103.0] - 2026-11-29
+
+### Changed
+
+- `signedJwt` secrets derive `kid` from the private key (remove the `kid` field), require `jwksUri` and a `helper` pin, and refuse to sign until the published JWKS serves the key.
+- `signedJwt` refuses issuance until the runner attests the helper digest.
+
+## [dekopon-chart-0.90.0] - 2026-11-29
+
+### Changed
+
+- Chart 0.90.0 targets core v0.103.0 and renders the `v0.103.0` image tag.
+
+## [0.102.0] - 2026-11-28
+
+### Changed
+
+- Kubernetes brokers reload projected configuration, policy, and secret-map edits without restarting the pod.
+
+## [dekopon-chart-0.89.0] - 2026-11-28
+
+### Changed
+
+- Chart 0.89.0 targets core v0.102.0 and renders the `v0.102.0` image tag.
+- Kubernetes brokers reload projected configuration, policy, and secret-map edits without restarting the pod.
+
+## [0.101.0] - 2026-11-27
+
+### Added
+
+- Gateway and broker configuration checks can compare two configurations and report whether a restart is required.
+
+## [dekopon-chart-0.88.0] - 2026-11-27
+
+### Changed
+
+- Chart 0.88.0 targets core v0.101.0 and renders the `v0.101.0` image tag.
+
+## [0.100.0] - 2026-11-27
+
+### Changed
+
+- gatewayd: `sessions.durable.path` (with `sync`) replaces `sessions.wakes.path`; wakes, follows, Slack thread ownership and job records persist in one SQLite store, and `wakes.jsonl` beside it converts once at first boot.
+
+  **Breaking Rust API.** `dekopon_gatewayd::WakeStoreError` is removed and `GatewaydError::WakeStore` becomes `GatewaydError::Store(StoreError)`. The wakes configuration loses `path` (`WakesConfig.path`, `ResolvedWakes.path`); the store path is `DurableConfig.path`.
+  The conversion is one-way: `wakes.jsonl` becomes `wakes.jsonl.converted`, and gatewayd 0.99.0 reads neither the store nor `sessions.durable`, so a downgrade needs the pre-upgrade `wakes.jsonl` and `sessions.wakes.path` restored.
+
+### Fixed
+
+- gatewayd: sealing a journal conversation fsyncs the directory after the rename.
+
+## [dekopon-chart-0.87.0] - 2026-11-27
+
+### Changed
+
+- Chart 0.87.0 targets core v0.100.0 and renders the `v0.100.0` image tag.
+
+## [0.99.0] - 2026-11-27
+
+### Added
+
+- A capability's egressProfile pushes the profile's short-lived tokens to the VM runner in a broker-owned header on every call, after a Cedar secret.use decision on the vmEgressProfile sink.
+
+### Fixed
+
+- Broker configuration and provider state YAML errors no longer expose document contents.
+
+  **Breaking Rust API.** `dekopon_brokerd::ConfigError::Decode` replaces `source`
+  with `line` and `column`. `dekopon_brokerd::ConfigError::DecodeFragment` replaces
+  `path` and `source` with `line` and `column`.
+
+- Keep macOS descriptor tests on pull requests so merge-queue runs do not wait for macOS runners.
+
+## [dekopon-chart-0.86.0] - 2026-11-27
+
+### Changed
+
+- Chart 0.86.0 targets core v0.99.0 and renders the `v0.99.0` image tag.
+
+## [0.98.0] - 2026-11-25
+
+### Added
+
+- Report core Rust line-count changes on same-repository pull requests.
+
+### Changed
+
+- The Helm chart explicitly keeps broker logs out of pod termination messages.
+
+## [dekopon-chart-0.85.0] - 2026-11-25
+
+### Changed
+
+- Chart 0.85.0 targets core v0.98.0 and renders the `v0.98.0` image tag.
+- The Helm chart explicitly keeps broker logs out of pod termination messages.
+
+## [0.97.0] - 2026-11-25
+
+### Added
+
+- Issue short-lived persona JWTs on authorized VM exec stdin.
+
+### Changed
+
+- dekopon-broker adds AuditSink and defaults Broker's audit parameter to it.
+
+## [dekopon-chart-0.84.0] - 2026-11-25
+
+### Changed
+
+- Chart 0.84.0 targets core v0.97.0 and renders the `v0.97.0` image tag.
+
+## [0.96.0] - 2026-11-24
+
+After a journal records audio or video, rolling back to chart 0.82.0 can erase the affected
+conversation's journal. Core 0.95.0 treats the new asset kind as journal corruption. If the
+deployment needs a fix, roll forward.
+
+### Added
+
+- WhatsApp and Telegram voice notes and video arrive as command-only assets.
+- Telegram sends GIF, voice, audio and video replies.
+- WhatsApp sends audio and MP4 video replies.
+
+### Changed
+
+- WhatsApp GIF and WebP refusals tell the agent to ask for an MP4 copy.
+
+## [dekopon-chart-0.83.0] - 2026-11-24
+
+### Changed
+
+- Chart 0.83.0 targets core v0.96.0 and renders the `v0.96.0` image tag.
+
+## [0.95.0] - 2026-11-23
+
+### Added
+
+- Broker check logs phase timings at INFO and reports them in JSON.
+- Broker check accepts --download-concurrency to bound provider fetches.
+- Broker check accepts --provider-verification relaxed to check pinned artifact availability.
+- `dekopon-brokerd check --materialized` validates local secret files and fails when a check is skipped.
+
+### Changed
+
+- Raise default route and model output limits for longer tasks.
+
+## [dekopon-chart-0.82.0] - 2026-11-23
+
+### Changed
+
+- Chart 0.82.0 targets core v0.95.0 and renders the `v0.95.0` image tag.
+
+## [0.94.0] - 2026-11-22
+
+### Added
+
+- provider SDK enables clap suggestions so a mistyped flag gets a tip.
+
+### Fixed
+
+- A panicked configuration reload task now stops the gateway or broker with a non-zero exit that names the cause, instead of the gateway serving on without reloads.
+
+## [dekopon-chart-0.81.0] - 2026-11-22
+
+### Changed
+
+- Chart 0.81.0 targets core v0.94.0 and renders the `v0.94.0` image tag.
+
+## [0.93.0] - 2026-11-22
+
+### Added
+
+- Show WhatsApp message types, declared media formats, and admission decisions in receive traces.
+
+### Fixed
+
+- `check-broker` loads providers from the candidate store's compiled cache instead of compiling each component.
+
+## [dekopon-chart-0.80.0] - 2026-11-22
+
+### Changed
+
+- Chart 0.80.0 targets core v0.93.0 and renders the `v0.93.0` image tag.
+
+## [0.92.0] - 2026-11-22
+
+### Added
+
+- The learned-facts skill remembers durable facts and corrections about the person you are serving.
+- Instance-scoped provider storage follows a person across conversations and transports with the same agent.
+- Copy an agent database into a person’s instance with an offline broker command.
+
+### Changed
+
+- The learned-skills skill describes memory private to the agent and the person it serves.
+
+## [dekopon-chart-0.79.0] - 2026-11-22
+
+### Changed
+
+- Chart 0.79.0 targets core v0.92.0 and renders the `v0.92.0` image tag.
+
+## [0.91.0] - 2026-11-22
+
+### Added
+
+- Report daemon reload, storage sweep, and OAuth record recovery, and log ChatGPT credential loads once per committed change.
+
+### Changed
+
+- Slack transports default to `experience: agent`; an app installed from `examples/slack/manifest-legacy.yaml` must set `experience: classic`, and `check` refuses `indicators.cancelButton` on a transport that relied on the old default.
+- Dekopon identifies outbound chat, model, telemetry, and secret requests with a versioned User-Agent and disables automatic retries for telemetry and secret requests.
+- `examples/slack/manifest.yaml` is now the Agent profile, paired with `experience: agent`; the classic profile moved to `examples/slack/manifest-legacy.yaml`. Installed apps are unaffected until reinstalled.
+
+### Fixed
+
+- A successful `follow leave` on a Slack Agent thread releases the thread for every sender, so the original requester's unmentioned messages stop waking the agent until a fresh mention.
+- Preserve the gateway prompt cache key across power loss after it is saved.
+
+## [dekopon-chart-0.78.0] - 2026-11-22
+
+### Changed
+
+- Chart 0.78.0 targets core v0.91.0 and renders the `v0.91.0` image tag.
+
+## [0.90.0] - 2026-11-20
+
+### Fixed
+
+- Report journal write failures during memory summary panic recovery.
+- Show reported token and cache counts on memory summaries, identify the agent and chat session on model completions, and distinguish unknown cache usage from zero.
+- Slack mentions receive replies when conversation metadata is unavailable.
+
+## [dekopon-chart-0.77.0] - 2026-11-20
+
+### Changed
+
+- Chart 0.77.0 targets core v0.90.0 and renders the `v0.90.0` image tag.
+
+## [0.89.0] - 2026-11-20
+
+### Added
+
+- brokerd raises its soft open-file limit at startup and logs broker.fd_budget with the spool cap, provider count, in-flight bounds and fd limits.
+- OpenRouter-backed models answer the Messages dialect (`/v1/messages`), passed through unchanged.
+
+### Changed
+
+- The example Slack app manifests request canvases:read, so provider-slack's canvas read works on a fresh install.
+- broker_connection_failed reports task failures with category panicked or cancelled instead of task-panicked or task-cancelled.
+- gateway hydration failures log reason panicked or cancelled instead of panic.
+- routes listing push, create, star or deployment events no longer fire.
+- Broker reconnect attempts use jitter during restarts while retaining their retry window and delay cap.
+
+### Fixed
+
+- WhatsApp webhook redeliveries no longer queue the same message id twice.
+- the broker refuses at startup a secret map where one OAuth2 record path or ChatGPT authFile serves two entries, naming every conflict.
+- the wake store is written with file and directory fsync, so a power cut can no longer leave it empty or truncated.
+- Messages requests preserve repeated generation fields for inherited models.
+
+### Security
+
+- Panic payloads no longer reach logs, error chains or model-visible text; gatewayd and brokerd install a panic hook that prints only the panic location and class.
+- GitHub webhook events take their family from the signed body, and bodies with no recognizable family are ignored.
+- a provider call holds at most maxLiveSpoolsPerInvocation (default 32) live asset spools; over it, allocate returns an error naming the limit.
+- Update Wasmtime to 49.0.7 in the default build.
+
+## [dekopon-chart-0.76.0] - 2026-11-20
+
+### Changed
+
+- Chart 0.76.0 targets core v0.89.0 and renders the `v0.89.0` image tag.
+
+## [0.88.0] - 2026-11-06
+
+### Changed
+
+- Discord, the local socket and fauxlack refuse an asset send that would carry one reply's attachments past 40 MiB.
+
+### Fixed
+
+- A Slack reply with several images is one message carrying the answer and every image, instead of one file share per image, and a reply may carry up to 10 images on Slack, Discord, the local socket and fauxlack (4 on Telegram and WhatsApp, where each image is its own message; none on GitHub, whose replies are discarded).
+- The agent is told an asset it sends is queued until its reply is delivered, a Slack image that fails to upload is named under "Not attached:" in the reply, and the `agent.asset.send` audit record says `dispatched=true` only for an asset the chat service confirmed.
+
+## [dekopon-chart-0.75.0] - 2026-11-06
+
+### Changed
+
+- Chart 0.75.0 targets core v0.88.0 and renders the `v0.88.0` image tag.
+
+## [0.87.0] - 2026-11-05
+
+### Added
+
+- `indicators.strangers` in the gateway config sets the reply to an unmapped sender, `silent` or `{reply: "<text>"}`, per transport, conversation kind and route; omitted, it is "I only answer people my operator has let in. You're not on the list, so I'll pass."
+
+### Changed
+
+- The gateway's refusal, busy, failure, stop, collection and token-budget replies are reworded for any operator; every stop reply says "Anything I already did was not undone."
+- The PR-subscription and daily-digest wake prompts say "chat" instead of "Slack".
+- `dekopon-console` defaults to the model `gpt-6-luna`.
+- AGENTS.md and the README describe the reference deployment without personal detail, and AGENTS.md forbids shipping real names, hosts, paths or IDs from it.
+
+### Fixed
+
+- The conditional-write example, the PR summarizer chart values and the dekopon-policy rustdoc no longer name the maintainer's home paths, principal or host.
+- The default reply to an unmapped sender no longer names one household or claims the owner was notified; no notice was ever sent.
+- A sender refused by policy is no longer greeted by their principal ID in the conversation.
+- A stop word that cancels pending input or only jobs now answers with the route's `stopped` template instead of the built-in text.
+
+## [dekopon-chart-0.74.0] - 2026-11-05
+
+### Changed
+
+- Chart 0.74.0 targets core v0.87.0 and renders the `v0.87.0` image tag.
+- The PR summarizer/linter example values send broker telemetry to `http://otel-collector:4318`.
+
+## [0.86.0] - 2026-11-05
+
+### Added
+
+- Slack receive spans record the event subtype and the attachments' shape (count, message-unfurl, is_share presence, whether one quotes a Slack message) as counts and booleans, so a forward whose preview is missing can be told apart from one whose preview was refused.
+
+### Fixed
+
+- a Slack forward whose preview arrives after the message now reaches the agent with its quoted text, attribution and image in the same answer, instead of a bare permalink.
+
+## [dekopon-chart-0.73.0] - 2026-11-05
+
+### Changed
+
+- Chart 0.73.0 targets core v0.86.0 and renders the `v0.86.0` image tag.
+
+## [0.85.0] - 2026-11-05
+
+### Added
+
+- chatMemory.continuityMigration keeps a released broker's memory when its authority is proved unchanged, refuses unproven conversations without resetting them unless onUnproven is fresh-epoch, and dekopon-brokerd check prints the digests it needs.
+
+### Changed
+
+- chatMemory.continuityPolicy takes relaxed or paranoid (the default); stable and authority-bound are refused, and entering relaxed after paranoid no longer reopens an earlier relaxed history.
+- The first start rewrites the storage layout so an earlier broker refuses the storage root instead of resetting memory.
+
+### Fixed
+
+- Raising storage, host or memory limits no longer starts paranoid broker chat memory over; it starts a new generation only when the sender's effective authority changes, now including request policy and reachable HTTP destination trust.
+
+## [dekopon-chart-0.72.0] - 2026-11-05
+
+### Changed
+
+- Chart 0.72.0 targets core v0.85.0 and renders the `v0.85.0` image tag.
+
+## [0.84.2] - 2026-11-04
+
+### Fixed
+
+- A message forwarded in Slack reaches the agent with its text and files when Slack sends it as a message unfurl without is_share.
+- On a Slack route with follow enabled, an unmentioned reply from the person who started a thread with the agent continues that thread again, as it does on other routes.
+- The model no longer reads the agent's own model/steps/time footer back from earlier Slack image answers; the footer stays visible in Slack.
+
+## [dekopon-chart-0.71.2] - 2026-11-04
+
+### Changed
+
+- Chart 0.71.2 targets core v0.84.2 and renders the `v0.84.2` image tag.
+
+## [0.84.1] - 2026-11-04
+
+### Changed
+
+- Update the WebAssembly component toolchain dependencies.
+
+## [dekopon-chart-0.71.1] - 2026-11-04
+
+### Changed
+
+- Chart 0.71.1 targets core v0.84.1 and renders the `v0.84.1` image tag.
+
+## [0.84.0] - 2026-11-03
+
+### Changed
+
+- Update the test fixture WAT parser to 1.262.0 while retaining the pinned component toolchain.
+- Gateway and broker console records carry trace_id and span_id without a telemetry block, so one message can be followed across both log files.
+
+### Removed
+
+- The gateway no longer rewrites pre-DRN wake store lines; a pre-DRN line now stops the gateway at start with its line number.
+
+## [dekopon-chart-0.71.0] - 2026-11-03
+
+### Changed
+
+- Chart 0.71.0 targets core v0.84.0 and renders the `v0.84.0` image tag.
+
+## [0.83.1] - 2026-11-02
+
+### Fixed
+
+- Allow configuring vendor probe output tokens with a 1024-token default.
+- Keep group-DM events and interactive controls enabled in the Slack Agent app manifest.
+
+## [dekopon-chart-0.70.1] - 2026-11-02
+
+### Changed
+
+- Chart 0.70.1 targets core v0.83.1 and renders the `v0.83.1` image tag.
+
+## [0.83.0] - 2026-11-02
+
+### Changed
+
+- Subjects, principal and route `subjects`, workflow `subject` and `console.subject` are DRNs such as `drn:slack:user:t045p84s5:u07a1mjhnux`, accepted in any case and stored lowercase; attestor `namespaces` are scopes such as `drn:slack:*:t045p84s5:*`.
+- A GitHub attestation names the repository and its numeric id (`drn:github:repo-id::<id>`); a principal may map either, and two forms mapped to different principals are refused as `split-subject`.
+- A policy whose `drn:` literal or `like` pattern is not canonical lowercase, or that compares `context.subject` with a literal that is not a canonical DRN, is refused at load.
+- Pending wakes are rewritten to DRN subjects on first start, keeping the old file as `<path>.pre-drn`; pending GitHub wakes are dropped and counted. Direct-message replay windows and authority-bound memory-chat history start empty once.
+- Secret DRNs are spelled `drn:secret:<path>`; mixed case folds to lowercase, and a policy naming a non-canonical `Dekopon::Secret` refuses to load.
+- A capability's default secret is usable whenever the capability is, through the broker's own `dekopon-broker-default-secret-use` permit on `context.selection == "default"`; a model-named secret that is not the agent's default needs an owner `secret.use` permit, and owner policy ids may not start with `dekopon-broker-`.
+- `defaultSecretUse` may be set at the provider level and takes `httpBasic` or `httpBot` sinks; `agents.<id>.secrets` swaps an agent's default; `check` and boot refuse a default or swap target without exactly one binding for its capability and sink.
+- Secret map entries require `destinations` covering every binding host, bindings name `capabilities: [...]`, and new sources `chatgptSubscription` and `githubApp` mint their own tokens.
+- A policy comparing `context.subject` with a `repo-id` or `user-id` DRN refuses to load, since `context.subject` is always the name form.
+- A provider request that sets its own `chatgpt-account-id` header is refused, as one setting `authorization` is.
+
+### Removed
+
+- `credentialsPath`, the broker credentials file, `credential:`, `agents.<id>.credentials` and the chart's `broker.credentials` are removed; move each entry into the secret map.
+
+### Fixed
+
+- Webhook deliveries and pull request links for GitHub repositories with a dot in the name, such as `dekopon-agents.github.io`, are no longer ignored.
+
+## [dekopon-chart-0.70.0] - 2026-11-02
+
+### Changed
+
+- Chart 0.70.0 targets core v0.83.0 and renders the `v0.83.0` image tag.
+- The broker ChatGPT seed note points to the `chatgptSubscription` secret-map entry's `authFile`.
+- CI values and the PR summarizer/linter example use DRN subjects and the secret map.
+
+### Removed
+
+- `broker.credentials.inline` and `broker.credentials.existingSecret` are removed; credentials use `broker.secretMap`.
+- `secret-credentials.yaml` and its deployment checksum annotation are removed.
+
+## [0.82.0] - 2026-11-02
+
+### Fixed
+
+- Scripts that exceed their deadline report the deadline error instead of cancellation.
+
+## [dekopon-chart-0.69.0] - 2026-11-02
+
+### Changed
+
+- Chart 0.69.0 targets core v0.82.0 and renders the `v0.82.0` image tag.
+
+## [0.81.0] - 2026-11-01
+
+### Added
+
+- `dekopon-gatewayd` and `dekopon-brokerd` accept `--log-file` (with `--log-file-max-bytes` and `--log-file-keep`) to write their console JSON to a private, size-rotated file with a fixed disk ceiling instead of stdout.
+- dekopon-brokerd check warns unreachable-capability for a constraint set no permit policy names.
+
+### Changed
+
+- Messages addressed to the bot without a matching route are visible at the default log level.
+- A byte-limit failure names maxRequestBytes or maxResponseBytes, the granted limit and the bytes seen when refused.
+- OpenRouter models under anthropic/ with no cache block use explicitPrefix caching; cache: {style: automatic} opts out.
+
+### Fixed
+
+- The memory notice no longer moves the first prompt-cache marker, so instructions and skills stay cached across turns.
+- Chat document attachments up to 100 MiB are accepted; the limit was 8 MiB.
+
+## [dekopon-chart-0.68.0] - 2026-11-01
+
+### Changed
+
+- Chart 0.68.0 targets core v0.81.0 and renders the `v0.81.0` image tag.
+
+## [0.80.0] - 2026-11-01
+
+### Added
+
+- Proxy `meter` records for VM model calls carry `vm.session`, the jail's launch session; a missing or malformed session header records none.
+- A broker execution that launches a VM records the jail's launch session as `vm.session`, the same id its proxy `meter` records carry.
+
+### Fixed
+
+- New tasks receive a runtime-sampled UTC time reference.
+
+## [dekopon-chart-0.67.0] - 2026-11-01
+
+### Changed
+
+- Chart 0.67.0 targets core v0.80.0 and renders the `v0.80.0` image tag.
+
+## [0.79.0] - 2026-11-01
+
+### Added
+
+- A VM guest in `proxy.guests` without `models` runs on its agent's model and generation settings, charged to that agent's budget; a model the VM names is replaced.
+- Chat answers name the models used, step count and elapsed seconds in a footer line.
+
+### Deprecated
+
+- `proxy.guests.<subject>.models`; `check` and startup warn for each guest that still lists it.
+
+## [dekopon-chart-0.66.0] - 2026-11-01
+
+### Changed
+
+- Chart 0.66.0 targets core v0.79.0 and renders the `v0.79.0` image tag.
+
+## [0.78.0] - 2026-11-01
+
+### Changed
+
+- Installed provider words unavailable in the conversation say not granted without exposing capabilities.
+- Input-schema refusals name the field and error kind without echoing input values.
+
+### Fixed
+
+- Slack messages containing &, < or > reach the agent as typed instead of as HTML entities.
+
+## [dekopon-chart-0.65.0] - 2026-11-01
+
+### Changed
+
+- Chart 0.65.0 targets core v0.78.0 and renders the `v0.78.0` image tag.
+
+## [0.77.0] - 2026-11-01
+
+### Fixed
+
+- PDF documents sent over WhatsApp reach the agent instead of being silently dropped, and unreadable uploads get a reply.
+
+## [dekopon-chart-0.64.0] - 2026-11-01
+
+### Changed
+
+- Chart 0.64.0 targets core v0.77.0 and renders the `v0.77.0` image tag.
+
+## [0.76.0] - 2026-10-31
+
+### Added
+
+- attachment summaries for resident images and documents, off by default (summaries.attachments)
+
+### Changed
+
+- The unrouted chat-memory refusal no longer points at docs/upgrading.md.
+- The docs are six files: design, authorization, memory, security-model, deploy and development.
+
+### Removed
+
+- Reference docs that restated the code; the types, `check` and `--help` are the reference.
+- Prose rustdoc from the workspace crates, including the provider SDK; its README is the guide.
+
+## [dekopon-chart-0.63.0] - 2026-10-31
+
+### Changed
+
+- Chart 0.63.0 targets core v0.76.0 and renders the `v0.76.0` image tag.
+
 ## [0.75.0] - 2026-10-30
 
 ### Changed

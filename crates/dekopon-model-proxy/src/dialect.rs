@@ -59,6 +59,15 @@ impl Problem {
 }
 
 impl Dialect {
+    pub(crate) const fn path(self) -> &'static str {
+        match self {
+            Self::Messages => "/v1/messages",
+            Self::CountTokens => "/v1/messages/count_tokens",
+            Self::Responses => "/v1/responses",
+            Self::Chat => "/v1/chat/completions",
+        }
+    }
+
     pub(crate) fn error(self, problem: Problem, message: &str) -> Response {
         let body = match self {
             Self::Messages | Self::CountTokens => json!({
@@ -75,14 +84,10 @@ impl Dialect {
         json_response(problem.status(), &body)
     }
 
-    /// A rule of the guest's sandbox, worded so a client prints it as a rule, not an outage.
     pub(crate) fn sandbox(self, problem: Problem, rule: &str) -> Response {
         self.error(problem, &format!("{SANDBOX} {rule}"))
     }
 
-    /// A wait becomes the dialect's throttling error with `retry-after`; a request that can never
-    /// fit is a plain invalid request, never worded as "prompt is too long", which Claude Code
-    /// reads as a compaction trigger.
     pub(crate) fn refusal(self, refusal: &Refusal) -> Response {
         let message = refusal.for_guest().to_string();
         match refusal.retry_after() {

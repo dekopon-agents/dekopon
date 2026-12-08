@@ -6,7 +6,9 @@ use std::{
 
 use serde_json::Value;
 
-use super::{Evaluator, Frame, ShellOptions, reduce_charged, rendered_bytes, telemetry};
+use super::{
+    Evaluator, Frame, ShellOptions, StatusOrigin, reduce_charged, rendered_bytes, telemetry,
+};
 use crate::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal,
     builtins::CommandResult,
@@ -73,6 +75,8 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         shared_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,
@@ -152,4 +156,18 @@ fn capture_reduction_is_bounded_by_the_tree_value_limit() {
     assert_eq!(reduced.as_str().map(str::len), Some(201));
     assert_eq!(tree.value_bytes(), 217);
     assert_eq!(budget.max_value_bytes(), 1024);
+}
+
+#[test]
+fn an_unknown_word_with_no_thread_permit_still_runs_its_fallback() {
+    let result = crate::Interpreter::new(Limits::default(), crate::test_threads_up_to(0)).run(
+        "nosuchword || { echo status=$?; echo fallback; }; echo after",
+        &NoCalls,
+    );
+    assert_eq!(result.exit_code, dekopon_process::ExitCode::SUCCESS);
+    assert_eq!(
+        result.output,
+        "dekopon-shell: nosuchword: command not found\nstatus=127\nfallback\nafter"
+    );
+    assert_eq!(result.capability_calls, 0);
 }

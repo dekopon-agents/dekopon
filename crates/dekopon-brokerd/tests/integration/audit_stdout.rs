@@ -86,7 +86,7 @@ permit(principal == Dekopon::Principal::"cpetersen",
                 "actor": {"type": "agent", "agent": "brokerd-test"},
                 "attestor": {},
             }],
-            "principals": {"cpetersen": {"subjects": ["slack.t0123abc.u9xyz"]}},
+            "principals": {"cpetersen": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
             "capabilities": {
                 "cli-probe": {
                     "constraints": {"timeoutMs": 30000},
@@ -116,7 +116,9 @@ permit(principal == Dekopon::Principal::"cpetersen",
     });
 
     let until = Instant::now() + Duration::from_secs(30);
-    while fs::symlink_metadata(&socket).is_err() {
+    while !fs::symlink_metadata(&socket)
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o7777 == 0o600)
+    {
         assert!(
             broker.0.try_wait().expect("inspect broker").is_none(),
             "the broker exited before it bound its socket: {:?}",
@@ -136,7 +138,10 @@ permit(principal == Dekopon::Principal::"cpetersen",
     let result = client
         .invoke(
             Some(Attestation::for_subject(
-                "slack.t0123abc.u9xyz".parse().expect("canonical subject"),
+                dekopon_core::AttestedSubject::one(
+                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+                )
+                .expect("canonical subject"),
                 "chat-agent".parse().expect("valid agent"),
             )),
             InvocationRequest {
@@ -208,8 +213,8 @@ permit(principal == Dekopon::Principal::"cpetersen",
     assert!(execution.get("policy.revision").is_none(), "{execution}");
     assert_eq!(execution["policy.digest"], decision["policy.digest"]);
 
-    assert!(decision.get("trace_id").is_none(), "{decision}");
-    assert!(decision.get("span_id").is_none(), "{decision}");
+    assert_eq!(decision["trace_id"], CLIENT_TRACE_HEX, "{decision}");
+    assert!(decision["span_id"].is_string(), "{decision}");
 
     for record in &records {
         let invocation = record["spans"]

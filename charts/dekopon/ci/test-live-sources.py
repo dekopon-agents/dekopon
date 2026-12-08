@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the live gateway projection and broker-only restart boundaries."""
+"""Render live projections and the restart boundaries for init copies."""
 import json
 import shutil
 import subprocess
@@ -25,10 +25,44 @@ def render(*args):
     deployment = next(d for d in docs if d["kind"] == "Deployment")
     pod = deployment["spec"]["template"]
     volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
-    gateway = next(c for c in pod["spec"]["containers"] if c["name"] == "gateway")
-    broker = next(c for c in pod["spec"]["initContainers"] if c["name"] == "broker")
+    gateway = next((c for c in pod["spec"]["containers"] if c["name"] == "gateway"), None)
+    broker = next((c for c in pod["spec"]["initContainers"] if c["name"] == "broker"), None)
     init = next(c for c in pod["spec"]["initContainers"] if c["name"] == "prepare-files")
     return docs, deployment, pod, volumes, gateway, broker, init
+
+
+def render_error(*args):
+    result = subprocess.run(
+        ["helm", "template", "dekopon", str(CHART), *args],
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode != 0, args
+    return result.stderr
+
+
+SKILLS = {
+    "gh": {"name": "skills-0", "configMap": "dekopon-skill-gh"},
+    "pull-request-review": {
+        "name": "skills-1", "configMap": "dekopon-skill-pull-request-review",
+        "items": [
+            {"key": "SKILL.md", "path": "SKILL.md"},
+            {"key": "review-reference", "path": "references/review.cjs"},
+        ],
+    },
+}
+
+
+def assert_skill_volumes(volumes, container, configmaps):
+    skill_mounts = [m for m in container["volumeMounts"] if m["name"].startswith("skills-")]
+    assert skill_mounts == [
+        {"name": skill["name"], "mountPath": f"/etc/dekopon-skills/{name}", "readOnly": True}
+        for name, skill in sorted(SKILLS.items())
+    ]
+    for name, skill in SKILLS.items():
+        expected = {"name": configmaps[name], "defaultMode": 292}
+        if "items" in skill:
+            expected["items"] = skill["items"]
+        assert volumes[skill["name"]] == {"name": skill["name"], "configMap": expected}
 
 
 def notes(*args):
@@ -68,14 +102,12 @@ def test_live_gateway_directory_and_nested_skills():
     assert volumes["gateway-config"] == {
         "name": "gateway-config", "configMap": {"name": "dekopon-gatewayd-d", "defaultMode": 0o444},
     }
-    assert mounts(gateway)["skills"] == {
-        "name": "skills", "mountPath": "/etc/dekopon-skills", "readOnly": True,
-    }
-    assert volumes["skills"]["configMap"]["items"] == [
-        {"key": "review-skill", "path": "pull-request-review/SKILL.md"},
-        {"key": "review-reference", "path": "pull-request-review/references/review.cjs"},
-    ]
-    for name in ("gateway-config", "skills", "catalog"):
+    live = {name: skill["configMap"] for name, skill in SKILLS.items()}
+    assert_skill_volumes(volumes, gateway, live)
+    console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
+    assert_skill_volumes(volumes, console, live)
+    assert [v["name"] for v in pod["spec"]["volumes"] if v["name"].startswith("skills")] == ["skills-0", "skills-1"]
+    for name in ("gateway-config", "skills-0", "skills-1", "catalog"):
         assert "subPath" not in mounts(gateway)[name]
         assert mounts(gateway)[name]["readOnly"] is True
         assert name not in mounts(broker) and name not in mounts(init)
@@ -83,7 +115,7 @@ def test_live_gateway_directory_and_nested_skills():
     assert "gateway-config" not in mounts(broker)
     assert "skills-source" not in volumes
     assert "/dekopon-skills-source" not in init["args"][0]
-    for name in ("gateway-config", "skills"):
+    for name in ("gateway-config", "skills-0", "skills-1"):
         projection = volumes[name]["configMap"]
         assert projection["defaultMode"] & 0o022 == 0
         assert projection["defaultMode"] & 0o004 == 0o004
@@ -122,18 +154,38 @@ def test_inline_gateway_source_changes_without_broker_roll():
     assert catalog_changed[2]["metadata"].get("annotations") == first[2]["metadata"].get("annotations")
 
 
-def test_restart_notice_names_only_broker_secret_sources():
+def test_inline_broker_checksum_follows_the_reload_driver():
+    gateway = ("--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=g", "--set", "gateway.catalog.existingConfigMap=agents")
+    inline = (
+        ("broker.config.inline", "apiVersion: dekopon.dev/brokerd/v1alpha1\nidentities: [{uid: 65532}]"),
+        ("broker.policies.inline", "permit(principal\\, action\\, resource);"),
+        ("broker.secretMap.inline", "secrets: {}"),
+    )
+    for key, value in inline:
+        base = ("--set", f"{key}={value}")
+        for enabled, extra in ((False, ()), (True, gateway)):
+            annotations = render(*base, *extra)[2]["metadata"].get("annotations") or {}
+            assert ("checksum/config" in annotations) is (not enabled), (key, enabled)
+            if not enabled:
+                changed = render(*base, *extra, "--set", f"{key}={value} ")[2]["metadata"]["annotations"]
+                assert changed["checksum/config"] != annotations["checksum/config"], key
+    existing = ("--set", "broker.config.inline=", "--set", "broker.config.existingSecret=broker-authored")
+    assert "rollout restart" in notes(*existing)
+    assert "rollout restart" not in notes(*existing, *gateway)
+
+
+def test_restart_notice_names_only_copied_sources():
     gateway_args = (
         "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=gateway-authored",
         "--set", "gateway.catalog.existingConfigMap=agents",
     )
     assert "rollout restart" not in notes(*gateway_args)
     broker_args = ("--set", "broker.config.inline=", "--set", "broker.config.existingSecret=broker-authored")
-    assert "rollout restart" in notes(*broker_args)
-    assert "rollout restart" in notes(*gateway_args, *broker_args)
+    assert "rollout restart" not in notes(*gateway_args, *broker_args)
+    assert "rollout restart" in notes("-f", str(DIRECTORY))
 
 
-def test_existing_gateway_secret_and_broker_restart_sources():
+def test_broker_projections_and_init_copies():
     _, _, _, volumes, gateway, broker, init = render(
         "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=gateway-authored",
         "--set", "gateway.config.existingSecretKey=host.yaml",
@@ -145,12 +197,39 @@ def test_existing_gateway_secret_and_broker_restart_sources():
     ]
     assert "gateway-config" not in mounts(broker) and "gateway-config" not in mounts(init)
     assert "config-source" not in mounts(gateway)
-    gateway_args = ("--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=gateway-authored", "--set", "gateway.catalog.existingConfigMap=agents")
-    original = render(*gateway_args)
-    changed = render(*gateway_args, "--set", "broker.config.inline=apiVersion: dekopon.dev/brokerd/v1alpha1\nidentities: [{uid: 65532}]")
-    assert original[2]["metadata"]["annotations"]["checksum/config"] != changed[2]["metadata"]["annotations"]["checksum/config"]
-    credentials = render(*gateway_args, "--set", "broker.credentials.inline=credentials: []")
-    assert "checksum/credentials" in credentials[2]["metadata"]["annotations"]
+    args = (
+        "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=gateway-authored",
+        "--set", "gateway.catalog.existingConfigMap=agents",
+        "--set", "broker.policies.inline=permit(principal\\, action\\, resource);",
+        "--set", "broker.secretMap.existingSecret=map", "--set", "broker.secretMap.existingSecretKey=authored.yaml",
+        "--set-json", 'broker.secretBootstrapFiles=[{"file":"vault-token","existingSecret":"vault","existingSecretKey":"token"}]',
+        "--set-json", 'broker.privateFiles=[{"file":"app-key","existingSecret":"app","existingSecretKey":"key"}]',
+        "--set", "broker.chatgpt.enabled=true", "--set", "broker.chatgpt.existingSecret=broker-chatgpt",
+    )
+    docs, _, original, volumes, gateway, broker, init = render(*args)
+    inline = next(d["stringData"]["broker.yaml"] for d in docs if "broker.yaml" in d.get("stringData", {}))
+    changed = render(*args, "--set-json", "broker.config.inline=" + json.dumps(inline + "\nstrict: true\n"))[2]
+    assert original["metadata"].get("annotations") == changed["metadata"].get("annotations")
+    assert "checksum/config" not in (original["metadata"].get("annotations") or {})
+    name = "broker-config-projection"
+    assert mounts(broker)[name] == {"name": name, "mountPath": "/etc/dekopon/.@live", "readOnly": True}
+    assert name not in mounts(gateway) and name not in mounts(init)
+    live = volumes[name]["projected"]
+    assert live["defaultMode"] == 0o444
+    assert [(s["secret"]["items"][0]["key"], s["secret"]["items"][0]["path"]) for s in live["sources"]] == [
+        ("broker.yaml", "broker.yaml"), ("policies.cedar", "policies.cedar"), ("authored.yaml", "secret-map.yaml"),
+    ]
+    copies = volumes["config-source"]["projected"]
+    assert copies["defaultMode"] == 400
+    assert [s["secret"]["items"][0]["path"] for s in copies["sources"]] == [
+        "vault-token", "broker-chatgpt-auth.json", "private-app-key",
+    ]
+    script = init["args"][0]
+    for key in ("broker.yaml", "policies.cedar", "secret-map.yaml"):
+        assert f'ln -s ".@live/{key}" "/etc/dekopon/{key}"' in script
+        assert f'/dekopon-source/{key}' not in script
+        assert f'stat -c \'%u:%g:%a:%h:%F\' "/etc/dekopon/{key}"' not in script
+    assert '"/dekopon-source/vault-token" "/etc/dekopon/vault-token"' in script
     directory = render("-f", str(DIRECTORY), "--set-json", 'deploymentAnnotations={"reloader.stakater.com/search":"true"}')
     assert directory[1]["metadata"]["annotations"]["reloader.stakater.com/search"] == "true"
     assert "checksum/config" not in (directory[2]["metadata"].get("annotations") or {})
@@ -161,7 +240,14 @@ def test_existing_gateway_secret_and_broker_restart_sources():
     assert 'install -m 0600 -o "$uid"' in directory[6]["args"][0]
     assert "/etc/dekopon/broker.d" in directory[6]["args"][0]
     assert "broker-config-directory" not in mounts(directory[4])
-    assert volumes["config-source"]["projected"]["defaultMode"] == 400
+    live = directory[3]["broker-config-projection"]["projected"]
+    assert live["defaultMode"] == 0o444
+    assert [s["secret"]["items"][0]["path"] for s in live["sources"]] == ["secret-map.yaml"]
+
+    existing = [{"name": "broker-config-projection", "mountPath": "/vault", "volume": {"secret": {"secretName": "vault"}}}]
+    _, _, _, volumes, _, broker, _ = render(*args, "--set-json", "broker.secretSourceVolumes=" + json.dumps(existing))
+    assert volumes["broker-config-projection"]["secret"] == existing[0]["volume"]["secret"]
+    assert mounts(broker)["broker-config-projection-1"]["mountPath"] == "/etc/dekopon/.@live"
 
 
 def test_retired_source_names_and_paths_are_not_reserved():
@@ -181,14 +267,16 @@ def test_retired_source_names_and_paths_are_not_reserved():
 
 
 def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
-    item = {"key": "review-skill", "path": "pull-request-review/SKILL.md", "mode": 0o664}
+    candidates = {name: f"dekopon-check-skill-{name}" for name in SKILLS}
     docs, _, _, deployment_volumes, _, _, _ = render(
         "-f", str(DIRECTORY),
-        "--set-json", "gateway.skills.items=" + json.dumps([item]),
         "--set", "configCheck.enabled=true",
         "--set", "configCheck.gateway.configMap=dekopon-check-gatewayd-d",
         "--set", "configCheck.gateway.catalogConfigMap=dekopon-check-agents-d",
-        "--set", "configCheck.gateway.skillsConfigMap=dekopon-check-skills",
+        "--set-json", "configCheck.gateway.skills=" + json.dumps({
+            name: {"configMap": candidates[name], **({"items": skill["items"]} if "items" in skill else {})}
+            for name, skill in SKILLS.items()
+        }),
         "--set", "configCheck.gateway.againstConfigMap=dekopon-gatewayd-d",
     )
     job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
@@ -201,19 +289,123 @@ def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
         "gateway-source": "/check/gatewayd.d",
         "catalog-source": "/check/agents.d",
         "against-source": "/check/live.d",
-        "skills": "/etc/dekopon-skills",
     }
     for name, path in expected.items():
         assert mounts(check)[name] == {"name": name, "mountPath": path, "readOnly": True}
         assert name not in mounts(init)
         assert "configMap" in volumes[name]
     assert "check" not in mounts(check)
-    assert volumes["skills"]["configMap"] == {
-        **deployment_volumes["skills"]["configMap"], "name": "dekopon-check-skills",
-    }
-    assert volumes["skills"]["configMap"]["items"] == [item]
+    assert_skill_volumes(volumes, check, candidates)
+    for name, skill in SKILLS.items():
+        volume = skill["name"]
+        assert volume not in mounts(init)
+        assert volumes[volume]["configMap"] == {
+            **deployment_volumes[volume]["configMap"], "name": candidates[name],
+        }
     assert volumes["gateway-source"]["configMap"]["defaultMode"] == deployment_volumes["gateway-config"]["configMap"]["defaultMode"]
     assert "/check/gatewayd.d" not in init["args"][0] and "/source/skills" not in init["args"][0]
+
+
+CHECK = (
+    "--set", "configCheck.enabled=true",
+    "--set", "configCheck.gateway.configMap=dekopon-check-gatewayd-d",
+    "--set", "configCheck.gateway.catalogConfigMap=dekopon-check-agents-d",
+)
+
+
+def layered(*overrides):
+    files = []
+    for text in overrides:
+        override = tempfile.NamedTemporaryFile("w", suffix=".yaml")
+        override.write(text)
+        override.flush()
+        files.append(override)
+    try:
+        return render("-f", str(DIRECTORY), *CHECK, *(a for f in files for a in ("-f", f.name)))
+    finally:
+        for override in files:
+            override.close()
+
+
+def check_volumes(docs):
+    job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+    return {v["name"]: v for v in job["spec"]["template"]["spec"]["volumes"] if v["name"].startswith("skills-")}
+
+
+def test_a_config_check_skill_without_items_inherits_the_live_items():
+    live = SKILLS["pull-request-review"]["items"]
+    own = [{"key": "SKILL.md", "path": "SKILL.md"}]
+    candidate = "configCheck:\n  gateway:\n    skills:\n      pull-request-review:\n        configMap: cand\n"
+    for entry, items in (
+        ("", live),
+        ("        items: null\n", live),
+        ("        items:\n          - {key: SKILL.md, path: SKILL.md}\n", own),
+        ("        items: []\n", None),
+    ):
+        volumes = check_volumes(layered(candidate + entry)[0])
+        expected = {"name": "cand", "defaultMode": 292}
+        if items is not None:
+            expected["items"] = items
+        assert volumes == {"skills-0": {"name": "skills-0", "configMap": expected}}, (entry, volumes)
+    volumes = check_volumes(layered("configCheck:\n  gateway:\n    skills:\n      gh:\n        configMap: cand-gh\n")[0])
+    assert volumes == {"skills-0": {"name": "skills-0", "configMap": {"name": "cand-gh", "defaultMode": 292}}}
+
+
+def test_a_null_skill_or_items_in_a_later_values_layer_removes_it():
+    candidates = (
+        "configCheck:\n  gateway:\n    skills:\n"
+        "      gh: {configMap: cand-gh}\n      pull-request-review: {configMap: cand-prr}\n"
+    )
+    _, _, _, volumes, gateway, _, _ = layered("gateway:\n  skills:\n    pull-request-review:\n      items: null\n")
+    assert volumes["skills-1"]["configMap"] == {"name": "dekopon-skill-pull-request-review", "defaultMode": 292}
+    docs, _, _, volumes, gateway, _, _ = layered(candidates, "gateway:\n  skills:\n    pull-request-review: null\n")
+    assert sorted(n for n in volumes if n.startswith("skills-")) == ["skills-0"]
+    assert volumes["skills-0"]["configMap"]["name"] == "dekopon-skill-gh"
+    assert [m["mountPath"] for m in gateway["volumeMounts"] if m["name"].startswith("skills-")] == [
+        "/etc/dekopon-skills/gh",
+    ]
+    assert check_volumes(docs)["skills-1"]["configMap"] == {"name": "cand-prr", "defaultMode": 292}
+    docs = layered(candidates, "configCheck:\n  gateway:\n    skills:\n      gh: null\n")[0]
+    assert check_volumes(docs) == {"skills-0": {"name": "skills-0", "configMap": {
+        "name": "cand-prr", "defaultMode": 292, "items": SKILLS["pull-request-review"]["items"],
+    }}}
+
+
+def test_obsolete_and_malformed_skill_values_fail_the_render():
+    shape = "gateway.skills.<skill>: {configMap, items?}"
+    check_shape = "configCheck.gateway.skills.<skill>: {configMap, items?}"
+    cases = (
+        (["--set", "gateway.skills.configMap=dekopon-skills"], shape),
+        (["--set-json", 'gateway.skills.items=[{"key":"a","path":"a/SKILL.md"}]'], shape),
+        (["--set", "configCheck.gateway.skillsConfigMap=dekopon-check-skills"], check_shape),
+        (["--set-json", 'gateway.skills=[{"configMap":"dekopon-skill-gh"}]'], shape),
+        (["--set", "gateway.skills.gh=dekopon-skill-gh"], shape),
+        (["--set-json", 'gateway.skills.gh=["dekopon-skill-gh"]'], shape),
+        (["--set-json", 'gateway.skills.gh={"configMap":"dekopon-skill-gh","items":"SKILL.md"}'], shape),
+        (["--set", "configCheck.gateway.skills.configMap=dekopon-check-skills"], check_shape),
+        (["--set-json", 'configCheck.gateway.skills=["dekopon-check-skill-gh"]'], check_shape),
+        (["--set-json", 'configCheck.gateway.skills.gh={"items":[]}'], check_shape),
+    )
+    for args, named in cases:
+        error = render_error("-f", str(DIRECTORY), *args)
+        assert named in error, (args, error)
+    for name in ("Gh", "gh--cli", "-gh", "gh_cli", "g" * 65):
+        error = render_error("-f", str(DIRECTORY), "--set-json", f"gateway.skills.{name}=" + json.dumps({"configMap": "c"}))
+        assert f'"{name}" is not a skill name' in error, (name, error)
+    render("-f", str(DIRECTORY), "--set-json", "gateway.skills." + "g" * 64 + '={"configMap":"c"}')
+    reserved = [{"name": "skills-0", "mountPath": "/vault", "volume": {"secret": {"secretName": "vault"}}}]
+    error = render_error("-f", str(DIRECTORY), "--set-json", "broker.secretSourceVolumes=" + json.dumps(reserved))
+    assert "reserved for skill volumes" in error, error
+
+
+def test_a_skill_override_of_only_its_configmap_keeps_inherited_items():
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as override:
+        override.write("gateway:\n  skills:\n    pull-request-review:\n      configMap: renamed\n")
+        override.flush()
+        _, _, _, volumes, _, _, _ = render("-f", str(DIRECTORY), "-f", override.name)
+    assert volumes["skills-1"]["configMap"] == {
+        "name": "renamed", "defaultMode": 292, "items": SKILLS["pull-request-review"]["items"],
+    }
 
 
 def test_against_config_mounts_the_live_catalog_from_the_deployment_source():
@@ -245,12 +437,41 @@ def test_against_config_mounts_the_live_catalog_from_the_deployment_source():
                 assert "catalog" not in volumes
 
 
+def test_console_trusts_the_gateway_otlp_ca():
+    def certificate(container):
+        return [e for e in container["env"] if e["name"] == "OTEL_EXPORTER_OTLP_CERTIFICATE"]
+
+    base = (
+        "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=g",
+        "--set", "gateway.catalog.existingConfigMap=agents", "--set", "console.enabled=true",
+    )
+    _, _, pod, _, gateway, _, _ = render(
+        *base,
+        "--set", "otlp.caBundle.configMap=otel-ca",
+        "--set", "otlp.caBundle.key=ca.pem",
+    )
+    console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
+    assert certificate(gateway)
+    assert certificate(console) == certificate(gateway)
+    assert mounts(console)["otlp-ca"] == mounts(gateway)["otlp-ca"]
+
+    _, _, pod, _, _, _, _ = render(*base)
+    console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
+    assert not certificate(console)
+    assert "otlp-ca" not in mounts(console)
+
+
 if __name__ == "__main__":
     test_live_gateway_directory_and_nested_skills()
     test_inline_gateway_source_changes_without_broker_roll()
-    test_restart_notice_names_only_broker_secret_sources()
-    test_existing_gateway_secret_and_broker_restart_sources()
+    test_inline_broker_checksum_follows_the_reload_driver()
+    test_restart_notice_names_only_copied_sources()
+    test_broker_projections_and_init_copies()
     test_retired_source_names_and_paths_are_not_reserved()
     test_config_check_mounts_gateway_candidates_as_the_deployment_does()
-
+    test_a_config_check_skill_without_items_inherits_the_live_items()
+    test_a_null_skill_or_items_in_a_later_values_layer_removes_it()
+    test_obsolete_and_malformed_skill_values_fail_the_render()
+    test_a_skill_override_of_only_its_configmap_keeps_inherited_items()
     test_against_config_mounts_the_live_catalog_from_the_deployment_source()
+    test_console_trusts_the_gateway_otlp_ca()

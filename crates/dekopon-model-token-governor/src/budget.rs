@@ -19,6 +19,13 @@ pub struct Reservation {
     tokens: Tokens,
 }
 
+impl Reservation {
+    #[must_use]
+    pub const fn tokens(&self) -> Tokens {
+        self.tokens
+    }
+}
+
 impl Budget {
     #[must_use]
     pub fn new(
@@ -56,6 +63,39 @@ impl Budget {
         Ok(Reservation { tokens: estimate })
     }
 
+    pub fn reserve_up_to(&mut self, now: UnixMillis, want: Tokens) -> Result<Reservation, Refusal> {
+        let reserved = i64::try_from(self.reserved.0).unwrap_or(i64::MAX);
+        let tightest = self
+            .meters
+            .iter()
+            .map(|meter| {
+                let status = meter.status(now);
+                (
+                    meter.spec().kind(),
+                    status.limit,
+                    status.remaining.saturating_sub(reserved),
+                )
+            })
+            .min_by_key(|(_, _, headroom)| *headroom);
+        let Some((meter, limit, headroom)) = tightest else {
+            return self.reserve(now, want);
+        };
+        if want.0 == 0 {
+            return Err(Refusal {
+                agent: self.agent.clone(),
+                meter,
+                limit,
+                remaining: headroom,
+                requested: want,
+                retry: Retry::Never,
+            });
+        }
+        match want.0.min(u64::try_from(headroom).unwrap_or(0)) {
+            0 => self.reserve(now, want),
+            size => self.reserve(now, Tokens(size)),
+        }
+    }
+
     pub fn settle(&mut self, reservation: Reservation, at: UnixMillis, actual: Tokens) {
         self.reserved = Tokens(self.reserved.0.saturating_sub(reservation.tokens.0));
         self.charge(at, actual);
@@ -72,8 +112,6 @@ impl Budget {
         }
     }
 
-    /// The meter with the longest wait names the refusal, and a meter the request can never fit
-    /// outranks every wait.
     #[must_use]
     pub fn explain(&self, now: UnixMillis, want: Tokens) -> Option<Refusal> {
         let mut worst: Option<(&Meter, Retry)> = None;
@@ -133,8 +171,6 @@ impl Budget {
         self.live_since_boot = None;
     }
 
-    /// Builds fresh meters from `history`, which starts at `since`, then replays the charges seen
-    /// live since boot on top; reservations stay on the budget, so calls in flight are unaffected.
     pub fn restore(
         &mut self,
         since: UnixMillis,
@@ -192,7 +228,6 @@ impl Refusal {
 }
 
 impl Refusal {
-    /// The same refusal for a guest's model client, in the third person.
     #[must_use]
     pub const fn for_guest(&self) -> GuestRefusal<'_> {
         GuestRefusal(self)
@@ -200,10 +235,17 @@ impl Refusal {
 
     fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
         let window = WindowName(self.meter);
-        let (subject, its, whole, item) = match voice {
-            Voice::First => ("I'm".to_owned(), "my", "my".to_owned(), "message"),
+        let (subject, has, its, whole, item) = match voice {
+            Voice::First => (
+                "I'm".to_owned(),
+                "I've".to_owned(),
+                "my",
+                "my".to_owned(),
+                "message",
+            ),
             Voice::Third(agent) => (
                 format!("The agent {agent} is"),
+                format!("The agent {agent} has"),
                 "its",
                 format!("the agent {agent}'s"),
                 "request",
@@ -212,18 +254,18 @@ impl Refusal {
         match self.retry {
             Retry::Never => write!(
                 formatter,
-                "This {item} needs about {} tokens, more than {whole} whole {}-token budget ({window}). It can't run as is.",
+                "This {item} needs about {} tokens, more than {whole} whole {}-token budget ({window}). Too big to run; try a smaller ask.",
                 self.requested, self.limit
             ),
             Retry::After(wait) if self.remaining < 0 => write!(
                 formatter,
-                "{subject} over {its} token budget ({window}) by {} tokens. It resets in {}.",
+                "{has} used up {its} token budget ({window}), and then some: {} tokens over. It resets in {}.",
                 grouped(-i128::from(self.remaining)),
                 Rounded(wait)
             ),
             Retry::After(wait) => write!(
                 formatter,
-                "{subject} at {}% of {its} token budget ({window}): {} tokens left, this {item} needs about {}. Try again in {}.",
+                "{subject} at {}% of {its} token budget ({window}): {} tokens left and this {item} needs about {}. Try again in {}.",
                 self.percent(),
                 grouped(i128::from(self.remaining)),
                 self.requested,
@@ -287,7 +329,6 @@ const UNITS: [(u64, &str); 4] = [
     (1, "second"),
 ];
 
-/// A window length as an adjective, "5-hour", in its coarsest exact unit.
 struct Span(Duration);
 
 impl fmt::Display for Span {
@@ -301,7 +342,6 @@ impl fmt::Display for Span {
     }
 }
 
-/// A wait rounded up to the coarsest whole unit it reaches: "15 minutes", "3 hours".
 struct Rounded(Duration);
 
 impl fmt::Display for Rounded {

@@ -1,6 +1,3 @@
-//! Constructs the sandbox drops are tokenized rather than skipped, so the parser can reject them by
-//! name instead of silently discarding them, as it would a trailing ampersand.
-
 use std::{collections::VecDeque, fmt, iter::Peekable, str::CharIndices};
 
 use crate::{
@@ -78,18 +75,32 @@ impl fmt::Display for TokenKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LexError {
     Backtick,
+    AnsiCQuoted,
+    LocaleQuoted,
+    AnchoredReplacement {
+        name: String,
+        anchor: char,
+    },
     UnterminatedHereDocument {
         delimiter: String,
     },
     TrailingBackslash,
     UnterminatedSingleQuoted,
     HereString,
+    IndirectExpansion,
     UnterminatedHereDelimiter,
     SplitHereDelimiter,
     ExpectedHereDelimiter,
     PositionalOutOfRange {
         digits: String,
     },
+    PositionalLength {
+        digits: String,
+    },
+    PositionalModifier {
+        name: String,
+    },
+    BracketArithmetic,
     EmptyParameter,
     IndexAfterAll {
         name: String,
@@ -130,14 +141,21 @@ impl std::fmt::Display for LexError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Backtick => formatter.write_str("backtick command substitution is not supported; use `$( ... )`, which nests and quotes cleanly"),
+            Self::AnsiCQuoted => formatter.write_str("ANSI-C quoting `$'...'` is not supported; put the literal character inside single quotes instead, as in a real tab or newline between `'` and `'`"),
+            Self::LocaleQuoted => formatter.write_str("locale quoting `$\"...\"` is not supported; use plain double quotes, as in `\"...\"`"),
+            Self::AnchoredReplacement { name, anchor } => write!(formatter, "the anchored replacement `${{{name}/{anchor}pattern/replacement}}` is not supported; this shell keeps `${{{name}/pattern/replacement}}`, `${{{name}//pattern/replacement}}`, and `#` and `%` to strip a prefix or suffix"),
             Self::UnterminatedHereDocument { delimiter } => write!(formatter, "unterminated here-document: the script ended before a line containing exactly {:?}", delimiter),
             Self::TrailingBackslash => formatter.write_str("script ends with a trailing backslash"),
             Self::UnterminatedSingleQuoted => formatter.write_str("unterminated single-quoted string"),
+            Self::IndirectExpansion => formatter.write_str("indirect expansion `${!name}` is not supported; there is no way to name a variable through another, so use the name directly"),
             Self::HereString => formatter.write_str("the here-string `<<<` is not supported; pipe the value instead, as in `echo \"$x\" | cmd`, or use a here-document `<<EOF ... EOF`"),
             Self::UnterminatedHereDelimiter => formatter.write_str("unterminated quoted here-document delimiter"),
             Self::SplitHereDelimiter => formatter.write_str("a here-document delimiter cannot be split across lines; write it on the same line as `<<`"),
             Self::ExpectedHereDelimiter => formatter.write_str("expected a here-document delimiter after `<<`, as in `cat <<EOF`"),
             Self::PositionalOutOfRange { digits } => write!(formatter, "positional parameter ${digits} is out of range"),
+            Self::PositionalLength { digits } => write!(formatter, "the length of a positional parameter `${{#{digits}}}` is not supported; copy it into a name first, as in `a=${{{digits}}}; echo ${{#a}}`"),
+            Self::PositionalModifier { name } => write!(formatter, "modifiers on positional and special parameters such as `${{{name}...}}` are not supported; copy the value into a name first, as in `a=${{{name}}}` and then `${{a:-x}}`, or use `shift` to drop leading arguments"),
+            Self::BracketArithmetic => formatter.write_str("the old arithmetic form `$[ ... ]` is not supported; use `$(( ... ))`"),
             Self::EmptyParameter => formatter.write_str("empty ${} parameter reference"),
             Self::IndexAfterAll { name } => write!(formatter, "${{{name}[@]}} selects every element, so it cannot be indexed further"),
             Self::UnterminatedParameter => formatter.write_str("unterminated ${} parameter reference"),
@@ -178,6 +196,16 @@ struct PendingHereDoc {
 enum Enclosure {
     Bare,
     DoubleQuoted,
+    HereDocument,
+}
+
+impl Enclosure {
+    fn inside_double_quotes(self) -> Self {
+        match self {
+            Self::Bare | Self::DoubleQuoted => Self::DoubleQuoted,
+            Self::HereDocument => Self::HereDocument,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -259,7 +287,7 @@ impl<'a> Lexer<'a> {
                 '#' if !self.word_started => self.skip_comment(),
                 '\\' => self.read_escape()?,
                 '\'' => self.read_single_quoted()?,
-                '"' => self.read_double_quoted()?,
+                '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 // Backticks are rejected by name rather than falling through as literal text, since
                 // silently treating them as text would make a script look like its command had run.
@@ -403,19 +431,18 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_double_quoted(&mut self) -> Result<(), ParseError> {
-        let parts = self.read_interpolated(Some('"'), LexError::UnterminatedDoubleQuoted)?;
+    fn read_double_quoted(&mut self, enclosure: Enclosure) -> Result<(), ParseError> {
+        let parts =
+            self.read_interpolated(Some('"'), LexError::UnterminatedDoubleQuoted, enclosure)?;
         self.push_part(WordPart::DoubleQuoted(parts));
         Ok(())
     }
 
-    /// Double-quoted strings and unquoted here-document bodies share this scanner since bash
-    /// interpolates both alike, except a backslash-quote is an escape in quotes but ordinary text
-    /// in a here-document, where collapsing it would corrupt embedded JSON.
     fn read_interpolated(
         &mut self,
         terminator: Option<char>,
         unterminated: LexError,
+        enclosure: Enclosure,
     ) -> Result<Vec<WordPart>, ParseError> {
         let opened = self.line;
         let escapable: &[char] = if terminator == Some('"') {
@@ -452,7 +479,7 @@ impl<'a> Lexer<'a> {
                     }
                 },
                 '$' => {
-                    let part = self.read_dollar_part(index, Enclosure::DoubleQuoted)?;
+                    let part = self.read_dollar_part(index, enclosure)?;
                     match part {
                         Some(part) => {
                             if !literal.is_empty() {
@@ -629,7 +656,11 @@ impl<'a> Lexer<'a> {
         depth: parser::depth::Depth,
     ) -> Result<Vec<WordPart>, ParseError> {
         let mut lexer = Lexer::new(body, depth, line);
-        lexer.read_interpolated(None, LexError::UnterminatedHereBody)
+        lexer.read_interpolated(
+            None,
+            LexError::UnterminatedHereBody,
+            Enclosure::HereDocument,
+        )
     }
 
     fn read_dollar(&mut self, index: usize, enclosure: Enclosure) -> Result<(), ParseError> {
@@ -649,6 +680,15 @@ impl<'a> Lexer<'a> {
             return Ok(None);
         };
         match next {
+            '\'' => match enclosure {
+                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::AnsiCQuoted)),
+                Enclosure::DoubleQuoted | Enclosure::HereDocument => Ok(None),
+            },
+            '"' => match enclosure {
+                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::LocaleQuoted)),
+                Enclosure::DoubleQuoted | Enclosure::HereDocument => Ok(None),
+            },
+            '[' => Err(ParseError::lexical(self.line, LexError::BracketArithmetic)),
             '(' => {
                 self.chars.next();
                 if self.chars.peek().map(|(_, character)| *character) == Some('(') {
@@ -735,18 +775,21 @@ impl<'a> Lexer<'a> {
         match self.chars.peek().map(|(_, character)| *character) {
             Some('?') => {
                 self.chars.next();
-                self.expect_brace_close(line)?;
+                self.expect_positional_close(line, "?")?;
                 return Ok(WordPart::Parameter(Parameter::LastStatus));
             }
             Some('@') => {
                 self.chars.next();
-                self.expect_brace_close(line)?;
+                self.expect_positional_close(line, "@")?;
                 return Ok(WordPart::Parameter(Parameter::AllPositional));
             }
             Some('*') => {
                 self.chars.next();
-                self.expect_brace_close(line)?;
+                self.expect_positional_close(line, "*")?;
                 return Ok(WordPart::Parameter(Parameter::AllPositionalJoined));
+            }
+            Some('!') => {
+                return Err(ParseError::lexical(line, LexError::IndirectExpansion));
             }
             Some('#') => {
                 self.chars.next();
@@ -754,19 +797,22 @@ impl<'a> Lexer<'a> {
                     self.chars.next();
                     return Ok(WordPart::Parameter(Parameter::PositionalCount));
                 }
+                if self
+                    .chars
+                    .peek()
+                    .is_some_and(|(_, character)| character.is_ascii_digit())
+                {
+                    let digits = self.read_digits();
+                    return Err(ParseError::lexical(
+                        line,
+                        LexError::PositionalLength { digits },
+                    ));
+                }
                 return self.read_named_parameter(line, true, enclosure);
             }
             Some(digit) if digit.is_ascii_digit() => {
-                let mut digits = String::new();
-                while let Some((_, character)) = self.chars.peek().copied() {
-                    if character.is_ascii_digit() {
-                        digits.push(character);
-                        self.chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect_brace_close(line)?;
+                let digits = self.read_digits();
+                self.expect_positional_close(line, &digits)?;
                 #[allow(
                     clippy::map_err_ignore,
                     reason = "the loop above accepted only ASCII digits, so overflow is the one \
@@ -781,6 +827,32 @@ impl<'a> Lexer<'a> {
         }
 
         self.read_named_parameter(line, false, enclosure)
+    }
+
+    fn read_digits(&mut self) -> String {
+        let mut digits = String::new();
+        while let Some((_, character)) = self.chars.peek().copied() {
+            if character.is_ascii_digit() {
+                digits.push(character);
+                self.chars.next();
+            } else {
+                break;
+            }
+        }
+        digits
+    }
+
+    fn expect_positional_close(&mut self, line: usize, name: &str) -> Result<(), ParseError> {
+        match self.chars.next() {
+            Some((_, '}')) => Ok(()),
+            Some(_) => Err(ParseError::lexical(
+                line,
+                LexError::PositionalModifier {
+                    name: name.to_owned(),
+                },
+            )),
+            None => Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
+        }
     }
 
     fn read_named_parameter(
@@ -894,6 +966,14 @@ impl<'a> Lexer<'a> {
                 let all = self.chars.peek().map(|(_, character)| *character) == Some('/');
                 if all {
                     self.chars.next();
+                } else if let Some((_, anchor @ ('#' | '%'))) = self.chars.peek().copied() {
+                    return Err(ParseError::lexical(
+                        line,
+                        LexError::AnchoredReplacement {
+                            name: name.to_owned(),
+                            anchor,
+                        },
+                    ));
                 }
                 let (pattern, terminator) =
                     self.read_modifier_word(line, &['/', '}'], Enclosure::Bare)?;
@@ -971,14 +1051,32 @@ impl<'a> Lexer<'a> {
             match character {
                 '\'' => match enclosure {
                     Enclosure::Bare => self.read_single_quoted()?,
-                    Enclosure::DoubleQuoted => self.read_double_quoted_parameter_quote()?,
+                    Enclosure::DoubleQuoted | Enclosure::HereDocument => {
+                        self.read_double_quoted_parameter_quote(enclosure)?;
+                    }
                 },
-                '"' => self.read_double_quoted()?,
+                '"' => self.read_double_quoted(enclosure.inside_double_quotes())?,
                 '\\' => match enclosure {
                     Enclosure::Bare => self.read_escape()?,
-                    Enclosure::DoubleQuoted => self.read_double_quoted_parameter_escape()?,
+                    Enclosure::DoubleQuoted | Enclosure::HereDocument => {
+                        self.read_double_quoted_parameter_escape()?;
+                    }
                 },
-                '$' => self.read_dollar(index, enclosure)?,
+                '$' => {
+                    match enclosure {
+                        Enclosure::DoubleQuoted => match self.chars.peek().map(|(_, next)| *next) {
+                            Some('\'') => {
+                                return Err(ParseError::lexical(self.line, LexError::AnsiCQuoted));
+                            }
+                            Some('"') => {
+                                return Err(ParseError::lexical(self.line, LexError::LocaleQuoted));
+                            }
+                            _ => {}
+                        },
+                        Enclosure::Bare | Enclosure::HereDocument => {}
+                    }
+                    self.read_dollar(index, enclosure)?;
+                }
                 '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
                     self.read_operator(character)?;
@@ -1006,7 +1104,10 @@ impl<'a> Lexer<'a> {
 
     // bash keeps these quotes as text and expands between them, yet a `}` between them does not
     // close the expansion.
-    fn read_double_quoted_parameter_quote(&mut self) -> Result<(), ParseError> {
+    fn read_double_quoted_parameter_quote(
+        &mut self,
+        enclosure: Enclosure,
+    ) -> Result<(), ParseError> {
         let opened = self.line;
         self.push_literal('\'');
         loop {
@@ -1025,8 +1126,8 @@ impl<'a> Lexer<'a> {
                     self.push_literal('\\');
                 }
                 '\\' => self.read_double_quoted_parameter_escape()?,
-                '"' => self.read_double_quoted()?,
-                '$' => self.read_dollar(index, Enclosure::DoubleQuoted)?,
+                '"' => self.read_double_quoted(enclosure.inside_double_quotes())?,
+                '$' => self.read_dollar(index, enclosure)?,
                 '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
                 other => {
                     if other == '\n' {
@@ -1051,13 +1152,6 @@ impl<'a> Lexer<'a> {
             }
         }
         Ok(())
-    }
-
-    fn expect_brace_close(&mut self, line: usize) -> Result<(), ParseError> {
-        match self.chars.next() {
-            Some((_, '}')) => Ok(()),
-            _ => Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
-        }
     }
 
     #[expect(
@@ -1659,7 +1753,22 @@ mod tests {
                     other: '@',
                 },
             ),
+            (
+                "echo ${x/#ab/X}",
+                LexError::AnchoredReplacement {
+                    name: "x".to_owned(),
+                    anchor: '#',
+                },
+            ),
+            (
+                "echo ${x/%ab/X}",
+                LexError::AnchoredReplacement {
+                    name: "x".to_owned(),
+                    anchor: '%',
+                },
+            ),
             ("echo ${}", LexError::EmptyParameter),
+            ("echo ${!x}", LexError::IndirectExpansion),
             ("echo ${name", LexError::UnterminatedParameter),
             (
                 "echo ${name:-a|b}",
@@ -1719,6 +1828,146 @@ mod tests {
                 .expect_err(source);
             assert_eq!(error, ParseError::lexical(1, expected), "{source}");
         }
+    }
+
+    #[test]
+    fn positional_modifiers_and_bracket_arithmetic_are_rejected_by_name() {
+        for (source, expected) in [
+            (
+                "echo ${#1}",
+                LexError::PositionalLength {
+                    digits: "1".to_owned(),
+                },
+            ),
+            (
+                "echo ${#12}",
+                LexError::PositionalLength {
+                    digits: "12".to_owned(),
+                },
+            ),
+            (
+                "echo ${1:-x}",
+                LexError::PositionalModifier {
+                    name: "1".to_owned(),
+                },
+            ),
+            (
+                "echo ${1#x}",
+                LexError::PositionalModifier {
+                    name: "1".to_owned(),
+                },
+            ),
+            (
+                "echo ${@:2}",
+                LexError::PositionalModifier {
+                    name: "@".to_owned(),
+                },
+            ),
+            (
+                "echo ${*:1}",
+                LexError::PositionalModifier {
+                    name: "*".to_owned(),
+                },
+            ),
+            (
+                "echo ${?:-0}",
+                LexError::PositionalModifier {
+                    name: "?".to_owned(),
+                },
+            ),
+            ("echo ${1", LexError::UnterminatedParameter),
+            ("echo $[1+2]", LexError::BracketArithmetic),
+            ("echo \"$[1+2]\"", LexError::BracketArithmetic),
+        ] {
+            let error = tokenize(source)
+                .map(|tokens| format!("{tokens:?}"))
+                .expect_err(source);
+            assert_eq!(error, ParseError::lexical(1, expected), "{source}");
+        }
+        assert_eq!(
+            tokenize("cat <<EOF\n$[1+2]\nEOF\n"),
+            Err(ParseError::lexical(2, LexError::BracketArithmetic))
+        );
+    }
+
+    #[test]
+    fn dollar_quotes_are_refused_in_a_bare_word_and_stay_literal_where_bash_keeps_them() {
+        for (source, expected) in [
+            (r"printf '%s' $'a\tb'", LexError::AnsiCQuoted),
+            (r"IFS=$'\n'", LexError::AnsiCQuoted),
+            (r#"echo $"hello""#, LexError::LocaleQuoted),
+            (r#"echo "${x:-$'a'}""#, LexError::AnsiCQuoted),
+            (r#"echo "${x:+$'\n'}""#, LexError::AnsiCQuoted),
+            (r#"echo "${x:=$"hi"}""#, LexError::LocaleQuoted),
+        ] {
+            let error = tokenize(source).expect_err(source);
+            assert_eq!(error, ParseError::lexical(1, expected), "{source}");
+        }
+        assert_eq!(
+            single_word(r#""$'a\tb'""#),
+            vec![WordPart::DoubleQuoted(vec![WordPart::Literal(
+                r"$'a\tb'".to_owned()
+            )])]
+        );
+        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n$'a\\tb' $\"hello\"\nEOF\n")[1] else {
+            panic!("expected a here-document token");
+        };
+        assert_eq!(
+            body.parts,
+            vec![WordPart::Literal(r#"$'a\tb' $"hello""#.to_owned())]
+        );
+        let TokenKind::HereDoc(body) = &kinds("cat <<EOF\n${z:-$'a'}\nEOF\n")[1] else {
+            panic!("expected a here-document token");
+        };
+        let [WordPart::Parameter(Parameter::Named { modifier, .. })] = body.parts.as_slice() else {
+            panic!("expected one parameter, found {:?}", body.parts);
+        };
+        assert_eq!(
+            *modifier,
+            Modifier::Default {
+                colon: true,
+                word: Word {
+                    parts: vec![WordPart::Literal("$'a'".to_owned())],
+                },
+            }
+        );
+        for (body, literal) in [
+            (r#"${x:-"${y:-$'a'}"}"#, r#"Literal("$'a'")"#),
+            (r#"${x:-'"${y:-$'a'}"'}"#, r#"Literal("$'a'")"#),
+            (r#"${x:-"${y:-$"hi"}"}"#, r#"Literal("$")"#),
+        ] {
+            let source = format!("cat <<EOF\n{body}\nEOF\n");
+            let TokenKind::HereDoc(parsed) = &kinds(&source)[1] else {
+                panic!("expected a here-document token: {source}");
+            };
+            assert!(
+                format!("{parsed:?}").contains(literal),
+                "{source}: {parsed:?}"
+            );
+        }
+        for (source, expected) in [
+            (r#"echo "${x:-"${y:-$'a'}"}""#, LexError::AnsiCQuoted),
+            (r#"echo "${x:-'"${y:-$"hi"}"'}""#, LexError::LocaleQuoted),
+        ] {
+            let error = tokenize(source).expect_err(source);
+            assert_eq!(error, ParseError::lexical(1, expected), "{source}");
+        }
+        let global = single_word("${x//#ab/X}");
+        let [WordPart::Parameter(Parameter::Named { modifier, .. })] = global.as_slice() else {
+            panic!("expected one parameter");
+        };
+        assert_eq!(
+            *modifier,
+            Modifier::Replace {
+                all: true,
+                pattern: crate::ast::Pattern::Literal(Word {
+                    parts: vec![WordPart::Literal("#ab".to_owned())],
+                }),
+                replacement: Word {
+                    parts: vec![WordPart::Literal("X".to_owned())],
+                },
+            }
+        );
     }
 
     #[test]

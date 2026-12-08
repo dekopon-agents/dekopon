@@ -10,8 +10,9 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dekopon_core::OffloadTrace;
 use dekopon_core::{
-    Redacted,
+    Redacted, offload,
     private_file::{self, PrivateFileLock, TemporarySweep},
 };
 use serde::{Deserialize, Serialize};
@@ -87,7 +88,6 @@ impl RefreshClient {
     }
 }
 
-/// Do not duplicate refresh-and-persist; its primitives live in `dekopon_core::private_file` and a second sequence risks replaying a rotated token.
 pub struct CredentialFile {
     admission: Arc<Semaphore>,
     tasks: Mutex<JoinSet<()>>,
@@ -112,18 +112,50 @@ impl CredentialFile {
         Self::with_endpoints(auth_path, ChatGptEndpoints::production())
     }
 
+    pub fn from_document(auth_path: &Path, bytes: &[u8]) -> Result<Self, ChatGptError> {
+        Ok(Self::with_credentials(
+            auth_path,
+            ChatGptEndpoints::production(),
+            parse_credentials(auth_path, bytes)?,
+        ))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn from_document_at_local_endpoints(
+        auth_path: &Path,
+        bytes: &[u8],
+        base: &str,
+    ) -> Result<Self, ChatGptError> {
+        Ok(Self::with_credentials(
+            auth_path,
+            ChatGptEndpoints::local(base),
+            parse_credentials(auth_path, bytes)?,
+        ))
+    }
+
     pub(crate) fn with_endpoints(
         auth_path: &Path,
         endpoints: ChatGptEndpoints,
     ) -> Result<Self, ChatGptError> {
-        let credentials = load_credentials(auth_path)?;
-        Ok(Self {
+        Ok(Self::with_credentials(
+            auth_path,
+            endpoints,
+            load_credentials(auth_path)?,
+        ))
+    }
+
+    fn with_credentials(
+        auth_path: &Path,
+        endpoints: ChatGptEndpoints,
+        credentials: ChatGptCredentials,
+    ) -> Self {
+        Self {
             admission: Arc::new(Semaphore::new(1)),
             tasks: Mutex::new(JoinSet::new()),
             path: auth_path.to_path_buf(),
             credentials: Mutex::new(credentials),
             endpoints,
-        })
+        }
     }
 
     #[must_use]
@@ -141,9 +173,6 @@ impl CredentialFile {
         })
     }
 
-    /// Still returns Ok with the in-memory token as RotatedUnsaved when persisting fails after a
-    /// refresh, since the provider already invalidated the old token and erroring would strand the
-    /// only working credential.
     pub async fn current(
         self: &Arc<Self>,
         client: &RefreshClient,
@@ -184,14 +213,10 @@ impl CredentialFile {
         }
     }
 
-    /// The credential lock must not be held across a request; holding it while streaming would
-    /// serialize every caller on one client.
     fn snapshot(&self) -> ChatGptCredentials {
         self.credentials.lock().clone()
     }
 
-    /// install() must only be called while holding the refresh lock, since publication must finish
-    /// before another caller can rotate or adopt.
     fn install(&self, credentials: &ChatGptCredentials) {
         let mut stored = self.credentials.lock();
         *stored = credentials.clone();
@@ -206,10 +231,13 @@ impl CredentialFile {
         if rejected.is_none() && !needs_refresh(&credentials)? {
             return Ok(resolved(credentials, None));
         }
-        let permit = Arc::clone(&self.admission)
-            .acquire_owned()
-            .await
-            .map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))?;
+        let permit =
+            tokio::time::timeout(client.timeout, Arc::clone(&self.admission).acquire_owned())
+                .await
+                .map_err(|source| {
+                    ChatGptError::RefreshTask(io::Error::new(io::ErrorKind::TimedOut, source))
+                })?
+                .map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))?;
         let permit = Arc::new(permit);
         let lock = tokio::time::timeout(client.timeout, self.acquire_lock(&permit))
             .await
@@ -256,12 +284,14 @@ impl CredentialFile {
             }
             let path = self.path.clone();
             let permit = Arc::clone(permit);
-            let attempt = tokio::task::spawn_blocking(move || {
+            let attempt = offload(move || {
                 let _permit = permit;
                 PrivateFileLock::try_acquire(&path)
             })
             .await
-            .map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))?
+            .map_err(|source| {
+                ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source)))
+            })?
             .map_err(|error| ChatGptError::LockAuth {
                 path: error.path,
                 source: error.source,
@@ -273,7 +303,6 @@ impl CredentialFile {
         }
     }
 
-    /// The file lock spans HTTP and persistence because replaying a spent refresh token can revoke its family.
     async fn refresh_locked(
         self: &Arc<Self>,
         lock: PrivateFileLock,
@@ -292,17 +321,16 @@ impl CredentialFile {
         let result = async {
             let _lock = lock;
             let owner = Arc::clone(self);
-            let (mut credentials, adopted) = tokio::task::spawn_blocking(move || {
+            let (mut credentials, adopted) = offload(move || {
                 owner.adopt(rejected.as_ref())
-            }).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))??;
+            }).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source))))??;
             if adopted {
                 return Ok(resolved(credentials, Some(RefreshOutcome::Adopted)));
             }
             credentials = refresh_credentials(&client.http, client.timeout, &self.endpoints, &credentials).await?;
             let owner = Arc::clone(self);
-            let save_span = tracing::Span::current();
-            let save_dispatch = tracing::dispatcher::get_default(Clone::clone);
-            let (credentials, outcome) = tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&save_dispatch, || save_span.in_scope(|| {
+            let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+            let (credentials, outcome) = offload(move || trace.in_scope(|| {
                 let outcome = match save_credentials(&owner.path, &credentials) {
                     Ok(()) => RefreshOutcome::Rotated,
                     Err(error) => {
@@ -312,7 +340,7 @@ impl CredentialFile {
                 };
                 owner.install(&credentials);
                 (credentials, outcome)
-            }))).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))?;
+            })).await.map_err(|source| ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source))))?;
             Ok(resolved(credentials, Some(outcome)))
         }.instrument(span.clone()).await;
         match &result {
@@ -371,7 +399,8 @@ fn resolved(
 
 fn observe_refresh_task(result: Result<(), tokio::task::JoinError>) {
     if let Err(source) = result {
-        tracing::error!(error = %source, "ChatGPT refresh task failed");
+        let failure = dekopon_core::TaskOutcome::from_join_error(source);
+        tracing::error!(failure = failure.category(), error = %failure, "ChatGPT refresh task failed");
     }
 }
 
@@ -407,9 +436,11 @@ async fn login_with_endpoints(
     let authorization = poll_device_login(&http, &endpoints, &device).await?;
     let credentials = exchange_authorization(&http, &endpoints, &authorization).await?;
     let saved_path = path.clone();
-    tokio::task::spawn_blocking(move || save_credentials(&saved_path, &credentials))
+    offload(move || save_credentials(&saved_path, &credentials))
         .await
-        .map_err(|source| ChatGptError::RefreshTask(io::Error::other(source)))??;
+        .map_err(|source| {
+            ChatGptError::RefreshTask(io::Error::other(dekopon_core::TaskOutcome::from(source)))
+        })??;
     Ok(path)
 }
 
@@ -435,8 +466,6 @@ pub fn status(auth_path: Option<&Path>) -> Result<ChatGptAuthStatus, ChatGptErro
     })
 }
 
-/// `logout()` must also sweep abandoned `.tmp-<pid>` siblings, since they hold the same plaintext
-/// tokens the main credential file does.
 pub fn logout(auth_path: Option<&Path>) -> Result<PathBuf, ChatGptError> {
     let path = resolve_auth_path(auth_path)?;
     sweep_stale_temporaries(&path, None);
@@ -468,8 +497,6 @@ impl ChatGptCredentialExport {
     }
 }
 
-/// Nothing in export_credentials() itself enforces it; every caller must gate the call behind an
-/// explicit operator instruction and a warning.
 pub fn export_credentials(
     auth_path: Option<&Path>,
 ) -> Result<ChatGptCredentialExport, ChatGptError> {
@@ -510,7 +537,7 @@ impl ChatGptEndpoints {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn local(base: &str) -> Self {
         let base = base.trim_end_matches('/');
         Self {
@@ -518,6 +545,7 @@ impl ChatGptEndpoints {
             device_token: format!("{base}/device-token"),
             token: format!("{base}/token"),
             verification_url: format!("{base}/verify"),
+            #[cfg(test)]
             responses: format!("{base}/responses"),
         }
     }
@@ -911,8 +939,6 @@ impl AuthPathEnvironment {
         }
     }
 
-    /// Requires an absolute path, since save_credentials would happily write to a relative one,
-    /// silently landing the refresh token in whatever directory the process started in.
     fn resolve(&self, file_name: &str) -> Result<PathBuf, ChatGptError> {
         let resolved = if let Some(path) = &self.environment {
             path.clone()
@@ -937,8 +963,6 @@ impl AuthPathEnvironment {
     }
 }
 
-/// An empty exported value counts as unset, since otherwise an empty XDG_CONFIG_HOME would resolve
-/// to a relative path instead of falling through to HOME.
 fn exported_path(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
@@ -954,8 +978,6 @@ fn needs_refresh(credentials: &ChatGptCredentials) -> Result<bool, ChatGptError>
     Ok(unix_time()? >= refresh_at)
 }
 
-/// adopt_stored_credentials() must only be called while the refresh lock is held, or adoption could
-/// race a concurrent rotation.
 fn adopt_stored_credentials(path: &Path, credentials: &mut ChatGptCredentials) -> bool {
     let Ok(stored) = load_credentials(path) else {
         return false;
@@ -995,7 +1017,11 @@ fn load_credentials(path: &Path) -> Result<ChatGptCredentials, ChatGptError> {
             }
         }
     })?;
-    let credentials = serde_json::from_slice::<ChatGptCredentials>(&bytes).map_err(|source| {
+    parse_credentials(path, &bytes)
+}
+
+fn parse_credentials(path: &Path, bytes: &[u8]) -> Result<ChatGptCredentials, ChatGptError> {
+    let credentials = serde_json::from_slice::<ChatGptCredentials>(bytes).map_err(|source| {
         ChatGptError::ParseAuth {
             path: path.to_path_buf(),
             category: source.classify(),
@@ -1149,9 +1175,6 @@ pub enum ChatGptError {
     Protocol(String),
     #[error("ChatGPT login failed: {0}")]
     Login(String),
-    /// invalid_grant, refresh_token_reused, refresh_token_invalidated, and refresh_token_expired
-    /// mean the token family is dead and need a new device login; any other code, or a codeless
-    /// 5xx, is the endpoint's problem.
     #[error("ChatGPT token endpoint returned HTTP {status}: {detail}")]
     TokenRefused {
         status: u16,

@@ -47,7 +47,15 @@ async fn both_steering_flavors_consume_the_second_message_before_one_final_reply
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
-        assert!(capture.events_text().contains("outcome=\"steered\""));
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.admission"), ("outcome", "steered")]
+                )
+                .len(),
+            1
+        );
         if flavor == Steering::Boundary {
             assert_eq!(models.requests(), 1);
             models.release();
@@ -139,9 +147,12 @@ async fn oversized_steered_text_is_recorded_with_a_marked_prefix_and_the_exact_a
     let end = aggregate.floor_char_boundary(budget);
     assert_eq!(turn.user(), format!("{}[…]", &aggregate[..end]));
     assert!(
-        !capture
-            .events_text()
-            .contains("gateway_memory_record_failed")
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_memory_record_failed")]
+            )
+            .is_empty()
     );
     assert!(observed.try_recv().is_err(), "record once, without a retry");
 }
@@ -222,14 +233,21 @@ async fn a_photo_steer_is_acknowledged_and_offers_fetch_in_the_retried_turn() {
     assert_eq!(capability_listings(&mut observed), 1);
 }
 
-struct HeldReplyDriver {
-    recording: RecordingDriver,
-    entered: tokio::sync::Notify,
-    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+pub(super) struct HeldReplyDriver {
+    pub(super) recording: RecordingDriver,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 #[async_trait]
 impl ChatDriver for HeldReplyDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
@@ -278,7 +296,15 @@ async fn input_during_terminal_delivery_queues_a_fresh_turn_without_busy() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert!(capture.events_text().contains("outcome=\"queued\""));
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[("audit.event", "gateway.admission"), ("outcome", "queued")]
+            )
+            .len(),
+        1
+    );
     assert_eq!(models.requests(), 1);
     assert!(driver.recording.replies().is_empty());
     release.send(()).expect("reply waiting");
@@ -293,7 +319,7 @@ async fn input_during_terminal_delivery_queues_a_fresh_turn_without_busy() {
     reason = "reshaped by the unit that next rewrites this"
 )]
 async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish() {
-    const OTHER: &str = "tel.16035550100";
+    const OTHER: &str = "drn:tel:number::16035550100";
     let (capture, _subscriber) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) =
@@ -325,8 +351,23 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert!(capture.events_text().contains("outcome=\"queued\""));
-    assert!(!capture.events_text().contains("gateway_input_disposition"));
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[("audit.event", "gateway.admission"), ("outcome", "queued")]
+            )
+            .len(),
+        1
+    );
+    assert!(
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_input_disposition")]
+            )
+            .is_empty()
+    );
     assert_eq!(models.requests(), 1);
     models.release();
     finish_run(held).await;
@@ -352,7 +393,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
         else {
             panic!("a fresh attested listing per sender");
         };
-        subjects.push(claim.subject);
+        subjects.push(claim.subjects.name().clone());
     }
     assert_eq!(subjects, [subject(), OTHER.parse().expect("other subject")]);
     assert_eq!(driver.replies(), ["a1", "a2"]);

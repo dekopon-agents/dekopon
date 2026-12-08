@@ -5,7 +5,7 @@ use crate::{
         engine::tests::{assets::World, live_resources},
         journal::{
             JournalMemoryTools,
-            records::{Header, tests::fixture},
+            records::{Audience, Header, tests::fixture},
             tools::Admission,
         },
         record::{AssetSideLine, SlotLine, Subject},
@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 fn project_world(world: &World, prior: &[PriorRecord], images: bool) -> Projected {
     let snapshot = world.snapshot();
     project(&ProjectionInput {
+        projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
         prior,
@@ -39,7 +40,7 @@ fn memory_tools(world: &World, images: bool) -> JournalMemoryTools<'_> {
         &world.journal,
         world.stem.clone(),
         Admission {
-            grant: fixture().grant,
+            audience: Audience::Grant(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -373,6 +374,7 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
     let project_off = |prior| {
         let snapshot = world.snapshot();
         project(&ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior,
@@ -395,7 +397,7 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
         &world.journal,
         world.stem.clone(),
         Admission {
-            grant: fixture().grant,
+            audience: Audience::Grant(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

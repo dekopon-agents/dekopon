@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use dekopon_core::AgentId;
+use dekopon_core::{AgentId, VmSession};
 use parking_lot::Mutex;
 
 use crate::{
@@ -30,7 +30,7 @@ pub struct Metering {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Via {
     Agent,
-    Proxy,
+    Proxy { session: Option<VmSession> },
     Summary,
 }
 
@@ -38,8 +38,15 @@ impl Via {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
-            Self::Proxy => "proxy",
+            Self::Proxy { .. } => "proxy",
             Self::Summary => "summary",
+        }
+    }
+
+    const fn session(&self) -> Option<&VmSession> {
+        match self {
+            Self::Proxy { session } => session.as_ref(),
+            Self::Agent | Self::Summary => None,
         }
     }
 }
@@ -98,8 +105,6 @@ impl Estimate {
     }
 }
 
-/// The last settled input of one session, so the next call's estimate covers history the request
-/// bytes do not show (Codex's hidden items).
 #[derive(Debug, Default)]
 pub struct InputHint(AtomicU64);
 
@@ -139,7 +144,6 @@ struct Observed {
     text_bytes: usize,
 }
 
-/// Records one model call without reserving or charging a reply budget.
 #[must_use]
 pub struct Unadmitted {
     call: Call,
@@ -184,8 +188,6 @@ impl Drop for Unadmitted {
     }
 }
 
-/// Holds no lock guard, so it can live across an `.await`; dropping it unsettled settles it as
-/// cancelled, which is the proxy's client-disconnect path.
 #[must_use]
 pub struct Admission {
     call: Call,
@@ -263,7 +265,42 @@ impl Metering {
         })
     }
 
-    /// Every budget appends its live charges until `restore` or `abandon_restore` runs.
+    pub fn admit_up_to(self: &Arc<Self>, call: Call, want: Tokens) -> Result<Admission, Refusal> {
+        let asked = Estimate {
+            input: want,
+            output_reserve: Tokens(0),
+        };
+        let reservation = match self.budgets.get(&call.agent) {
+            Some(budget) => {
+                let mut budget = budget.lock();
+                if budget.covers(&call.model) {
+                    match budget.reserve_up_to(self.now(), want) {
+                        Ok(reservation) => Some(reservation),
+                        Err(refusal) => {
+                            drop(budget);
+                            record(&call, asked, &Charge::refused(), None);
+                            return Err(refusal);
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        Ok(Admission {
+            call,
+            estimate: reservation.as_ref().map_or(asked, |reservation| Estimate {
+                input: reservation.tokens(),
+                output_reserve: Tokens(0),
+            }),
+            reservation,
+            observed: Mutex::new(Observed::default()),
+            metering: Arc::clone(self),
+            settled: false,
+        })
+    }
+
     pub fn begin_restore(&self) {
         for budget in self.budgets.values() {
             budget.lock().begin_restore();
@@ -322,6 +359,11 @@ pub struct HistoryRow {
 }
 
 impl Admission {
+    #[must_use]
+    pub const fn estimate(&self) -> Estimate {
+        self.estimate
+    }
+
     pub fn observe_usage(&self, usage: ModelUsage) {
         let mut observed = self.observed.lock();
         observed.usage = Some(observed.usage.unwrap_or_default().merged(usage));
@@ -431,11 +473,12 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         model.name = call.model.as_str(),
         model.backend = call.backend,
         meter.via = call.via.as_str(),
+        vm.session = call.via.session().map(VmSession::as_str),
         usage.input_tokens = int(charge.input),
         usage.output_tokens = int(charge.output),
-        usage.cached_input_tokens = int(charge.usage.cached_input_tokens.unwrap_or(0)),
-        usage.cache_write_tokens = int(charge.usage.cache_write_tokens.unwrap_or(0)),
-        usage.reasoning_output_tokens = int(charge.usage.reasoning_output_tokens.unwrap_or(0)),
+        usage.cached_input_tokens = charge.usage.cached_input_tokens.map(int),
+        usage.cache_write_tokens = charge.usage.cache_write_tokens.map(int),
+        usage.reasoning_output_tokens = charge.usage.reasoning_output_tokens.map(int),
         usage.source = charge.source,
         meter.estimate.input_tokens = int(estimate.input.0),
         outcome = charge.outcome,

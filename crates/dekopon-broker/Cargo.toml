@@ -19,7 +19,7 @@ async-trait.workspace = true
 dekopon-broker-host.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-capability.workspace = true
-dekopon-core.workspace = true
+dekopon-core = { workspace = true, features = ["native", "tokio-task"] }
 dekopon-policy.workspace = true
 dekopon-telemetry.workspace = true
 dekopon-storage-host.workspace = true
@@ -33,10 +33,17 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+dekopon-model-proxy.workspace = true
+dekopon-model-token-governor.workspace = true
+dekopon-telemetry = { workspace = true, features = ["exporter"] }
 opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
+reqwest.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+wat = "=1.262.0"
 
 [lints]
 workspace = true

@@ -1,14 +1,12 @@
-//! The webhook verifies Meta's signature over the raw body before parsing, and only acknowledges
-//! once a whole delivery is enqueued. A Meta webhook retry redelivers a message the gateway
-//! already accepted; exactly-once delivery is not a goal, so the retry gets a second reply.
-
 mod media;
 #[cfg(test)]
 pub(crate) mod tests_media;
+#[cfg(test)]
+mod tests_redelivery;
 
 use parking_lot::Mutex;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io,
     sync::Arc,
     time::{Duration, Instant},
@@ -25,7 +23,7 @@ use axum::{
 #[cfg(test)]
 use axum::{body::to_bytes, http::header};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
-use dekopon_core::{ExternalSubject, Redacted};
+use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -35,10 +33,10 @@ use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{LivenessMode, LivenessSettings},
     transport::{
-        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, LivenessTarget, MessageId,
-        OutboundReply, ReplyTarget, SteerAck, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, bound_inbound, credential_client, receive_span,
-        record_conversation, split_message,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InputRefusal, LivenessTarget,
+        MediaRefusal, MessageId, OutboundReply, ReplyTarget, SeenIds, SteerAck, TextUnit,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, bound_inbound,
+        credential_client, receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
             text_response,
@@ -51,6 +49,7 @@ const MAX_QUERY_VALUE_BYTES: usize = 512;
 const MAX_MESSAGES_PER_DELIVERY: usize = 128;
 const MAX_QUEUED_MESSAGES: usize = 512;
 const WEBHOOK_QUEUE: usize = 64;
+const RECENT_MESSAGES: usize = 1024;
 const GRAPH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_RENEW_INTERVAL: Duration = Duration::from_secs(20);
@@ -78,6 +77,7 @@ struct WebhookState {
     phone_number_id: String,
     native: bool,
     sender: mpsc::Sender<QueuedDelivery>,
+    seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
     queue_capacity: Arc<Semaphore>,
     concurrency: Arc<Semaphore>,
@@ -122,8 +122,6 @@ impl Refusal {
     }
 }
 
-/// The webhook is public and unauthenticated, so logging every refusal risks a flood while logging
-/// none hides a broken secret; each reason logs once per window instead.
 struct RefusalLog {
     windows: [Option<Instant>; Refusal::COUNT],
     suppressed: [u64; Refusal::COUNT],
@@ -171,8 +169,6 @@ struct QueuedDelivery {
 }
 
 impl WhatsappTransport {
-    /// An empty app secret would be an HMAC key anyone can guess, so every credential must arrive
-    /// non-empty.
     #[expect(
         clippy::too_many_arguments,
         reason = "reshaped by the unit that next rewrites this"
@@ -215,6 +211,7 @@ impl WhatsappTransport {
                 phone_number_id,
                 native: liveness.mode == LivenessMode::Native,
                 sender,
+                seen: Arc::new(Mutex::new(SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new(RefusalLog::new())),
                 queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
                 concurrency: Arc::new(Semaphore::new(MAX_WEBHOOK_CONCURRENCY)),
@@ -370,10 +367,20 @@ async fn process_webhook(
         Ok(value) => value,
         Err(_) => return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST),
     };
-    let messages = match parse_delivery(state, &value, received) {
+    let mut messages = match parse_delivery(state, &value, received) {
         Ok(messages) => messages,
         Err(()) => return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST),
     };
+    let mut seen = state.seen.lock();
+    let mut batch_ids = HashSet::new();
+    messages.retain(|message| {
+        let id = message.message_id.to_string();
+        let fresh = !seen.contains(&id) && batch_ids.insert(id);
+        if !fresh {
+            message.receive_span.record("drop.reason", "duplicate");
+        }
+        fresh
+    });
     if messages.is_empty() {
         return content_free(StatusCode::OK);
     }
@@ -382,14 +389,106 @@ async fn process_webhook(
     else {
         return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };
-    let delivery = QueuedDelivery {
+    let Ok(sender_permit) = state.sender.try_reserve() else {
+        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    for message in &messages {
+        seen.insert(message.message_id.to_string());
+    }
+    sender_permit.send(QueuedDelivery {
         messages: messages.into(),
         _capacity: capacity,
-    };
-    if state.sender.try_send(delivery).is_err() {
-        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
-    }
+    });
     content_free(StatusCode::OK)
+}
+
+const UNKNOWN: &str = "unknown";
+
+enum ReceiveRefusal {
+    Message(InputRefusal),
+    UnsupportedMime,
+    InvalidMediaId,
+    InvalidCaption,
+}
+
+impl ReceiveRefusal {
+    fn trace_reason(self) -> &'static str {
+        match self {
+            Self::Message(refusal) => match refusal.reason() {
+                reason @ "unsupported-message" => reason,
+                _ => UNKNOWN,
+            },
+            Self::UnsupportedMime => "unsupported-mime",
+            Self::InvalidMediaId => "invalid-media-id",
+            Self::InvalidCaption => "invalid-caption",
+        }
+    }
+}
+
+struct Admission<'a> {
+    text: &'a str,
+    asset: Result<Option<PendingAsset>, ReceiveRefusal>,
+}
+
+fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str, Admission<'_>)> {
+    let content = match message.get("type").and_then(Value::as_str)? {
+        "text" => {
+            let text = message.pointer("/text/body").and_then(Value::as_str)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            (
+                "text",
+                UNKNOWN,
+                Admission {
+                    text,
+                    asset: Ok(None),
+                },
+            )
+        }
+        "image" => {
+            let image = &message["image"];
+            (
+                "image",
+                media::declared_mime(image),
+                media::inbound_image(image),
+            )
+        }
+        "document" => {
+            let document = &message["document"];
+            (
+                "document",
+                media::declared_mime(document),
+                media::inbound_document(document),
+            )
+        }
+        "audio" => {
+            let audio = &message["audio"];
+            (
+                "audio",
+                media::declared_mime(audio),
+                media::inbound_audio(audio),
+            )
+        }
+        "video" => {
+            let video = &message["video"];
+            (
+                "video",
+                media::declared_mime(video),
+                media::inbound_video(video),
+            )
+        }
+        "reaction" | "system" => return None,
+        _ => (
+            UNKNOWN,
+            UNKNOWN,
+            Admission {
+                text: "",
+                asset: Err(ReceiveRefusal::Message(InputRefusal::Unsupported)),
+            },
+        ),
+    };
+    Some(content)
 }
 
 fn parse_delivery(
@@ -440,34 +539,9 @@ fn parse_delivery(
                 ) else {
                     continue;
                 };
-                let (text, assets) = match message.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        let Some(text) = message.pointer("/text/body").and_then(Value::as_str)
-                        else {
-                            continue;
-                        };
-                        if text.trim().is_empty() {
-                            continue;
-                        }
-                        (text, Vec::new())
-                    }
-                    Some("image") => {
-                        let Some(asset) = media::inbound_image(&message["image"]) else {
-                            tracing::debug!(
-                                event = "gateway_message_ignored",
-                                reason = "image-metadata",
-                                "gateway.message.ignored"
-                            );
-                            continue;
-                        };
-                        let caption = match message["image"].get("caption") {
-                            None => "",
-                            Some(Value::String(caption)) => caption,
-                            Some(_) => continue,
-                        };
-                        (caption, vec![asset])
-                    }
-                    _ => continue,
+                let Some((message_type, declared_mime, admission)) = parse_message_content(message)
+                else {
+                    continue;
                 };
                 let individual = contacts.is_some_and(|contacts| {
                     contacts
@@ -496,7 +570,8 @@ fn parse_delivery(
                 {
                     continue;
                 }
-                let Ok(subject) = ExternalSubject::whatsapp(sender) else {
+                let Ok(subject) = Subject::whatsapp_number(sender).and_then(AttestedSubject::one)
+                else {
                     continue;
                 };
                 if accepted.len() == MAX_MESSAGES_PER_DELIVERY {
@@ -511,14 +586,28 @@ fn parse_delivery(
                 let receipt = received.in_scope(|| receive_span(ChatTransportKind::Whatsapp));
                 receipt.record("message.id", id);
                 record_conversation(&receipt, &conversation);
+                let (assets, refusal, reason) = match admission.asset {
+                    Ok(asset) => (asset.into_iter().collect(), None, "admitted"),
+                    Err(reason) => (
+                        Vec::new(),
+                        Some(InputRefusal::Unsupported),
+                        reason.trace_reason(),
+                    ),
+                };
+                receipt.record("whatsapp.message.type", message_type);
+                receipt.record("whatsapp.message.declared_mime", declared_mime);
+                receipt.record("whatsapp.message.disposition_reason", reason);
                 accepted.push(InboundMessage {
-                    pull_request_links: None,
+                    control_text: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
+                    trigger_instructions: None,
                     transport: state.name.clone(),
                     transport_kind: ChatTransportKind::Whatsapp,
                     subject,
                     conversation,
                     message_id: MessageId::Native(id.to_owned()),
-                    text: bound_inbound(text),
+                    text: bound_inbound(admission.text),
                     assets,
                     addressed: None,
                     thread_continuation: None,
@@ -535,6 +624,7 @@ fn parse_delivery(
                     constituents: Vec::new(),
                     folded: Vec::new(),
                     asset_overflow: false,
+                    input_refusal: refusal,
                 });
             }
         }
@@ -724,45 +814,75 @@ impl SteerAck for WhatsappDriver {
 
 #[async_trait]
 impl ChatDriver for WhatsappDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        // Each attachment is its own message, so the count bounds how many messages one reply posts.
+        dekopon_agent::attachment::AttachmentLimit::new(
+            4,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
+    fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
+        Some(media::Upload::preflight)
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply { text, images } = reply;
-        super::hydration::validate_types(&images, super::hydration::AcceptedTypes::Photos)?;
+        let OutboundReply {
+            text,
+            images,
+            footer,
+        } = reply;
+        let suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
+        let media = super::hydration::classify_media(&images, media::Upload::classify)?;
         let mut images = super::hydration::ImageQueue::new(images);
         let ReplyTarget::WhatsApp { recipient } = target else {
             return Err(TransportError::Response);
         };
-        if images
-            .decoded_lengths()
-            .await?
-            .into_iter()
-            .any(|length| length > media::MAX_IMAGE_BYTES)
-        {
-            return Err(media::failure("image-too-large"));
+        for (upload, length) in media.iter().zip(images.decoded_lengths().await?) {
+            upload.check_size(length)?;
         }
-        let caption_fits = !images.is_empty() && text.chars().count() <= media::MAX_CAPTION_CHARS;
+        let caption_fits = media.first().is_some_and(media::Upload::accepts_caption)
+            && text.chars().count() <= media::MAX_CAPTION_CHARS;
+        let caption = suffix.as_deref().and_then(|suffix| {
+            crate::progress::Footer::caption(
+                &text,
+                suffix,
+                media::MAX_CAPTION_CHARS,
+                TextUnit::Scalar,
+            )
+        });
+        let caption_text = caption.as_deref().unwrap_or(&text);
+        let total = images.len();
         let mut accepted = 0_usize;
-        while let Some(read) = images.next().await {
+        for upload in media {
+            let read = images.next().await.ok_or(TransportError::Response)?;
             let (index, image) = match read {
                 Ok(read) => read,
-                Err(error) => return Err(self.reply_failure(error, accepted)),
+                Err(error) => return Err(self.reply_failure(error, accepted, accepted..total)),
             };
-            let caption = (caption_fits && index == 0 && !text.is_empty()).then_some(text.as_str());
-            if let Err(error) = self.send_image(recipient, caption, image).await {
-                return Err(self.reply_failure(error, accepted));
+            let caption =
+                (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
+            if let Err(error) = self.send_media(recipient, caption, image, upload).await {
+                return Err(self.reply_failure(error, accepted, accepted..total));
             }
             accepted += 1;
         }
-        if caption_fits {
+        if caption_fits && (footer.is_none() || caption.is_some()) {
             return Ok(());
         }
-        for chunk in split_message(&text, MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar) {
+        for chunk in crate::progress::Footer::chunks(
+            if caption_fits { "" } else { &text },
+            suffix.as_deref(),
+            MAX_WHATSAPP_TEXT_CHARS,
+            TextUnit::Scalar,
+        ) {
             match self.send_text(recipient, &chunk).await {
                 Ok(()) => accepted += 1,
-                Err(error) => return Err(self.reply_failure(error, accepted)),
+                Err(error) => return Err(self.reply_failure(error, accepted, total..total)),
             }
         }
         (accepted > 0).then_some(()).ok_or(TransportError::Response)
@@ -819,6 +939,7 @@ mod tests {
                 phone_number_id: "456".to_owned(),
                 native: true,
                 sender,
+                seen: Arc::new(Mutex::new(SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new(RefusalLog::new())),
                 queue_capacity: Arc::new(Semaphore::new(MAX_QUEUED_MESSAGES)),
                 concurrency: Arc::new(Semaphore::new(1)),
@@ -999,6 +1120,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn duplicate_message_ids_in_one_delivery_are_queued_once() {
+        let body = serde_json::to_vec(&json!({
+            "object":"whatsapp_business_account",
+            "entry":[{"id":"123","changes":[{"field":"messages","value":{
+                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
+                "contacts":[{"wa_id":"1603"}],
+                "messages":[
+                    {"id":"same","from":"1603","type":"text","text":{"body":"first"}},
+                    {"id":"same","from":"1603","type":"text","text":{"body":"duplicate"}},
+                    {"id":"other","from":"1603","type":"text","text":{"body":"second"}}
+                ]
+            }}]}]
+        }))
+        .expect("json");
+        let (state, mut receiver) = state_and_receiver();
+        let response = process_webhook(
+            &state,
+            signed_request(&body),
+            Arc::clone(&state.concurrency)
+                .acquire_owned()
+                .await
+                .expect("permit"),
+            &received(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let delivery = receiver.recv().await.expect("batch");
+        let ids: Vec<_> = delivery
+            .messages
+            .iter()
+            .map(|message| message.message_id.to_string())
+            .collect();
+        assert_eq!(ids, ["same", "other"]);
+    }
+
     #[test]
     fn query_requires_exactly_one_of_each_field() {
         let fields = parse_query("hub.mode=subscribe&hub.verify_token=a&hub.challenge=%E2%9C%93")
@@ -1036,10 +1193,17 @@ mod tests {
                 ]}
             ]
         });
-        let messages = parse_delivery(&state(), &payload, &received()).expect("delivery");
-        assert_eq!(messages.len(), 1);
+        let delivered = parse_delivery(&state(), &payload, &received()).expect("delivery");
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].message_id.to_string(), "one");
+        assert_eq!(delivered[0].input_refusal, Some(InputRefusal::Unsupported));
+        let messages = &delivered[1..];
         assert_eq!(messages[0].message_id.to_string(), "two");
-        assert_eq!(messages[0].subject.canonical(), "whatsapp.1603");
+        assert_eq!(messages[0].input_refusal, None);
+        assert_eq!(
+            messages[0].subject.name().canonical(),
+            "drn:whatsapp:number::1603"
+        );
         assert_eq!(
             messages[0].conversation.container.as_deref(),
             Some("123:456")
@@ -1394,7 +1558,7 @@ mod tests {
     }
 
     fn split(text: &str) -> Vec<String> {
-        split_message(text, MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar)
+        super::super::split_message(text, MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar)
     }
 
     #[test]

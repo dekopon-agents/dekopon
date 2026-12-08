@@ -4,6 +4,7 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
 };
 
+use dekopon_core::offload;
 use tokio::{
     runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
@@ -36,7 +37,6 @@ impl ShellThreads {
             .map_err(|_unsplit: Vec<ThreadPermit>| self.exhausted())
     }
 
-    /// Takes every permit or none, so a group of cooperating threads never starts half admitted.
     pub fn reserve_many(&self, count: usize) -> Result<Vec<ThreadPermit>, LimitExceeded> {
         let mut permits = Vec::with_capacity(count);
         let Some(last) = count.checked_sub(1) else {
@@ -72,7 +72,6 @@ impl ShellThreads {
 pub struct ThreadName(&'static str);
 
 impl ThreadName {
-    /// Linux keeps only the first 15 bytes of a thread name, so a `const` longer name fails to build.
     #[must_use]
     pub const fn new(name: &'static str) -> Self {
         assert!(name.len() <= 15, "a thread name is at most 15 bytes");
@@ -124,15 +123,15 @@ impl ThreadPermit {
         Ok(async move {
             drop(completed.await);
             // Closure completion precedes TLS destruction, so even the final join stays off workers.
-            tokio::task::spawn_blocking(move || match thread.join() {
+            offload(move || match thread.join() {
                 Ok((_permit, result)) => result,
                 Err(payload) => Err(payload),
             })
             .await
+            .map_err(Into::into)
         })
     }
 
-    /// The permit lives as long as the thread, so it is released on return, unwind or a refused spawn.
     pub fn spawn<'scope, T: Send + 'scope>(
         self,
         scope: &'scope Scope<'scope, '_>,

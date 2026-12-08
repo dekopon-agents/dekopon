@@ -1,6 +1,3 @@
-//! The policy is the sole terminal writer once a session starts, so a stopped reply can't land
-//! ahead of the partial answer it follows.
-
 use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
@@ -11,13 +8,15 @@ use crate::session::{
 };
 
 mod adapter;
+mod footer;
 mod policy;
 mod text;
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) use policy::{ProgressInputs, ProgressPolicy, Terminal, bounded};
+pub(crate) use footer::Footer;
+pub(crate) use policy::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded};
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 
 pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];

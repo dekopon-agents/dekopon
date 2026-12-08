@@ -75,6 +75,23 @@ class ClassifyCiChangesTests(unittest.TestCase):
             "run_docs",
         )
 
+    def test_release_prep_inputs_run_package_crates(self) -> None:
+        package_lanes = ("run_rust", "run_package", "run_release_metadata")
+        for path, expected_jobs in (
+            (".github/workflows/ci.yml", {"package crates"}),
+            (".github/scripts/release_prep.py", {"package crates"}),
+            (".github/scripts/test_release_prep.py", {"package crates"}),
+            (".github/scripts/verify_changelog.py", {"package crates"}),
+            ("scripts/release-prep.sh", {"package crates"}),
+            ("LICENSE-MIT", set()),
+        ):
+            with self.subTest(path=path):
+                flags = classify([path])
+                jobs = {"package crates"} if any(flags[lane] for lane in package_lanes) else set()
+                self.assertEqual(jobs, expected_jobs)
+                if not expected_jobs:
+                    self.assertFalse(any(flags.values()))
+
     def test_chart_only_change_does_not_compile_rust(self) -> None:
         self.assert_selected(["charts/dekopon/templates/configmap.yaml"], "run_chart")
 
@@ -90,12 +107,29 @@ class ClassifyCiChangesTests(unittest.TestCase):
     def test_load_bearing_examples_and_provider_helper_run_rust(self) -> None:
         for path in (
             "examples/conditional-write/broker.yaml",
-            "examples/slack/manifest-agent.yaml",
+            "examples/slack/manifest.yaml",
+            "examples/standalone-gateways/telegram.yaml",
+            "examples/native-readonly/catalog.yaml",
             "examples/providers/build-component.sh",
+            "examples/whatsapp/gatewayd.yaml",
         ):
             with self.subTest(path=path):
                 self.assert_selected(
                     [path],
+                    "run_rust",
+                    "run_otel",
+                )
+
+    def test_crate_transcripts_run_rust(self) -> None:
+        for name in (
+            "codex-responses-tool-call.sse",
+            "codex-responses-two-deltas.sse",
+            "openai-chat-completions-tool-call.sse",
+            "openai-chat-completions-two-deltas.sse",
+        ):
+            with self.subTest(name=name):
+                self.assert_selected(
+                    [f"crates/dekopon-test-support/transcripts/{name}"],
                     "run_rust",
                     "run_otel",
                 )

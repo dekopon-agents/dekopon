@@ -19,16 +19,14 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from model_fixture import bash_call, completion, latest_user_lines, read_messages
 from slack_socket_fixture import SlackSocketFixture
 
 
 VERSION = "0.74.0"
 PROVIDER_SHA256 = "64914f342a367129f69f857c78871e37c967dfb8eff8215c047899007e326462"
 GH_PROVIDER_SHA256 = "b2abb6a8a2dec689cb345b2b394b41a291d66196b2672a8fd86a014fe5cdee32"
-SUBJECT = "slack.t0123abc.u0123abc"
-COLLEAGUE_SUBJECT = "slack.t0123abc.u456def"
-DENIED_SUBJECT = "slack.t0123abc.udenied"
-UNMAPPED_SUBJECT = "slack.t0123abc.uunknown"
+TEAM = "t0123abc"
 BROKER_PAT = "synthetic-broker-pat-${GITHUB_TOKEN}-literal"
 BROKER_GITHUB_TOKEN = "broker-environment-value-must-not-expand"
 MODEL_KEY = "synthetic-model-key-$literal-only"
@@ -41,7 +39,7 @@ PR_REPLY = "PR metadata read passed."
 HTTP_DENIED_REPLY = "The broker refused the out-of-scope HTTP request."
 LEGACY_WRAPPER = "legacy-wrapper"
 ENV_FILE = "env-file"
-SECRET_FILES = ("broker-credentials.yaml", "credentials.env", "gateway.env")
+SECRET_FILES = ("broker-credentials.yaml", "secret-map.yaml", "broker-pat", "credentials.env", "gateway.env")
 
 
 def private_json(path, value):
@@ -84,9 +82,34 @@ def command(args, env, check=True, timeout=15):
     return result
 
 
-def configure(root, port, gateway, slack_endpoint, mode):
-    credentials = root / "broker-credentials.yaml"
-    credentials.write_text(f"""apiVersion: dekopon.dev/broker-credentials/v1alpha1
+def slack_subject(drn, kind, slack_id):
+    return f"drn:slack:{kind}:{TEAM}:{slack_id}" if drn else f"slack.{TEAM}.{slack_id}"
+
+
+def slack_scope(drn):
+    return f"drn:slack:*:{TEAM}:*" if drn else f"slack.{TEAM}"
+
+
+def slack_id(subject):
+    return re.split(r"[.:]", subject)[-1]
+
+
+def subjects(drn):
+    global SUBJECT, COLLEAGUE_SUBJECT, DENIED_SUBJECT, UNMAPPED_SUBJECT
+    SUBJECT = slack_subject(drn, "user", "u0123abc")
+    COLLEAGUE_SUBJECT = slack_subject(drn, "user", "u456def")
+    DENIED_SUBJECT = slack_subject(drn, "user", "udenied")
+    UNMAPPED_SUBJECT = slack_subject(drn, "user", "uunknown")
+
+
+subjects(False)
+
+
+def broker_secrets(root, port, drn):
+    """Checkout mode writes the secret map; tap mode feeds the released binary its credentials file."""
+    if not drn:
+        credentials = root / "broker-credentials.yaml"
+        credentials.write_text(f"""apiVersion: dekopon.dev/broker-credentials/v1alpha1
 credentials:
   - name: fixture-pat
     kind: bearerToken
@@ -94,8 +117,37 @@ credentials:
     destinations: ['127.0.0.1:{port}']
     secret: '{BROKER_PAT}'
 """, encoding="utf-8")
-    credentials.chmod(0o600)
-    private_files = [credentials]
+        credentials.chmod(0o600)
+        return [credentials], {"credentialsPath": "broker-credentials.yaml"}, {"credential": "fixture-pat"}
+    token = root / "broker-pat"
+    token.write_text(BROKER_PAT, encoding="utf-8")
+    token.chmod(0o600)
+    secret_map = root / "secret-map.yaml"
+    bindings = "".join(f"""      - id: fixture-pat-{index}
+        capabilities: [{capability}]
+        sink: httpBearer
+        allowedHosts: ['127.0.0.1:{port}']
+        allowedMethods: [GET]
+        allowedPaths: [{{ match: exact, path: {path} }}]
+""" for index, (capability, path) in enumerate((
+        ("jsonplaceholder.posts.get", "/posts/7"),
+        ("gh.pull-request.read", "/repos/fixture-owner/fixture-repo/pulls/7"),
+    )))
+    secret_map.write_text(f"""apiVersion: dekopon.dev/secret-map/v1alpha1
+mapRevision: smoke
+secrets:
+  - drn: drn:secret:fixture/pat
+    destinations: ['127.0.0.1:{port}']
+    source: {{ kind: secureFile, path: {token} }}
+    bindings:
+{bindings}""", encoding="utf-8")
+    secret_map.chmod(0o600)
+    default = {"defaultSecretUse": {"drn": "drn:secret:fixture/pat", "sink": "httpBearer"}}
+    return [token, secret_map], {"secretMapPath": "secret-map.yaml"}, default
+
+
+def configure(root, port, gateway, slack_endpoint, mode, drn):
+    private_files, secret_keys, secret_use = broker_secrets(root, port, drn)
     if mode == LEGACY_WRAPPER:
         environment = root / "credentials.env"
         environment.write_text(
@@ -134,25 +186,25 @@ exec {shlex.quote(str(gateway))} --worker-threads 2 --blocking-threads 8 \\
         "apiVersion": "dekopon.dev/brokerd/v1alpha1",
         "socketPath": str(root / "broker.sock"),
         "policiesPath": "policies.cedar",
-        "credentialsPath": "broker-credentials.yaml",
+        **secret_keys,
         "strict": True,
         "providers": ["provider.wasm", "gh-provider.wasm"],
         "identities": [{
             "uid": os.getuid(), "principal": "dekopon-gatewayd",
             "actor": {"type": "service", "principal": "dekopon-gatewayd"},
-            "attestor": {"namespaces": ["slack.t0123abc"]},
+            "attestor": {"namespaces": [slack_scope(drn)]},
         }],
         "principals": {
             "owner": {"subjects": [SUBJECT], "groups": ["pr-reviewers"]},
             "colleague": {"subjects": [COLLEAGUE_SUBJECT], "groups": ["pr-reviewers"]},
             "denied": {"subjects": [DENIED_SUBJECT]},
-            "review-room": {"subjects": ["slack.t0123abc.c0123abc"]},
-            "denied-room": {"subjects": ["slack.t0123abc.cdenied"]},
+            "review-room": {"subjects": [slack_subject(drn, "channel", "c0123abc")]},
+            "denied-room": {"subjects": [slack_subject(drn, "channel", "cdenied")]},
         },
         "providerSettings": {name: {"baseUrl": f"http://127.0.0.1:{port}"} for name in ("jsonplaceholder", "gh")},
         "http": {"plaintextHosts": ["127.0.0.1"]},
         "capabilities": {"jsonplaceholder": {"capabilities": {
-            "jsonplaceholder.posts.get": {"credential": "fixture-pat", "constraints": {
+            "jsonplaceholder.posts.get": {**secret_use, "constraints": {
                 "timeoutMs": 10000,
                 "http": {
                     "allowedHosts": [f"127.0.0.1:{port}"], "allowedMethods": ["GET"],
@@ -162,7 +214,7 @@ exec {shlex.quote(str(gateway))} --worker-threads 2 --blocking-threads 8 \\
                 },
             }},
         }}, "gh": {"capabilities": {"gh.pull-request.read": {
-            "credential": "fixture-pat",
+            **secret_use,
             "constraints": {
                 "timeoutMs": 10000,
                 "http": {
@@ -334,19 +386,14 @@ def fixture_handler(requests, failures, tool_commands, replay, stop_started, sto
 
         def do_POST(self):
             requests.append("model")
-            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path != "/v1/chat/completions" or self.headers.get_all("Authorization") != [f"Bearer {MODEL_KEY}"]:
-                failures.append("Unexpected model endpoint or fake credential")
+            try:
+                messages = read_messages(self, MODEL_KEY, contains_credential)
+                _, lines = latest_user_lines(messages)
+                prompt = lines[-1]
+            except ValueError as error:
+                failures.append(str(error))
                 self.respond({"error": failures[-1]}, 400)
                 return
-            other_headers = json.dumps([(key, value) for key, value in self.headers.items() if key.lower() != "authorization"])
-            if contains_credential(other_headers + json.dumps(data)):
-                failures.append("A credential reached model input or the wrong HTTP client")
-                self.respond({"error": failures[-1]}, 400)
-                return
-            user = next(message for message in reversed(data["messages"]) if message["role"] == "user")
-            prompt = user["content"].splitlines()[-1]
-            prompt = re.sub(r"<@[A-Za-z0-9]+>\s*", "", prompt).strip()
             if prompt not in ("Read post 7.", "Read post 8.", "Review PR 7.", "Wait for Stop."):
                 failures.append("Model received an unexpected fixture prompt")
                 self.respond({"error": failures[-1]}, 400)
@@ -356,22 +403,18 @@ def fixture_handler(requests, failures, tool_commands, replay, stop_started, sto
                 if not stop_release.wait(15):
                     failures.append("Held model request was not released after Stop")
                 try:
-                    self.respond({"choices": [{"message": {"role": "assistant", "content": "Cancelled answer must not be delivered."}}],
-                                  "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}, allow_disconnect=True)
+                    self.respond(completion({"role": "assistant", "content": "Cancelled answer must not be delivered."}, 1, 1),
+                                 allow_disconnect=True)
                 finally:
                     stop_finished.set()
                 return
             blocked = prompt == "Read post 8."
             pull_request = prompt == "Review PR 7."
-            tool_messages = [message for message in data["messages"] if message["role"] == "tool"]
+            tool_messages = [message for message in messages if message["role"] == "tool"]
             if not tool_messages:
                 tool_command = "gh pr view 7 -R fixture-owner/fixture-repo --json title,state" if pull_request else f"placeholder posts get --post-id {8 if blocked else 7}"
                 tool_commands.append(tool_command)
-                message = {"role": "assistant", "content": None, "tool_calls": [{
-                    "id": "call-1", "type": "function", "function": {
-                        "name": "bash", "arguments": json.dumps({"command": tool_command}),
-                    },
-                }]}
+                message = bash_call(tool_command)
             elif pull_request and "Synthetic PR fixture" in json.dumps(tool_messages) and "OPEN" in json.dumps(tool_messages):
                 message = {"role": "assistant", "content": PR_REPLY, "tool_calls": []}
             elif not pull_request and not blocked and "bounded-test-post" in json.dumps(tool_messages):
@@ -382,9 +425,7 @@ def fixture_handler(requests, failures, tool_commands, replay, stop_started, sto
                 failures.append("Model did not receive the expected provider result")
                 self.respond({"error": failures[-1]}, 400)
                 return
-            self.respond({"choices": [{"message": message}], "usage": {
-                "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
-            }})
+            self.respond(completion(message))
     return Handler
 
 
@@ -568,10 +609,10 @@ def event_in_thread(event, thread):
 
 
 def slack_turns(root, slack, requests, stop_started, stop_release, stop_finished):
-    owner = SUBJECT.rsplit(".", 1)[1]
+    owner = slack_id(SUBJECT)
     threads = {}
     for subject in (SUBJECT, COLLEAGUE_SUBJECT):
-        user = subject.rsplit(".", 1)[1]
+        user = slack_id(subject)
         before = list(requests)
         envelope, thread = slack.emit_mention(user, "Review PR 7.")
         slack.wait_ack(envelope)
@@ -599,7 +640,7 @@ def slack_turns(root, slack, requests, stop_started, stop_release, stop_finished
                                      (DENIED_SUBJECT, "c0123abc", "agent-denied"),
                                      (SUBJECT, "cdenied", "attestation-refused")):
         before = list(requests)
-        envelope, thread = slack.emit_mention(subject.rsplit(".", 1)[1], "Review PR 7.", channel=channel)
+        envelope, thread = slack.emit_mention(slack_id(subject), "Review PR 7.", channel=channel)
         slack.wait_ack(envelope)
         wait_gateway_event(root, lambda event: event.get("event") == "gateway_session_rejected"
                            and event.get("reason") == reason and event_in_thread(event, thread)
@@ -628,12 +669,12 @@ def slack_turns(root, slack, requests, stop_started, stop_release, stop_finished
                                  for call in slack.calls):
         raise RuntimeError("A direct message on the channel-only Slack route reached the agent or got a reply")
     before = list(requests)
-    envelope, thread = slack.emit_mention(SUBJECT.rsplit(".", 1)[1], "Wait for Stop.")
+    envelope, thread = slack.emit_mention(slack_id(SUBJECT), "Wait for Stop.")
     slack.wait_ack(envelope)
     status = slack.wait_status("processing", thread)
-    if status.get("initiator_user_id", "").casefold() != SUBJECT.rsplit(".", 1)[1] or not stop_started.wait(10):
+    if status.get("initiator_user_id", "").casefold() != slack_id(SUBJECT) or not stop_started.wait(10):
         raise RuntimeError("Native Stop was not tested against the initiating user's active model request")
-    envelope, _ = slack.send_stop(SUBJECT.rsplit(".", 1)[1], thread)
+    envelope, _ = slack.send_stop(slack_id(SUBJECT), thread)
     slack.wait_ack(envelope)
     wait_gateway_event(root, lambda event: event.get("event") == "gateway_session_stop_requested"
                        and event.get("transport") == "review-slack" and event.get("via") == "native-stop",
@@ -690,7 +731,8 @@ def serves_again(root, requests):
         raise RuntimeError("The restarted gateway did not serve the refusal turn without downstream calls")
 
 
-def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mode, expected_version):
+def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mode, expected_version, drn):
+    subjects(drn)
     for source, filename, expected in ((provider, "provider.wasm", PROVIDER_SHA256),
                                        (gh_provider, "gh-provider.wasm", GH_PROVIDER_SHA256)):
         component = source.read_bytes()
@@ -729,7 +771,7 @@ def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mo
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         http_started = True
-        configure(root, server.server_port, binaries["gateway"], slack.endpoint, mode)
+        configure(root, server.server_port, binaries["gateway"], slack.endpoint, mode, drn)
         for name, binary in binaries.items():
             command([str(binary), "check", str(root / f"{name}.yaml")],
                     {**env, "RUST_LOG": "warn"}, timeout=60)
@@ -873,6 +915,8 @@ def main():
     modes.add_argument("--env-file", dest="mode", action="store_const", const=ENV_FILE,
                        help="Start both daemons directly with --env-file, restart them and force refused files (default).")
     parser.set_defaults(mode=ENV_FILE)
+    parser.add_argument("--drn-subjects", action="store_true",
+                        help="Spell subjects and attestor scopes as DRNs; daemons built after the DRN cutover.")
     args = parser.parse_args()
     # macOS TMPDIR paths can exceed sockaddr_un; resolve /tmp's symlink before protected-file checks.
     root = Path(tempfile.mkdtemp(prefix="deko-mac-", dir=Path("/tmp").resolve()))
@@ -880,7 +924,7 @@ def main():
     try:
         smoke(root, args.bin_dir.resolve(strict=True), args.provider.resolve(strict=True),
               args.gh_provider.resolve(strict=True), args.cassette_bin.resolve(strict=True), args.launchd,
-              args.mode, args.expected_version)
+              args.mode, args.expected_version, args.drn_subjects)
         remove = True
     except Exception as error:
         raise SystemExit(failure_text(error)) from None

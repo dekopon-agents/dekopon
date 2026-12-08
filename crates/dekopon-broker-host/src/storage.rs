@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dekopon_core::offload;
 use dekopon_storage_host::{
     Durability, FileStat, OpenOptions, StorageEvidence, StorageHandle, StorageHostError,
 };
@@ -21,8 +22,6 @@ pub struct FileResource {
 
 #[derive(Debug)]
 pub(crate) struct ActiveStorage {
-    /// Every storage effect holds this lock; finish acquiring it drains a cancelled job, which
-    /// either still holds the lock and makes finish wait, or never started.
     transaction: Arc<Mutex<Option<StorageHandle>>>,
     finalization_budget: Duration,
 }
@@ -81,7 +80,7 @@ impl StorageState {
             Self::Active { active, .. } => active,
         };
         let transaction = Arc::clone(&active.transaction);
-        let result = match tokio::task::spawn_blocking(move || {
+        let result = match offload(move || {
             let mut slot = transaction.lock();
             let transaction = slot
                 .as_mut()
@@ -123,19 +122,15 @@ impl StorageState {
             .ok_or(StorageHostError::Arithmetic)?;
         #[allow(
             clippy::map_err_ignore,
-            reason = "a `JoinError` from `spawn_blocking` distinguishes only a panic from runtime \
+            reason = "an offload join failure distinguishes only a panic from runtime \
                       cancellation, and the panic hook has already printed the panic with its \
                       location; `call` above classes the same failure as `Io` for the same reason"
         )]
-        let finished = tokio::task::spawn_blocking(move || {
+        let finished = offload(move || {
             let transaction = transaction
                 .lock()
                 .take()
                 .ok_or(StorageHostError::corrupt("finalized-transaction"))?;
-            if commit && !rejected && Instant::now() >= deadline {
-                transaction.abort();
-                return Err(StorageHostError::Timeout);
-            }
             if commit && !rejected && Instant::now() >= deadline {
                 transaction.abort();
                 return Err(StorageHostError::Timeout);
@@ -489,12 +484,12 @@ mod tests {
             StorageAccess::ReadWrite,
             StorageScope::PrivateConversation,
             "provider-test".parse().expect("agent"),
-            "slack.t0123abc.u9xyz".parse().expect("subject"),
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
             "slack",
             "probe-transport",
             "c0123abc",
             "c0123abc:1712345678.000100",
-            ContinuityPolicy::Stable,
+            ContinuityPolicy::Relaxed,
             b"probe-authority".to_vec(),
         )
     }
@@ -508,12 +503,12 @@ mod tests {
             access,
             StorageScope::PrivateConversation,
             "provider-test".parse().expect("agent"),
-            "slack.t0123abc.u9xyz".parse().expect("subject"),
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
             "slack",
             "probe-transport",
             "c0123abc",
             "c0123abc:1712345678.000100",
-            ContinuityPolicy::Stable,
+            ContinuityPolicy::Relaxed,
             b"probe-authority".to_vec(),
         )
     }

@@ -28,7 +28,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.75.0"
+version = "0.111.0"
 edition = "2024"
 # The one deliberate copy of rust-toolchain.toml's channel, kept for crates.io metadata. It moves
 # with the component toolchain pin; see the comment above `wasmtime` below.
@@ -39,11 +39,11 @@ homepage = "https://github.com/dekopon-agents/dekopon"
 authors = ["Dekopon contributors"]
 
 [workspace.dependencies]
-arbitrary = "1.4.2"
-aho-corasick = "1.1.4"
+arbitrary = "1.5.0"
+aho-corasick = "1.1.5"
 dekopon-tui = { version = "*", path = "crates/dekopon-tui" }
 prost = "0.14.3"
-opentelemetry-proto = { version = "0.33.0", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "logs"] }
 ratatui = { version = "0.30.0", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 async-trait = "0.1.89"
@@ -54,7 +54,7 @@ http = "1.4.2"
 http-body = "1.1.0"
 humantime = "2.4.0"
 rayon = "1.12.0"
-cedar-policy = { version = "4.12.0", default-features = false, features = ["decimal"] }
+cedar-policy = { version = "4.12.0", default-features = false, features = ["decimal", "partial-eval"] }
 clap = { version = "4.6.4", features = ["derive", "env"] }
 flate2 = "1.1.10"
 form_urlencoded = "1.2.2"
@@ -65,10 +65,11 @@ hmac = "0.13.0"
 http-auth = { version = "0.1.10", default-features = false }
 hyper = { version = "1.11.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["service", "tokio"] }
-jaq-core = "3.1.0"
+jaq-core = "3.1.2"
 jaq-json = { version = "2.0.1", features = ["serde"] }
-jaq-std = { version = "3.0.1", default-features = false, features = ["format", "log", "math", "regex", "std", "time"] }
+jaq-std = { version = "3.0.4", default-features = false, features = ["format", "log", "math", "regex", "std", "time"] }
 libc = "0.2.189"
+log = { version = "0.4.33", default-features = false }
 parking_lot = "0.13.0"
 arc-swap = "1.9.2"
 percent-encoding = "2.3.2"
@@ -79,7 +80,7 @@ percent-encoding = "2.3.2"
 opentelemetry = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
 opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-http = { version = "0.33.0", default-features = false }
-opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "internal-logs", "logs", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
 # The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep -E`/`sed -E` use
 # that one directly rather than adding a second regex engine to the graph.
@@ -88,11 +89,13 @@ regex-bites = "0.1.6"
 ring = "0.17.14"
 reqwest ={ version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-webpki-roots", "stream"] }
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 schemars = "1.2.2"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde_path_to_error = "0.1.20"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10.0" }
 sha2 = "0.11.0"
 stacker = "0.1.25"
@@ -118,30 +121,30 @@ x509-parser = { version = "0.18.1", default-features = false }
 # then rebuild every examples/providers/*.wasm on the pinned CI image.
 # wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component
 # model crates. History: #206; #191 is the lone wit-bindgen bump that could not build.
-wasmtime ={ version = "49.0.3", default-features = false, features = ["component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
-wit-bindgen = { version = "0.62.0", default-features = false, features = ["bitflags", "macros", "realloc"] }
+wasmtime = { version = "50.0.4", default-features = false, features = ["component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
+wit-bindgen = { version = "0.63.0", default-features = false, features = ["bitflags", "macros", "realloc"] }
 
-dekopon-agent = { version = "=0.75.0", path = "crates/dekopon-agent" }
-dekopon-broker = { version = "=0.75.0", path = "crates/dekopon-broker" }
-dekopon-broker-host = { version = "=0.75.0", path = "crates/dekopon-broker-host" }
-dekopon-broker-protocol = { version = "=0.75.0", path = "crates/dekopon-broker-protocol" }
-dekopon-brokerd = { version = "=0.75.0", path = "crates/dekopon-brokerd" }
-dekopon-capability = { version = "=0.75.0", path = "crates/dekopon-capability", default-features = false }
-dekopon-config = { version = "=0.75.0", path = "crates/dekopon-config" }
-dekopon-core = { version = "=0.75.0", path = "crates/dekopon-core", default-features = false }
-dekopon-http-host = { version = "=0.75.0", path = "crates/dekopon-http-host" }
-dekopon-model = { version = "=0.75.0", path = "crates/dekopon-model" }
-dekopon-model-token-governor = { version = "=0.75.0", path = "crates/dekopon-model-token-governor" }
-dekopon-model-proxy = { version = "=0.75.0", path = "crates/dekopon-model-proxy" }
-dekopon-policy = { version = "=0.75.0", path = "crates/dekopon-policy" }
-dekopon-provider-sdk = { version = "=0.75.0", path = "crates/dekopon-provider-sdk" }
-dekopon-provider-sdk-testkit = { version = "=0.75.0", path = "crates/dekopon-provider-sdk-testkit" }
-dekopon-process = { version = "=0.75.0", path = "crates/dekopon-process" }
-dekopon-protocol = { version = "=0.75.0", path = "crates/dekopon-protocol", default-features = false }
-dekopon-shell = { version = "=0.75.0", path = "crates/dekopon-shell" }
-dekopon-storage-host = { version = "=0.75.0", path = "crates/dekopon-storage-host" }
-dekopon-telemetry = { version = "=0.75.0", path = "crates/dekopon-telemetry" }
-dekopon-gatewayd = { version = "=0.75.0", path = "crates/dekopon-gatewayd" }
+dekopon-agent = { version = "=0.111.0", path = "crates/dekopon-agent" }
+dekopon-broker = { version = "=0.111.0", path = "crates/dekopon-broker" }
+dekopon-broker-host = { version = "=0.111.0", path = "crates/dekopon-broker-host" }
+dekopon-broker-protocol = { version = "=0.111.0", path = "crates/dekopon-broker-protocol" }
+dekopon-brokerd = { version = "=0.111.0", path = "crates/dekopon-brokerd" }
+dekopon-capability = { version = "=0.111.0", path = "crates/dekopon-capability", default-features = false }
+dekopon-config = { version = "=0.111.0", path = "crates/dekopon-config" }
+dekopon-core = { version = "=0.111.0", path = "crates/dekopon-core", default-features = false }
+dekopon-http-host = { version = "=0.111.0", path = "crates/dekopon-http-host" }
+dekopon-model = { version = "=0.111.0", path = "crates/dekopon-model" }
+dekopon-model-token-governor = { version = "=0.111.0", path = "crates/dekopon-model-token-governor" }
+dekopon-model-proxy = { version = "=0.111.0", path = "crates/dekopon-model-proxy" }
+dekopon-policy = { version = "=0.111.0", path = "crates/dekopon-policy" }
+dekopon-provider-sdk = { version = "=0.111.0", path = "crates/dekopon-provider-sdk" }
+dekopon-provider-sdk-testkit = { version = "=0.111.0", path = "crates/dekopon-provider-sdk-testkit" }
+dekopon-process = { version = "=0.111.0", path = "crates/dekopon-process" }
+dekopon-protocol = { version = "=0.111.0", path = "crates/dekopon-protocol", default-features = false }
+dekopon-shell = { version = "=0.111.0", path = "crates/dekopon-shell" }
+dekopon-storage-host = { version = "=0.111.0", path = "crates/dekopon-storage-host" }
+dekopon-telemetry = { version = "=0.111.0", path = "crates/dekopon-telemetry" }
+dekopon-gatewayd = { version = "=0.111.0", path = "crates/dekopon-gatewayd" }
 
 # Temporary upstream fix for scoped-dispatch cold-callsite loss:
 # https://github.com/tokio-rs/tracing/pull/3614

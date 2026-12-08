@@ -1,5 +1,5 @@
 use dekopon_broker::{
-    Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, CredentialStore,
+    AuditSink, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
     IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
@@ -27,12 +27,12 @@ pub(crate) fn constraint_set(capability_id: &str) -> (CapabilityId, ConstraintSe
     (
         capability(capability_id),
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: provider(),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            credential: None,
             constraints: ExecutionConstraints::default(),
         },
     )
@@ -42,7 +42,7 @@ pub(crate) async fn configured_broker(
     policy: PolicyEngine,
     identities: IdentityDirectory,
     audit: Arc<InMemoryAuditLog>,
-) -> Broker<InMemoryAuditLog> {
+) -> Broker {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -55,9 +55,8 @@ pub(crate) async fn configured_broker(
         policy,
         ConstraintCatalog::new([constraint_set("cli-probe.reverse")])
             .expect("one capability builds a catalog"),
-        CredentialStore::empty(),
         identities,
-        audit,
+        Arc::new(AuditSink::InMemory(audit)),
         BrokerLimits::default(),
     )
     .expect("the broker starts")

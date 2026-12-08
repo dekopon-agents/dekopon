@@ -1,6 +1,3 @@
-//! This task is the only writer of the terminal message once a session starts, since two tasks
-//! editing one message would race with no ordering between them.
-
 use std::{
     sync::{
         Arc,
@@ -10,6 +7,7 @@ use std::{
 };
 
 use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent};
+use dekopon_model::ModelText;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
@@ -35,8 +33,7 @@ use crate::{
 
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
-/// Two seconds bounds a hung endpoint rather than a slow one; this task is single-tasked, so
-/// replies otherwise wait behind a typing indicator as long as the socket is held.
+const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
 
@@ -62,36 +59,53 @@ pub(crate) enum Terminal {
     Silent,
 }
 
-fn final_delivery(terminal: Terminal, silent_until_success: bool) -> Terminal {
-    match terminal {
-        Terminal::Answered(reply) => Terminal::Answered(reply),
-        Terminal::Failed(line) => {
-            if silent_until_success {
-                Terminal::Silent
-            } else {
-                Terminal::Failed(line)
-            }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Visibility {
+    Normal,
+    Quiet,
+    FollowActivity,
+}
+
+impl Visibility {
+    fn defers_activity(self) -> bool {
+        match self {
+            Self::FollowActivity => true,
+            Self::Normal | Self::Quiet => false,
         }
-        Terminal::Stopped(cause) => {
-            if silent_until_success {
-                Terminal::Silent
-            } else {
-                Terminal::Stopped(cause)
-            }
+    }
+
+    fn keeps_partial_on_silent(self) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Quiet | Self::FollowActivity => false,
         }
-        Terminal::Silent => Terminal::Silent,
+    }
+
+    fn final_delivery(self, terminal: Terminal) -> Terminal {
+        match (self, terminal) {
+            (Self::Quiet, Terminal::Failed(_) | Terminal::Stopped(_)) => Terminal::Silent,
+            (
+                Self::Quiet | Self::Normal | Self::FollowActivity,
+                terminal @ (Terminal::Answered(_) | Terminal::Silent),
+            )
+            | (
+                Self::Normal | Self::FollowActivity,
+                terminal @ (Terminal::Failed(_) | Terminal::Stopped(_)),
+            ) => terminal,
+        }
     }
 }
 
 struct TerminalRequest {
     terminal: Terminal,
-    done: oneshot::Sender<bool>,
+    done: oneshot::Sender<Delivery>,
 }
 
 #[derive(Default)]
 struct Coordination {
     state: AtomicU8,
     changed: Notify,
+    accepted: parking_lot::Mutex<Option<String>>,
 }
 
 impl Coordination {
@@ -110,6 +124,12 @@ impl Coordination {
     fn finish(&self) {
         self.state.store(FINISHED, Ordering::Release);
         self.changed.notify_waiters();
+    }
+
+    fn accept(&self, delivery: &Delivery, text: Option<String>) {
+        if delivery.accepted() {
+            *self.accepted.lock() = text;
+        }
     }
 
     fn running(&self) -> bool {
@@ -138,7 +158,7 @@ pub(crate) struct ProgressInputs {
     pub keep_alive: KeepAlive,
     pub cancellation: SessionCancellation,
     pub max_duration: Option<Duration>,
-    pub silent_until_success: bool,
+    pub visibility: Visibility,
 }
 
 pub(crate) struct ProgressPolicy {
@@ -190,15 +210,15 @@ impl ProgressPolicy {
         self.coordination.seal();
     }
 
-    pub(crate) async fn terminal(&mut self, terminal: Terminal) -> bool {
+    pub(crate) async fn terminal(&mut self, terminal: Terminal) -> Delivery {
         let Some(sender) = self.terminal.take() else {
-            return false;
+            return Delivery::NotDelivered;
         };
         let (done, wait) = oneshot::channel();
         let delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
-            wait.await.unwrap_or(false)
+            wait.await.unwrap_or(Delivery::NotDelivered)
         } else {
-            false
+            Delivery::NotDelivered
         };
         // The worker holds the session span; joining it lets that span end at the reply.
         if let Some(worker) = self.worker.take()
@@ -210,6 +230,10 @@ impl ProgressPolicy {
             );
         }
         delivered
+    }
+
+    pub(crate) fn accepted_text(&self) -> Option<String> {
+        self.coordination.accepted.lock().clone()
     }
 }
 
@@ -238,8 +262,6 @@ impl Breaker {
         self.observed(transport, primitive, category, MAX_CONSECUTIVE_FAILURES);
     }
 
-    /// A deadline miss, unlike an error, may mean the post still lands later, so retrying would
-    /// create a second message; one miss trips this rung instead of two.
     fn orphaned(&mut self, transport: &str, primitive: &'static str) {
         self.observed(transport, primitive, DEADLINE_MISSED, 1);
     }
@@ -368,20 +390,88 @@ struct Pending {
     counters: Arc<ProgressCounters>,
 }
 
-struct Delivered {
-    accepted: bool,
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    NotDelivered,
+    Delivered,
+    MissingAttachments(Vec<usize>),
+    Partial { failed_attachments: Vec<usize> },
+}
+
+impl Delivery {
+    pub(crate) fn accepted(&self) -> bool {
+        match self {
+            Self::Delivered | Self::MissingAttachments(_) => true,
+            Self::Partial { .. } | Self::NotDelivered => false,
+        }
+    }
+
+    fn of(result: Result<(), TransportError>) -> Self {
+        match result {
+            Ok(()) => Self::Delivered,
+            Err(error) => {
+                tracing::error!(
+                    event = "gateway_reply_failed",
+                    category = error.category(),
+                    "gateway.reply.failed"
+                );
+                match error {
+                    TransportError::AttachmentsMissing { failed } => {
+                        Self::MissingAttachments(failed)
+                    }
+                    TransportError::PartialDelivery { failed_attachments } => {
+                        Self::Partial { failed_attachments }
+                    }
+                    TransportError::Attachment(_)
+                    | TransportError::AttachmentTask { .. }
+                    | TransportError::AssetType { .. }
+                    | TransportError::MediaSend(_)
+                    | TransportError::MissingCredential { .. }
+                    | TransportError::EmptyCredential { .. }
+                    | TransportError::NonUtf8Credential { .. }
+                    | TransportError::Request(_)
+                    | TransportError::Service { .. }
+                    | TransportError::AssetTooLarge { .. }
+                    | TransportError::AssetRefused { .. }
+                    | TransportError::DisallowedIntents
+                    | TransportError::Response
+                    | TransportError::MalformedResponse(_)
+                    | TransportError::ConnectTimeout
+                    | TransportError::RecoveryExhausted { .. }
+                    | TransportError::IdentityChanged
+                    | TransportError::Closed
+                    | TransportError::Io(_)
+                    | TransportError::InsecureSocket { .. }
+                    | TransportError::Subject(_)
+                    | TransportError::Entropy(_) => Self::NotDelivered,
+                }
+            }
+        }
+    }
 }
 
 impl Pending {
-    async fn open(self, now: Instant) -> Live {
-        let mut live = Live::new(self.inputs, self.coordination, self.counters, now);
+    async fn open(self, text: watch::Receiver<StreamedText>, now: Instant) -> Live {
+        let mut live = Live::new(self.inputs, self.coordination, self.counters, text, now);
         live.schedule_keep_alive(now);
-        live.open_indicators().await;
+        if !live.visibility.defers_activity() {
+            live.open_indicators().await;
+        }
         live
     }
 
-    async fn terminal(self, terminal: Terminal) -> Delivered {
-        let terminal = final_delivery(terminal, self.inputs.silent_until_success);
+    async fn terminal(self, terminal: Terminal) -> Delivery {
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.inputs.visibility.defers_activity() =>
+            {
+                Terminal::Silent
+            }
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.inputs.visibility.final_delivery(terminal),
+        };
         record_terminal(&terminal, &self.counters, 0, 0);
         let reply = match terminal {
             Terminal::Answered(reply) => Some(reply),
@@ -391,22 +481,14 @@ impl Pending {
             Terminal::Failed(line) => Some(OutboundReply::text(line)),
             Terminal::Silent => None,
         };
-        let accepted = match reply {
-            Some(reply) => match self.inputs.driver.reply(&self.inputs.reply, reply).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::error!(
-                        event = "gateway_reply_failed",
-                        category = error.category(),
-                        "gateway.reply.failed"
-                    );
-                    false
-                }
-            },
-            None => false,
+        let text = reply.as_ref().map(|reply| reply.text.clone());
+        let delivered = match reply {
+            Some(reply) => Delivery::of(self.inputs.driver.reply(&self.inputs.reply, reply).await),
+            None => Delivery::NotDelivered,
         };
+        self.coordination.accept(&delivered, text);
         self.coordination.finish();
-        Delivered { accepted }
+        delivered
     }
 }
 
@@ -431,8 +513,9 @@ struct Live {
     message: Option<MessageRef>,
     steers_at_post: u32,
     streaming: bool,
-    silent_until_success: bool,
-    latest_text: Option<StreamedText>,
+    visibility: Visibility,
+    activity: Deadline,
+    text: watch::Receiver<StreamedText>,
     posted_on_text: bool,
     typing: Schedule<()>,
     keep_alive_schedule: Schedule<()>,
@@ -447,6 +530,7 @@ struct Live {
     status_active: bool,
     status_text: StatusTextState,
     reaction_attempted: bool,
+    sent: Option<String>,
 }
 
 impl Live {
@@ -454,6 +538,7 @@ impl Live {
         inputs: ProgressInputs,
         coordination: Arc<Coordination>,
         counters: Arc<ProgressCounters>,
+        text: watch::Receiver<StreamedText>,
         now: Instant,
     ) -> Self {
         Self {
@@ -473,8 +558,15 @@ impl Live {
             message: None,
             steers_at_post: 0,
             streaming: false,
-            silent_until_success: inputs.silent_until_success,
-            latest_text: None,
+            visibility: inputs.visibility,
+            activity: Deadline::new(
+                now,
+                inputs
+                    .visibility
+                    .defers_activity()
+                    .then_some(FOLLOW_ACTIVITY_DELAY),
+            ),
+            text,
             posted_on_text: false,
             typing: Schedule::new(now),
             keep_alive_schedule: Schedule::new(now),
@@ -489,6 +581,7 @@ impl Live {
             status_active: false,
             status_text: StatusTextState::Waiting,
             reaction_attempted: false,
+            sent: None,
         }
     }
 
@@ -502,15 +595,19 @@ impl Live {
 
     fn writes_progress(&self) -> bool {
         self.native()
-            && self.detail != ProgressDetail::Off
-            && match self.settings.progress {
-                ProgressSurface::Off => false,
-                ProgressSurface::Message => true,
-                ProgressSurface::Auto => {
-                    !self.indicator_active || self.message.is_some() || self.cancel_control()
-                }
-            }
             && !self.streams()
+            && ((self.state.note.is_some()
+                && (!self.settings.status_text || self.detail == ProgressDetail::Off))
+                || (self.detail != ProgressDetail::Off
+                    && match self.settings.progress {
+                        ProgressSurface::Off => false,
+                        ProgressSurface::Message => true,
+                        ProgressSurface::Auto => {
+                            !self.indicator_active
+                                || self.message.is_some()
+                                || self.cancel_control()
+                        }
+                    }))
     }
 
     fn cancel_control(&self) -> bool {
@@ -556,6 +653,9 @@ impl Live {
                 self.state.set_word(word.as_str());
                 self.state.calls = calls_used;
                 self.state.calls_max = calls_max;
+                if self.activity.0.take().is_some() {
+                    self.open_indicators().await;
+                }
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::ToolFinished { .. } => {
@@ -588,7 +688,7 @@ impl Live {
     }
 
     async fn open_indicators(&mut self) {
-        if !self.native() {
+        if !self.native() || !self.coordination.running() {
             return;
         }
         let Some(target) = self.target.clone() else {
@@ -633,13 +733,14 @@ impl Live {
         }
     }
 
-    async fn on_text(&mut self, text: StreamedText) {
-        if text.text.as_str().is_empty() {
-            self.latest_text = None;
+    async fn on_text(&mut self) {
+        if self.visibility.defers_activity() {
+            return;
+        }
+        if self.text.borrow().text.is_empty() {
             self.stream.clear();
             return;
         }
-        self.latest_text = Some(text);
         if self.streams() {
             self.flush_stream().await;
             return;
@@ -728,7 +829,7 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
-        if !self.coordination.running() {
+        if !self.coordination.running() || self.activity.0.is_some() {
             return;
         }
         let driver = Arc::clone(&self.driver);
@@ -905,7 +1006,7 @@ impl Live {
         if self.stream.ready(()).is_none() {
             return;
         }
-        let (Some(target), Some(latest)) = (self.target.clone(), self.latest_text.clone()) else {
+        let Some(target) = self.target.clone() else {
             self.stream.clear();
             return;
         };
@@ -915,15 +1016,9 @@ impl Live {
             return;
         };
         let limits = stream.limits();
-        let truncated = latest.text.as_str().chars().count() > limits.max_chars;
-        let text = StreamedText {
-            generation: latest.generation,
-            text: if truncated {
-                latest.text.truncated(limits.max_chars)
-            } else {
-                latest.text
-            },
-            truncated,
+        let Some(text) = streamed_render(&self.text.borrow(), limits.max_chars) else {
+            self.stream.clear();
+            return;
         };
         let chars = text.text.as_str().chars().count();
         let cancel = self.cancel_control();
@@ -959,22 +1054,40 @@ impl Live {
         }
     }
 
-    async fn terminal(mut self, terminal: Terminal, text: StreamedText) -> Delivered {
-        let terminal = final_delivery(terminal, self.silent_until_success);
+    async fn terminal(mut self, terminal: Terminal) -> Delivery {
+        let terminal = match terminal {
+            Terminal::Stopped(StopCause::Cancelled(_))
+                if self.visibility.defers_activity()
+                    && self.message.is_none()
+                    && !self.indicator_active
+                    && self.status_text == StatusTextState::Waiting =>
+            {
+                Terminal::Silent
+            }
+            terminal @ (Terminal::Answered(_)
+            | Terminal::Failed(_)
+            | Terminal::Stopped(_)
+            | Terminal::Silent) => self.visibility.final_delivery(terminal),
+        };
         self.state.note = None;
-        let generation = text.generation;
-        self.latest_text = (!text.text.as_str().is_empty()).then_some(text);
+        let generation = self.text.borrow().generation;
+        let streamed = self.streamed_text();
         self.stream.clear();
         self.coordination.seal();
         self.clear_status_text().await;
         record_terminal(&terminal, &self.counters, self.edits, self.keep_alives);
-        let streamed = self.streamed_text();
-        let accepted = match terminal {
+        let delivered = match terminal {
             Terminal::Answered(reply) => self.finalize(reply, generation).await,
+            Terminal::Failed(line) if self.visibility.defers_activity() => {
+                self.finalize(OutboundReply::text(line), generation).await
+            }
             Terminal::Failed(line) => match streamed {
                 Some(partial) => {
-                    self.finalize(OutboundReply::text(ended(&partial, &line)), generation)
-                        .await
+                    self.finalize(
+                        OutboundReply::text(ended(partial.as_str(), &line)),
+                        generation,
+                    )
+                    .await
                 }
                 None => {
                     self.discard().await;
@@ -986,8 +1099,11 @@ impl Live {
                     crate::transport::bound_outbound(cause.line(&self.liveness.templates));
                 match (cause, streamed) {
                     (StopCause::Cancelled(_), Some(partial)) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (StopCause::Cancelled(_), None) => {
                         self.finalize(OutboundReply::text(stopped), generation)
@@ -1000,8 +1116,11 @@ impl Live {
                         | StopCause::SessionTask,
                         Some(partial),
                     ) => {
-                        self.finalize(OutboundReply::text(ended(&partial, &stopped)), generation)
-                            .await
+                        self.finalize(
+                            OutboundReply::text(ended(partial.as_str(), &stopped)),
+                            generation,
+                        )
+                        .await
                     }
                     (
                         StopCause::Model(_)
@@ -1015,38 +1134,34 @@ impl Live {
                     }
                 }
             }
-            Terminal::Silent if self.silent_until_success => {
+            Terminal::Silent if !self.visibility.keeps_partial_on_silent() => {
                 self.discard().await;
-                false
+                Delivery::NotDelivered
             }
             Terminal::Silent => {
                 match streamed.filter(|partial| !partial.is_empty()) {
                     Some(partial) => {
-                        self.finalize_in_place(OutboundReply::text(partial), generation)
+                        self.finalize_in_place(OutboundReply::text(partial.as_str()), generation)
                             .await;
                     }
                     None => self.discard().await,
                 }
-                false
+                Delivery::NotDelivered
             }
         };
+        self.coordination.accept(&delivered, self.sent.take());
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
-        Delivered { accepted }
+        delivered
     }
 
-    fn streamed_text(&self) -> Option<String> {
-        self.streaming.then(|| {
-            self.latest_text
-                .as_ref()
-                .map(|text| text.text.as_str())
-                .unwrap_or_default()
-                .to_owned()
-        })
+    fn streamed_text(&self) -> Option<ModelText> {
+        self.streaming
+            .then(|| copy_cumulative(&self.text.borrow().text, usize::MAX))
     }
 
-    async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> bool {
+    async fn finalize(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
         if self.message.is_some()
             && self.counters.steers.load(Ordering::Relaxed) > self.steers_at_post
         {
@@ -1056,7 +1171,7 @@ impl Live {
         self.finalize_in_place(reply, generation).await
     }
 
-    async fn finalize_in_place(&mut self, reply: OutboundReply, generation: u64) -> bool {
+    async fn finalize_in_place(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
         if let Some(message) = self.message.clone() {
             let driver = Arc::clone(&self.driver);
             let finalized = if self.streaming {
@@ -1075,6 +1190,7 @@ impl Live {
             match finalized {
                 Some(Ok(())) => {
                     self.message = None;
+                    self.sent = Some(reply.text);
                     tracing::debug!(
                         event = "gateway_progress_rendered",
                         transport = %self.transport,
@@ -1082,7 +1198,7 @@ impl Live {
                         outcome = "ok",
                         "gateway.progress.rendered"
                     );
-                    return true;
+                    return Delivery::Delivered;
                 }
                 Some(Err(category)) => {
                     tracing::debug!(
@@ -1124,19 +1240,10 @@ impl Live {
         self.observe(outcome, "delete");
     }
 
-    async fn deliver(&mut self, reply: OutboundReply) -> bool {
+    async fn deliver(&mut self, reply: OutboundReply) -> Delivery {
         let driver = Arc::clone(&self.driver);
-        match driver.reply(&self.reply, reply).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::error!(
-                    event = "gateway_reply_failed",
-                    category = error.category(),
-                    "gateway.reply.failed"
-                );
-                false
-            }
-        }
+        self.sent = Some(reply.text.clone());
+        Delivery::of(driver.reply(&self.reply, reply).await)
     }
 
     async fn cleanup(&mut self) {
@@ -1227,6 +1334,28 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
     );
 }
 
+fn streamed_render(latest: &StreamedText, max_chars: usize) -> Option<StreamedText> {
+    if latest.text.is_empty() {
+        return None;
+    }
+    Some(StreamedText {
+        generation: latest.generation,
+        text: copy_cumulative(&latest.text, max_chars),
+        truncated: latest.text.as_str().chars().count() > max_chars,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static CUMULATIVE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn copy_cumulative(text: &ModelText, max_chars: usize) -> ModelText {
+    #[cfg(test)]
+    CUMULATIVE_COPIES.with(|copies| copies.set(copies.get() + 1));
+    text.truncated(max_chars)
+}
+
 fn ended(partial: &str, ending: &str) -> String {
     if partial.is_empty() {
         return ending.to_owned();
@@ -1234,8 +1363,6 @@ fn ended(partial: &str, ending: &str) -> String {
     format!("{partial}\n\n{ending}")
 }
 
-/// Single-tasked with one writer; nothing but this call's own deadline ever cancels an in-flight
-/// call, since a dropped HTTP future cannot retract bytes already sent.
 async fn run(
     pending: Pending,
     mut events: mpsc::Receiver<QueuedEvent>,
@@ -1257,7 +1384,7 @@ async fn run(
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
                 let delivered = pending.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
-                if delivered.accepted {
+                if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
                 return;
@@ -1266,7 +1393,7 @@ async fn run(
             event = events.recv() => match event {
                 Some(event) => match event.event {
                     ProgressEvent::Started { .. } => {
-                        let mut live = pending.open(Instant::now()).await;
+                        let mut live = pending.open(text.clone(), Instant::now()).await;
                         live.on_event(event).await;
                         break live;
                     }
@@ -1294,16 +1421,14 @@ async fn run(
             biased;
             request = &mut terminal => {
                 let Ok(request) = request else { break };
-                let latest = text.borrow_and_update().clone();
-                let delivered = surface.terminal(request.terminal, latest).await;
+                let delivered = surface.terminal(request.terminal).await;
                 acknowledge(request.done, delivered);
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
-                let latest = text.borrow_and_update().clone();
-                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by)), latest).await;
-                if delivered.accepted {
+                let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
+                if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
                 return;
@@ -1314,15 +1439,16 @@ async fn run(
                     tracing::info!(event = "gateway_session_stop_requested", transport = %surface.transport, via = "wall-clock", "gateway.session.stop.requested");
                 }
             }
+            () = surface.activity.fired() => {
+                surface.open_indicators().await;
+                surface.render(Line::Status, true).await;
+            }
             event = events.recv(), if events_open => match event {
                 Some(event) => surface.on_event(event).await,
                 None => events_open = false,
             },
             changed = text.changed(), if text_open => match changed {
-                Ok(()) => {
-                    let latest = text.borrow_and_update().clone();
-                    surface.on_text(latest).await;
-                }
+                Ok(()) => surface.on_text().await,
                 Err(_) => text_open = false,
             },
             () = surface.typing.due() => surface.renew_typing().await,
@@ -1342,8 +1468,8 @@ async fn run(
     coordination.finish();
 }
 
-fn acknowledge(done: oneshot::Sender<bool>, delivered: Delivered) {
-    if done.send(delivered.accepted).is_err() {
+fn acknowledge(done: oneshot::Sender<Delivery>, delivered: Delivery) {
+    if done.send(delivered).is_err() {
         tracing::debug!(
             event = "gateway_progress_terminal_unobserved",
             "gateway.progress.terminal.unobserved"

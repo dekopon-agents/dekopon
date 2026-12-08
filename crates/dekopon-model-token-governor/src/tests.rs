@@ -229,6 +229,26 @@ fn a_refusal_counts_reservations_in_flight_as_spent() {
 }
 
 #[test]
+fn an_up_to_reservation_clamps_to_what_other_reservations_leave_and_refuses_at_zero() {
+    let mut budget = budget(&specs()[1..2]);
+    let empty = budget.reserve_up_to(at(0), Tokens(0)).unwrap_err();
+    assert_eq!(empty.remaining, 100);
+    let first = budget.reserve_up_to(at(0), Tokens(60)).unwrap();
+    assert_eq!(first.tokens(), Tokens(60));
+    let second = budget.reserve_up_to(at(0), Tokens(60)).unwrap();
+    assert_eq!(second.tokens(), Tokens(40));
+    let refusal = budget.reserve_up_to(at(0), Tokens(1)).unwrap_err();
+    assert_eq!(refusal.remaining, 0);
+    budget.settle(first, at(0), Tokens(10));
+    assert_eq!(
+        budget.reserve_up_to(at(0), Tokens(80)).unwrap().tokens(),
+        Tokens(50)
+    );
+    let zero = budget.reserve_up_to(at(0), Tokens(0)).unwrap_err();
+    assert_eq!(zero.retry, Retry::Never);
+}
+
+#[test]
 fn settling_under_the_estimate_frees_the_difference() {
     let mut budget = budget(&specs()[1..2]);
     let reservation = budget.reserve(at(0), Tokens(90)).unwrap();
@@ -252,7 +272,6 @@ fn restore_never_clamps_history_to_boot() {
     assert_eq!(budget.statuses(at(expires))[0].1.used, Tokens(10));
 }
 
-/// splitmix64, so the sequence is the same on every run.
 struct Seeded(u64);
 
 impl Seeded {
@@ -350,7 +369,7 @@ fn the_refusal_reads_as_one_of_three_sentences() {
             Retry::After(Duration::from_secs(14 * 60 + 20))
         )
         .to_string(),
-        "I'm at 99% of my token budget (5-hour rolling window): 10 tokens left, this message needs about 100. Try again in 15 minutes."
+        "I'm at 99% of my token budget (5-hour rolling window): 10 tokens left and this message needs about 100. Try again in 15 minutes."
     );
     assert_eq!(
         refusal(
@@ -361,11 +380,11 @@ fn the_refusal_reads_as_one_of_three_sentences() {
             Retry::After(Duration::from_secs(2 * 3_600 + 60))
         )
         .to_string(),
-        "I'm over my token budget (daily window) by 1,200 tokens. It resets in 3 hours."
+        "I've used up my token budget (daily window), and then some: 1,200 tokens over. It resets in 3 hours."
     );
     assert_eq!(
         refusal(MeterKind::Credit, 100_000, 100_000, 180_000, Retry::Never).to_string(),
-        "This message needs about 180,000 tokens, more than my whole 100,000-token budget (credit bucket). It can't run as is."
+        "This message needs about 180,000 tokens, more than my whole 100,000-token budget (credit bucket). Too big to run; try a smaller ask."
     );
 }
 
@@ -380,12 +399,23 @@ fn a_guest_refusal_speaks_of_the_agent() {
     );
     assert_eq!(
         near.for_guest().to_string(),
-        "The agent gylmar is at 99% of its token budget (5-hour session window): 10 tokens left, this request needs about 100. Try again in 2 minutes."
+        "The agent gylmar is at 99% of its token budget (5-hour session window): 10 tokens left and this request needs about 100. Try again in 2 minutes."
     );
     let never = refusal(MeterKind::Credit, 100, 100, 180, Retry::Never);
     assert_eq!(
         never.for_guest().to_string(),
-        "This request needs about 180 tokens, more than the agent gylmar's whole 100-token budget (credit bucket). It can't run as is."
+        "This request needs about 180 tokens, more than the agent gylmar's whole 100-token budget (credit bucket). Too big to run; try a smaller ask."
+    );
+    let over = refusal(
+        MeterKind::Fixed { period: hours(24) },
+        100_000,
+        -1_200,
+        100,
+        Retry::After(Duration::from_secs(2 * 3_600 + 60)),
+    );
+    assert_eq!(
+        over.for_guest().to_string(),
+        "The agent gylmar has used up its token budget (daily window), and then some: 1,200 tokens over. It resets in 3 hours."
     );
 }
 
@@ -490,6 +520,7 @@ fn a_settled_call_charges_once_and_emits_one_record() {
         input_tokens: Some(120),
         output_tokens: Some(30),
         cached_input_tokens: Some(100),
+        cache_write_tokens: Some(0),
         ..ModelUsage::default()
     });
     admission.settle(Outcome::Succeeded);

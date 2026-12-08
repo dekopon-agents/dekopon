@@ -13,17 +13,20 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::Read as _,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use dekopon_broker_protocol::DerivedAsset;
 use dekopon_capability::{AuthorizedInvocation, ChatSlotValues, ExecutionConstraints};
-use dekopon_core::{CapabilityId, ProviderId};
+use dekopon_core::{CapabilityId, ProviderId, offload};
+use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
 };
-use dekopon_storage_host::{StorageEvidence, StorageGrant, StorageHost};
+use dekopon_storage_host::{StorageEvidence, StorageGrant, StorageHost, StorageLimits};
 pub use host::ProviderConflicts;
 use host::{
     CommandExport, CommandExportProblem, ConflictScan, EngineError, RUN_COMMAND_EXPORT,
@@ -40,6 +43,7 @@ use wasmtime::{Engine, Store};
 pub mod asset;
 mod clock;
 mod cwasm;
+mod derivation;
 pub mod host;
 mod http;
 mod memory;
@@ -56,9 +60,12 @@ mod storage;
 mod test_component_memo;
 use clock::ClockState;
 pub use dekopon_broker_protocol::{Streams, UpcallStdin, UpcallStreams};
-pub use dekopon_http_host::{HttpRequestFacts, PolicyViolation, RequestAuthorizer};
+pub use dekopon_http_host::{
+    HttpRequestFacts, PolicyViolation, ReachableDestinationSettings, RequestAuthorizer,
+    reachable_destination_settings,
+};
 pub use http::{
-    BoundCredential, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
+    BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
     NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts, destinations_cover,
 };
 use http::{HttpCeilings, HttpState};
@@ -127,12 +134,8 @@ pub const DEFAULT_MAX_HTTP_REQUEST_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_HTTP_HEADERS: usize = 128;
 pub const DEFAULT_MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-/// Fuel is set high enough that durable-memory compaction's multi-megabyte rewrite completes
-/// without trapping before the wall-clock deadline does.
 pub const DEFAULT_FUEL: u64 = 8_000_000_000;
 pub const DEFAULT_MAX_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bounds guest memory across all live stores, since max_memory_bytes only bounds one; set it to
-/// null for the old unbounded behavior.
 pub const DEFAULT_MAX_TOTAL_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -150,6 +153,7 @@ pub struct BrokerHostLimits {
     pub max_http_headers: usize,
     pub max_http_header_bytes: usize,
     pub fuel: u64,
+    pub fuel_by_capability: BTreeMap<CapabilityId, NonZeroU64>,
     pub max_timeout: Duration,
 }
 
@@ -169,6 +173,7 @@ impl Default for BrokerHostLimits {
             max_http_headers: DEFAULT_MAX_HTTP_HEADERS,
             max_http_header_bytes: DEFAULT_MAX_HTTP_HEADER_BYTES,
             fuel: DEFAULT_FUEL,
+            fuel_by_capability: BTreeMap::new(),
             max_timeout: DEFAULT_MAX_TIMEOUT,
         }
     }
@@ -193,20 +198,22 @@ pub enum CompiledCacheMode {
     Publisher,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HttpDestinationOptions<'a> {
+    pub plaintext_hosts: &'a PlaintextHosts,
+    pub extra_ca_bundles: &'a [Vec<u8>],
+    pub non_public_https: &'a [NonPublicHttpsAuthority],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerHostOptions {
-    /// None compiles without a cache; the operator must not modify these mapped files while the
-    /// registry is alive, since hashes are checked once at startup.
     pub cwasm_dir: Option<PathBuf>,
     pub compiled_cache_mode: CompiledCacheMode,
     pub max_total_memory_bytes: Option<usize>,
     pub plaintext_hosts: PlaintextHosts,
     pub extra_ca_bundles: Arc<Vec<Vec<u8>>>,
-    /// Exact private HTTPS destinations; never populated from provider input.
     pub non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
-    /// JSON settings keyed by provider ID; readable only by that provider during invoke.
     pub provider_settings: Arc<BTreeMap<ProviderId, String>>,
-    /// Fixed guest clock for test invocations; host deadlines remain monotonic.
     pub test_clock: Option<std::time::SystemTime>,
     pub loopback_https_pin: Option<dekopon_http_host::LoopbackHttpsPin>,
 }
@@ -313,9 +320,15 @@ impl From<LockedProviderSource> for ProviderSource {
     }
 }
 
-/// Capped independently of the fuel ceiling so a store holding huge fuel still yields to the
-/// executor often enough for the wall-clock deadline to fire.
 const MAX_FUEL_YIELD_INTERVAL: u64 = 10_000;
+
+const fn fuel_yield_interval(fuel: u64) -> u64 {
+    if fuel < MAX_FUEL_YIELD_INTERVAL {
+        fuel
+    } else {
+        MAX_FUEL_YIELD_INTERVAL
+    }
+}
 
 // Bounds one word's cached `--help` page: enough for a top-level usage/subcommand listing, not
 // enough for a runaway component to bloat every session's baked-in prompt prefix.
@@ -324,11 +337,14 @@ const MAX_COMMAND_WORD_HELP_BYTES: usize = 2048;
 impl BrokerHostLimits {
     #[must_use]
     pub const fn fuel_yield_interval(&self) -> u64 {
-        if self.fuel < MAX_FUEL_YIELD_INTERVAL {
-            self.fuel
-        } else {
-            MAX_FUEL_YIELD_INTERVAL
-        }
+        fuel_yield_interval(self.fuel)
+    }
+
+    #[must_use]
+    pub fn fuel_for_capability(&self, capability: &CapabilityId) -> u64 {
+        self.fuel_by_capability
+            .get(capability)
+            .map_or(self.fuel, |fuel| fuel.get())
     }
 
     fn store_bounds(&self) -> StoreLimits {
@@ -382,6 +398,11 @@ pub struct BrokerInvocationOutput {
     pub http_calls: Vec<HttpCallEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<StorageEvidence>,
+}
+
+struct StoreProfile<'a> {
+    provider: &'a str,
+    fuel: u64,
 }
 
 struct Runtime {
@@ -456,6 +477,26 @@ impl Runtime {
         clock: ClockState,
         settings: SettingsState,
     ) -> Result<Store<StoreState>, BrokerHostError> {
+        self.store_with_fuel(
+            StoreProfile {
+                provider,
+                fuel: self.limits.fuel,
+            },
+            http,
+            storage,
+            clock,
+            settings,
+        )
+    }
+
+    fn store_with_fuel(
+        &self,
+        StoreProfile { provider, fuel }: StoreProfile<'_>,
+        http: HttpState,
+        storage: storage::StorageState,
+        clock: ClockState,
+        settings: SettingsState,
+    ) -> Result<Store<StoreState>, BrokerHostError> {
         let mut store = Store::new(
             &self.engine,
             StoreState {
@@ -477,10 +518,10 @@ impl Runtime {
         );
         store.limiter(|state| &mut state.limits);
         store
-            .set_fuel(self.limits.fuel)
+            .set_fuel(fuel)
             .map_err(|source| BrokerHostError::Store { source })?;
         store
-            .fuel_async_yield_interval(Some(self.limits.fuel_yield_interval()))
+            .fuel_async_yield_interval(Some(fuel_yield_interval(fuel)))
             .map_err(|source| BrokerHostError::Store { source })?;
         tracing::Span::current().record("stores", 1_u64);
         Ok(store)
@@ -506,8 +547,6 @@ struct StoreState {
     limits: memory::MemoryLimiter,
     http: HttpState,
     storage: storage::StorageState,
-    /// Granted only in an invocation's store, where it also gates entropy; descriptions and command
-    /// runs are pure.
     clock: ClockState,
     settings: SettingsState,
     stdio: stdio::StdioState,
@@ -574,11 +613,13 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.assets.reject(if self.http.client.asset_over_budget() {
-                    bindings::dekopon::asset::asset::ErrorCode::OverBudget
-                } else {
-                    bindings::dekopon::asset::asset::ErrorCode::Io
-                });
+                if self.http.client.asset_over_budget() {
+                    self.assets
+                        .reject(bindings::dekopon::asset::asset::ErrorCode::OverBudget);
+                } else if self.http.client.asset_spool_failed() {
+                    self.assets
+                        .reject(bindings::dekopon::asset::asset::ErrorCode::Io);
+                }
                 return Ok(Err(http::map_error(error)));
             }
         };
@@ -638,6 +679,7 @@ struct CompiledComponent {
     artifact_bytes: u64,
     artifact_sha256: String,
     compile_ms: u64,
+    publication: Option<cwasm::Publication>,
     pre: bindings::ProviderPre<StoreState>,
     command_export: CommandExport,
 }
@@ -725,7 +767,7 @@ fn prepare_component(
     );
     let expected_provider_id = source.expected.map(|expected| expected.provider_id);
     let source = source.path;
-    let component = match &runtime.cwasm {
+    let (component, publication) = match &runtime.cwasm {
         Some(cache) => match runtime.compiled_cache_mode {
             CompiledCacheMode::Reader => match cache
                 .load(&runtime.engine, &artifact.sha256)
@@ -733,7 +775,7 @@ fn prepare_component(
                     path: source.clone(),
                     source: error,
                 })? {
-                cwasm::Lookup::Mapped(component) => component,
+                cwasm::Lookup::Mapped(component) => (component, Some(cwasm::Publication::Hit)),
                 cwasm::Lookup::Missing => {
                     return Err(BrokerHostError::CompiledArtifactMissing {
                         path: source,
@@ -743,6 +785,7 @@ fn prepare_component(
             },
             CompiledCacheMode::Publisher => cache
                 .publish_component(&runtime.engine, &bytes, &artifact.sha256)
+                .map(|(component, publication)| (component, Some(publication)))
                 .map_err(|error| BrokerHostError::CompiledArtifact {
                     path: source.clone(),
                     source: error,
@@ -756,6 +799,7 @@ fn prepare_component(
                 &bytes,
             )
         })
+        .map(|component| (component, None))
         .map_err(|error| BrokerHostError::Compile {
             path: source.clone(),
             source: error,
@@ -777,6 +821,7 @@ fn prepare_component(
         artifact_bytes: artifact.bytes,
         artifact_sha256: artifact.sha256,
         compile_ms: 0,
+        publication,
         pre,
         command_export,
     })
@@ -865,6 +910,7 @@ impl BrokerWasmProvider {
         compiled: CompiledComponent,
     ) -> Result<Self, BrokerHostError> {
         let CompiledComponent {
+            publication: _,
             source,
             expected_provider_id,
             artifact_bytes,
@@ -949,8 +995,6 @@ impl BrokerWasmProvider {
         Ok(provider)
     }
 
-    /// Runs before authorization, so a host-import attempt here is refused rather than trusted; it
-    /// is import-free, timed out, and input/output-capped like describe.
     pub async fn run_command(
         &self,
         argv: &[String],
@@ -1032,7 +1076,7 @@ impl BrokerWasmProvider {
                     operation: format!("{RUN_COMMAND_EXPORT} {}", self.manifest.id),
                     timeout_ms: operation_timeout.as_millis() as u64,
                 });
-        record_store_outcome(&mut store, self.runtime.limits.fuel);
+        record_store_outcome(&mut store, Some(self.runtime.limits.fuel));
         // Check refused host reads before the trap surfaces or their cause is lost.
         if store.data().clock.attempted() || store.data().settings.attempted() {
             return Err(BrokerHostError::RunCommandUsedHostImport {
@@ -1058,9 +1102,6 @@ impl BrokerWasmProvider {
         Ok(output)
     }
 
-    /// Rendered once per provider at load and mapped to every word it declares, since
-    /// `run-command` takes no word and no host import, so the page is a pure function of the
-    /// component bytes; a failed render omits them all rather than failing the load.
     async fn render_command_word_help(&self) -> BTreeMap<String, String> {
         if self.manifest.command_words.is_empty() {
             return BTreeMap::new();
@@ -1138,18 +1179,18 @@ impl BrokerWasmProvider {
         directory: Option<dekopon_http_host::asset::AssetDirectory>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
         validate_authorized_constraints(constraints, &self.runtime.limits)?;
-        if !self
+        let Some(declared) = self
             .manifest
             .capabilities
             .iter()
-            .any(|candidate| &candidate.id == capability)
-        {
+            .find(|candidate| &candidate.id == capability)
+        else {
             return Err(BrokerHostError::ProviderDoesNotImplement {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
             }
             .into());
-        }
+        };
         if !input.is_object() {
             return Err(BrokerHostError::InputNotObject {
                 capability: capability.clone(),
@@ -1166,6 +1207,30 @@ impl BrokerWasmProvider {
             }
             .into());
         }
+
+        let settings = test_imports
+            .and_then(|imports| imports.settings.clone())
+            .or_else(|| {
+                self.runtime
+                    .provider_settings
+                    .get(&self.manifest.id)
+                    .cloned()
+            });
+        let derivable = match declared.reuse {
+            Reuse::Derived => derivation::Derivable::for_invocation(
+                &derivation::Origin {
+                    provider: self.manifest.id.as_str(),
+                    capability: capability.as_str(),
+                    artifact_sha256: &self.artifact_sha256,
+                    settings: settings.as_deref(),
+                },
+                input,
+                constraints,
+                &assets,
+            ),
+            Reuse::Never => None,
+        };
+        let reused = derivable.as_ref().and_then(derivation::Derivable::retained);
 
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
@@ -1197,8 +1262,13 @@ impl BrokerWasmProvider {
             storage::StorageState::disabled,
             storage::StorageState::active,
         );
-        let mut store = self.runtime.store_for_provider(
-            self.manifest.id.as_str(),
+        let fuel = self.runtime.limits.fuel_for_capability(capability);
+        tracing::Span::current().record("fuel.limit", fuel);
+        let mut store = self.runtime.store_with_fuel(
+            StoreProfile {
+                provider: self.manifest.id.as_str(),
+                fuel,
+            },
             http,
             storage_state,
             ClockState::invoke(
@@ -1206,16 +1276,7 @@ impl BrokerWasmProvider {
                     .and_then(|imports| imports.clock)
                     .or(self.runtime.test_clock),
             ),
-            SettingsState::invoke(
-                test_imports
-                    .and_then(|imports| imports.settings.clone())
-                    .or_else(|| {
-                        self.runtime
-                            .provider_settings
-                            .get(&self.manifest.id)
-                            .cloned()
-                    }),
-            ),
+            SettingsState::invoke(settings),
         )?;
         let cancel = assets.cancel.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
@@ -1244,6 +1305,7 @@ impl BrokerWasmProvider {
                 &mut store,
                 capability,
                 &input_json,
+                reused,
                 constraints,
                 operation_timeout,
                 cancel,
@@ -1263,6 +1325,9 @@ impl BrokerWasmProvider {
             executed = Err(BrokerHostError::AssetOverBudget);
         }
         record_stream_trace(&store.data().stdio);
+        if derivable.is_some() {
+            tracing::Span::current().record("asset.reused", reused.is_some());
+        }
         let stderr = store.data_mut().stdio.take_stderr();
         executed = match executed {
             Ok(0) => Ok(0),
@@ -1278,18 +1343,14 @@ impl BrokerWasmProvider {
         if let Err(source) = store.data_mut().storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
-        record_store_outcome(&mut store, self.runtime.limits.fuel);
+        record_store_outcome(&mut store, initial_fuel);
         store.data_mut().limits.finish(match &executed {
             Ok(_) => "succeeded",
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
             Err(BrokerHostError::PeerDisconnected) => "peer-disconnected",
             Err(BrokerHostError::MemoryBudgetExhausted { .. }) => "host-memory-budget",
-            Err(BrokerHostError::Invoke { source, .. })
-                if source.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) =>
-            {
-                "fuel-exhausted"
-            }
+            Err(error) if error.is_fuel_exhausted() => "fuel-exhausted",
             Err(BrokerHostError::Invoke { .. }) => "trap",
             Err(BrokerHostError::Instantiate { .. }) => "instantiation-error",
             Err(_) => "host-error",
@@ -1298,14 +1359,23 @@ impl BrokerWasmProvider {
         let storage = data.storage.take_evidence();
         let http_calls = data.http.into_evidence();
         match executed {
-            Ok(_) => Ok(BrokerInvocationOutput {
-                provider: self.manifest.id.clone(),
-                capability: capability.clone(),
-                stderr,
-                assets: data.assets.finish(),
-                http_calls,
-                storage,
-            }),
+            Ok(_) => {
+                let mut assets = data.assets.finish();
+                if let Some(derivable) = derivable
+                    && derivable.retained().is_none()
+                    && let Some(stdout) = data.stdio.stdout_trace.complete()
+                {
+                    derivable.mark_output(&mut assets, stdout);
+                }
+                Ok(BrokerInvocationOutput {
+                    provider: self.manifest.id.clone(),
+                    capability: capability.clone(),
+                    stderr,
+                    assets,
+                    http_calls,
+                    storage,
+                })
+            }
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
                 http_calls,
@@ -1323,12 +1393,29 @@ impl BrokerWasmProvider {
         store: &mut Store<StoreState>,
         capability: &CapabilityId,
         input_json: &str,
+        reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
+            if let Some(retained) = reused {
+                let stdio = &mut store.data_mut().stdio;
+                if stdio
+                    .write_stdout(retained.derivation.stdout.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    stdio.append_stderr("output-closed: stdout's reader has gone\n");
+                    return Ok(Err(141));
+                }
+                stdio.append_stderr(&format!(
+                    "chat-asset:{} reused from an earlier identical call, not sent\n",
+                    retained.id
+                ));
+                return Ok(Ok(()));
+            }
             let bindings = self
                 .pre
                 .instantiate_async(&mut *store)
@@ -1411,11 +1498,26 @@ impl BrokerWasmProvider {
 }
 
 #[derive(Clone, Debug)]
+enum Storage {
+    Host(StorageHost),
+    Validation(StorageLimits),
+}
+
+#[derive(Clone, Debug)]
 pub struct BrokerProviderRegistry {
     providers: Vec<BrokerWasmProvider>,
     routes: BTreeMap<CapabilityId, usize>,
-    storage_host: Option<StorageHost>,
+    storage: Option<Storage>,
     assets: Option<dekopon_http_host::asset::AssetDirectory>,
+    #[cfg(feature = "native-test")]
+    test_imports: Option<TestImports>,
+    compiled_cache: CompiledCacheCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompiledCacheCounts {
+    pub hits: usize,
+    pub misses: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1432,11 +1534,11 @@ pub async fn precompile(
     cwasm_dir: PathBuf,
 ) -> Result<PrecompileReport, BrokerHostError> {
     let parent = tracing::Span::current();
-    tokio::task::spawn_blocking(move || {
-        parent.in_scope(|| precompile_sources(&sources, &cwasm_dir))
-    })
-    .await
-    .map_err(|source| BrokerHostError::PrecompileWorker { source })?
+    offload(move || parent.in_scope(|| precompile_sources(&sources, &cwasm_dir)))
+        .await
+        .map_err(|source| BrokerHostError::PrecompileWorker {
+            source: dekopon_core::TaskOutcome::from(source),
+        })?
 }
 
 fn precompile_sources(
@@ -1517,12 +1619,44 @@ impl BrokerProviderRegistry {
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
+        Self::load_paths(sources, limits, storage_host.map(Storage::Host), options).await
+    }
+
+    pub async fn load_for_validation<I, P>(
+        sources: I,
+        limits: BrokerHostLimits,
+        storage_limits: StorageLimits,
+        options: &BrokerHostOptions,
+    ) -> Result<Self, BrokerHostError>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        Self::load_paths(
+            sources,
+            limits,
+            Some(Storage::Validation(storage_limits)),
+            options,
+        )
+        .await
+    }
+
+    async fn load_paths<I, P>(
+        sources: I,
+        limits: BrokerHostLimits,
+        storage: Option<Storage>,
+        options: &BrokerHostOptions,
+    ) -> Result<Self, BrokerHostError>
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
         Self::load_sources(
             sources
                 .into_iter()
                 .map(|source| ProviderSource::from(source.into())),
             limits,
-            storage_host,
+            storage,
             options,
         )
         .await
@@ -1540,7 +1674,25 @@ impl BrokerProviderRegistry {
         Self::load_sources(
             sources.into_iter().map(ProviderSource::from),
             limits,
-            storage_host,
+            storage_host.map(Storage::Host),
+            options,
+        )
+        .await
+    }
+
+    pub async fn load_locked_for_validation<I>(
+        sources: I,
+        limits: BrokerHostLimits,
+        storage_limits: StorageLimits,
+        options: &BrokerHostOptions,
+    ) -> Result<Self, BrokerHostError>
+    where
+        I: IntoIterator<Item = LockedProviderSource>,
+    {
+        Self::load_sources(
+            sources.into_iter().map(ProviderSource::from),
+            limits,
+            Some(Storage::Validation(storage_limits)),
             options,
         )
         .await
@@ -1549,7 +1701,7 @@ impl BrokerProviderRegistry {
     async fn load_sources<I>(
         sources: I,
         limits: BrokerHostLimits,
-        storage_host: Option<StorageHost>,
+        storage: Option<Storage>,
         options: &BrokerHostOptions,
     ) -> Result<Self, BrokerHostError>
     where
@@ -1564,6 +1716,7 @@ impl BrokerProviderRegistry {
             outcome = tracing::field::Empty
         );
         let started = Instant::now();
+        let mut compiled_cache = CompiledCacheCounts::default();
         let result = async {
             if sources.is_empty() {
                 return Err(BrokerHostError::NoProviders);
@@ -1575,13 +1728,20 @@ impl BrokerProviderRegistry {
                 let task_runtime = Arc::clone(&runtime);
                 let task_source = source.clone();
                 let span = tracing::Span::current();
-                let compiling = tokio::task::spawn_blocking(move || {
+                let compiling = offload(move || {
                     span.in_scope(|| compile_component(&task_runtime, task_source))
                 });
                 let compiled = compiling.await.map_err(|join| BrokerHostError::Compile {
                     path: source.path,
-                    source: wasmtime::Error::new(join),
+                    source: wasmtime::Error::new(dekopon_core::TaskOutcome::from(join)),
                 })??;
+                match compiled.publication {
+                    Some(cwasm::Publication::Hit) => compiled_cache.hits += 1,
+                    Some(cwasm::Publication::Compiled | cwasm::Publication::Repaired) => {
+                        compiled_cache.misses += 1;
+                    }
+                    None => {}
+                }
                 let provider = BrokerWasmProvider::load(Arc::clone(&runtime), compiled).await?;
                 scan.record(&provider.manifest, providers.len());
                 providers.push(provider);
@@ -1595,8 +1755,11 @@ impl BrokerProviderRegistry {
             Ok(Self {
                 providers,
                 routes,
-                storage_host,
+                storage,
                 assets: None,
+                #[cfg(feature = "native-test")]
+                test_imports: None,
+                compiled_cache,
             })
         }
         .instrument(span.clone())
@@ -1609,8 +1772,21 @@ impl BrokerProviderRegistry {
         };
         span.record("elapsed_us", elapsed_us);
         span.record("outcome", outcome);
-        span.in_scope(|| tracing::info!(elapsed_us, outcome, "provider.registry.loaded"));
+        span.in_scope(|| {
+            tracing::info!(
+                elapsed_us,
+                outcome,
+                compiled_cache_hits = compiled_cache.hits,
+                compiled_cache_misses = compiled_cache.misses,
+                "provider.registry.loaded"
+            );
+        });
         result
+    }
+
+    #[must_use]
+    pub const fn compiled_cache_counts(&self) -> CompiledCacheCounts {
+        self.compiled_cache
     }
 
     #[must_use]
@@ -1738,8 +1914,34 @@ impl BrokerProviderRegistry {
     }
 
     #[must_use]
+    pub fn http_destination_options(&self) -> HttpDestinationOptions<'_> {
+        let runtime = &self
+            .providers
+            .first()
+            .expect("a registry is constructed with at least one provider")
+            .runtime;
+        HttpDestinationOptions {
+            plaintext_hosts: &runtime.plaintext_hosts,
+            extra_ca_bundles: &runtime.extra_ca_bundles,
+            non_public_https: &runtime.non_public_https,
+        }
+    }
+
+    #[must_use]
     pub fn storage_host(&self) -> Option<StorageHost> {
-        self.storage_host.clone()
+        match &self.storage {
+            Some(Storage::Host(host)) => Some(host.clone()),
+            Some(Storage::Validation(_)) | None => None,
+        }
+    }
+
+    #[must_use]
+    pub fn storage_limits(&self) -> Option<&StorageLimits> {
+        match &self.storage {
+            Some(Storage::Host(host)) => Some(host.limits()),
+            Some(Storage::Validation(limits)) => Some(limits),
+            None => None,
+        }
     }
 
     #[must_use]
@@ -1774,7 +1976,7 @@ impl BrokerProviderRegistry {
         &self,
         constraints: &ExecutionConstraints,
     ) -> Result<(), BrokerHostError> {
-        if constraints.storage.is_some() && self.storage_host.is_none() {
+        if constraints.storage.is_some() && self.storage.is_none() {
             return Err(BrokerHostError::StorageDisabled);
         }
         let runtime = &self
@@ -1785,8 +1987,6 @@ impl BrokerProviderRegistry {
         validate_authorized_constraints(constraints, &runtime.limits)
     }
 
-    /// The credential stays separate from the authorization, which must remain safely renderable as
-    /// evidence; a secret can't share that container, and the guest never observes it.
     pub async fn invoke(
         &self,
         authorized: AuthorizedInvocation,
@@ -1803,6 +2003,19 @@ impl BrokerProviderRegistry {
         .await
     }
 
+    #[cfg(feature = "native-test")]
+    #[must_use]
+    pub fn with_test_http_transport(
+        mut self,
+        transport: dekopon_http_host::test_transport::Transport,
+    ) -> Self {
+        self.test_imports = Some(TestImports {
+            http_transport: Some(transport),
+            ..TestImports::default()
+        });
+        self
+    }
+
     pub async fn invoke_with_storage(
         &self,
         authorized: AuthorizedInvocation,
@@ -1811,6 +2024,10 @@ impl BrokerProviderRegistry {
         invocation: HttpInvocation,
         assets: asset::AssetInputs,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
+        #[cfg(feature = "native-test")]
+        let test_imports = self.test_imports.as_ref();
+        #[cfg(not(feature = "native-test"))]
+        let test_imports = None;
         self.invoke_authorized(
             authorized,
             credential,
@@ -1818,7 +2035,7 @@ impl BrokerProviderRegistry {
             invocation.slots,
             invocation.authorizer,
             assets,
-            None,
+            test_imports,
         )
         .await
     }
@@ -1893,7 +2110,7 @@ impl BrokerProviderRegistry {
             (Some(_), None) => return Err(BrokerHostError::MissingStorageGrant.into()),
             #[allow(
                 clippy::map_err_ignore,
-                reason = "a `JoinError` from `spawn_blocking` distinguishes only a panic from \
+                reason = "an offload join failure distinguishes only a panic from \
                           runtime cancellation, and the panic hook has already printed the panic \
                           with its location; `storage::StorageState::call` classes the same \
                           failure as `Io` for the same reason"
@@ -1910,12 +2127,10 @@ impl BrokerProviderRegistry {
                     return Err(BrokerHostError::StorageGrantMismatch.into());
                 }
                 let host = self
-                    .storage_host
-                    .as_ref()
-                    .ok_or(BrokerHostError::StorageDisabled)?
-                    .clone();
+                    .storage_host()
+                    .ok_or(BrokerHostError::StorageDisabled)?;
                 Some(
-                    tokio::task::spawn_blocking(move || host.begin(grant))
+                    offload(move || host.begin(grant))
                         .await
                         .map_err(|_| BrokerHostError::Storage {
                             source: dekopon_storage_host::StorageHostError::Io,
@@ -1939,7 +2154,9 @@ impl BrokerProviderRegistry {
             storage = tracing::field::Empty,
             stores = tracing::field::Empty,
             instantiations = tracing::field::Empty,
+            fuel.limit = tracing::field::Empty,
             fuel.consumed = tracing::field::Empty,
+            asset.reused = tracing::field::Empty,
         );
         let input = dekopon_core::bounded_display(&proposal.input);
         span.record("input", tracing::field::display(input.text()));
@@ -1980,11 +2197,11 @@ fn record_stream_trace(stream: &stdio::StdioState) {
     }
 }
 
-fn record_store_outcome(store: &mut Store<StoreState>, supplied: u64) {
+fn record_store_outcome(store: &mut Store<StoreState>, supplied: Option<u64>) {
     let span = tracing::Span::current();
     span.record("instantiations", store.data().instantiations);
     let remaining = store.get_fuel().ok();
-    if let Some(remaining) = remaining {
+    if let Some((supplied, remaining)) = supplied.zip(remaining) {
         span.record("fuel.consumed", supplied.saturating_sub(remaining));
     }
     store.data_mut().limits.record_remaining_fuel(remaining);
@@ -2056,7 +2273,7 @@ async fn describe_component(
                 operation: format!("describe {}", source.display()),
                 timeout_ms: operation_timeout.as_millis() as u64,
             });
-    record_store_outcome(&mut store, runtime.limits.fuel);
+    record_store_outcome(&mut store, Some(runtime.limits.fuel));
     // Check refused host reads before the trap surfaces or their cause is lost.
     if store.data().clock.attempted() || store.data().settings.attempted() {
         return Err(BrokerHostError::DescribeUsedHostImport {
@@ -2307,7 +2524,7 @@ pub enum BrokerHostError {
     #[error("precompile worker failed")]
     PrecompileWorker {
         #[source]
-        source: tokio::task::JoinError,
+        source: dekopon_core::TaskOutcome,
     },
     #[error(
         "guest memory growth exceeds the {maximum}-byte aggregate guest memory ceiling; \
@@ -2454,6 +2671,17 @@ pub enum BrokerHostError {
         #[source]
         source: stdio::StdioAdmissionError,
     },
+}
+
+impl BrokerHostError {
+    #[must_use]
+    pub fn is_fuel_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Invoke { source, .. } | Self::Instantiate { source, .. }
+                if source.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel)
+        )
+    }
 }
 
 #[cfg(test)]

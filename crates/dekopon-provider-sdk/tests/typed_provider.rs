@@ -7,18 +7,18 @@ use std::rc::Rc;
 
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
-    Capability, Code, Failure, ManifestError, NativeExit, NativeStdio, Proposal, Provider,
-    SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin,
+    Capability, Code, Failure, ManifestError, NativeExit, NativeStdio, Port, Proposal, Provider,
+    SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin, with_port,
 };
 use dekopon_provider_sdk::{
-    CommandRunOutcome, ComponentFailure, EffectKind, RiskLevel, SecretUseProposal,
+    CommandRunOutcome, ComponentFailure, EffectKind, Reuse, RiskLevel, SecretUseProposal,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const DRN: &str = "drn:com.example:secret:prod:api/token";
+const DRN: &str = "drn:secret:api/token";
 
 struct Fixture;
 
@@ -201,6 +201,7 @@ impl Capability for Count {
     const DESCRIPTION: &'static str = "Counts characters";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
+    const REUSE: Reuse = Reuse::Derived;
     type Input = CountInput;
     type Needs = ();
     type Error = CountFailure;
@@ -268,44 +269,78 @@ impl Capability for ClockRead {
     }
 }
 
-#[test]
-fn native_fake_port_reaches_typed_dispatch_and_restores_after_return() {
-    use dekopon_provider_sdk::provider::{Port, with_port};
-    struct Fake;
-    impl Port for Fake {
-        fn now_unix_millis(&mut self) -> u64 {
-            123
-        }
-        fn now_nanos(&mut self) -> u64 {
-            0
-        }
-        fn fill_random(&mut self, out: &mut [u8]) {
-            out.fill(0xa5);
-        }
-        fn settings(&mut self) -> Option<String> {
-            None
-        }
-        fn send(
-            &mut self,
-            _: dekopon_provider_sdk::provider::Request,
-        ) -> Result<
-            dekopon_provider_sdk::provider::Response,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            unreachable!()
-        }
-        fn stream(
-            &mut self,
-            _: dekopon_provider_sdk::provider::StreamedRequest<'_>,
-        ) -> Result<
-            dekopon_provider_sdk::provider::StreamedResponse,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            unreachable!()
+enum FakePort {
+    Clock,
+    Http,
+    Settings,
+}
+
+impl Port for FakePort {
+    fn now_unix_millis(&mut self) -> u64 {
+        match self {
+            Self::Clock | Self::Http => 123,
+            Self::Settings => unreachable!(),
         }
     }
+
+    fn now_nanos(&mut self) -> u64 {
+        match self {
+            Self::Clock | Self::Http => 0,
+            Self::Settings => unreachable!(),
+        }
+    }
+
+    fn fill_random(&mut self, out: &mut [u8]) {
+        match self {
+            Self::Clock | Self::Http => out.fill(0xa5),
+            Self::Settings => unreachable!(),
+        }
+    }
+
+    fn settings(&mut self) -> Option<String> {
+        match self {
+            Self::Clock | Self::Http => None,
+            Self::Settings => Some("\"valid\"".to_owned()),
+        }
+    }
+
+    fn send(
+        &mut self,
+        request: dekopon_provider_sdk::provider::Request,
+    ) -> Result<dekopon_provider_sdk::provider::Response, dekopon_provider_sdk::provider::HttpError>
+    {
+        match self {
+            Self::Http => {
+                assert_eq!(request.uri, "https://example.test/");
+                Ok(dekopon_provider_sdk::provider::Response {
+                    status: 202,
+                    headers: vec![],
+                    body: vec![],
+                })
+            }
+            Self::Clock | Self::Settings => unreachable!(),
+        }
+    }
+
+    fn stream(
+        &mut self,
+        _: dekopon_provider_sdk::provider::StreamedRequest<'_>,
+    ) -> Result<
+        dekopon_provider_sdk::provider::StreamedResponse,
+        dekopon_provider_sdk::provider::HttpError,
+    > {
+        unreachable!()
+    }
+}
+
+#[test]
+fn native_fake_port_reaches_typed_dispatch_and_restores_after_return() {
     assert_eq!(
-        with_port(Fake, || call::<ClockFixture>("clock-fixture.read", "{}")).stdout,
+        with_port(FakePort::Clock, || call::<ClockFixture>(
+            "clock-fixture.read",
+            "{}"
+        ))
+        .stdout,
         "123\n"
     );
 }
@@ -431,51 +466,20 @@ http_provider!(
 
 #[test]
 fn native_http_and_http_clock_tuple_reach_the_fake_port() {
-    use dekopon_provider_sdk::provider::{Port, with_port};
-    struct Fake;
-    impl Port for Fake {
-        fn now_unix_millis(&mut self) -> u64 {
-            123
-        }
-        fn now_nanos(&mut self) -> u64 {
-            0
-        }
-        fn fill_random(&mut self, out: &mut [u8]) {
-            out.fill(0xa5);
-        }
-        fn settings(&mut self) -> Option<String> {
-            None
-        }
-        fn send(
-            &mut self,
-            request: dekopon_provider_sdk::provider::Request,
-        ) -> Result<
-            dekopon_provider_sdk::provider::Response,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            assert_eq!(request.uri, "https://example.test/");
-            Ok(dekopon_provider_sdk::provider::Response {
-                status: 202,
-                headers: vec![],
-                body: vec![],
-            })
-        }
-        fn stream(
-            &mut self,
-            _: dekopon_provider_sdk::provider::StreamedRequest<'_>,
-        ) -> Result<
-            dekopon_provider_sdk::provider::StreamedResponse,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            unreachable!()
-        }
-    }
     assert_eq!(
-        with_port(Fake, || call::<HttpFixture>("native-http.send", "{}")).stdout,
+        with_port(FakePort::Http, || call::<HttpFixture>(
+            "native-http.send",
+            "{}"
+        ))
+        .stdout,
         "202\n"
     );
     assert_eq!(
-        with_port(Fake, || call::<HttpClockFixture>("native-http.send", "{}")).stdout,
+        with_port(FakePort::Http, || call::<HttpClockFixture>(
+            "native-http.send",
+            "{}"
+        ))
+        .stdout,
         "325\n"
     );
 }
@@ -494,41 +498,7 @@ fn native_storage_and_assets_require_the_real_component_harness_even_in_a_tuple(
     requires_harness::<DurableFixture>();
     requires_harness::<AssetsFixture>();
     requires_harness::<HttpAssetsFixture>();
-    use dekopon_provider_sdk::provider::{Port, with_port};
-    struct SettingsFake;
-    impl Port for SettingsFake {
-        fn now_unix_millis(&mut self) -> u64 {
-            unreachable!()
-        }
-        fn now_nanos(&mut self) -> u64 {
-            unreachable!()
-        }
-        fn fill_random(&mut self, _: &mut [u8]) {
-            unreachable!()
-        }
-        fn settings(&mut self) -> Option<String> {
-            Some("\"valid\"".to_owned())
-        }
-        fn send(
-            &mut self,
-            _: dekopon_provider_sdk::provider::Request,
-        ) -> Result<
-            dekopon_provider_sdk::provider::Response,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            unreachable!()
-        }
-        fn stream(
-            &mut self,
-            _: dekopon_provider_sdk::provider::StreamedRequest<'_>,
-        ) -> Result<
-            dekopon_provider_sdk::provider::StreamedResponse,
-            dekopon_provider_sdk::provider::HttpError,
-        > {
-            unreachable!()
-        }
-    }
-    with_port(SettingsFake, requires_harness::<TupleFixture>);
+    with_port(FakePort::Settings, requires_harness::<TupleFixture>);
 }
 
 fn run(words: &[&str], stdin_piped: bool) -> CommandRunOutcome {
@@ -615,6 +585,9 @@ fn the_manifest_derives_capability_ids_from_the_provider_and_capability_names() 
         .collect();
     assert_eq!(ids, ["fixture.upper", "fixture.count"]);
     assert_eq!(manifest.capabilities[1].description, "Counts characters");
+    let declared = serde_json::to_value(&manifest).expect("the manifest serializes");
+    assert_eq!(declared["capabilities"][0].get("reuse"), None);
+    assert_eq!(declared["capabilities"][1]["reuse"], "derived");
 }
 
 #[test]
@@ -734,16 +707,69 @@ fn an_unknown_capability_fails_with_the_sdk_status_and_static_message() {
 }
 
 #[test]
-fn invalid_input_never_echoes_parser_text() {
-    for input in [
-        r#"{"text":5}"#,
-        r#"{"text":"x","extra":"secret-looking"}"#,
-        r#"{"limit":1}"#,
-        "{",
+fn a_null_for_a_string_field_names_the_field() {
+    let exit = call::<Fixture>("fixture.count", r#"{"text":null}"#);
+    assert_eq!(
+        (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+        (2, "", "invalid input: text: wrong type\n")
+    );
+}
+
+#[test]
+fn an_unknown_input_field_names_the_field() {
+    let exit = call::<Fixture>("fixture.count", r#"{"text":"x","extra":null}"#);
+    assert_eq!(
+        (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+        (2, "", "invalid input: extra: unknown field\n")
+    );
+}
+
+#[test]
+fn a_missing_input_field_names_the_field() {
+    let exit = call::<Fixture>("fixture.count", r#"{"limit":1}"#);
+    assert_eq!(
+        (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+        (2, "", "invalid input: text: missing field\n")
+    );
+}
+
+#[test]
+fn a_nested_input_field_names_its_path() {
+    let exit = call::<Faulty<Tree>>(
+        "faulty.take",
+        r#"{"children":[{"children":[]},{"children":[]},{"children":null}]}"#,
+    );
+    assert_eq!(
+        (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+        (2, "", "invalid input: children[2].children: wrong type\n")
+    );
+}
+
+#[test]
+fn an_input_refusal_never_echoes_a_sentinel_value() {
+    for (input, expected) in [
+        (
+            r#"{"text":"x","limit":"SENTINEL-INPUT-VALUE"}"#,
+            "invalid input: limit: wrong type\n",
+        ),
+        (
+            r#"{"text":"x","extra":"SENTINEL-INPUT-VALUE"}"#,
+            "invalid input: extra: unknown field\n",
+        ),
+        (
+            "{SENTINEL-INPUT-VALUE",
+            "the input does not match the capability's input schema\n",
+        ),
+        (
+            r#"{"text":"x","text":"SENTINEL-INPUT-VALUE","limit":100}"#,
+            "the input does not match the capability's input schema\n",
+        ),
     ] {
         let exit = call::<Fixture>("fixture.count", input);
-        assert_eq!(exit.status, 2);
-        assert_eq!(exit.stderr, format!("{}\n", SdkFailure::InvalidInput));
+        assert_eq!(
+            (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+            (2, "", expected)
+        );
     }
 }
 

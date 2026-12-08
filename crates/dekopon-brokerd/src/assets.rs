@@ -1,4 +1,5 @@
 use crate::config::AssetsConfig;
+use dekopon_core::offload;
 use dekopon_http_host::asset::AssetDirectory;
 use std::{
     fs, io,
@@ -25,13 +26,13 @@ pub enum AssetsStartupError {
     #[error("asset initialization worker failed")]
     Worker {
         #[source]
-        source: tokio::task::JoinError,
+        source: dekopon_core::TaskOutcome,
     },
 }
 
 pub async fn initialize(config: &AssetsConfig) -> Result<AssetDirectory, AssetsStartupError> {
     let config = config.clone();
-    tokio::task::spawn_blocking(move || {
+    offload(move || {
         let root = dekopon_storage_host::resolve_storage_root_path(&config.root_path)
             .map_err(|source| AssetsStartupError::Path { source })?;
         let io_error = |source| AssetsStartupError::Io {
@@ -61,10 +62,13 @@ pub async fn initialize(config: &AssetsConfig) -> Result<AssetDirectory, AssetsS
                 fs::remove_file(entry.path()).map_err(io_error)?;
             }
         }
-        Ok(AssetDirectory::new(root, config.max_in_flight_bytes))
+        Ok(AssetDirectory::new(root, config.max_in_flight_bytes)
+            .with_max_live_spools(config.max_live_spools_per_invocation))
     })
     .await
-    .map_err(|source| AssetsStartupError::Worker { source })?
+    .map_err(|source| AssetsStartupError::Worker {
+        source: dekopon_core::TaskOutcome::from(source),
+    })?
 }
 
 #[cfg(test)]
@@ -87,6 +91,7 @@ mod tests {
         initialize(&AssetsConfig {
             root_path: root.clone(),
             max_in_flight_bytes: 1,
+            max_live_spools_per_invocation: AssetDirectory::default_max_live_spools(),
         })
         .await
         .unwrap();
@@ -104,7 +109,8 @@ mod tests {
         assert!(matches!(
             initialize(&AssetsConfig {
                 root_path: root.clone(),
-                max_in_flight_bytes: 1
+                max_in_flight_bytes: 1,
+                max_live_spools_per_invocation: AssetDirectory::default_max_live_spools(),
             })
             .await,
             Err(AssetsStartupError::UnsafeRoot)

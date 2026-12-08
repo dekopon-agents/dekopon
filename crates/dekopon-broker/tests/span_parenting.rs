@@ -1,7 +1,3 @@
-//! A span guard held across an await point stays entered on its worker thread while suspended, so
-//! whatever the runtime polls there next is misattributed as a child of this request, in production
-//! too.
-
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -14,8 +10,8 @@ use std::sync::Arc;
 use dekopon_broker::{
     AuditError, AuditEvent, AuditLog, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
     ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
-    ConversationKind, CredentialStore, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
-    PolicyEngine, PolicyWorld, Trigger,
+    ConversationKind, IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
+    PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
@@ -63,6 +59,7 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             .parse()
             .expect("valid capability fixture"),
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe"
@@ -70,7 +67,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
                 .expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            credential: None,
             constraints: ExecutionConstraints::default(),
         },
     )
@@ -98,7 +94,6 @@ async fn broker(audit: Arc<GatedAudit>) -> Broker<GatedAudit> {
         principal("broker-test"),
         PolicyEngine::new(POLICIES, &world).expect("the policy set validates"),
         ConstraintCatalog::new([constraint_set()]).expect("one capability builds a catalog"),
-        CredentialStore::empty(),
         IdentityDirectory::empty(),
         audit,
         BrokerLimits::default(),
@@ -148,7 +143,7 @@ async fn a_job_leg_authorization_records_its_trigger() {
             principal: principal("caller"),
         },
         principal("gateway"),
-        "slack.t0123abc.u9xyz".parse().expect("subject"),
+        "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
         scope,
     )
     .expect("job context");

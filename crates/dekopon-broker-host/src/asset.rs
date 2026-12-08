@@ -1,11 +1,13 @@
 use crate::{StoreState, bindings::dekopon::asset::asset as wit};
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, MAX_ASSET_DESCRIPTORS, MAX_ASSET_ROWS, NewAsset,
+    AssetEncoding, AssetRow, MAX_ASSET_DESCRIPTORS, MAX_ASSET_ROWS, MAX_DECODED_INPUT_BYTES,
+    NewAsset,
 };
 use dekopon_capability::AssetConstraints;
 use dekopon_core::{
     AssetNumber,
     base64::{self, Validator},
+    offload,
 };
 use dekopon_http_host::{
     CHUNK_BYTES, FilePart, Representation,
@@ -23,6 +25,7 @@ use wasmtime::component::Resource;
 
 const MAX_ASSET_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 const MAX_INVOCATION_BYTES: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
+const MAX_INPUT_BYTES: u64 = MAX_DECODED_INPUT_BYTES as u64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssetAdmissionError {
@@ -47,7 +50,6 @@ pub struct AssetInputs {
     pub rows: Vec<AssetRow>,
     pub descriptors: Vec<OwnedFd>,
     pub sends_remaining: u8,
-    /// Stream ends ride the asset descriptor path but are admitted by the stdio host.
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub upcalls: Option<tokio::sync::mpsc::Sender<crate::UpcallRequest>>,
@@ -207,7 +209,7 @@ impl AssetState {
         origin: String,
     ) -> Result<Self, AssetAdmissionError> {
         let jobs = AssetJobs::default();
-        tokio::task::spawn_blocking(move || {
+        offload(move || {
             if inputs.rows.len() > MAX_ASSET_ROWS {
                 return Err(AssetAdmissionError::TooManyRows);
             }
@@ -238,7 +240,7 @@ impl AssetState {
                 total = total
                     .checked_add(decoded)
                     .ok_or(AssetAdmissionError::TooLarge)?;
-                if total > MAX_INVOCATION_BYTES {
+                if total > MAX_INPUT_BYTES {
                     return Err(AssetAdmissionError::TooLarge);
                 }
                 passed.push((AssetId(id), AssetReader::input(file, jobs.clone())));
@@ -298,6 +300,9 @@ fn io_error(error_value: AssetIoError) -> wit::Error {
             wit::ErrorCode::OverBudget,
             "broker asset byte budget is exhausted",
         ),
+        failure @ AssetIoError::TooManySpools { .. } => {
+            error(wit::ErrorCode::TooManyAssets, &failure.to_string())
+        }
         AssetIoError::Io {
             kind: std::io::ErrorKind::InvalidData,
         } => error(wit::ErrorCode::InvalidEncoding, "invalid base64 asset"),
@@ -782,6 +787,7 @@ impl wit::Host for StoreState {
             encoding: wire_encoding(writer.encoding),
             bytes,
             sha256: digest,
+            derivation: None,
         });
         Ok(Ok(self.table.push(handle)?))
     }
@@ -922,6 +928,7 @@ mod tests {
                 bytes: Some(bytes),
                 origin: "chat".to_owned(),
                 sent,
+                derived: None,
             }],
             descriptors: vec![file.into()],
             sends_remaining: 1,
@@ -969,6 +976,7 @@ mod tests {
                         bytes,
                         origin: "chat".into(),
                         sent: false,
+                        derived: None,
                     })
                     .collect(),
                 ..Default::default()
@@ -1232,6 +1240,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allocation_refuses_with_actionable_error_at_the_invocation_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 0).with_max_live_spools(2);
+        let mut state = state(
+            Some(directory),
+            AssetConstraints::default(),
+            AssetInputs::default(),
+            vec![],
+        )
+        .await;
+        let first = state
+            .allocate("text/plain".to_owned(), wit::Encoding::Identity)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .allocate("text/plain".to_owned(), wit::Encoding::Identity)
+            .await
+            .unwrap()
+            .unwrap();
+        let refused = state
+            .allocate("text/plain".to_owned(), wit::Encoding::Identity)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, wit::ErrorCode::TooManyAssets);
+        assert_eq!(
+            refused.message,
+            "asset limit reached: 2 live files are open in this call (maxLiveSpoolsPerInvocation); produce fewer outputs at once"
+        );
+        wit::HostWriter::drop(&mut state, first).await.unwrap();
+        state
+            .allocate("text/plain".to_owned(), wit::Encoding::Identity)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_writer_is_bounded_at_64_kib_per_call_and_eight_mib_total() {
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), MAX_INVOCATION_BYTES);
@@ -1400,22 +1447,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn base64_input_sum_accepts_forty_decoded_mib_and_refuses_one_more() {
-        use std::io::Write as _;
+    async fn base64_input_sum_accepts_five_decoded_documents_and_refuses_one_more_byte() {
+        let document = dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES as u64;
+        let stored = base64::encoded_len(document).unwrap();
         for extra in [0, 1] {
             let mut inputs = AssetInputs::default();
             for id in 1..=5 {
-                let decoded = MAX_ASSET_BYTES as usize + if id == 5 { extra } else { 0 };
-                let encoded = base64::Engine::encode(&base64::STANDARD, vec![0; decoded]);
-                let mut file = tempfile::NamedTempFile::new().unwrap();
-                file.write_all(encoded.as_bytes()).unwrap();
+                let tail: &[u8] = if id == 5 && extra == 1 { b"A=" } else { b"==" };
+                let file = tempfile::NamedTempFile::new().unwrap();
+                file.as_file().set_len(stored).unwrap();
+                file.as_file().write_all_at(tail, stored - 2).unwrap();
                 inputs.rows.push(AssetRow {
                     id,
-                    content_type: "image/png".to_owned(),
+                    content_type: "application/pdf".to_owned(),
                     encoding: AssetEncoding::Base64,
-                    bytes: Some(encoded.len() as u64),
+                    bytes: Some(stored),
                     origin: "test".to_owned(),
                     sent: false,
+                    derived: None,
                 });
                 inputs
                     .descriptors
@@ -1738,6 +1787,7 @@ mod tests {
                 &mut store,
                 &capability,
                 r#"{"assetMode":"channel"}"#,
+                None,
                 &constraints,
                 Duration::from_secs(5),
                 None,
@@ -1767,6 +1817,7 @@ mod tests {
                     bytes: Some(0),
                     origin: "chat".to_owned(),
                     sent: false,
+                    derived: None,
                 })
                 .collect(),
             ..Default::default()
@@ -1782,8 +1833,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn input_descriptor_lengths_accept_forty_mib_and_refuse_one_more() {
-        for bytes in [MAX_INVOCATION_BYTES, MAX_INVOCATION_BYTES + 1] {
+    async fn input_descriptor_lengths_accept_the_input_ceiling_and_refuse_one_more() {
+        for bytes in [MAX_INPUT_BYTES, MAX_INPUT_BYTES + 1] {
             let file = tempfile::NamedTempFile::new().unwrap();
             file.as_file().set_len(bytes).unwrap();
             let admitted = AssetState::invoke(
@@ -1793,7 +1844,7 @@ mod tests {
                 "provider:probe".to_owned(),
             )
             .await;
-            if bytes == MAX_INVOCATION_BYTES {
+            if bytes == MAX_INPUT_BYTES {
                 assert!(admitted.is_ok());
             } else {
                 assert!(matches!(admitted, Err(AssetAdmissionError::TooLarge)));

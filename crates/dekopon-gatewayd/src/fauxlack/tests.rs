@@ -18,10 +18,10 @@ servers:
       - { id: ualice, name: Alice }
       - { id: ualice, name: Duplicate }
       - { id: cperson, name: Space }
-      - { id: UPPER, name: Bad }
+      - { id: up-per, name: Bad }
     channels:
       - { id: notspace, name: Bad, members: [missing] }
-      - { id: BAD, name: Invalid, members: [] }
+      - { id: b-ad, name: Invalid, members: [] }
     directMessages:
       - { id: dbad, members: [missing, missing] }
       - { id: dsmall, members: [ualice] }
@@ -37,12 +37,11 @@ servers:
     let ManifestError::Invalid { problems } = error else {
         panic!("semantic problems");
     };
-    assert!(problems.iter().any(|p| matches!(p, ManifestProblem::Subject { source, .. } if source == &dekopon_core::ExternalSubject::fauxlack("acme", "UPPER").unwrap_err())));
+    assert!(problems.iter().any(|p| matches!(p, ManifestProblem::Subject { source, .. } if source == &dekopon_core::Subject::fauxlack_user("acme", "up-per").unwrap_err())));
     let categories = problems
         .iter()
         .map(|problem| match problem {
             ManifestProblem::Subject { .. } => "subject",
-            ManifestProblem::Kind { .. } => "kind",
             ManifestProblem::Conversation { .. } => "conversation",
             ManifestProblem::DuplicateServer { .. } => "server",
             ManifestProblem::DuplicateId { .. } => "id",
@@ -58,7 +57,6 @@ servers:
         categories,
         std::collections::BTreeSet::from([
             "subject",
-            "kind",
             "conversation",
             "server",
             "id",
@@ -107,6 +105,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             container: "cteam",
             thread: Some(root.id()),
             text: "working",
+            context: None,
             files: Vec::new(),
             publication: Publication::Progress,
         })
@@ -120,6 +119,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             container: "cteam",
             thread: Some(root.id()),
             text: "first completed",
+            context: None,
             files: Vec::new(),
             publication: Publication::Final,
         })
@@ -135,7 +135,10 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
     assert!(server.progress(
         progress.id(),
         "second completed",
-        Progress::Finalize(Vec::new())
+        Progress::Finalize {
+            files: Vec::new(),
+            context: None
+        }
     ));
     assert_eq!(
         thread
@@ -144,13 +147,21 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             .id,
         progress.id()
     );
-    assert!(!server.progress(progress.id(), "duplicate", Progress::Finalize(Vec::new())));
+    assert!(!server.progress(
+        progress.id(),
+        "duplicate",
+        Progress::Finalize {
+            files: Vec::new(),
+            context: None
+        }
+    ));
     let deleted = server
         .publish(Draft {
             author: "udekopon",
             container: "cteam",
             thread: Some(root.id()),
             text: "never completed",
+            context: None,
             files: Vec::new(),
             publication: Publication::Progress,
         })
@@ -263,5 +274,19 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
             )
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn fauxlack_carries_ten_attachments_held_in_memory() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let transport = crate::transport::fauxlack::FauxlackTransport::new(
+        "chat".into(),
+        chat.server("acme"),
+        "udekopon".into(),
+    );
+    assert_eq!(
+        transport.driver().attachments_per_reply(),
+        dekopon_agent::attachment::AttachmentLimit::new(10, crate::transport::HELD_REPLY)
     );
 }

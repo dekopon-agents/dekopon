@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Journal, JournalError};
 use crate::memory::record::{
-    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, Slot,
-    SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
+    ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
+    Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
 };
 
 const BUFFER: usize = 64 * 1024;
@@ -28,6 +28,8 @@ pub(crate) struct Header {
     pub turn: TurnId,
     pub at_ms: u64,
     pub grant: GrantDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_message: Option<RoomMessage>,
     pub model: ModelKey,
     pub summaries: Vec<Slot>,
     pub plan: Option<SummaryPlan>,
@@ -465,6 +467,7 @@ pub(super) fn encode_record(
         turn: record.turn,
         at_ms: record.at_ms,
         grant: record.grant.clone(),
+        room_message: record.room_message.clone(),
         model: record.model.clone(),
         summaries: record.summaries.clone(),
         plan: record.plan.clone(),
@@ -701,6 +704,10 @@ fn validate_header(header: &Header, body_len: u64) -> Result<(), JournalError> {
                 .is_none_or(|end| end > body_len)
         })
         || header.id.0.get().checked_add(1) != Some(header.next_record_id.get())
+        || header
+            .arrived
+            .iter()
+            .any(|asset| asset.summaries.len() > usize::from(u8::MAX))
     {
         return Err(JournalError::Corrupt);
     }
@@ -886,15 +893,30 @@ pub(crate) fn first_header(path: &std::path::Path) -> Result<Option<Header>, Jou
     Ok(Some(decode_line::<HeaderLine>(&line)?.h))
 }
 
-pub(crate) fn admits(
-    header: &Header,
-    grant: &GrantDigest,
-    horizon_ms: u64,
-    sealed_at_ms: Option<u64>,
-) -> bool {
-    header.grant == *grant
-        && header.at_ms >= horizon_ms
-        && sealed_at_ms.is_none_or(|seal| header.at_ms > seal)
+#[derive(Clone, Debug)]
+pub(crate) enum Audience {
+    Grant(GrantDigest),
+    SlackRoom,
+}
+
+impl Audience {
+    pub(crate) fn matches(&self, header: &Header) -> bool {
+        match self {
+            Self::Grant(grant) => header.room_message.is_none() && header.grant == *grant,
+            Self::SlackRoom => header.room_message.is_some(),
+        }
+    }
+
+    pub(crate) fn admits(
+        &self,
+        header: &Header,
+        horizon_ms: u64,
+        sealed_at_ms: Option<u64>,
+    ) -> bool {
+        self.matches(header)
+            && header.at_ms >= horizon_ms
+            && sealed_at_ms.is_none_or(|seal| header.at_ms > seal)
+    }
 }
 
 pub(crate) struct RecordText {
@@ -925,8 +947,6 @@ impl Window {
     }
 }
 
-/// The record's original as one text: each text item on its own line, and each exchange as a
-/// tool line followed by its request and result. Opaque reasoning is never read.
 pub(crate) fn record_text(
     file: &File,
     head: &Head,
@@ -1015,7 +1035,6 @@ pub(crate) fn record_text(
     })
 }
 
-/// Streams a stored JSON string's escaped bytes as their decoded UTF-8, through one buffer.
 pub(crate) fn decode_escaped(
     file: &File,
     offset: u64,
@@ -1301,6 +1320,8 @@ impl Read for SliceReader<'_> {
 }
 
 #[cfg(test)]
+mod boot_io;
+#[cfg(test)]
 pub(crate) mod tests;
 
 #[derive(Default)]
@@ -1380,27 +1401,49 @@ impl Journal {
                     .write(true)
                     .mode(0o600)
                     .open(&marker)?;
-                marker_file.write_all(stem.as_bytes())?;
+                let marked = marker_file.write_all(stem.as_bytes());
                 drop(marker_file);
-                let loaded = self.record_snapshot(&stem, true);
-                match loaded {
-                    Ok(Some(snapshot)) => {
-                        let mut append = OpenOptions::new().append(true).open(&path)?;
-                        for head in snapshot.records {
-                            boot_record(&mut append, &stem, &head, queue, &mut boot)?;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_unloadable) => {
+                let loaded = marked
+                    .map_err(JournalError::from)
+                    .and_then(|()| self.record_snapshot(&stem, true));
+                let booted = match loaded {
+                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, &mut boot),
+                    Ok(None) => Ok(()),
+                    Err(JournalError::Corrupt) => {
                         fs::remove_file(&path)?;
                         boot.reset = boot.reset.saturating_add(1);
+                        Ok(())
                     }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = booted {
+                    fs::remove_file(&marker)?;
+                    return Err(error);
                 }
                 fs::remove_file(&marker)?;
             }
         }
         Ok(boot)
     }
+}
+
+fn boot_file(
+    path: &std::path::Path,
+    stem: &str,
+    snapshot: &Snapshot,
+    queue: NonZeroUsize,
+    boot: &mut Boot,
+) -> Result<(), JournalError> {
+    let mut append = OpenOptions::new().append(true).open(path)?;
+    let length = append.metadata()?.len();
+    let appended = snapshot
+        .records
+        .iter()
+        .try_for_each(|head| boot_record(&mut append, stem, head, queue, boot));
+    if appended.is_err() {
+        append.set_len(length)?;
+    }
+    appended
 }
 
 fn boot_record(
@@ -1500,15 +1543,33 @@ fn boot_record(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_BOOT_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_next_boot_append() {
+    FAIL_BOOT_APPEND.with(|cell| cell.set(true));
+}
+
 fn append_boot_slot(file: &mut File, line: SlotLine) -> Result<(), JournalError> {
     let mut bytes = serde_json::to_vec(&SummaryLine { s: line }).map_err(corrupt)?;
     bytes.push(b'\n');
+    #[cfg(test)]
+    if FAIL_BOOT_APPEND.with(|cell| cell.replace(false)) {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+    }
     file.write_all(&bytes)?;
     Ok(())
 }
 
 fn valid_stem(stem: &str) -> bool {
     stem.split_once('/').is_some_and(|(agent, hash)| {
+        let hash = hash
+            .strip_prefix(crate::conversation::ROOM_JOURNAL_PREFIX)
+            .unwrap_or(hash);
         agent.parse::<dekopon_core::AgentId>().is_ok()
             && hash.len() == 64
             && hash

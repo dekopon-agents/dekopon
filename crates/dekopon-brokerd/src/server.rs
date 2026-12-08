@@ -16,7 +16,7 @@ use dekopon_broker_protocol::{
     RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
 };
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
 };
 use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
@@ -51,6 +51,14 @@ pub struct ServerLimits {
 }
 
 const UNBOUNDED_GRACE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+fn accept_backoff() -> Backoff {
+    Backoff::new(
+        Duration::from_millis(ACCEPT_BACKOFF_MS),
+        Duration::from_millis(MAX_ACCEPT_BACKOFF_MS),
+        Duration::ZERO,
+    )
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownDeadline(Arc<OnceLock<Instant>>);
@@ -128,7 +136,7 @@ where
     {
         let semaphore = Arc::new(Semaphore::new(self.limits.max_connections));
         let mut tasks = JoinSet::new();
-        let mut accept_backoff_ms = ACCEPT_BACKOFF_MS;
+        let mut backoff = accept_backoff();
         let refusal = capacity_refusal(self.limits.frame)
             .await
             .map_err(|source| ServerError::InvalidFrameLimits { source })?;
@@ -143,23 +151,22 @@ where
                 accepted = listener.accept() => {
                     let stream = match accepted {
                         Ok((stream, _)) => {
-                            accept_backoff_ms = ACCEPT_BACKOFF_MS;
+                            backoff.reset();
                             stream
                         }
                         Err(source) => {
                             let Some(kind) = retryable_accept_error(&source) else {
                                 return Err(ServerError::Accept { source });
                             };
+                            let delay = backoff.next_delay(Duration::ZERO);
                             tracing::warn!(
                                 event = "broker_accept_retried",
                                 error.kind = kind,
-                                backoff_ms = accept_backoff_ms,
+                                backoff_ms = delay.as_millis() as u64,
                                 error = %dekopon_core::error_chain(&source),
                                 "broker.accept.retried"
                             );
-                            tokio::time::sleep(Duration::from_millis(accept_backoff_ms)).await;
-                            accept_backoff_ms =
-                                accept_backoff_ms.saturating_mul(2).min(MAX_ACCEPT_BACKOFF_MS);
+                            tokio::time::sleep(delay).await;
                             continue;
                         }
                     };
@@ -259,7 +266,7 @@ where
     }
 }
 
-impl BrokerServer<dekopon_broker::TraceOnlyAuditLog> {
+impl BrokerServer<dekopon_broker::AuditSink> {
     pub(crate) fn for_generations(
         coordination: Arc<Coordination>,
         limits: ServerLimits,
@@ -299,9 +306,10 @@ fn refuse_over_capacity(stream: UnixStream, frame: &[u8]) -> bool {
 }
 
 fn observe_task(result: Result<Result<(), ConnectionError>, tokio::task::JoinError>) {
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
+    let outcome = dekopon_core::TaskOutcome::from_join(result);
+    match outcome {
+        dekopon_core::TaskOutcome::Completed => {}
+        dekopon_core::TaskOutcome::Failed(error) => {
             let cause = dekopon_core::error_chain(&error);
             match error.unaudited_outcome() {
                 Some(invocation) => tracing::error!(
@@ -325,22 +333,16 @@ fn observe_task(result: Result<Result<(), ConnectionError>, tokio::task::JoinErr
                 ),
             }
         }
-        // A panic payload is arbitrary text that may quote credential material, so only its class
-        // is recorded; the default panic hook has already written it to stderr.
-        Err(error) => tracing::error!(
-            event = "broker_connection_failed",
-            category = if error.is_panic() {
-                "task-panicked"
-            } else {
-                "task-cancelled"
-            },
-            "broker.connection.failed"
-        ),
+        failure @ (dekopon_core::TaskOutcome::Panicked | dekopon_core::TaskOutcome::Cancelled) => {
+            tracing::error!(
+                event = "broker_connection_failed",
+                category = failure.category(),
+                "broker.connection.failed"
+            )
+        }
     }
 }
 
-/// Every framing failure gets the same generic wire code; this label is the only way to tell a slow
-/// client from an oversized frame from bad JSON.
 const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
     match error {
         ProtocolError::InvalidFrameLimit { .. } => "invalid-frame-limit",
@@ -378,8 +380,6 @@ fn report_command_run_failure(word: &str, error: &dekopon_broker_host::BrokerHos
     );
 }
 
-/// This checks only structural validity, not authorization: a well-formed claim can still be
-/// refused later, and failing here authorizes, accounts, or audits nothing.
 fn claim_is_valid(attestation: Option<&Attestation>, proposal: Option<&InvocationId>) -> bool {
     attestation.is_none_or(|claim| {
         claim.is_well_formed()
@@ -412,7 +412,7 @@ fn invocation_span(
             invocation = %request.id,
             capability = %request.capability,
             trace = %request.trace_parent.trace(),
-            subject = %claim.subject,
+            subject = %claim.subjects,
             agent = %claim.agent,
         ),
         None => tracing::info_span!(
@@ -432,8 +432,6 @@ const fn command_run_outcome(outcome: &CommandRunOutcome) -> &'static str {
     }
 }
 
-/// The client picks this trace parent, so it's used only for correlation, never policy; a parent
-/// the SDK rejects just becomes its own root span.
 fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
     if let Err(error) = span.set_parent(dekopon_telemetry::remote_context(TraceContextParts {
         trace_id: parent.trace_id(),
@@ -566,7 +564,7 @@ where
                         chat_memory,
                         attestation
                             .as_ref()
-                            .and_then(|claim| broker.display_principal(&claim.subject)),
+                            .and_then(|claim| broker.display_principal(&claim.subjects)),
                     )
                     .with_space(broker.space_grants(
                         context,
@@ -607,7 +605,7 @@ where
                     invocation = %invocation,
                     capability = tracing::field::Empty,
                     trace = %trace_parent.trace(),
-                    subject = %claim.subject,
+                    subject = %claim.subjects,
                     agent = %claim.agent,
                 ),
                 None => tracing::info_span!(
@@ -887,7 +885,7 @@ where
                 "broker.invocation",
                 invocation = %turn.id,
                 trace = %turn.trace_parent.trace(),
-                subject = %attestation.subject,
+                subject = %attestation.subjects,
                 agent = %attestation.agent,
             );
             adopt_trace_parent(&span, turn.trace_parent);
@@ -1042,8 +1040,6 @@ impl UpcallError {
     }
 }
 
-/// Collapsing this into one wire code would invite retries that duplicate a non-idempotent external
-/// effect, so the completed-or-not distinction crosses the wire intact.
 async fn write_broker_failure(
     stream: &mut DescriptorStream,
     limits: FrameLimits,
@@ -1235,6 +1231,27 @@ impl ReceivedRequest {
 }
 
 #[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    #[test]
+    fn accept_retries_cap_without_exhausting_and_reset_after_success() {
+        let mut backoff = accept_backoff();
+        for millis in [100, 200, 400, 800, 1000, 1000, 1000] {
+            assert_eq!(
+                backoff.next_delay(Duration::ZERO),
+                Duration::from_millis(millis)
+            );
+        }
+        backoff.reset();
+        assert_eq!(
+            backoff.next_delay(Duration::ZERO),
+            Duration::from_millis(100)
+        );
+    }
+}
+
+#[cfg(test)]
 mod generation_tests {
     use super::*;
     use crate::{
@@ -1267,13 +1284,13 @@ mod generation_tests {
         let uid = client.peer_cred().unwrap().uid();
         let identities = BTreeMap::from([(uid, mapped), (uid + 1, other)]);
         let limits = FrameLimits::default();
-        let serve = handle(
+        let serve = Box::pin(handle(
             server,
             &active.ready.broker,
             &identities,
             limits,
             Some(coordination),
-        );
+        ));
         let transact = async {
             write_frame(
                 &mut client,
@@ -1343,7 +1360,10 @@ mod generation_tests {
         let mut client = DescriptorStream::new(client);
         let request = crate::tests::generation_invocation("held-before-revocation", false);
         let claim = Attestation::for_subject(
-            "slack.t0123abc.u9xyz".parse().unwrap(),
+            dekopon_core::AttestedSubject::one(
+                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+            )
+            .unwrap(),
             "chat-agent".parse().unwrap(),
         )
         .bound_to(request.id.clone());
@@ -1469,7 +1489,7 @@ mod generation_tests {
             peer(
                 "dekopon-console",
                 Some(AttestorGrant {
-                    namespaces: Some(vec!["slack.t0123abc".to_owned()]),
+                    namespaces: Some(vec!["drn:slack:*:t0123abc:*".parse().unwrap()]),
                 }),
             ),
         ];

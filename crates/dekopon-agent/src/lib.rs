@@ -46,10 +46,11 @@ use std::sync::Arc;
 use thiserror::Error;
 
 #[cfg(unix)]
-use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments};
+use crate::attachment::{ChatAssetInputs, ChatAssetRefusal, ReplyAttachments, ThreadAssetImport};
 use crate::{meta::EffectiveCapabilityView, prompt::ScriptRuntime};
 
 pub mod attachment;
+pub mod grant;
 pub mod improvement;
 pub mod memory;
 pub mod memory_tools;
@@ -72,6 +73,12 @@ pub struct ShellRuntime<I> {
 }
 
 impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
+    fn authorize_host_action(&self, capability: &str, input: Value) -> bool {
+        let tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
+            .with_cancel(self.invoker.cancel_signals());
+        dekopon_shell::authorize_host_action(&self.invoker, capability, input, &tree)
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
         if participant.is_some() {
             return ScriptOutcome {
@@ -110,8 +117,6 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     }
 }
 
-/// Direct leg runs first because it is unauthorized by construction (its linker is import-free, so
-/// it cannot reach anything); the broker leg is only for what direct mode provably cannot do: I/O.
 pub struct SessionInvoker<D> {
     pub direct: D,
     pub broker: Option<Box<dyn CapabilityInvoker + Send + Sync>>,
@@ -309,8 +314,6 @@ pub enum BrokerLegError {
     DuplicateCapabilities { capabilities: String },
 }
 
-/// A client of brokerd's authorization path, never a participant: it only submits proposals and
-/// reports back the broker's decision; an attested leg's claimed subject is still not authority.
 #[cfg(unix)]
 pub struct BrokerLeg {
     client: BrokerClient,
@@ -328,11 +331,14 @@ pub struct BrokerLeg {
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
+    reuse: dekopon_broker_protocol::Reuse,
+    thread_asset_import: Option<Arc<dyn ThreadAssetImport>>,
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
     notes: AtomicU32,
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
+    grants: Option<Arc<grant::SessionGrants>>,
 }
 
 #[cfg(unix)]
@@ -358,6 +364,11 @@ impl BrokerLeg {
             principal,
             space,
         } = surface;
+        let reuse = available
+            .iter()
+            .map(|available| available.capability.reuse)
+            .find(|reuse| !reuse.is_never())
+            .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
             client,
@@ -375,11 +386,14 @@ impl BrokerLeg {
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
+            reuse,
+            thread_asset_import: None,
             progress: None,
             notes_enabled: false,
             notes: AtomicU32::new(0),
             calls: CallBudget::new(0),
             jobs: None,
+            grants: None,
         })
     }
 
@@ -406,6 +420,11 @@ impl BrokerLeg {
         self
     }
 
+    pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
+        self.client.set_send_gate(gate);
+        self
+    }
+
     #[must_use]
     pub fn with_job_control(mut self, jobs: Arc<dyn JobControl>) -> Self {
         self.jobs = Some(jobs);
@@ -425,6 +444,12 @@ impl BrokerLeg {
     }
 
     #[must_use]
+    pub fn with_thread_asset_import(mut self, import: Option<Arc<dyn ThreadAssetImport>>) -> Self {
+        self.thread_asset_import = import;
+        self
+    }
+
+    #[must_use]
     pub fn with_progress(mut self, sink: Arc<dyn ProgressSink>, calls: CallBudget) -> Self {
         self.progress = Some(sink);
         self.calls = calls;
@@ -435,6 +460,17 @@ impl BrokerLeg {
     pub fn with_progress_notes(mut self) -> Self {
         self.notes_enabled = true;
         self
+    }
+
+    #[must_use]
+    pub fn with_grants(mut self, grants: Arc<grant::SessionGrants>) -> Self {
+        self.grants = Some(grants);
+        self
+    }
+
+    #[must_use]
+    pub fn grants(&self) -> Option<&grant::SessionGrants> {
+        self.grants.as_deref()
     }
 
     fn emit(&self, event: ProgressEvent) {
@@ -495,8 +531,6 @@ fn call_outcome(result: &CapabilityCallResult) -> ToolOutcome {
     }
 }
 
-/// A duplicate capability identifier is refused, naming every repeat at once, rather than silently
-/// kept as a last-wins entry, matching the broker's own refusal of duplicate routes at startup.
 #[cfg(unix)]
 fn snapshot(
     capabilities: Vec<dekopon_broker_protocol::AvailableCapability>,
@@ -600,25 +634,39 @@ impl CapabilityInvoker for BrokerLeg {
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        let word = CommandWord::new(&call.word);
-        self.emit(ProgressEvent::ToolStarted {
-            word: word.clone(),
-            argument_count: bounded_count(call.argv.len()),
-            calls_used: self.calls.used(),
-            calls_max: self.calls.maximum(),
+        let reported = self.command_words.contains(&call.word).then(|| {
+            let word = CommandWord::new(&call.word);
+            self.emit(ProgressEvent::ToolStarted {
+                word: word.clone(),
+                argument_count: bounded_count(call.argv.len()),
+                calls_used: self.calls.used(),
+                calls_max: self.calls.maximum(),
+            });
+            (word, Instant::now())
         });
-        let started = Instant::now();
         let outcome = self.run_call(call, streams, tree);
+        if let dekopon_shell::RunResult::Invoked {
+            capability,
+            input,
+            secret_use: None,
+            result,
+        } = &outcome
+            && capability == "gateway-actions.progress"
+        {
+            self.emit_authorized_note(input, result);
+        }
         let result = match &outcome {
             dekopon_shell::RunResult::Invoked { result, .. }
             | dekopon_shell::RunResult::Returned(result)
             | dekopon_shell::RunResult::Uncertain(result) => result,
         };
-        self.emit(ProgressEvent::ToolFinished {
-            word,
-            outcome: call_outcome(result),
-            duration: started.elapsed(),
-        });
+        if let Some((word, started)) = reported {
+            self.emit(ProgressEvent::ToolFinished {
+                word,
+                outcome: call_outcome(result),
+                duration: started.elapsed(),
+            });
+        }
         outcome
     }
 
@@ -665,7 +713,12 @@ impl CapabilityInvoker for BrokerLeg {
                 ToolOutcome::Cancelled,
             )
         } else {
+            let note = (capability == "gateway-actions.progress" && secret_use.is_none())
+                .then(|| input.clone());
             let result = self.submit(capability, input, secret_use, streams, tree);
+            if let Some(input) = note {
+                self.emit_authorized_note(&input, &result);
+            }
             let outcome = call_outcome(&result);
             (result, outcome)
         };
@@ -682,9 +735,43 @@ impl CapabilityInvoker for BrokerLeg {
         result
     }
 
+    fn has_local_progress(&self) -> bool {
+        self.notes_enabled
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
+        if self.notes_enabled {
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        self.jobs.as_deref()
+    }
+}
+
+#[cfg(unix)]
+impl BrokerLeg {
+    fn emit_authorized_note(&self, input: &serde_json::Value, result: &CapabilityCallResult) {
+        if !matches!(
+            result,
+            CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+        ) {
+            return;
+        }
+        if let Some(text) = input.get("text").and_then(serde_json::Value::as_str) {
+            let eta = input
+                .get("eta")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|seconds| (1..=3600).contains(seconds))
+                .map(Duration::from_secs);
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn emit_note(&self, text: &str, eta: Option<Duration>) {
         const MAX_NOTES_PER_SCRIPT: u32 = 8;
-        if !self.notes_enabled || self.progress.is_none() {
+        if self.progress.is_none() {
             return;
         }
         let Some(text) = ProgressNote::new(text) else {
@@ -711,21 +798,63 @@ impl CapabilityInvoker for BrokerLeg {
         }
         self.emit(ProgressEvent::Note { text, eta });
     }
+}
 
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        self.jobs.as_deref()
+#[cfg(unix)]
+fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
+    use dekopon_shell::RunResult;
+    if matches!(error, ClientError::AdmissionEnded) {
+        RunResult::Returned(CapabilityCallResult::Denied {
+            reason: "session-cancelled".to_owned(),
+        })
+    } else if matches!(error, ClientError::Remote { .. }) || error.may_have_executed() {
+        RunResult::Uncertain(CapabilityCallResult::Denied {
+            reason: format!(
+                "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
+            ),
+        })
+    } else {
+        RunResult::Returned(CapabilityCallResult::Failed {
+            error: error.to_string(),
+            detail: None,
+        })
     }
 }
 
 #[cfg(unix)]
 impl BrokerLeg {
+    const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
+
+    fn import_thread_asset(
+        &self,
+        input: &Value,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+        result: CapabilityCallResult,
+    ) -> CapabilityCallResult {
+        if result != CapabilityCallResult::Succeeded {
+            return result;
+        }
+        self.thread_asset_import.as_ref().map_or_else(
+            || CapabilityCallResult::Failed {
+                error: "attachment import requires the current Slack thread".to_owned(),
+                detail: None,
+            },
+            |import| import.import(input, streams, tree, &self.cancel),
+        )
+    }
+
     async fn prepare_run_assets(
         &self,
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<attachment::PreparedRun, ChatAssetRefusal> {
         match &self.asset_inputs {
-            Some(inputs) => inputs.prepare_run(argv, sends_remaining).await,
+            Some(inputs) => {
+                inputs
+                    .prepare_run_offering(argv, sends_remaining, self.reuse)
+                    .await
+            }
             None => {
                 let (argv, ids) = attachment::run_arguments(argv)?;
                 if !ids.is_empty() {
@@ -738,6 +867,7 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
+                    derivation_guard: None,
                 })
             }
         }
@@ -781,6 +911,7 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
+                derivation_guard: _derivation_guard,
             },
             output,
         ) = match prepared {
@@ -828,19 +959,7 @@ impl BrokerLeg {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             }),
-            Some(Err(error))
-                if !matches!(&error, ClientError::Remote { .. }) && !error.may_have_executed() =>
-            {
-                RunResult::Returned(CapabilityCallResult::Failed {
-                    error: error.to_string(),
-                    detail: None,
-                })
-            }
-            Some(Err(error)) => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: format!(
-                    "the broker did not record an outcome for this invocation and it may already have taken effect; do not resubmit it ({error})"
-                ),
-            }),
+            Some(Err(error)) => run_failure(error),
             Some(Ok(response)) => {
                 let streams = dekopon_shell::Streams {
                     stdin: None,
@@ -886,6 +1005,7 @@ impl BrokerLeg {
                             },
                             capability.as_str(),
                             &invocation_text,
+                            Some((&input, streams, tree)),
                         );
                         RunResult::Invoked {
                             capability: capability.to_string(),
@@ -904,9 +1024,10 @@ impl BrokerLeg {
         outcome: dekopon_broker_protocol::AssetInvocationOutcome,
         capability: &str,
         invocation: &str,
+        receipt: Option<(&Value, dekopon_shell::Streams, &TreeContext)>,
     ) -> CapabilityCallResult {
         let result = outcome.result;
-        match result.outcome {
+        let result = match result.outcome {
             InvocationOutcome::Succeeded => {
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
@@ -962,6 +1083,12 @@ impl BrokerLeg {
                     detail: result.detail,
                 },
             },
+        };
+        match receipt {
+            Some((input, streams, tree)) if capability == Self::THREAD_ASSET_IMPORT => {
+                self.import_thread_asset(input, streams, tree, result)
+            }
+            _ => result,
         }
     }
 
@@ -982,7 +1109,26 @@ impl BrokerLeg {
         if !self.capabilities.contains_key(capability) {
             return CapabilityCallResult::NotFound;
         }
-        // Safe only because this runs on a spawn_blocking thread; calling block_on here from an
+        let import = if capability == Self::THREAD_ASSET_IMPORT {
+            match streams.stdout.try_clone() {
+                Ok(stdout) => Some((
+                    input.clone(),
+                    dekopon_shell::Streams {
+                        stdin: None,
+                        stdout,
+                    },
+                )),
+                Err(_) => {
+                    return CapabilityCallResult::Failed {
+                        error: "could not open import output".to_owned(),
+                        detail: None,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        // Safe only because this runs on a blocking thread; calling block_on here from an
         // ordinary runtime worker would deadlock the executor.
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         // A child script runs on its own scoped thread, never inside this future: its broker calls
@@ -1036,8 +1182,15 @@ impl BrokerLeg {
                 ),
             },
             Some(Ok((Ok(outcome), invocation))) => {
-                self.receive_outcome(outcome, capability, &invocation)
+                let receipt = match import {
+                    Some((ref input, output)) => Some((input, output, tree)),
+                    None => None,
+                };
+                self.receive_outcome(outcome, capability, &invocation, receipt)
             }
+            Some(Ok((Err(ClientError::AdmissionEnded), _))) => CapabilityCallResult::Denied {
+                reason: "session-cancelled".to_owned(),
+            },
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
             {
@@ -1442,6 +1595,34 @@ mod tests {
     }
 
     #[test]
+    fn a_word_without_a_broker_stays_behind_admission_when_the_budget_is_spent() {
+        use crate::prompt::ScriptRuntime as _;
+
+        let runtime = crate::ShellRuntime {
+            invoker: SessionInvoker {
+                direct: FakeLeg::new("cli-probe.upper", "direct"),
+                broker: None,
+            },
+            limits: dekopon_process::Limits {
+                max_capability_calls: 0,
+                ..dekopon_process::Limits::default()
+            },
+            calls: dekopon_process::CallBudget::new(0),
+            threads: dekopon_test_support::shell_threads(),
+        };
+        let result = runtime.run_script(
+            "nosuchword || { echo status=$?; echo fallback; }; echo after",
+            None,
+        );
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert_eq!(
+            result.output,
+            "dekopon-shell: the turn's capability-call budget of 0 is spent"
+        );
+        assert_eq!(runtime.calls.used(), 0);
+    }
+
+    #[test]
     fn a_session_without_a_broker_is_exactly_as_capable_as_direct_mode() {
         let invoker = SessionInvoker {
             direct: FakeLeg::new("cli-probe.upper", "direct"),
@@ -1467,7 +1648,7 @@ mod tests {
     #[test]
     fn a_secret_use_proposal_reaches_only_a_broker_backed_capability() {
         let proposal = dekopon_core::SecretUseProposal::HttpBearer {
-            secret: "drn:com.xrl:secret:prod:api/token"
+            secret: "drn:secret:api/token"
                 .parse::<dekopon_core::SecretDrn>()
                 .expect("canonical DRN"),
         };
@@ -1677,9 +1858,7 @@ mod tests {
             InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
         };
         use dekopon_capability::DecisionReference;
-        use dekopon_core::{
-            AgentId, ExternalSubject, ProviderFailureDetail, SecretDrn, SecretUseProposal,
-        };
+        use dekopon_core::{AgentId, ProviderFailureDetail, SecretDrn, SecretUseProposal, Subject};
         use dekopon_process::CancelSignal;
         use dekopon_process::ExitCode;
         use dekopon_process::Limits;
@@ -1698,7 +1877,7 @@ mod tests {
         };
 
         const CAPABILITY: &str = "http-probe.fetch";
-        const SUBJECT: &str = "slack.t0123abc.u9xyz";
+        const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
         fn server_uid() -> u32 {
             rustix::process::geteuid().as_raw()
@@ -1800,6 +1979,62 @@ mod tests {
                 drop(stream);
             });
             (leg_for(&socket), receiver, release)
+        }
+
+        async fn assert_exhausted_word_admission(
+            outcome: dekopon_broker_protocol::RunOutcome,
+            word: &'static str,
+        ) {
+            let directory = private_broker_directory();
+            let response = ResponseEnvelope {
+                api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::Ran { outcome },
+            };
+            let (leg, mut observed) =
+                stub_leg_observing(directory.path(), vec![response], None).await;
+            let calls = dekopon_process::CallBudget::new(0);
+            let runtime = ShellRuntime {
+                invoker: leg,
+                limits: Limits {
+                    max_capability_calls: 0,
+                    ..Limits::default()
+                },
+                calls: calls.clone(),
+                threads: dekopon_test_support::shell_threads(),
+            };
+            let script = format!("{word} || {{ echo status=$?; echo fallback; }}; echo after");
+            let result = tokio::task::spawn_blocking(move || runtime.run_script(&script, None))
+                .await
+                .expect("the script completes");
+            assert_eq!(result.exit_code, ExitCode::SYNTAX);
+            assert_eq!(
+                result.output,
+                "dekopon-shell: the turn's capability-call budget of 0 is spent"
+            );
+            assert_eq!(calls.used(), 0);
+            assert!(observed.try_recv().is_err());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_unknown_word_stays_behind_admission_when_the_budget_is_spent() {
+            assert_exhausted_word_admission(
+                dekopon_broker_protocol::RunOutcome::NotFound,
+                "nosuchword",
+            )
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_ungranted_word_stays_behind_admission_when_the_budget_is_spent() {
+            assert_exhausted_word_admission(
+                dekopon_broker_protocol::RunOutcome::Rendered {
+                    stdout: String::new(),
+                    stderr: "dekopon-shell: ssh: not granted in this conversation\n".to_owned(),
+                    status: 127,
+                },
+                "ssh",
+            )
+            .await;
         }
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1997,9 +2232,12 @@ mod tests {
 
         fn attestation() -> Attestation {
             Attestation {
-                subject: SUBJECT
-                    .parse::<ExternalSubject>()
-                    .expect("canonical subject fixture"),
+                subjects: dekopon_core::AttestedSubject::one(
+                    SUBJECT
+                        .parse::<Subject>()
+                        .expect("canonical subject fixture"),
+                )
+                .expect("one-form subject"),
                 agent: "chat-agent"
                     .parse::<AgentId>()
                     .expect("valid agent fixture"),
@@ -2040,11 +2278,14 @@ mod tests {
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,
+                reuse: dekopon_broker_protocol::Reuse::Never,
+                thread_asset_import: None,
                 progress: None,
                 notes_enabled: false,
                 notes: AtomicU32::new(0),
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
+                grants: None,
             }
         }
 
@@ -2201,7 +2442,19 @@ mod tests {
                     (text, status)
                 }
 
-                async fn answer(mut self, outcome: InvocationOutcome, stdout: &str) {
+                async fn answer(self, outcome: InvocationOutcome, stdout: &str) {
+                    let input = json!({"uri": self.uri});
+                    self.answer_capability(CAPABILITY, input, outcome, stdout)
+                        .await;
+                }
+
+                async fn answer_capability(
+                    mut self,
+                    capability: &str,
+                    input: serde_json::Value,
+                    outcome: InvocationOutcome,
+                    stdout: &str,
+                ) {
                     let mut out = std::os::unix::net::UnixStream::from(
                         self.descriptors
                             .pop()
@@ -2216,8 +2469,8 @@ mod tests {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::Ran {
                                         outcome: dekopon_broker_protocol::RunOutcome::Invoked {
-                                            capability: CAPABILITY.parse().unwrap(),
-                                            input: json!({"uri":self.uri}),
+                                            capability: capability.parse().unwrap(),
+                                            input,
                                             secret_use: None,
                                             result: result(outcome, None),
                                             attached: Vec::new(),
@@ -2349,6 +2602,66 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn nested_thread_asset_import_writes_a_handle_only_after_broker_success() {
+                use crate::attachment::ThreadAssetImport;
+                use std::sync::{
+                    Arc,
+                    atomic::{AtomicUsize, Ordering},
+                };
+
+                struct Import(AtomicUsize);
+                impl ThreadAssetImport for Import {
+                    fn import(
+                        &self,
+                        input: &serde_json::Value,
+                        streams: dekopon_shell::Streams,
+                        _: &TreeContext,
+                        _: &CancelSignal,
+                    ) -> CapabilityCallResult {
+                        assert_eq!(input["file_id"], "F0199");
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                        streams.reply(&json!({"asset":"chat-asset:1"}))
+                    }
+                }
+                let directory = private_broker_directory();
+                let (listener, socket) = listen(directory.path());
+                let import = Arc::new(Import(AtomicUsize::new(0)));
+                let import_for_leg: Arc<dyn ThreadAssetImport> = Arc::<Import>::clone(&import);
+                let mut leg =
+                    probe_leg(&socket, None).with_thread_asset_import(Some(import_for_leg));
+                leg.command_words.insert("chat".to_owned());
+                let broker = tokio::spawn(async move {
+                    let mut parent = accept(&listener).await;
+                    for outcome in [InvocationOutcome::Denied, InvocationOutcome::Succeeded] {
+                        let stdout = parent
+                            .upcall("chat slack import 1800000000.000001 F0199", None)
+                            .await;
+                        accept(&listener)
+                            .await
+                            .answer_capability(
+                                BrokerLeg::THREAD_ASSET_IMPORT,
+                                json!({"message_ts":"1800000000.000001","file_id":"F0199"}),
+                                outcome,
+                                "",
+                            )
+                            .await;
+                        let (output, status) = parent.child_exit(stdout).await;
+                        if outcome == InvocationOutcome::Succeeded {
+                            assert_eq!(status, 0);
+                            assert_eq!(output, "{\"asset\":\"chat-asset:1\"}\n");
+                        } else {
+                            assert_ne!(status, 0);
+                            assert!(!output.contains("chat-asset:"), "{output}");
+                        }
+                    }
+                    parent.answer(InvocationOutcome::Succeeded, "").await;
+                });
+                assert_eq!(invoke_in(leg).await, CapabilityCallResult::Succeeded);
+                broker.await.unwrap();
+                assert_eq!(import.0.load(Ordering::Relaxed), 1);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn cancel_depth_two_descendants() {
                 let directory = private_broker_directory();
                 let (listener, socket) = listen(directory.path());
@@ -2459,7 +2772,8 @@ mod tests {
                         trigger,
                     };
                     let attestation = Attestation::for_chat(
-                        SUBJECT.parse().expect("subject"),
+                        dekopon_core::AttestedSubject::one(SUBJECT.parse().expect("subject"))
+                            .expect("subject"),
                         "reviewer".parse().expect("agent"),
                         scope,
                     );
@@ -2526,7 +2840,8 @@ mod tests {
                         trigger,
                     };
                     let attestation = Attestation::for_chat(
-                        SUBJECT.parse().expect("subject"),
+                        dekopon_core::AttestedSubject::one(SUBJECT.parse().expect("subject"))
+                            .expect("subject"),
                         "chat-agent".parse().expect("agent"),
                         scope,
                     );
@@ -2810,6 +3125,7 @@ mod tests {
                         encoding: AssetEncoding::Identity,
                         bytes: 15,
                         sha256: "0".repeat(64),
+                        derivation: None,
                     }],
                     vec![],
                     vec![],
@@ -2990,7 +3306,7 @@ mod tests {
             else {
                 panic!("an attested leg must send an attested invoke frame: {request:?}");
             };
-            assert_eq!(attestation.subject.canonical(), SUBJECT);
+            assert_eq!(attestation.subjects.name().canonical(), SUBJECT);
             assert_eq!(attestation.agent.as_str(), "chat-agent");
             assert_eq!(attestation.invocation, Some(invocation.id));
             assert_eq!(invocation.capability.as_str(), CAPABILITY);
@@ -3085,7 +3401,7 @@ mod tests {
             .await;
             let leg = leg.with_cancel_signal(CancelSignal::pair().1);
             let proposal = SecretUseProposal::HttpBearer {
-                secret: "drn:com.xrl:secret:prod:api/token"
+                secret: "drn:secret:api/token"
                     .parse::<SecretDrn>()
                     .expect("canonical DRN fixture"),
             };

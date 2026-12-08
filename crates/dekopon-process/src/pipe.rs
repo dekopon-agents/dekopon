@@ -102,8 +102,6 @@ impl<C: Default> Default for PipeReader<C> {
 }
 
 impl<C> PipeReader<C> {
-    /// Reads a provider's stdout; dropping the reader closes the socket, so the provider's next
-    /// write finds its reader gone.
     pub fn from_socket(
         socket: UnixStream,
         context: C,
@@ -133,22 +131,39 @@ impl<C> PipeReader<C> {
         self.read_unless(budget, &AtomicBool::new(false))
     }
 
-    /// Reads as [`Self::read`] until `stopped` is set, then reports the end without ending the
-    /// stream, so a later reader still finds whatever was not yet read.
     pub fn read_unless(
         &mut self,
         budget: &TreeContext,
 
         stopped: &AtomicBool,
     ) -> Result<ReadOutcome, LimitExceeded> {
-        if !self.pending.is_empty() {
-            let bytes: Vec<u8> = self
-                .pending
-                .drain(..self.pending.len().min(CHUNK_BYTES))
-                .collect();
-            (self.observe)(bytes.len(), &self.context);
-            return Ok(ReadOutcome::Bytes(bytes));
+        let outcome = if self.pending.is_empty() {
+            self.fetch(budget, stopped)?
+        } else {
+            ReadOutcome::Bytes(
+                self.pending
+                    .drain(..self.pending.len().min(CHUNK_BYTES))
+                    .collect(),
+            )
+        };
+        if let ReadOutcome::Bytes(bytes) = &outcome {
+            self.observe(bytes.len());
         }
+        Ok(outcome)
+    }
+
+    fn observe(&self, bytes: usize) {
+        match self.source {
+            Source::Channel(_) | Source::Fixed => (self.observe)(bytes, &self.context),
+            Source::Socket(_) => {}
+        }
+    }
+
+    fn fetch(
+        &mut self,
+        budget: &TreeContext,
+        stopped: &AtomicBool,
+    ) -> Result<ReadOutcome, LimitExceeded> {
         loop {
             if self.ended {
                 return Ok(ReadOutcome::End);
@@ -160,7 +175,7 @@ impl<C> PipeReader<C> {
                 return Err(LimitExceeded::Cancelled);
             }
             budget.check_deadline()?;
-            let counted = match &mut self.source {
+            let bytes = match &mut self.source {
                 Source::Fixed => continue,
                 Source::Channel(receiver) => {
                     match receiver.recv_timeout(budget.remaining().min(POLL)) {
@@ -181,7 +196,7 @@ impl<C> PipeReader<C> {
                         }
                         Ok(count) => {
                             bytes.truncate(count);
-                            return Ok(ReadOutcome::Bytes(bytes));
+                            bytes
                         }
                         Err(error)
                             if matches!(
@@ -200,9 +215,8 @@ impl<C> PipeReader<C> {
                     }
                 }
             };
-            if !counted.is_empty() {
-                (self.observe)(counted.len(), &self.context);
-                return Ok(ReadOutcome::Bytes(counted));
+            if !bytes.is_empty() {
+                return Ok(ReadOutcome::Bytes(bytes));
             }
         }
     }
@@ -215,13 +229,18 @@ impl<C> PipeReader<C> {
         loop {
             if let Some(offset) = self.pending.iter().position(|byte| *byte == b'\n') {
                 line.extend(self.pending.drain(..=offset), offset + 1, budget)?;
+                self.observe(line.bytes.len());
                 return Ok(Some(line));
             }
             let len = self.pending.len();
             line.extend(self.pending.drain(..), len, budget)?;
-            match self.read(budget)? {
+            match self.fetch(budget, &AtomicBool::new(false))? {
                 ReadOutcome::Bytes(chunk) => self.pending.extend(chunk),
-                ReadOutcome::End => return Ok((!line.bytes.is_empty()).then_some(line)),
+                ReadOutcome::End if line.bytes.is_empty() => return Ok(None),
+                ReadOutcome::End => {
+                    self.observe(line.bytes.len());
+                    return Ok(Some(line));
+                }
             }
         }
     }
@@ -252,6 +271,8 @@ pub fn pipe<R, W>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
     use super::*;
     use crate::{CallBudget, Limits};
 
@@ -277,6 +298,45 @@ mod tests {
             ReadOutcome::Bytes(b"bc".to_vec())
         );
         assert_eq!(reader.read(&budget).expect("reads"), ReadOutcome::End);
+    }
+
+    fn count(bytes: usize, observed: &Arc<AtomicUsize>) {
+        observed.fetch_add(bytes, atomic::Ordering::Relaxed);
+    }
+
+    fn drain_lines_then_reads(reader: &mut PipeReader<Arc<AtomicUsize>>) -> Vec<u8> {
+        let budget = TreeContext::new(
+            Limits::default(),
+            CallBudget::new(32),
+            crate::tests::threads(),
+        );
+        let mut seen = reader
+            .read_line(&budget)
+            .expect("reads")
+            .expect("a line")
+            .bytes;
+        while let ReadOutcome::Bytes(chunk) = reader.read(&budget).expect("reads") {
+            seen.extend(chunk);
+        }
+        seen
+    }
+
+    #[test]
+    fn a_line_read_then_a_read_observes_each_byte_once() {
+        let observed = Arc::new(AtomicUsize::new(0));
+        let (mut writer, mut reader) = pipe(Arc::clone(&observed), (), count, |_, _, _| {});
+        assert_eq!(writer.write(b"a\nbc"), WriteOutcome::Accepted);
+        drop(writer);
+        assert_eq!(drain_lines_then_reads(&mut reader), b"a\nbc".to_vec());
+        assert_eq!(observed.load(atomic::Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_from_bytes_line_read_is_observed() {
+        let observed = Arc::new(AtomicUsize::new(0));
+        let mut reader = PipeReader::from_bytes(b"a\nbc".to_vec(), Arc::clone(&observed), count);
+        assert_eq!(drain_lines_then_reads(&mut reader), b"a\nbc".to_vec());
+        assert_eq!(observed.load(atomic::Ordering::Relaxed), 4);
     }
 
     #[test]

@@ -31,7 +31,7 @@ impl Handle {
 }
 
 struct Entry {
-    subject: ExternalSubject,
+    subject: Subject,
     handle: Handle,
     leg: Arc<BrokerLeg>,
 }
@@ -41,7 +41,7 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(subject: ExternalSubject, leg: Arc<BrokerLeg>) -> Self {
+    pub(super) fn new(subject: Subject, leg: Arc<BrokerLeg>) -> Self {
         Self {
             entries: vec![Entry {
                 subject,
@@ -58,6 +58,10 @@ pub(super) struct Runtime<I> {
 }
 
 impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime for Runtime<I> {
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.asker.authorize_host_action(capability, input)
+    }
+
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self.asker.run_script(script, None);
@@ -156,14 +160,15 @@ fn chat_transport(message: &InboundMessage) -> bool {
     }
 }
 
-pub(super) fn native_chat(message: &InboundMessage) -> bool {
+pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
     chat_transport(message)
+        && !message.is_slack_group_dm()
         && match message.message_id {
             MessageId::Native(_) => true,
             MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
-            | MessageId::Follow(_) => false,
+            | MessageId::Follow(..) => false,
         }
 }
 
@@ -192,7 +197,7 @@ impl SessionGate {
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
                     {
-                        running.steers.push_back(queued.message);
+                        running.queue_request(queued.message);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }
@@ -206,7 +211,7 @@ impl SessionGate {
             running
                 .steers
                 .make_contiguous()
-                .sort_by_key(|message| message.received_at);
+                .sort_by_key(|queued| queued.message().received_at);
         }
     }
 }
@@ -306,10 +311,11 @@ pub(super) struct Inputs {
     pub gate: SessionGate,
     pub key: AdmissionKey,
     pub cancellation: SessionCancellation,
-    pub asker: ExternalSubject,
+    pub asker: Subject,
     pub table: Option<Arc<Mutex<Table>>>,
     pub identifiers: IdSequence,
     pub assets: Arc<SessionAssets>,
+    pub thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     pub attachments: Arc<ReplyAttachments>,
     pub jobs: Arc<crate::jobs::Jobs>,
     pub shell: ShellLimits,
@@ -375,8 +381,11 @@ impl Worker {
         }
         while let Some(result) = self.tasks.join_next().await {
             if let Err(error) = result {
-                tracing::error!(event = "gateway_participant_task_failed", error = %error,
-                    "gateway.participant.task.failed");
+                tracing::error!(
+                    event = "gateway_participant_task_failed",
+                    failure = dekopon_core::TaskOutcome::from_join_error(error).category(),
+                    "gateway.participant.task.failed"
+                );
             }
         }
     }
@@ -403,7 +412,7 @@ impl Drop for InFlight {
 async fn authorize(
     inputs: &Inputs,
     table: &Arc<Mutex<Table>>,
-    joined: &mut BTreeSet<ExternalSubject>,
+    joined: &mut BTreeSet<Subject>,
     mode: DrainMode,
 ) -> Batch {
     let messages = {
@@ -417,7 +426,11 @@ async fn authorize(
                     return Batch::Sealed(seal_locked(&entries, &inputs.key, &inputs.cancellation));
                 }
                 running.cancellation.rearm_model();
-                let messages = running.steers.drain(..).collect::<Vec<_>>();
+                let messages = running
+                    .steers
+                    .drain(..)
+                    .map(Queued::into_message)
+                    .collect::<Vec<_>>();
                 running.authorizing += messages.len();
                 messages
             }
@@ -436,7 +449,7 @@ async fn authorize(
             .lock()
             .entries
             .iter()
-            .find(|entry| entry.subject == message.subject)
+            .find(|entry| &entry.subject == message.subject.name())
             .map(|entry| (Arc::clone(&entry.leg), Some(entry.handle)));
         let (leg, handle) = match existing {
             Some(existing) => existing,
@@ -461,7 +474,7 @@ async fn authorize(
                     Some(handle) => {
                         let leg = Arc::new(with_jobs(inputs, &message, handle.bind(leg), handle));
                         table.entries.push(Entry {
-                            subject: message.subject.clone(),
+                            subject: message.subject.name().clone(),
                             handle,
                             leg: Arc::clone(&leg),
                         });
@@ -475,12 +488,12 @@ async fn authorize(
             return Batch::Sealed(Seal::Stopped);
         }
         let principal = leg.principal().cloned();
-        let join = if joined.insert(message.subject.clone()) {
+        let join = if joined.insert(message.subject.name().clone()) {
             Some(join_line(&leg))
         } else {
             None
         };
-        if message.subject != inputs.asker {
+        if message.subject.name() != &inputs.asker {
             participant_admission(
                 &message,
                 "steered",
@@ -517,17 +530,15 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         span.record("error", tracing::field::display(error));
     }
     let leg = result?;
-    let mut leg = leg
+    let leg = leg
         .with_identifiers(inputs.identifiers.clone())
         .with_cancel_signal(inputs.cancellation.signal())
         .with_provider_attachments(Arc::clone(&inputs.attachments))
+        .with_thread_asset_import(inputs.thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
         .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
-    if inputs.route.progress_notes {
-        leg = leg.with_progress_notes();
-    }
 
     Ok(leg)
 }
@@ -538,11 +549,7 @@ fn with_jobs(
     mut leg: BrokerLeg,
     handle: Handle,
 ) -> BrokerLeg {
-    if let Some((timeout, anchor)) = inputs
-        .route
-        .job_timeout
-        .zip(Anchor::for_job(message, &inputs.route.agent))
-    {
+    if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&inputs.jobs),
@@ -551,10 +558,11 @@ fn with_jobs(
                 inputs.broker.clone(),
                 ShellLimits {
                     max_capability_calls: inputs.shell.max_capability_calls,
-                    timeout,
+                    timeout: inputs.route.background_job_max_runtime,
                     ..ShellLimits::default()
                 },
             )
+            .with_thread_asset_import(inputs.thread_asset_import.clone())
             .with_participant(Some(handle.0)),
         ));
     }

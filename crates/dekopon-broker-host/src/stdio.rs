@@ -29,6 +29,7 @@ const TRACE_PREFIX_BYTES: usize = 4096;
 pub(crate) struct StreamTrace {
     pub(crate) bytes: u64,
     prefix: Vec<u8>,
+    lost: bool,
 }
 
 impl StreamTrace {
@@ -37,6 +38,10 @@ impl StreamTrace {
         let remaining = TRACE_PREFIX_BYTES.saturating_sub(self.prefix.len());
         self.prefix
             .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    }
+
+    pub(crate) fn complete(&self) -> Option<&[u8]> {
+        (!self.lost && self.bytes == self.prefix.len() as u64).then_some(self.prefix.as_slice())
     }
 
     pub(crate) fn prefix(&self) -> String {
@@ -122,6 +127,23 @@ impl StdioState {
         }
         self.stderr.push_str(STDERR_TRUNCATION_MARKER);
         self.stderr_truncated = true;
+    }
+
+    pub(crate) async fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), wit::WriteError> {
+        let Some(stream) = self.stdout.as_mut() else {
+            self.stdout_trace.lost = true;
+            return Err(wit::WriteError::Closed);
+        };
+        let parked = self.clock.park();
+        let written = stream.write_all(bytes).await;
+        drop(parked);
+        if written.is_err() {
+            self.stdout = None;
+            self.stdout_trace.lost = true;
+            return Err(wit::WriteError::Closed);
+        }
+        self.stdout_trace.record(bytes);
+        Ok(())
     }
 
     pub(crate) fn mint(&mut self) -> wasmtime::Result<()> {
@@ -274,21 +296,6 @@ impl StoreState {
             }
         }
     }
-
-    async fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), wit::WriteError> {
-        let Some(stream) = self.stdio.stdout.as_mut() else {
-            return Err(wit::WriteError::Closed);
-        };
-        let parked = self.stdio.clock.park();
-        let written = stream.write_all(bytes).await;
-        drop(parked);
-        if written.is_err() {
-            self.stdio.stdout = None;
-            return Err(wit::WriteError::Closed);
-        }
-        self.stdio.stdout_trace.record(bytes);
-        Ok(())
-    }
 }
 
 impl wit::HostReader for StoreState {
@@ -322,7 +329,7 @@ impl wit::HostWriter for StoreState {
         bytes: Vec<u8>,
     ) -> wasmtime::Result<Result<(), wit::WriteError>> {
         self.table.get(&resource)?;
-        Ok(self.write_stdout(&bytes).await)
+        Ok(self.stdio.write_stdout(&bytes).await)
     }
 
     async fn drop(&mut self, resource: Resource<WriterResource>) -> wasmtime::Result<()> {
@@ -376,6 +383,18 @@ mod tests {
         split_utf8.record(&vec![b'x'; 4095]);
         split_utf8.record(&[0xc3]);
         assert!(split_utf8.prefix().len() <= 4096);
+    }
+
+    #[tokio::test]
+    async fn only_a_whole_delivered_stdout_within_four_kib_is_complete() {
+        let mut whole = StreamTrace::default();
+        whole.record(&[b'x'; 4096]);
+        assert_eq!(whole.complete().map(<[u8]>::len), Some(4096));
+        whole.record(b"y");
+        assert_eq!(whole.complete(), None);
+        let mut closed = StdioState::none();
+        assert!(closed.write_stdout(b"lost").await.is_err());
+        assert_eq!(closed.stdout_trace.complete(), None);
     }
 
     #[test]

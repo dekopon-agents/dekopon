@@ -1,17 +1,25 @@
-//! No webhook or model content ever chooses a credential sink.
-
 use std::{net::IpAddr, time::Instant};
 
+use dekopon_agent::attachment::{
+    AttachmentReference, GeneratedImage, MediaSendRefusal, SendRefusal,
+};
 use tracing::Instrument as _;
 
-use crate::transport::{asset_buffer, hydration::HydratedImage, reserve_for_chunk};
+use crate::transport::{asset_buffer, floor_boundary, hydration::HydratedImage, reserve_for_chunk};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use super::*;
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 5_000_000;
+const MAX_MEDIA_BYTES: usize = 16_000_000;
 pub(super) const MAX_CAPTION_CHARS: usize = 1024;
+const MAX_DOCUMENT_NAME_BYTES: usize = 128;
+const PNG: &str = "image/png";
+const JPEG: &str = "image/jpeg";
+const PDF: &str = "application/pdf";
+const HEIC: &str = "image/heic";
+const HEIF: &str = "image/heif";
 const DOWNLOAD_HOST: &str = "lookaside.fbsbx.com";
 const DOWNLOAD_PATH: &str = "/whatsapp_business/attachments/";
 
@@ -19,35 +27,276 @@ fn media_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(super) fn inbound_image(image: &Value) -> Option<PendingAsset> {
-    let id = image.get("id")?.as_str()?;
-    let mime = image.get("mime_type")?.as_str()?;
-    let extension = match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        _ => return None,
-    };
-    if !media_id(id) {
-        return None;
+fn declared_media_id(media: &Value) -> Result<&str, ReceiveRefusal> {
+    media
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| media_id(id))
+        .ok_or(ReceiveRefusal::InvalidMediaId)
+}
+
+fn mime_type(media: &Value) -> Option<String> {
+    media
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(crate::asset::platform_mime)
+}
+
+pub(super) fn declared_mime(media: &Value) -> &'static str {
+    match mime_type(media).as_deref() {
+        Some(PNG) => PNG,
+        Some(JPEG) => JPEG,
+        Some(PDF) => PDF,
+        Some(HEIC) => HEIC,
+        Some(HEIF) => HEIF,
+        Some("audio/ogg") => "audio/ogg",
+        Some("audio/mpeg") => "audio/mpeg",
+        Some("audio/mp4") => "audio/mp4",
+        Some("audio/aac") => "audio/aac",
+        Some("audio/amr") => "audio/amr",
+        Some("video/mp4") => "video/mp4",
+        Some("video/3gpp") => "video/3gpp",
+        _ => UNKNOWN,
     }
-    Some(PendingAsset {
+}
+
+fn photo(image: &Value) -> Result<PendingAsset, ReceiveRefusal> {
+    let id = declared_media_id(image)?;
+    let mime = mime_type(image).ok_or(ReceiveRefusal::UnsupportedMime)?;
+    let extension = match mime.as_str() {
+        PNG => "png",
+        JPEG => "jpg",
+        HEIC => "heic",
+        HEIF => "heif",
+        _ => return Err(ReceiveRefusal::UnsupportedMime),
+    };
+    Ok(PendingAsset {
         name: format!("photo.{extension}"),
-        mime: mime.to_owned(),
+        mime: mime.clone(),
         size: None,
         source: Some(AssetSourceRef::WhatsApp {
             media_id: id.to_owned(),
-            mime: mime.to_owned(),
+            mime,
         }),
     })
 }
 
-/// Fixed local reason only, never service text, an expiring URL, or a credential.
-pub(super) fn failure(reason: &str) -> TransportError {
+pub(super) fn inbound_image(image: &Value) -> Admission<'_> {
+    captioned(image, photo(image))
+}
+
+pub(super) fn inbound_document(document: &Value) -> Admission<'_> {
+    captioned(document, document_asset(document))
+}
+
+pub(super) fn inbound_audio(audio: &Value) -> Admission<'_> {
+    let name = if audio["voice"].as_bool() == Some(true) {
+        crate::asset::VOICE_NOTE_NAME
+    } else {
+        "audio"
+    };
+    captioned(audio, command_media(audio, Media::Audio, name))
+}
+
+pub(super) fn inbound_video(video: &Value) -> Admission<'_> {
+    captioned(video, command_media(video, Media::Video, "video"))
+}
+
+fn command_media(media: &Value, kind: Media, name: &str) -> Result<PendingAsset, ReceiveRefusal> {
+    let id = declared_media_id(media)?;
+    let mime = mime_type(media)
+        .filter(|mime| Media::of(mime) == Some(kind))
+        .ok_or(ReceiveRefusal::UnsupportedMime)?;
+    Ok(PendingAsset {
+        name: name.to_owned(),
+        mime: mime.clone(),
+        size: None,
+        source: Some(AssetSourceRef::WhatsApp {
+            media_id: id.to_owned(),
+            mime,
+        }),
+    })
+}
+
+fn captioned(media: &Value, asset: Result<PendingAsset, ReceiveRefusal>) -> Admission<'_> {
+    let text = match media.get("caption") {
+        None => "",
+        Some(Value::String(caption)) => caption.as_str(),
+        Some(_) => {
+            return Admission {
+                text: "",
+                asset: Err(ReceiveRefusal::InvalidCaption),
+            };
+        }
+    };
+    Admission {
+        text,
+        asset: asset.map(Some),
+    }
+}
+
+fn document_asset(document: &Value) -> Result<PendingAsset, ReceiveRefusal> {
+    let id = declared_media_id(document)?;
+    let mime = mime_type(document).ok_or(ReceiveRefusal::UnsupportedMime)?;
+    let fallback = match mime.as_str() {
+        PDF => "document.pdf",
+        HEIC => "photo.heic",
+        HEIF => "photo.heif",
+        _ => return Err(ReceiveRefusal::UnsupportedMime),
+    };
+    Ok(PendingAsset {
+        name: document_name(document.get("filename").and_then(Value::as_str), fallback),
+        mime: mime.clone(),
+        size: None,
+        source: Some(AssetSourceRef::WhatsApp {
+            media_id: id.to_owned(),
+            mime,
+        }),
+    })
+}
+
+fn document_name(filename: Option<&str>, fallback: &str) -> String {
+    let base = filename
+        .unwrap_or_default()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let name: String = base
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    let name = name.trim();
+    let name = &name[..floor_boundary(name, MAX_DOCUMENT_NAME_BYTES)];
+    if name.is_empty() || name.chars().all(|character| character == '.') {
+        fallback.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Media {
+    Png,
+    Jpeg,
+    Heic,
+    Pdf,
+    Audio,
+    Video,
+}
+
+impl Media {
+    fn of(mime: &str) -> Option<Self> {
+        match mime {
+            PNG => Some(Self::Png),
+            JPEG => Some(Self::Jpeg),
+            HEIC | HEIF => Some(Self::Heic),
+            PDF => Some(Self::Pdf),
+            other => {
+                let parsed = other.parse::<mime::Mime>().ok()?;
+                if parsed.subtype() == mime::STAR {
+                    return None;
+                }
+                match parsed.type_() {
+                    mime::AUDIO => Some(Self::Audio),
+                    mime::VIDEO => Some(Self::Video),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn limit(self, max_bytes: u64) -> u64 {
+        match self {
+            Self::Png | Self::Jpeg | Self::Heic => max_bytes.min(MAX_IMAGE_BYTES as u64),
+            Self::Pdf => max_bytes,
+            Self::Audio | Self::Video => {
+                max_bytes.min(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
+            }
+        }
+    }
+
+    fn oversized(self, size: u64) -> TransportError {
+        match self {
+            Self::Png | Self::Jpeg | Self::Heic => failure("image-too-large"),
+            Self::Pdf | Self::Audio | Self::Video if size == 0 => failure("media-size"),
+            Self::Pdf | Self::Audio | Self::Video => {
+                refused(if self == Self::Pdf {
+                    "document-too-large"
+                } else {
+                    "media-too-large"
+                });
+                TransportError::AssetTooLarge { size }
+            }
+        }
+    }
+
+    fn body_failure(self, failure: BodyFailure) -> TransportError {
+        match (self, failure) {
+            (Self::Pdf | Self::Audio | Self::Video, BodyFailure::TooLarge { observed }) => {
+                self.oversized(observed)
+            }
+            (Self::Pdf | Self::Audio | Self::Video, BodyFailure::Status(status)) => {
+                refused(&format!("http-{status}"));
+                TransportError::AssetRefused {
+                    cause: match status {
+                        404 | 410 => MediaRefusal::Gone,
+                        _ => MediaRefusal::Download { status },
+                    },
+                }
+            }
+            (
+                Self::Png | Self::Jpeg | Self::Heic | Self::Pdf | Self::Audio | Self::Video,
+                failure,
+            ) => failure.into_service(),
+        }
+    }
+
+    fn validate_signature(self, bytes: &[u8], mime: &str) -> Result<(), TransportError> {
+        match self {
+            Self::Audio | Self::Video => Ok(()),
+            Self::Png | Self::Jpeg | Self::Pdf
+                if crate::asset::signature_mime(bytes) == Some(mime) =>
+            {
+                Ok(())
+            }
+            Self::Heic if has_heic_brand(bytes) => Ok(()),
+            Self::Png | Self::Jpeg | Self::Heic => Err(failure("image-signature")),
+            Self::Pdf => {
+                refused("document-signature");
+                Err(TransportError::AssetRefused {
+                    cause: MediaRefusal::Signature,
+                })
+            }
+        }
+    }
+}
+
+fn has_heic_brand(bytes: &[u8]) -> bool {
+    let Some((size, header)) = bytes.split_first_chunk::<4>() else {
+        return false;
+    };
+    let size = u32::from_be_bytes(*size) as usize;
+    if !header.starts_with(b"ftyp") || size < 16 || size > bytes.len() || !size.is_multiple_of(4) {
+        return false;
+    }
+    let (major, _) = bytes[8..12].as_chunks::<4>();
+    let (compatible, _) = bytes[16..size].as_chunks::<4>();
+    major
+        .iter()
+        .chain(compatible)
+        .any(|brand| matches!(brand, b"heic" | b"heix" | b"heim" | b"heis"))
+}
+
+fn refused(reason: &str) {
     tracing::warn!(
         event = "gateway_whatsapp_media_refused",
         reason,
         "gateway.whatsapp.media.refused"
     );
+}
+
+pub(super) fn failure(reason: &str) -> TransportError {
+    refused(reason);
     TransportError::Service {
         code: reason.to_owned(),
     }
@@ -71,28 +320,57 @@ fn request_failed(error: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(error.without_url()))
 }
 
-async fn read_body(
+enum BodyFailure {
+    Status(u16),
+    TooLarge { observed: u64 },
+    Transport(TransportError),
+}
+
+impl BodyFailure {
+    fn into_service(self) -> TransportError {
+        match self {
+            Self::Status(status) => failure(&format!("http-{status}")),
+            Self::TooLarge { .. } => failure("response-too-large"),
+            Self::Transport(error) => error,
+        }
+    }
+}
+
+async fn bounded_body(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>, TransportError> {
+) -> Result<Vec<u8>, BodyFailure> {
     if !response.status().is_success() {
-        return Err(failure(&format!("http-{}", response.status().as_u16())));
+        return Err(BodyFailure::Status(response.status().as_u16()));
     }
-    if response
+    if let Some(length) = response
         .content_length()
-        .is_some_and(|length| length > limit as u64)
+        .filter(|length| *length > limit as u64)
     {
-        return Err(failure("response-too-large"));
+        return Err(BodyFailure::TooLarge { observed: length });
     }
     let mut bytes = asset_buffer(response.content_length(), limit);
-    while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(failure("response-too-large"));
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| BodyFailure::Transport(request_failed(error)))?
+    {
+        let observed = bytes.len().saturating_add(chunk.len());
+        if observed > limit {
+            return Err(BodyFailure::TooLarge {
+                observed: observed as u64,
+            });
         }
         reserve_for_chunk(&mut bytes, chunk.len(), limit);
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+async fn read_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, TransportError> {
+    bounded_body(response, limit)
+        .await
+        .map_err(BodyFailure::into_service)
 }
 
 async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
@@ -107,6 +385,91 @@ async fn json_response(response: reqwest::Response) -> Result<Value, TransportEr
         );
         TransportError::MalformedResponse(source)
     })
+}
+
+#[derive(Clone, Copy)]
+enum UploadKind {
+    Image,
+    Audio,
+    Video,
+}
+
+impl UploadKind {
+    const TYPES: [(&'static str, Self); 8] = [
+        (PNG, Self::Image),
+        (JPEG, Self::Image),
+        ("audio/ogg", Self::Audio),
+        ("audio/mpeg", Self::Audio),
+        ("audio/mp4", Self::Audio),
+        ("audio/aac", Self::Audio),
+        ("audio/amr", Self::Audio),
+        ("video/mp4", Self::Video),
+    ];
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+        }
+    }
+}
+
+pub(super) struct Upload {
+    asset: AttachmentReference,
+    kind: UploadKind,
+}
+
+impl Upload {
+    pub(super) fn classify(
+        asset: AttachmentReference,
+        image: &GeneratedImage,
+    ) -> Result<Self, MediaSendRefusal> {
+        let kind = match image.media_type() {
+            "image/gif" => return Err(MediaSendRefusal::WhatsappGif { asset }),
+            "image/webp" => return Err(MediaSendRefusal::WhatsappWebp { asset }),
+            mime => UploadKind::TYPES
+                .iter()
+                .find_map(|(allowed, kind)| (*allowed == mime).then_some(*kind))
+                .ok_or_else(|| MediaSendRefusal::UnsupportedType {
+                    asset,
+                    platform: "WhatsApp",
+                    accepted: UploadKind::TYPES.map(|(mime, _)| mime).join(", "),
+                })?,
+        };
+        Ok(Self { asset, kind })
+    }
+
+    pub(super) fn check_size(&self, bytes: usize) -> Result<(), MediaSendRefusal> {
+        let (limit, media) = match self.kind {
+            UploadKind::Image => (MAX_IMAGE_BYTES, "images"),
+            UploadKind::Audio | UploadKind::Video => (MAX_MEDIA_BYTES, "audio and video"),
+        };
+        if bytes > limit {
+            return Err(MediaSendRefusal::WhatsappSize {
+                asset: self.asset,
+                media,
+                megabytes: limit / 1_000_000,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn preflight(
+        asset: AttachmentReference,
+        image: &GeneratedImage,
+    ) -> Result<(), SendRefusal> {
+        let upload = Self::classify(asset, image)?;
+        upload.check_size(image.decoded_len().map_err(SendRefusal::Storage)?)?;
+        Ok(())
+    }
+
+    pub(super) fn accepts_caption(&self) -> bool {
+        match self.kind {
+            UploadKind::Image | UploadKind::Video => true,
+            UploadKind::Audio => false,
+        }
+    }
 }
 
 impl WhatsappDriver {
@@ -140,24 +503,34 @@ impl WhatsappDriver {
         Ok(url)
     }
 
-    pub(super) fn reply_failure(&self, error: TransportError, accepted: usize) -> TransportError {
+    pub(super) fn reply_failure(
+        &self,
+        error: TransportError,
+        accepted: usize,
+        unsent: std::ops::Range<usize>,
+    ) -> TransportError {
         if accepted == 0 {
             return error;
         }
         tracing::warn!(event = "gateway_whatsapp_reply_partial", transport = %self.transport,
             category = error.category(), delivered = accepted, "gateway.whatsapp.reply.partial");
-        TransportError::PartialDelivery
+        TransportError::PartialDelivery {
+            failed_attachments: unsent.collect(),
+        }
     }
 
-    pub(super) async fn send_image(
+    pub(super) async fn send_media(
         &self,
         recipient: &str,
         caption: Option<&str>,
         image: HydratedImage,
+        upload_plan: Upload,
     ) -> Result<(), TransportError> {
         let bytes = image.bytes.len();
+        let kind = upload_plan.kind.field();
         let upload = tracing::info_span!(
             "whatsapp.image_upload",
+            media = kind,
             bytes,
             duration_ms = tracing::field::Empty,
             outcome = tracing::field::Empty,
@@ -198,6 +571,7 @@ impl WhatsappDriver {
         let id = result?;
         let send = tracing::info_span!(
             "whatsapp.image_send",
+            media = kind,
             bytes,
             duration_ms = tracing::field::Empty,
             outcome = tracing::field::Empty,
@@ -207,10 +581,11 @@ impl WhatsappDriver {
         let result = async {
             let mut payload = json!({
                 "messaging_product": "whatsapp", "recipient_type": "individual", "to": recipient,
-                "type": "image", "image": {"id": id}
+                "type": kind,
             });
+            payload[kind] = json!({"id": id});
             if let Some(caption) = caption {
-                payload["image"]["caption"] = json!(caption);
+                payload[kind]["caption"] = json!(caption);
             }
             let response = self
                 .http
@@ -265,10 +640,10 @@ impl AssetFetcher for WhatsappDriver {
         };
         let (id, mime) = (id.clone(), mime.clone());
         Box::pin(async move {
-            if !media_id(&id) || !matches!(mime.as_str(), "image/png" | "image/jpeg") {
+            let Some(kind) = Media::of(&mime).filter(|_| media_id(&id)) else {
                 return Err(failure("asset-metadata"));
-            }
-            let limit = max_bytes.min(MAX_IMAGE_BYTES as u64) as usize;
+            };
+            let limit = usize::try_from(kind.limit(max_bytes)).unwrap_or(usize::MAX);
             let response = self
                 .http
                 .get(format!("{}/{}/{}", self.endpoint, self.version, id))
@@ -277,9 +652,13 @@ impl AssetFetcher for WhatsappDriver {
                 .send()
                 .await
                 .map_err(request_failed)?;
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                return Err(kind.body_failure(BodyFailure::Status(status)));
+            }
             let metadata = json_response(response).await?;
             if metadata.get("id").and_then(Value::as_str) != Some(&id)
-                || metadata.get("mime_type").and_then(Value::as_str) != Some(&mime)
+                || mime_type(&metadata).as_deref() != Some(mime.as_str())
             {
                 return Err(failure("asset-metadata"));
             }
@@ -288,7 +667,7 @@ impl AssetFetcher for WhatsappDriver {
                 .and_then(|size| size.as_u64().or_else(|| size.as_str()?.parse::<u64>().ok()))
                 .ok_or_else(|| failure("media-size"))?;
             if size == 0 || size > limit as u64 {
-                return Err(failure("image-too-large"));
+                return Err(kind.oversized(size));
             }
             let url = self.download_url(
                 metadata
@@ -303,25 +682,18 @@ impl AssetFetcher for WhatsappDriver {
                 .send()
                 .await
                 .map_err(request_failed)?;
-            let bytes = read_body(response, limit).await?;
+            let bytes = bounded_body(response, limit)
+                .await
+                .map_err(|failure| kind.body_failure(failure))?;
             if bytes.len() as u64 != size {
                 return Err(failure("media-size-mismatch"));
             }
-            let valid = match mime.as_str() {
-                "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-                _ => false,
-            };
-            if !valid {
-                return Err(failure("image-signature"));
-            }
+            kind.validate_signature(&bytes, &mime)?;
             Ok(bytes)
         })
     }
 }
 
-/// Resolved addresses are exactly what reqwest connects to, not a separate preflight lookup that
-/// could be redone later; only the two fixed WhatsApp hosts resolve at all.
 pub(super) struct WhatsappResolver;
 impl Resolve for WhatsappResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -381,6 +753,19 @@ fn public_address(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heic_brand_must_fit_inside_the_file_type_box() {
+        assert!(has_heic_brand(b"\0\0\0\x14ftypmif1\0\0\0\0heix"));
+        for bytes in [
+            b"\0\0\0\x10ftypmif1\0\0\0\0heix".as_slice(),
+            b"\0\0\0\x14ftypheic\0\0\0\0",
+            b"\0\0\0\x14ftypmif1heicmif1",
+        ] {
+            assert!(!has_heic_brand(bytes));
+        }
+    }
+
     #[test]
     fn dns_addresses_refuse_private_transition_and_documentation_ranges() {
         for value in [

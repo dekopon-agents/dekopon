@@ -1,26 +1,34 @@
 use std::{
     fs::{File, FileTimes, TryLockError},
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
+use dekopon_capability::StorageScope;
+use dekopon_core::{AgentId, PrincipalId, ProviderId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ContinuityPolicy, StorageGrantRequest, StorageHostError,
+    Comparison, ContinuityCheck, ContinuityPolicy, LegacyContinuity, MemoryContinuity,
+    StorageGrantRequest, StorageHostError, StorageLimits, UnprovenDisposition, agent_values,
+    instance_values,
     key::{
-        DOMAIN_AUDIT_SCOPE, DOMAIN_AUTHORITY, DOMAIN_GENERATION, DOMAIN_NAMESPACE_PATH, commitment,
+        DOMAIN_AUDIT_SCOPE, DOMAIN_AUTHORITY, DOMAIN_GENERATION, commitment, logical_path_token,
         random_bytes, token,
     },
     layout::{
-        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Usage, scan_usage,
-        usage_with_directory_entry,
+        Directory, ENTRY_CHARGE, EntryKind, EntryMetadata, Layout, Usage, scan_root_usage,
+        scan_usage, usage_with_directory_entry,
     },
+    namespace_token, resolve_storage_root_path,
 };
 
-const POINTER_VERSION: &str = "dekopon.dev/storage-authority-pointer/v1alpha1";
+const POINTER_V1: &str = "dekopon.dev/storage-authority-pointer/v1alpha1";
+const POINTER_V2: &str = "dekopon.dev/storage-authority-pointer/v1alpha2";
 const IDENTITY_VERSION: &str = "dekopon.dev/storage-resource/v1alpha1";
+const DATABASE: &str = "main.db";
+const STABLE_EPOCH: &str = "stable";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -31,6 +39,14 @@ struct ResourceIdentity {
 }
 
 impl ResourceIdentity {
+    fn new(scope: StorageScope, values: Vec<String>) -> Self {
+        Self {
+            api_version: IDENTITY_VERSION.to_owned(),
+            scope,
+            values,
+        }
+    }
+
     fn valid(&self) -> bool {
         self.api_version == IDENTITY_VERSION
             && self.values.len() <= 7
@@ -40,19 +56,170 @@ impl ResourceIdentity {
                     dekopon_capability::StorageScope::Space
                     | dekopon_capability::StorageScope::PrivateConversation
                     | dekopon_capability::StorageScope::SharedConversation
-                    | dekopon_capability::StorageScope::Agent => 1024,
+                    | dekopon_capability::StorageScope::Agent
+                    | dekopon_capability::StorageScope::Instance => 1024,
                 };
                 value.len() <= maximum
             })
     }
+
+    fn encode(&self) -> Result<Vec<u8>, StorageHostError> {
+        if !self.valid() {
+            return Err(StorageHostError::InvalidArgument);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|error| {
+            tracing::error!(error = %error, "storage.identity.unencodable");
+            StorageHostError::Arithmetic
+        })?;
+        if bytes.len() > 4_096 {
+            return Err(StorageHostError::QuotaExceeded);
+        }
+        Ok(bytes)
+    }
 }
 
 fn identity(request: &StorageGrantRequest) -> ResourceIdentity {
-    ResourceIdentity {
-        api_version: IDENTITY_VERSION.to_owned(),
-        scope: request.scope(),
-        values: request.scope_values(),
+    ResourceIdentity::new(request.scope(), request.scope_values())
+}
+
+fn write_identity(base: &Directory, identity: &[u8]) -> Result<(), StorageHostError> {
+    let mut file = base.create_private("identity")?;
+    file.write_all(identity)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| base.io_error(source))?;
+    base.sync()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageCopyError {
+    #[error(transparent)]
+    Storage(#[from] StorageHostError),
+    #[error(
+        "checkpoint the agent database before copying because source main.db has pending WAL data"
+    )]
+    UncheckpointedDatabase,
+}
+
+pub fn copy_agent_database(
+    root: &Path,
+    limits: &StorageLimits,
+    provider: &ProviderId,
+    agent: &AgentId,
+    principal: &PrincipalId,
+) -> Result<(), StorageCopyError> {
+    limits.validate().map_err(StorageHostError::from)?;
+    let root = resolve_storage_root_path(root)?;
+    let layout = Layout::open(&root)?;
+    let namespaces = layout.namespaces();
+    let destination = ResourceIdentity::new(
+        StorageScope::Instance,
+        instance_values(
+            provider.to_string(),
+            agent.to_string(),
+            principal.to_string(),
+        ),
+    );
+    let destination_token = namespace_token(&destination.values);
+    if namespaces.exists(&destination_token)? {
+        return Err(StorageHostError::AlreadyExists.into());
     }
+
+    let (mut database, length) = open_agent_database(namespaces, provider, agent)?;
+    let (root_usage, namespace_count) = scan_root_usage(&layout, limits.startup_max_entries)?;
+    if namespace_count as u64 >= limits.max_namespaces || length > limits.max_file_bytes {
+        return Err(StorageHostError::QuotaExceeded.into());
+    }
+    let encoded_identity = destination.encode()?;
+
+    // The layout holds the exclusive writer lock through publication and cleanup.
+    let temporary = namespaces.unique_temporary_name()?;
+    let result = (|| {
+        let staged = namespaces.ensure_directory(&temporary)?;
+        staged.create_private("base.lock")?;
+        write_identity(&staged, &encoded_identity)?;
+        touch_marker(&staged, true)?;
+        let destination_generation = generation_token(&destination_token, STABLE_EPOCH);
+        let (generation, data) = ensure_generation(&staged, &destination_generation)?;
+        let with_database =
+            |usage: Usage| usage.bytes.checked_add(ENTRY_CHARGE)?.checked_add(length);
+        let generation_usage =
+            usage_with_directory_entry(scan_usage(&generation, limits.startup_max_entries)?)?;
+        let staged_usage =
+            usage_with_directory_entry(scan_usage(&staged, limits.startup_max_entries)?)?;
+        if with_database(generation_usage).is_none_or(|bytes| bytes > limits.max_namespace_bytes)
+            || with_database(staged_usage)
+                .and_then(|bytes| root_usage.bytes.checked_add(bytes))
+                .is_none_or(|bytes| bytes > limits.max_root_bytes)
+            || root_usage
+                .entries
+                .checked_add(staged_usage.entries)
+                .and_then(|entries| entries.checked_add(1))
+                .is_none_or(|entries| entries > limits.startup_max_entries)
+        {
+            return Err(StorageHostError::QuotaExceeded);
+        }
+        let mut output = data.create_private(&logical_path_token(
+            &destination_token,
+            &destination_generation,
+            DATABASE,
+        ))?;
+        std::io::copy(&mut database, &mut output)
+            .and_then(|_| output.sync_all())
+            .map_err(|error| data.io_error(error))?;
+        data.sync()?;
+        staged.sync()?;
+        namespaces.rename_to(&temporary, namespaces, &destination_token)?;
+        namespaces.sync()
+    })();
+    if result.is_err() {
+        let cleanup = (|| {
+            if namespaces.exists(&temporary)? {
+                let mut remaining = limits.startup_max_entries;
+                crate::sweep::remove_entry(namespaces, &temporary, &mut remaining)?;
+            }
+            Ok::<_, StorageHostError>(())
+        })();
+        if let Err(error) = cleanup {
+            tracing::warn!(error = %dekopon_core::error_chain(&error), "storage.copy.cleanup");
+        }
+    }
+    result.map_err(StorageCopyError::from)
+}
+
+fn open_agent_database(
+    namespaces: &Directory,
+    provider: &ProviderId,
+    agent: &AgentId,
+) -> Result<(File, u64), StorageCopyError> {
+    let values = agent_values(provider.to_string(), agent.to_string());
+    let base_token = namespace_token(&values);
+    let base = namespaces.open_directory(&base_token)?;
+    if read_identity(&base)? != Some((StorageScope::Agent, values)) || marker_time(&base)?.is_none()
+    {
+        return Err(base.corrupt("identity", "storage-resource-identity").into());
+    }
+    let pointer = read_pointer(&base, &base_token)?;
+    let epoch = pointer
+        .as_ref()
+        .map_or(STABLE_EPOCH, |(_, pointer)| pointer.epoch.as_str());
+    let generation = generation_token(&base_token, epoch);
+    let data = base.open_directory(&generation)?.open_directory("data")?;
+    let wal = logical_path_token(&base_token, &generation, "main.db-wal");
+    if data.exists(&wal)? {
+        let wal = data.open_private(&wal, false)?;
+        if wal.metadata().map_err(|error| data.io_error(error))?.len() != 0 {
+            return Err(StorageCopyError::UncheckpointedDatabase);
+        }
+    }
+    let database = data.open_private(
+        &logical_path_token(&base_token, &generation, DATABASE),
+        false,
+    )?;
+    let length = database
+        .metadata()
+        .map_err(|error| data.io_error(error))?
+        .len();
+    Ok((database, length))
 }
 
 pub(crate) fn read_identity(
@@ -127,7 +294,14 @@ pub(crate) struct Reset {
     pub(crate) path: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ContinuityOutcome {
+    Migrated,
+    FreshEpoch { check: ContinuityCheck },
+}
+
 pub(crate) struct NamespacePlan {
+    continuity: Option<ContinuityOutcome>,
     base_token: String,
     scope_commitment: String,
     generation_token: String,
@@ -146,6 +320,7 @@ pub(crate) struct NamespacePlan {
 }
 
 struct Selection {
+    continuity: Option<ContinuityOutcome>,
     generation_token: String,
     authority_pointer: Option<Vec<u8>>,
     removed_pointer_length: Option<u64>,
@@ -170,10 +345,9 @@ impl NamespacePlan {
     ) -> Result<Self, StorageHostError> {
         let values = request.scope_values();
         let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
-        let base_token = token(DOMAIN_NAMESPACE_PATH, &fields);
+        let base_token = crate::namespace_token(&values);
         let scope_commitment = commitment(DOMAIN_AUDIT_SCOPE, &fields);
         debug_assert_ne!(base_token, scope_commitment);
-        let authority = token(DOMAIN_AUTHORITY, &[request.authority_surface()]);
 
         let (existing_base, existing_base_lease, before_usage, pointer_length) = (|| {
             if !namespaces_root.exists(&base_token)? {
@@ -192,16 +366,7 @@ impl NamespacePlan {
         .map_err(|error: StorageHostError| error.in_namespace(&base_token, None))?;
 
         let expected = identity(request);
-        if !expected.valid() {
-            return Err(StorageHostError::InvalidArgument);
-        }
-        let resource_identity = serde_json::to_vec(&expected).map_err(|error| {
-            tracing::error!(error = %error, "storage.identity.unencodable");
-            StorageHostError::Arithmetic
-        })?;
-        if resource_identity.len() > 4_096 {
-            return Err(StorageHostError::QuotaExceeded);
-        }
+        let resource_identity = expected.encode()?;
         let base = existing_base.as_ref();
         let new_metadata = if let Some(base) = base {
             match (read_identity(base)?, marker_time(base)?) {
@@ -229,8 +394,7 @@ impl NamespacePlan {
             select_generation(
                 base,
                 &base_token,
-                &authority,
-                request.continuity_policy(),
+                request.comparison(),
                 pointer_length,
                 maximum_entries,
                 reset,
@@ -278,6 +442,7 @@ impl NamespacePlan {
             simulation.remove(length)?;
         }
         Ok(Self {
+            continuity: selection.continuity,
             base_token,
             scope_commitment,
             generation_token: selection.generation_token,
@@ -316,6 +481,10 @@ impl NamespacePlan {
         self.reset.take()
     }
 
+    pub(crate) const fn take_continuity(&mut self) -> Option<ContinuityOutcome> {
+        self.continuity.take()
+    }
+
     pub(crate) fn apply(
         mut self,
         namespaces_root: &Directory,
@@ -345,11 +514,7 @@ impl NamespacePlan {
             base.sync()?;
         }
         if self.new_metadata {
-            let mut file = base.create_private("identity")?;
-            file.write_all(&self.resource_identity)
-                .and_then(|()| file.sync_all())
-                .map_err(|source| base.io_error(source))?;
-            base.sync()?;
+            write_identity(&base, &self.resource_identity)?;
         }
         touch_marker(&base, self.new_metadata)?;
         Ok(Namespace {
@@ -363,92 +528,237 @@ impl NamespacePlan {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "every argument is one already-derived input of the single selection both passes share"
-)]
 fn select_generation(
     base: Option<&Directory>,
     base_token: &str,
-    authority: &str,
-    policy: ContinuityPolicy,
+    comparison: &Comparison,
     pointer_length: Option<u64>,
     maximum_entries: u64,
     reset: bool,
 ) -> Result<Selection, StorageHostError> {
-    match policy {
-        ContinuityPolicy::Stable => {
-            let generation_token = token(DOMAIN_GENERATION, &[base_token.as_bytes(), b"stable"]);
-            let set_aside = match base {
-                Some(base) if reset && base.exists(&generation_token)? => {
-                    Some(crate::key::hex(&random_bytes(32)?))
-                }
-                _ => None,
-            };
-            let retained_peak_bytes = match base {
-                Some(base) if set_aside.is_none() => {
-                    retained_generation(base, base_token, &generation_token, maximum_entries)?
-                }
-                _ => None,
-            };
-            // A stale authority pointer must not survive stable continuity, or authority-bound A to
-            // stable to A would reopen A's old epoch instead of minting a new non-reusing
-            // generation.
-            Ok(Selection {
-                generation_token,
-                authority_pointer: None,
-                removed_pointer_length: pointer_length,
-                retained_peak_bytes,
-                set_aside,
-            })
-        }
-        ContinuityPolicy::AuthorityBound => {
+    match comparison {
+        Comparison::Provider {
+            policy: ContinuityPolicy::Relaxed,
+            ..
+        } => select_relaxed(base, base_token, pointer_length, maximum_entries, reset),
+        Comparison::Provider {
+            policy: ContinuityPolicy::Paranoid,
+            surface,
+        } => {
+            let authority = token(DOMAIN_AUTHORITY, &[surface]);
             let previous = match base {
                 Some(base) if !reset => read_pointer(base, base_token)?,
                 _ => None,
             };
-            if let Some(base) = base
-                && let Some(pointer) = previous.filter(|pointer| pointer.authority == authority)
-            {
-                let generation_token = token(
-                    DOMAIN_GENERATION,
-                    &[base_token.as_bytes(), pointer.epoch.as_bytes()],
+            let (Some(base), Some((scheme, pointer))) = (base, previous) else {
+                return mint_epoch(
+                    base,
+                    base_token,
+                    PointerScheme::V1,
+                    authority,
+                    maximum_entries,
+                    None,
                 );
-                let retained =
-                    retained_generation(base, base_token, &generation_token, maximum_entries)?
-                        .ok_or_else(|| {
-                            base.corrupt(&generation_token, "missing-current-generation")
-                                .in_namespace(base_token, Some(&generation_token))
-                        })?;
-                return Ok(Selection {
-                    generation_token,
-                    authority_pointer: None,
-                    removed_pointer_length: None,
-                    retained_peak_bytes: Some(retained),
-                    set_aside: None,
-                });
-            }
-            let epoch = crate::key::hex(&random_bytes(32)?);
-            let generation_token = token(
-                DOMAIN_GENERATION,
-                &[base_token.as_bytes(), epoch.as_bytes()],
-            );
-            let authority_pointer = encode_pointer(authority.to_owned(), epoch)?;
-            let retained_peak_bytes = match base {
-                Some(base) => {
-                    retained_generation(base, base_token, &generation_token, maximum_entries)?
-                }
-                None => None,
             };
-            Ok(Selection {
-                generation_token,
-                authority_pointer: Some(authority_pointer),
-                removed_pointer_length: None,
-                retained_peak_bytes,
-                set_aside: None,
-            })
+            match scheme {
+                PointerScheme::V1 if pointer.authority == authority => reuse_epoch(
+                    base,
+                    base_token,
+                    &pointer.epoch,
+                    maximum_entries,
+                    None,
+                    None,
+                ),
+                PointerScheme::V1 => mint_epoch(
+                    Some(base),
+                    base_token,
+                    PointerScheme::V1,
+                    authority,
+                    maximum_entries,
+                    None,
+                ),
+                PointerScheme::V2 => Err(base
+                    .corrupt("current", "authority-pointer")
+                    .in_namespace(base_token, None)),
+            }
+        }
+        Comparison::Memory(MemoryContinuity::Relaxed) => select_relaxed(
+            base,
+            base_token,
+            pointer_length,
+            maximum_entries,
+            // Entering relaxed from paranoid must not reopen a stable generation an earlier
+            // relaxed period left behind.
+            reset || pointer_length.is_some(),
+        ),
+        Comparison::Memory(MemoryContinuity::Paranoid {
+            surface,
+            legacy,
+            on_unproven,
+        }) => {
+            let authority = token(DOMAIN_AUTHORITY, &[surface]);
+            let previous = match base {
+                Some(base) if !reset => read_pointer(base, base_token)?,
+                _ => None,
+            };
+            let (Some(base), Some((scheme, pointer))) = (base, previous) else {
+                return mint_epoch(
+                    base,
+                    base_token,
+                    PointerScheme::V2,
+                    authority,
+                    maximum_entries,
+                    None,
+                );
+            };
+            match scheme {
+                PointerScheme::V2 if pointer.authority == authority => reuse_epoch(
+                    base,
+                    base_token,
+                    &pointer.epoch,
+                    maximum_entries,
+                    None,
+                    None,
+                ),
+                PointerScheme::V2 => mint_epoch(
+                    Some(base),
+                    base_token,
+                    PointerScheme::V2,
+                    authority,
+                    maximum_entries,
+                    None,
+                ),
+                PointerScheme::V1 => {
+                    let proved = match legacy {
+                        LegacyContinuity::Unproven(check) => Err(*check),
+                        LegacyContinuity::Candidates(candidates) => candidates
+                            .iter()
+                            .any(|candidate| {
+                                token(DOMAIN_AUTHORITY, &[candidate]) == pointer.authority
+                            })
+                            .then_some(())
+                            .ok_or(ContinuityCheck::NoCandidate),
+                    };
+                    match (proved, on_unproven) {
+                        (Ok(()), UnprovenDisposition::Refuse | UnprovenDisposition::FreshEpoch) => {
+                            let migrated = encode_pointer(
+                                PointerScheme::V2,
+                                authority,
+                                pointer.epoch.clone(),
+                            )?;
+                            reuse_epoch(
+                                base,
+                                base_token,
+                                &pointer.epoch,
+                                maximum_entries,
+                                Some(migrated),
+                                Some(ContinuityOutcome::Migrated),
+                            )
+                        }
+                        (Err(check), UnprovenDisposition::Refuse) => {
+                            tracing::warn!(
+                                event = "storage_continuity_unproven",
+                                category = "storage",
+                                storage.namespace = %base_token,
+                                storage.continuity.check = check.label(),
+                                "storage.continuity.unproven"
+                            );
+                            Err(StorageHostError::ContinuityUnproven { check })
+                        }
+                        (Err(check), UnprovenDisposition::FreshEpoch) => mint_epoch(
+                            Some(base),
+                            base_token,
+                            PointerScheme::V2,
+                            authority,
+                            maximum_entries,
+                            Some(ContinuityOutcome::FreshEpoch { check }),
+                        ),
+                    }
+                }
+            }
         }
     }
+}
+
+fn select_relaxed(
+    base: Option<&Directory>,
+    base_token: &str,
+    pointer_length: Option<u64>,
+    maximum_entries: u64,
+    set_aside_existing: bool,
+) -> Result<Selection, StorageHostError> {
+    let generation_token = generation_token(base_token, STABLE_EPOCH);
+    let set_aside = match base {
+        Some(base) if set_aside_existing && base.exists(&generation_token)? => {
+            Some(crate::key::hex(&random_bytes(32)?))
+        }
+        _ => None,
+    };
+    let retained_peak_bytes = match base {
+        Some(base) if set_aside.is_none() => {
+            retained_generation(base, base_token, &generation_token, maximum_entries)?
+        }
+        _ => None,
+    };
+    // A stale authority pointer must not survive relaxed continuity, or paranoid A to relaxed to A
+    // would reopen A's old epoch instead of minting a new non-reusing generation.
+    Ok(Selection {
+        continuity: None,
+        generation_token,
+        authority_pointer: None,
+        removed_pointer_length: pointer_length,
+        retained_peak_bytes,
+        set_aside,
+    })
+}
+
+fn reuse_epoch(
+    base: &Directory,
+    base_token: &str,
+    epoch: &str,
+    maximum_entries: u64,
+    authority_pointer: Option<Vec<u8>>,
+    continuity: Option<ContinuityOutcome>,
+) -> Result<Selection, StorageHostError> {
+    let generation_token = generation_token(base_token, epoch);
+    let retained = retained_generation(base, base_token, &generation_token, maximum_entries)?
+        .ok_or_else(|| {
+            base.corrupt(&generation_token, "missing-current-generation")
+                .in_namespace(base_token, Some(&generation_token))
+        })?;
+    Ok(Selection {
+        continuity,
+        generation_token,
+        authority_pointer,
+        removed_pointer_length: None,
+        retained_peak_bytes: Some(retained),
+        set_aside: None,
+    })
+}
+
+fn mint_epoch(
+    base: Option<&Directory>,
+    base_token: &str,
+    scheme: PointerScheme,
+    authority: String,
+    maximum_entries: u64,
+    continuity: Option<ContinuityOutcome>,
+) -> Result<Selection, StorageHostError> {
+    let epoch = crate::key::hex(&random_bytes(32)?);
+    let generation_token = generation_token(base_token, &epoch);
+    let authority_pointer = encode_pointer(scheme, authority, epoch)?;
+    let retained_peak_bytes = match base {
+        Some(base) => retained_generation(base, base_token, &generation_token, maximum_entries)?,
+        None => None,
+    };
+    Ok(Selection {
+        continuity,
+        generation_token,
+        authority_pointer: Some(authority_pointer),
+        removed_pointer_length: None,
+        retained_peak_bytes,
+        set_aside: None,
+    })
 }
 
 fn retained_generation(
@@ -593,9 +903,17 @@ fn file_length(parent: &Directory, name: &str) -> Result<Option<u64>, StorageHos
               fails only on a non-string map key or a Serialize implementation error, and neither \
               exists here"
 )]
-fn encode_pointer(authority: String, epoch: String) -> Result<Vec<u8>, StorageHostError> {
+fn encode_pointer(
+    scheme: PointerScheme,
+    authority: String,
+    epoch: String,
+) -> Result<Vec<u8>, StorageHostError> {
     serde_json::to_vec(&PointerDocument {
-        api_version: POINTER_VERSION.to_owned(),
+        api_version: match scheme {
+            PointerScheme::V1 => POINTER_V1,
+            PointerScheme::V2 => POINTER_V2,
+        }
+        .to_owned(),
         authority,
         epoch,
     })
@@ -616,10 +934,20 @@ fn ensure_generation(
     Ok((directory, data))
 }
 
+fn generation_token(base: &str, epoch: &str) -> String {
+    token(DOMAIN_GENERATION, &[base.as_bytes(), epoch.as_bytes()])
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PointerScheme {
+    V1,
+    V2,
+}
+
 fn read_pointer(
     base_directory: &Directory,
     base_token: &str,
-) -> Result<Option<PointerDocument>, StorageHostError> {
+) -> Result<Option<(PointerScheme, PointerDocument)>, StorageHostError> {
     if !base_directory.exists("current")? {
         return Ok(None);
     }
@@ -630,21 +958,19 @@ fn read_pointer(
         crate::report_decode_failure("authority-pointer", &error);
         base_directory.corrupt("current", "authority-pointer")
     })?;
-    if document.api_version != POINTER_VERSION
-        || !is_token(&document.epoch)
-        || !is_token(&document.authority)
-    {
-        let previous = is_token(&document.epoch).then(|| {
-            token(
-                DOMAIN_GENERATION,
-                &[base_token.as_bytes(), document.epoch.as_bytes()],
-            )
-        });
+    let scheme = match document.api_version.as_str() {
+        POINTER_V1 => Some(PointerScheme::V1),
+        POINTER_V2 => Some(PointerScheme::V2),
+        _ => None,
+    };
+    if scheme.is_none() || !is_token(&document.epoch) || !is_token(&document.authority) {
+        let previous =
+            is_token(&document.epoch).then(|| generation_token(base_token, &document.epoch));
         return Err(base_directory
             .corrupt("current", "authority-pointer")
             .in_namespace(base_token, previous.as_deref()));
     }
-    Ok(Some(document))
+    Ok(scheme.map(|scheme| (scheme, document)))
 }
 
 pub(crate) fn deadline_after(timeout_ms: u64) -> Result<Instant, StorageHostError> {
@@ -653,8 +979,6 @@ pub(crate) fn deadline_after(timeout_ms: u64) -> Result<Instant, StorageHostErro
         .ok_or(StorageHostError::Arithmetic)
 }
 
-/// Timeout means another holder still has the lease and is worth retrying; Io means the filesystem
-/// itself refuses advisory locks and retrying won't help.
 pub(crate) fn lock_exclusive(file: &File, deadline: Instant) -> Result<(), StorageHostError> {
     loop {
         match file.try_lock() {
@@ -667,8 +991,6 @@ pub(crate) fn lock_exclusive(file: &File, deadline: Instant) -> Result<(), Stora
     }
 }
 
-/// `flock` refuses a pipe on some platforms and accepts it on others, so this is tested directly
-/// rather than reported as `Timeout`, which would suggest endless retrying.
 fn lease_lock_failure(error: TryLockError, expired: bool) -> Option<StorageHostError> {
     match error {
         TryLockError::WouldBlock if !expired => None,

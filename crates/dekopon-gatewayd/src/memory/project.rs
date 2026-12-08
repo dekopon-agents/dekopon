@@ -11,6 +11,8 @@ use dekopon_model::{
     text::Text,
 };
 
+use crate::config::memory::JournalProjection;
+
 use super::{
     journal::{
         JournalError,
@@ -27,10 +29,9 @@ pub(crate) struct PriorAsset {
     pub pin: Option<Rung>,
 }
 
-/// One record's place in the previous turn's projection, kept in the conversation slot so the
-/// next turn changes only what entered or left.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PriorRecord {
+    pub projection: JournalProjection,
     pub record: RecordId,
     pub rung: Option<Rung>,
     pub pin: Option<Rung>,
@@ -39,6 +40,7 @@ pub(crate) struct PriorRecord {
 }
 
 pub(crate) struct ProjectionInput<'a> {
+    pub projection: JournalProjection,
     pub file: &'a Arc<File>,
     pub records: &'a [Head],
     pub prior: &'a [PriorRecord],
@@ -49,6 +51,15 @@ pub(crate) struct ProjectionInput<'a> {
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
+impl ProjectionInput<'_> {
+    fn hot_from(&self) -> usize {
+        match self.projection {
+            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns.max(1)),
+            JournalProjection::NativeOnly => 0,
+        }
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct RungCounts {
     pub native: u32,
@@ -57,6 +68,7 @@ pub(crate) struct RungCounts {
 }
 
 pub(crate) struct Projected {
+    pub room_offsets: Vec<(String, usize)>,
     pub messages: Vec<ModelMessage>,
     pub prior: Vec<PriorRecord>,
     pub omitted: Vec<RecordId>,
@@ -69,8 +81,6 @@ pub(crate) struct Projected {
 
 const EARLIER: &str = "[gateway: earlier conversation]";
 
-/// The rungs a record can replay at, most detailed first: native, each generated summary from the
-/// deepest part down, then metadata.
 fn ladder(head: &Head) -> Vec<Rung> {
     let mut rungs = vec![Rung::Native];
     rungs.extend(generated(head).into_iter().rev().map(Rung::Summary));
@@ -232,8 +242,6 @@ fn asset_positions(
         .map(move |asset| (asset.item, at))
 }
 
-/// Verbatim steps within the record's share: text items first, then exchanges, cutting only
-/// result text; an argument that does not fit, or is not an object, becomes `{"cut":N}`.
 fn native(
     file: &Arc<File>,
     head: &Head,
@@ -430,9 +438,13 @@ fn asset_visible(rung: Option<Rung>) -> bool {
 pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalError> {
     let records = input.records;
     let hot_turns = input.hot_turns.max(1);
-    let hot_from = records.len().saturating_sub(hot_turns);
+    let hot_from = input.hot_from();
     let share = (input.max_bytes / hot_turns) as u64;
-    let prior_of = |record: RecordId| input.prior.iter().find(|prior| prior.record == record);
+    let prior = match input.prior.first() {
+        Some(first) if first.projection == input.projection => input.prior,
+        Some(_) | None => &[],
+    };
+    let prior_of = |record: RecordId| prior.iter().find(|prior| prior.record == record);
     let fresh = |index: usize, head: &Head| {
         if index >= hot_from {
             Some(Rung::Native)
@@ -487,7 +499,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
     let mut repacked = false;
     if total(&rungs, &natives, &rows) > budget
         || shown > input.max_turns.saturating_mul(2)
-        || (input.prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
+        || (prior.is_empty() && records.len() >= input.max_turns.saturating_mul(2))
     {
         repacked = true;
         rungs = records
@@ -602,15 +614,17 @@ fn assemble(
     let mut messages = Vec::new();
     let mut earlier = Vec::new();
     let mut earlier_messages = Vec::new();
+    let mut room_offsets = Vec::new();
     let mut omitted = Vec::new();
     let mut prior = Vec::with_capacity(input.records.len());
     let mut counts = RungCounts::default();
     let mut asset_counts = assets::Counts::default();
     let mut opaque_dropped = 0;
     let mut bytes = 0;
-    let hot_from = input.records.len().saturating_sub(input.hot_turns.max(1));
+    let hot_from = input.hot_from();
     for (i, ((head, rung), native)) in input.records.iter().zip(&rungs).zip(natives).enumerate() {
         prior.push(PriorRecord {
+            projection: input.projection,
             record: head.header.id,
             rung: *rung,
             pin: head.header.pin,
@@ -633,6 +647,9 @@ fn assemble(
             None => omitted.push(head.header.id),
             Some(Rung::Native) => {
                 counts.native += 1;
+                if let Some(room) = &head.header.room_message {
+                    room_offsets.push((room.message_id.clone(), messages.len()));
+                }
                 opaque_dropped += native.opaque_dropped;
                 for (index, message) in native.messages.into_iter().enumerate() {
                     messages.push(ModelMessage::Journal { message });
@@ -685,8 +702,12 @@ fn assemble(
         }
     }
     flush_earlier(&mut earlier, &mut earlier_messages);
+    for (_, offset) in &mut room_offsets {
+        *offset += earlier_messages.len();
+    }
     earlier_messages.extend(messages);
     Ok(Projected {
+        room_offsets,
         messages: earlier_messages,
         prior,
         omitted,
@@ -698,8 +719,6 @@ fn assemble(
     })
 }
 
-/// The record a decider is asked about this turn: the oldest older record with no choice, all
-/// slots final and at least one generated summary.
 pub(crate) fn decider_candidate(records: &[Head], hot_turns: usize) -> Option<&Head> {
     let hot_from = records.len().saturating_sub(hot_turns.max(1));
     records[..hot_from].iter().find(|head| {

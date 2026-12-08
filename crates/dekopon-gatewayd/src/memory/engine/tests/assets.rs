@@ -62,7 +62,7 @@ impl World {
             &"reviewer".parse().unwrap(),
             "dev",
             channel,
-            &"tel.15550000001".parse().unwrap(),
+            &"drn:tel:number::15550000001".parse().unwrap(),
         );
         let stem = key.journal_stem();
         let fence = Arc::new(AssetFence::new().with_grant(fixture().grant.hex()));
@@ -94,7 +94,7 @@ impl World {
             &"reviewer".parse().unwrap(),
             "slack",
             "direct",
-            &"tel.15550000001".parse().unwrap(),
+            &"drn:tel:number::15550000001".parse().unwrap(),
         );
         world.stem = key.journal_stem();
         world.access = AssetAccess::persistent(key, 1, Arc::clone(&world.fence));
@@ -510,7 +510,6 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
     let world = World::new();
     let disallowed = world.arrive(
         &[
-            "video/quicktime",
             "application/zip",
             "text/x-python",
             "application/yaml",
@@ -526,6 +525,15 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
             .iter()
             .all(|asset| asset.kind == AssetKind::Other && asset.summaries.is_empty())
     );
+    let media = world.arrive(&["audio/ogg", "video/mp4"], Some(b"opaque"), 1);
+    assert_eq!(
+        media
+            .arrived
+            .iter()
+            .map(|asset| (asset.kind, asset.summaries.len()))
+            .collect::<Vec<_>>(),
+        [(AssetKind::Audio, 0), (AssetKind::Video, 0)]
+    );
     let generated = world.arrive_pending(
         vec![PendingAsset {
             name: "generated.png".into(),
@@ -534,6 +542,7 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
             source: Some(AssetSourceRef::Generated {
                 capability: "image.generate".into(),
                 invocation: "synthetic".into(),
+                derivation: None,
             }),
         }],
         Some(b"pixels"),
@@ -743,7 +752,7 @@ async fn a_restart_mid_asset_summary_resumes_on_the_next_turn() {
         .journal
         .recall(
             &world.stem,
-            &fixture().grant,
+            &crate::memory::journal::records::Audience::Grant(fixture().grant),
             retention_tests::durable_window(),
             SystemTime::now(),
         )
@@ -943,4 +952,32 @@ async fn an_image_model_removed_by_reload_stops_only_nonfinal_asset_parts() {
     );
     assert_eq!(slots[2], Slot::Generated("kept".into()));
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_at_the_attachment_ceiling_reaches_the_summary_model_whole() {
+    let size = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
+    let world = World::with_budget(size);
+    let mut document = b"%PDF-1.4".to_vec();
+    document.resize(size, b' ');
+    let header = world.arrive(&["application/pdf"], Some(&document), 1);
+    drop(document);
+    let (resources, script) = world.resources([Action::Text("a scanned contract")]);
+    let _next = run(
+        Arc::new(resources),
+        Queued {
+            task: world.task(&header, 0),
+            since: Instant::now(),
+        },
+        watch::channel(false).1,
+    )
+    .await;
+    assert!(matches!(
+        &script.parts.lock()[..],
+        [SeenPart::File { bytes, .. }] if bytes.len() == size
+    ));
+    assert_eq!(
+        world.slots(&header, 0),
+        [Slot::Generated("a scanne".into())]
+    );
 }

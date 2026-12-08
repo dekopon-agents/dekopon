@@ -13,7 +13,7 @@ mod observed;
 use observed::observed;
 
 #[cfg(unix)]
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{io, num::NonZeroUsize, path::PathBuf, process::ExitCode};
 
 #[cfg(unix)]
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum, error::ErrorKind};
@@ -33,7 +33,7 @@ use tokio::signal::unix::{SignalKind, signal};
 #[command(
     name = "dekopon-brokerd",
     version,
-    about = "Run the authenticated broker or manage its provider set"
+    about = "Run the authenticated broker or maintain its providers and storage"
 )]
 struct Cli {
     /// Tokio worker threads (1 to 4096); otherwise TOKIO_WORKER_THREADS or the available CPU count.
@@ -54,6 +54,8 @@ struct Cli {
     /// Private KEY=VALUE file loaded before serving; options and inherited variables win.
     #[arg(long, value_name = "PATH")]
     env_file: Option<PathBuf>,
+    #[command(flatten)]
+    log: dekopon_telemetry::LogFileArgs,
     /// Maintenance or health-check mode. Omit to serve the broker.
     #[command(subcommand)]
     command: Option<Command>,
@@ -71,8 +73,48 @@ enum Command {
     /// Resolve, materialize, and verify a startup-fixed provider set.
     Provider(ProviderArgs),
     /// Run startup validation on a configuration without serving: no socket is bound and no
-    /// credentials file, secret map, asset root or storage root is read or created.
+    /// secret source, asset root or storage root is read or created.
     Check(CheckArgs),
+    /// Maintain provider storage with the broker stopped.
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommand,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug, Subcommand)]
+enum StorageCommand {
+    /// Copy the agent database to an unused instance. Run as the broker's UID and pass --config before storage.
+    Copy {
+        /// Provider or shared namespace identifier.
+        #[arg(long)]
+        provider: dekopon_core::ProviderId,
+        /// Source scope.
+        #[arg(long, value_enum)]
+        from: CopySource,
+        /// Destination scope.
+        #[arg(long, value_enum)]
+        to: CopyDestination,
+        /// Agent owning both namespaces.
+        #[arg(long)]
+        agent: dekopon_core::AgentId,
+        /// Principal owning the destination.
+        #[arg(long)]
+        principal: dekopon_core::PrincipalId,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CopySource {
+    Agent,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CopyDestination {
+    Instance,
 }
 
 #[cfg(unix)]
@@ -91,7 +133,32 @@ struct CheckArgs {
     /// and policy.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     workflows: Option<PathBuf>,
-    /// Render problems and warnings as a table or JSON.
+    #[arg(
+        long,
+        value_name = "PREVIOUS",
+        conflicts_with_all = ["materialized", "provider_set", "store"],
+        help = "Compare reload dispositions against a previous configuration. Report skipped managed-set validation when both local artifacts are absent. Exit 0 if no restart is needed, 3 if a restart is required, or 1 on load failure."
+    )]
+    diff: Option<PathBuf>,
+    /// Validate local secret material and fail when a check cannot run.
+    #[arg(long)]
+    materialized: bool,
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = dekopon_brokerd::DEFAULT_DOWNLOAD_CONCURRENCY,
+        help = "Maximum number of concurrent provider downloads or availability probes (positive)"
+    )]
+    download_concurrency: NonZeroUsize,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        requires_if("relaxed", "provider_set"),
+        help = "Run full validation (strict) or check pinned artifact availability only (relaxed)"
+    )]
+    provider_verification: dekopon_brokerd::ProviderVerification,
+    /// Render the check or diff as a table or JSON.
     #[arg(long, value_enum, default_value_t)]
     output: OutputFormat,
 }
@@ -105,7 +172,8 @@ struct ProviderArgs {
     /// Generated immutable provider activation lock.
     #[arg(long, value_name = "PATH", global = true)]
     lock_file: Option<PathBuf>,
-    /// Content-addressed provider store.
+    /// Content-addressed provider store. A store serves one lock: sync deletes blobs the active
+    /// lock does not reference, so a rollback to an older lock downloads them again.
     #[arg(long, value_name = "PATH", global = true)]
     store: Option<PathBuf>,
     /// Permit plain HTTP to this exact literal loopback registry authority.
@@ -134,7 +202,8 @@ enum OutputFormat {
 #[cfg(unix)]
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Resolve changed exact references, fetch missing blobs, validate, and activate.
+    /// Resolve changed exact references, fetch missing blobs, validate, activate, and delete
+    /// blobs the active lock does not reference.
     Sync {
         /// Refuse any resolution change and materialize only the existing lock.
         #[arg(long)]
@@ -142,7 +211,8 @@ enum ProviderCommand {
     },
     /// Show locked references and local verification state without network access.
     List,
-    /// Compile and repair locked components, then prune obsolete cwasm files.
+    /// Compile and repair locked components, prune obsolete cwasm files, and refuse a component
+    /// whose declared provider ID differs from its lock entry.
     Precompile,
     /// Export locked providers' embedded skills without network access.
     Skills {
@@ -150,20 +220,11 @@ enum ProviderCommand {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
-    /// Verify locked bytes and the complete provider set without network access.
-    Verify,
 }
 
-/// Transport crates are silenced explicitly: an HTTP stack logs every connection. The
-/// OTLP exporter's own diagnostics are silenced by `dekopon_telemetry`, which appends that
-/// directive to every OTLP layer it installs; category targets run at the standard level.
 #[cfg(unix)]
 const OTEL_TRACE_FILTER: &str = "dekopon_brokerd=trace,dekopon_broker=trace,dekopon_broker_host=trace,dekopon_http_host=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,hyper=off,h2=off,reqwest=off";
 
-/// Log records ride the same crate set as spans, because the broker's audit record is one of them.
-///
-/// A trace that carries every decision span but not the `broker.decision` record it produced is
-/// exactly the split the constitution removed, so the two signals select the same targets.
 #[cfg(unix)]
 const OTEL_LOG_FILTER: &str = OTEL_TRACE_FILTER;
 
@@ -262,6 +323,7 @@ fn cpu_pool_builder(cli: &Cli) -> Result<rayon::ThreadPoolBuilder, clap::Error> 
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    dekopon_core::install_panic_hook();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
@@ -269,10 +331,19 @@ fn main() -> ExitCode {
     if let Err(error) = validate_cli(&cli) {
         return dekopon_core::render_cli_error(error, Cli::command());
     }
+    if cli.log.log_file.is_some() {
+        match &cli.command {
+            None => {}
+            Some(_) => {
+                eprintln!("dekopon-brokerd: --log-file is accepted only when serving");
+                return ExitCode::from(2);
+            }
+        }
+    }
     if let Some(env_file) = &cli.env_file {
         match &cli.command {
             None => {}
-            Some(Command::Probe { .. } | Command::Provider(_) | Command::Check(_)) => {
+            Some(_) => {
                 eprintln!("dekopon-brokerd: --env-file is accepted only when serving");
                 return ExitCode::from(2);
             }
@@ -281,6 +352,13 @@ fn main() -> ExitCode {
         eprintln!("dekopon-brokerd: {}", error_chain(&error));
         return ExitCode::FAILURE;
     }
+    let log = match cli.log.open(dekopon_brokerd::current_uid()).transpose() {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("dekopon-brokerd: {}", error_chain(&error));
+            return ExitCode::FAILURE;
+        }
+    };
     let mut builder = match runtime_builder(&cli) {
         Ok(builder) => builder,
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
@@ -300,7 +378,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    observed::finish(runtime, execute(cli))
+    observed::finish(runtime, execute(cli, log))
 }
 
 #[cfg(unix)]
@@ -310,6 +388,11 @@ fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
             ErrorKind::MissingRequiredArgument,
             "--config <PATH> is required when serving the broker",
         )),
+        (Some(Command::Storage { .. }), None) => Err(Cli::command().error(
+            ErrorKind::MissingRequiredArgument,
+            "--config <PATH> is required for storage maintenance",
+        )),
+        (Some(Command::Storage { .. }), Some(_)) => Ok(()),
         (Some(_), Some(_)) => Err(Cli::command().error(
             ErrorKind::ArgumentConflict,
             "--config cannot be used with an offline operator command",
@@ -338,13 +421,19 @@ fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
     }
 }
 
-/// The one dispatch over the parsed command line.
-///
-/// Each arm brings the process state its mode needs, which is why the setup lives here rather than
-/// ahead of the match: a health check must discover no credentials and initialize no telemetry or
-/// provider machinery, and provider management must read no daemon configuration.
 #[cfg(unix)]
-async fn execute(cli: Cli) -> ExitCode {
+async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode {
+    let operator_console = || {
+        Install::new(Console {
+            format: ConsoleFormat::Text {
+                ansi: None,
+                target: true,
+                timestamps: true,
+            },
+            writer: ConsoleWriter::Stderr,
+            filter: ConsoleFilter::Environment("warn".to_owned()),
+        })
+    };
     match cli.command {
         Some(Command::Probe { socket }) => match probe(&socket).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -354,18 +443,12 @@ async fn execute(cli: Cli) -> ExitCode {
             }
         },
         Some(Command::Provider(provider)) => {
-            let install = Install::new(Console {
-                format: ConsoleFormat::Text {
-                    ansi: None,
-                    target: true,
-                    timestamps: true,
-                },
-                writer: ConsoleWriter::Stderr,
-                filter: ConsoleFilter::Environment("warn".to_owned()),
-            });
-            observed(install, execute_provider(provider), None).await
+            observed(operator_console(), execute_provider(provider), None).await
         }
         Some(Command::Check(check)) => {
+            if let Some(previous) = &check.diff {
+                return execute_check_diff(&check.config, previous, check.output).await;
+            }
             let install = Install::new(Console {
                 format: ConsoleFormat::Text {
                     ansi: None,
@@ -376,6 +459,12 @@ async fn execute(cli: Cli) -> ExitCode {
                 filter: ConsoleFilter::Environment("error".to_owned()),
             });
             observed(install, execute_check(check), None).await
+        }
+        Some(Command::Storage { command }) => {
+            let config = cli
+                .config
+                .expect("validate_cli requires storage configuration");
+            observed(operator_console(), execute_storage(&config, command), None).await
         }
         None => {
             let config = cli
@@ -390,18 +479,20 @@ async fn execute(cli: Cli) -> ExitCode {
             // service's contract, observability is not, so a telemetry failure costs a missing
             // dashboard, not a working authority boundary.
             let exporter = settings.as_ref().map(|telemetry| &telemetry.settings);
-            let tracer_provider =
-                dekopon_telemetry::optional_tracer_provider(exporter, "dekopon-brokerd");
             let logger_provider =
                 dekopon_telemetry::optional_logger_provider(exporter, "dekopon-brokerd");
             let mut install = Install::new(Console {
                 format: ConsoleFormat::Json,
-                writer: ConsoleWriter::Stdout("bk-stdout"),
+                writer: match log {
+                    Some(log) => ConsoleWriter::File {
+                        thread: "bk-log",
+                        log,
+                    },
+                    None => ConsoleWriter::Stdout("bk-stdout"),
+                },
                 filter: ConsoleFilter::Environment("info".to_owned()),
-            });
-            if let Some(provider) = tracer_provider {
-                install = install.with_traces(provider, "dekopon-brokerd", OTEL_TRACE_FILTER);
-            }
+            })
+            .with_trace_settings(exporter, "dekopon-brokerd", OTEL_TRACE_FILTER);
             if let Some(provider) = logger_provider {
                 install = install.with_logs(provider, OTEL_LOG_FILTER);
             }
@@ -413,6 +504,37 @@ async fn execute(cli: Cli) -> ExitCode {
             )
             .await
         }
+    }
+}
+
+#[cfg(unix)]
+async fn execute_storage(
+    config: &std::path::Path,
+    command: StorageCommand,
+) -> Result<(), AppError> {
+    let storage = dekopon_brokerd::load_storage_config(config)
+        .await
+        .map_err(AppError::StorageConfig)?
+        .ok_or(AppError::MissingStorage)?;
+    match command {
+        StorageCommand::Copy {
+            provider,
+            from: CopySource::Agent,
+            to: CopyDestination::Instance,
+            agent,
+            principal,
+        } => dekopon_core::offload(move || {
+            dekopon_storage_host::copy_agent_database(
+                &storage.root_path,
+                &storage.limits,
+                &provider,
+                &agent,
+                &principal,
+            )
+        })
+        .await
+        .map_err(AppError::StorageWorker)?
+        .map_err(AppError::StorageCopy),
     }
 }
 
@@ -483,8 +605,13 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
             .map_err(AppError::Provider)?;
             render(output, &report, || {
                 format!(
-                    "PROVIDERS\tFETCHED\tLOCK-CHANGED\tRESTART-REQUIRED\n{}\t{}\t{}\t{}",
-                    report.providers, report.fetched, report.lock_changed, report.restart_required
+                    "PROVIDERS\tFETCHED\tLOCK-CHANGED\tRESTART-REQUIRED\tREMOVED-FILES\tREMOVED-BYTES\n{}\t{}\t{}\t{}\t{}\t{}",
+                    report.providers,
+                    report.fetched,
+                    report.lock_changed,
+                    report.restart_required,
+                    report.removed_files,
+                    report.removed_bytes
                 )
             })?;
             if report.restart_required {
@@ -531,12 +658,6 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
                 table
             })?;
         }
-        ProviderCommand::Verify => {
-            let report = manager.verify().await.map_err(AppError::Provider)?;
-            render(output, &report, || {
-                format!("verified {} locked provider(s)", report.providers)
-            })?;
-        }
         ProviderCommand::Precompile => {
             let report = manager.precompile().await.map_err(AppError::Provider)?;
             render(output, &report, || {
@@ -562,11 +683,242 @@ struct CheckOutput {
     policy_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     identity_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuity: Option<ContinuityOutput>,
     ok: bool,
     problems: Vec<String>,
     warnings: Vec<String>,
     #[serde(rename = "peakRssBytes")]
     peak_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timings: Option<dekopon_brokerd::CheckTimings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'static str>,
+}
+
+#[cfg(unix)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContinuityOutput {
+    legacy_authority_digest: String,
+    routing_dependent_policies: Vec<String>,
+    resolved_digest: String,
+    candidates: Vec<CandidateOutput>,
+}
+
+#[cfg(unix)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateOutput {
+    configured: String,
+    resolved: String,
+}
+
+#[cfg(unix)]
+impl From<dekopon_broker::ContinuityReport> for ContinuityOutput {
+    fn from(report: dekopon_broker::ContinuityReport) -> Self {
+        Self {
+            legacy_authority_digest: report.legacy_authority_digest.to_string(),
+            routing_dependent_policies: report.routing_dependent_policies,
+            resolved_digest: report.current_resolved_digest.to_string(),
+            candidates: report
+                .candidates
+                .into_iter()
+                .map(|candidate| CandidateOutput {
+                    configured: candidate.configured.to_string(),
+                    resolved: candidate.resolved.to_string(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
+    use dekopon_broker_host::BrokerHostError;
+    use dekopon_brokerd::{BrokerdError, ConfigError, ProviderManagerError};
+
+    match problem {
+        BrokerdError::Config(ConfigError::ProviderLock { path, source }) => {
+            let cause = if let ProviderManagerError::Configuration { reason, .. }
+            | ProviderManagerError::LockMismatch { reason, .. } = source
+            {
+                (*reason).to_owned()
+            } else if let ProviderManagerError::StateConflicts { problems } = source {
+                format!("provider lock has {} conflict(s)", problems.len())
+            } else {
+                error_chain(source)
+            };
+            format!("{}: {cause}", path.display())
+        }
+        BrokerdError::Config(_) | BrokerdError::Secrets(_) | BrokerdError::Socket(_) => {
+            error_chain(problem)
+        }
+        BrokerdError::Host(BrokerHostError::ArtifactMetadata { path, source }) => {
+            format!(
+                "{}: could not inspect provider artifact ({})",
+                path.display(),
+                source.kind()
+            )
+        }
+        BrokerdError::Host(BrokerHostError::InvalidManifest { path, source }) => {
+            format!(
+                "{}: invalid provider manifest (line {}, column {})",
+                path.display(),
+                source.line(),
+                source.column()
+            )
+        }
+        BrokerdError::Host(BrokerHostError::Manifest { path, .. }) => {
+            format!("{}: invalid provider manifest", path.display())
+        }
+        BrokerdError::Host(BrokerHostError::CommandExportSignature { path, .. }) => {
+            format!(
+                "{}: provider run-command export has an invalid signature",
+                path.display()
+            )
+        }
+        BrokerdError::Host(error) => error.to_string(),
+        BrokerdError::Policy { path, source } => {
+            let cause = diff_policy_cause(source);
+            match path {
+                Some(path) => format!("{}: {cause}", path.display()),
+                None => cause,
+            }
+        }
+        BrokerdError::Storage(error @ dekopon_storage_host::StorageHostError::QuotaExceeded) => {
+            format!("{problem}: {error}")
+        }
+        BrokerdError::Capabilities { .. }
+        | BrokerdError::Storage(_)
+        | BrokerdError::StorageReaper(_)
+        | BrokerdError::Assets(_)
+        | BrokerdError::Snapshot { .. }
+        | BrokerdError::ManifestMetadata { .. }
+        | BrokerdError::ManifestMetadataTooLarge { .. }
+        | BrokerdError::CapabilityResponse { .. }
+        | BrokerdError::CapabilityResponseTooLarge { .. }
+        | BrokerdError::CapabilityCeilingTooLarge { .. }
+        | BrokerdError::Broker(_)
+        | BrokerdError::Context(_)
+        | BrokerdError::UnreachablePeerUids { .. }
+        | BrokerdError::Server(_)
+        | BrokerdError::Startup { .. }
+        | BrokerdError::RestartRequired { .. }
+        | BrokerdError::DiffIncomplete { .. }
+        | BrokerdError::ProviderSetRequired
+        | BrokerdError::ProviderSetUnused
+        | BrokerdError::ProviderSet(_)
+        | BrokerdError::ProviderLockUnsettled
+        | BrokerdError::ReloadTask(_)
+        | BrokerdError::CheckSkipped { .. }
+        | BrokerdError::RelaxedVerificationSkipped { .. }
+        | BrokerdError::DefaultSecretsUnchecked
+        | BrokerdError::CheckDirectory { .. }
+        | BrokerdError::WorkflowFile(_)
+        | BrokerdError::Workflow(_) => problem.to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn diff_policy_cause(error: &dekopon_broker::PolicyBuildError) -> String {
+    use dekopon_broker::PolicyBuildError;
+
+    let cause = match error {
+        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
+            let offsets = offsets
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("policy source could not be parsed (byte offsets {offsets})");
+        }
+        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
+        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
+        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
+        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
+        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
+        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
+        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
+        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
+        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
+        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
+        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
+        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
+        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
+        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
+        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
+        PolicyBuildError::IdFormSubject { .. } => {
+            "policy compares context.subject with the id form"
+        }
+        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
+        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
+        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
+        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
+        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
+        PolicyBuildError::WorldConflicts { .. } => {
+            "policy world has conflicting actions or capabilities"
+        }
+        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
+        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
+        PolicyBuildError::PolicyTooLarge { .. }
+        | PolicyBuildError::TooManyPolicies { .. }
+        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    };
+    cause.to_owned()
+}
+
+#[cfg(unix)]
+async fn execute_check_diff(
+    config: &std::path::Path,
+    previous: &std::path::Path,
+    output: OutputFormat,
+) -> ExitCode {
+    use dekopon_brokerd::BrokerdError;
+
+    let changes = match dekopon_brokerd::check_diff(config, previous).await {
+        Ok(changes) => changes,
+        Err(error) => {
+            let problems = if let BrokerdError::Startup { problems } = &error {
+                problems.as_slice()
+            } else {
+                std::slice::from_ref(&error)
+            };
+            for problem in problems {
+                eprintln!("dekopon-brokerd: {}", diff_problem(problem));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let rendered = render(output, &changes, || {
+        let mut rows = changes
+            .restart_required
+            .iter()
+            .map(|category| format!("restart_required\t{category}"))
+            .chain(
+                changes
+                    .swap
+                    .iter()
+                    .map(|category| format!("swap\t{category}")),
+            )
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            rows.push("ok".to_owned());
+        }
+        rows.extend(changes.managed_set_validation_skipped.iter().map(|input| {
+            format!("managed_set_validation_skipped\t{input} (local lock and store absent)")
+        }));
+        rows.join("\n")
+    });
+    if let Err(error) = rendered {
+        eprintln!("dekopon-brokerd: {}", error_chain(&error));
+        return ExitCode::FAILURE;
+    }
+    if changes.restart_required.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
 }
 
 #[cfg(unix)]
@@ -577,11 +929,19 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
         .map(|(provider_set, store)| dekopon_brokerd::CheckProviders {
             provider_set,
             store,
+            download_concurrency: check.download_concurrency,
+            verification: check.provider_verification,
         });
-    let report = dekopon_brokerd::check(&check.config, providers, check.workflows.as_deref()).await;
+    let config = if check.materialized {
+        dekopon_brokerd::CheckConfig::Materialized(&check.config)
+    } else {
+        dekopon_brokerd::CheckConfig::Shapes(&check.config)
+    };
+    let report = dekopon_brokerd::check(config, providers, check.workflows.as_deref()).await;
     let output = CheckOutput {
         policy_digest: report.policy_digest,
         identity_digest: report.identity_digest,
+        continuity: report.continuity.map(ContinuityOutput::from),
         ok: report.problems.is_empty(),
         problems: report
             .problems
@@ -590,6 +950,8 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
             .collect(),
         warnings: report.warnings.iter().map(ToString::to_string).collect(),
         peak_rss_bytes: report.peak_rss_bytes,
+        timings: report.timings,
+        verification: check.provider_verification.message(),
     };
     render(check.output, &output, || {
         let lines = output
@@ -614,7 +976,34 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
                     .as_ref()
                     .map(|digest| format!("identity.digest\t{digest}")),
             )
-            .chain(output.ok.then(|| "ok".to_owned()))
+            .chain(output.continuity.iter().flat_map(|continuity| {
+                [
+                    format!(
+                        "continuity.legacyAuthorityDigest\t{}",
+                        continuity.legacy_authority_digest
+                    ),
+                    format!("continuity.resolvedDigest\t{}", continuity.resolved_digest),
+                ]
+                .into_iter()
+                .chain(
+                    continuity
+                        .routing_dependent_policies
+                        .iter()
+                        .map(|policy| format!("continuity.routingDependent\t{policy}")),
+                )
+                .chain(continuity.candidates.iter().map(|candidate| {
+                    format!(
+                        "continuity.candidate\t{}\t{}",
+                        candidate.configured, candidate.resolved
+                    )
+                }))
+            }))
+            .chain(
+                output
+                    .verification
+                    .map(|message| format!("verification\t{message}")),
+            )
+            .chain((output.ok && output.verification.is_none()).then(|| "ok".to_owned()))
             .collect::<Vec<_>>();
         lines.join("\n")
     })?;
@@ -660,6 +1049,14 @@ enum AppError {
     Output(#[source] serde_json::Error),
     #[error("configuration check found {problems} problem(s)")]
     CheckFailed { problems: usize },
+    #[error("could not load the broker configuration for storage maintenance")]
+    StorageConfig(#[source] dekopon_brokerd::ConfigError),
+    #[error("broker configuration has no storage block")]
+    MissingStorage,
+    #[error("storage maintenance worker failed")]
+    StorageWorker(#[source] dekopon_core::OffloadError),
+    #[error("could not copy the agent database")]
+    StorageCopy(#[source] dekopon_storage_host::StorageCopyError),
 }
 
 #[cfg(all(test, unix))]
@@ -693,6 +1090,133 @@ mod tests {
     #[test]
     fn cli_definition_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[tokio::test]
+    async fn storage_copy_preserves_the_source_and_refuses_an_existing_instance() {
+        use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
+        use dekopon_storage_host::{
+            ContinuityPolicy, OpenOptions, StorageCopyError, StorageGrantRequest, StorageHost,
+            StorageHostError, StorageLimits,
+        };
+        use std::{os::unix::fs::OpenOptionsExt as _, process::ExitCode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let root = dir.join("storage");
+        let config = dir.join("broker.json");
+        let limits = StorageLimits::default();
+        let mut storage = serde_json::to_value(&limits).unwrap();
+        storage["rootPath"] = serde_json::json!(root);
+        let document = serde_json::json!({
+            "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
+            "socketPath": dir.join("broker.sock"),
+            "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+            "storage": storage,
+        });
+        serde_json::to_writer(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&config)
+                .unwrap(),
+            &document,
+        )
+        .unwrap();
+        let command = || {
+            let cli = Cli::try_parse_from([
+                "dekopon-brokerd",
+                "--config",
+                config.to_str().unwrap(),
+                "storage",
+                "copy",
+                "--provider",
+                "turso",
+                "--from",
+                "agent",
+                "--to",
+                "instance",
+                "--agent",
+                "reviewer",
+                "--principal",
+                "alice",
+            ])
+            .unwrap();
+            validate_cli(&cli).unwrap();
+            cli
+        };
+        let grant = |scope, access, surface: &[u8]| {
+            StorageGrantRequest::new(
+                "storage-copy".parse().unwrap(),
+                "turso.exec".parse().unwrap(),
+                "turso".parse().unwrap(),
+                StorageInterface::DurableFiles,
+                access,
+                scope,
+                "reviewer".parse().unwrap(),
+                "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
+                "slack",
+                "scientist-slack",
+                "d0123abc",
+                "d0123abc",
+                if scope == StorageScope::Agent {
+                    ContinuityPolicy::Paranoid
+                } else {
+                    ContinuityPolicy::Relaxed
+                },
+                surface.to_vec(),
+            )
+            .with_principal("alice".parse().unwrap())
+        };
+        let host = StorageHost::open(&root, limits.clone()).unwrap();
+        for bytes in [b"old".as_slice(), b"current".as_slice()] {
+            let request = grant(StorageScope::Agent, StorageAccess::ReadWrite, bytes);
+            let mut handle = host.begin(host.grant(request).unwrap()).unwrap();
+            let file = handle
+                .vfs_open(
+                    "main.db",
+                    OpenOptions {
+                        write: true,
+                        create_new: true,
+                        ..OpenOptions::default()
+                    },
+                )
+                .unwrap();
+            handle.vfs_write_at(file, 0, bytes).unwrap();
+            handle.vfs_close(file).unwrap();
+            handle.commit().unwrap();
+        }
+        drop(host);
+
+        assert_eq!(super::execute(command(), None).await, ExitCode::SUCCESS);
+        let Some(Command::Storage { command: copy }) = command().command else {
+            panic!("storage command");
+        };
+        assert!(matches!(
+            super::execute_storage(&config, copy).await,
+            Err(super::AppError::StorageCopy(StorageCopyError::Storage(
+                StorageHostError::AlreadyExists
+            )))
+        ));
+
+        let host = StorageHost::open(&root, limits).unwrap();
+        for scope in [StorageScope::Agent, StorageScope::Instance] {
+            let request = grant(scope, StorageAccess::ReadOnly, b"current");
+            let mut handle = host.begin(host.grant(request).unwrap()).unwrap();
+            let file = handle
+                .vfs_open(
+                    "main.db",
+                    OpenOptions {
+                        read: true,
+                        ..OpenOptions::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(handle.vfs_read_at(file, 0, 16).unwrap(), b"current");
+            handle.vfs_close(file).unwrap();
+            handle.finish_read().unwrap();
+        }
     }
 
     #[test]
@@ -790,10 +1314,13 @@ mod tests {
             let output = super::CheckOutput {
                 policy_digest: None,
                 identity_digest: None,
+                continuity: None,
                 ok: true,
                 problems: Vec::new(),
                 warnings: Vec::new(),
                 peak_rss_bytes: peak,
+                timings: None,
+                verification: None,
             };
             assert_eq!(
                 serde_json::to_value(output).expect("JSON output"),
@@ -802,6 +1329,54 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn check_requires_positive_download_concurrency() {
+        let cli = Cli::try_parse_from([
+            "dekopon-brokerd",
+            "check",
+            "broker.yaml",
+            "--download-concurrency",
+            "40",
+        ])
+        .unwrap();
+        let Some(Command::Check(check)) = cli.command else {
+            panic!("check command");
+        };
+        assert_eq!(check.download_concurrency.get(), 40);
+        assert!(
+            Cli::try_parse_from([
+                "dekopon-brokerd",
+                "check",
+                "broker.yaml",
+                "--download-concurrency",
+                "0"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn check_defaults_to_strict_and_relaxed_requires_a_provider_set() {
+        let cli = Cli::try_parse_from(["dekopon-brokerd", "check", "broker.yaml"]).unwrap();
+        let Some(Command::Check(check)) = cli.command else {
+            panic!("check command");
+        };
+        assert_eq!(
+            check.provider_verification,
+            dekopon_brokerd::ProviderVerification::Strict
+        );
+        assert!(
+            Cli::try_parse_from([
+                "dekopon-brokerd",
+                "check",
+                "broker.yaml",
+                "--provider-verification",
+                "relaxed",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -881,6 +1456,17 @@ mod tests {
         let daemon = Cli::try_parse_from(["dekopon-brokerd", "--config=x", "check", "broker.d"])
             .expect("shape parses before validation");
         assert!(validate_cli(&daemon).is_err());
+    }
+
+    #[test]
+    fn materialized_check_needs_only_the_configuration_path() {
+        let cli = Cli::try_parse_from(["dekopon-brokerd", "check", "broker.d", "--materialized"])
+            .expect("materialized check parses");
+        assert!(validate_cli(&cli).is_ok());
+        let Some(Command::Check(check)) = cli.command else {
+            panic!("check command");
+        };
+        assert!(check.materialized);
     }
 
     #[test]

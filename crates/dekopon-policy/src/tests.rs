@@ -3,9 +3,10 @@ use dekopon_core::{RiskLevel, SecretSinkKind};
 use serde_json::json;
 
 use super::{
-    AGENT_PROMPT_ACTION, HttpRequestFacts, MAX_POLICY_BYTES, OpaqueBody, PolicyBuildError,
-    PolicyContext, PolicyDecision, PolicyEngine, PolicyRequest, PolicyTarget, PolicyWorld,
-    RequestBody, SECRET_USE_ACTION, UnresolvedKind,
+    AGENT_PROMPT_ACTION, DEFAULT_SECRET_USE_POLICY_ID, HttpRequestFacts, MAX_POLICY_BYTES,
+    OpaqueBody, PolicyBuildError, PolicyContext, PolicyDecision, PolicyEngine, PolicyRequest,
+    PolicyTarget, PolicyWorld, RequestBody, RequestOutcome, SECRET_USE_ACTION, SecretSelection,
+    UnresolvedKind,
 };
 
 fn world() -> PolicyWorld {
@@ -22,7 +23,7 @@ fn world() -> PolicyWorld {
 }
 
 fn world_with_secret() -> PolicyWorld {
-    world().with_secrets(["drn:com.xrl:secret:prod:api/token"
+    world().with_secrets(["drn:secret:api/token"
         .parse()
         .expect("canonical secret DRN")])
 }
@@ -51,15 +52,24 @@ fn prompt_request(principal: &str, agent: &str, context: PolicyContext) -> Polic
 }
 
 fn secret_request(principal: &str, context: PolicyContext) -> PolicyRequest {
+    selected_secret_request(principal, SecretSelection::Proposed, context)
+}
+
+fn selected_secret_request(
+    principal: &str,
+    selection: SecretSelection,
+    context: PolicyContext,
+) -> PolicyRequest {
     PolicyRequest {
         principal: principal.parse().expect("valid principal fixture"),
         target: PolicyTarget::SecretUse {
-            secret: "drn:com.xrl:secret:prod:api/token"
+            secret: "drn:secret:api/token"
                 .parse()
                 .expect("canonical secret DRN"),
             capability: "cli-probe.upper".parse().expect("capability"),
             provider: "cli-probe".parse().expect("provider"),
             sink: SecretSinkKind::HttpBearer,
+            selection,
         },
         context,
     }
@@ -449,7 +459,7 @@ fn a_parse_failure_has_a_cedar_diagnostic_and_no_invented_policy_ids() {
         PolicyEngine::new(malformed, &world()).expect_err("strict parse fails"),
         PolicyEngine::new_lenient(malformed, &world()).expect_err("lenient parse fails"),
     ] {
-        assert!(matches!(error, PolicyBuildError::Parse { messages }
+        assert!(matches!(error, PolicyBuildError::Parse { messages, .. }
             if !messages.is_empty() && messages.iter().all(|message| !message.is_empty() && !message.contains("policy0") && !message.contains("InvalidRequestShapes"))));
     }
 }
@@ -461,7 +471,7 @@ fn every_cedar_parse_error_is_reported_in_both_modes() {
         PolicyEngine::new(malformed, &world()).expect_err("strict parse fails"),
         PolicyEngine::new_lenient(malformed, &world()).expect_err("lenient parse fails"),
     ] {
-        assert!(matches!(error, PolicyBuildError::Parse { messages } if messages.len() == 2));
+        assert!(matches!(error, PolicyBuildError::Parse { messages, .. } if messages.len() == 2));
     }
 }
 
@@ -1102,7 +1112,7 @@ fn every_action_declares_exactly_these_context_attributes() {
         capability_context["attributes"][name] = json!({ "type": "String" });
     }
     let mut secret_context = prompt_context.clone();
-    for name in ["capability", "provider", "sink"] {
+    for name in ["capability", "provider", "sink", "selection"] {
         secret_context["attributes"][name] = json!({ "type": "String" });
     }
 
@@ -1302,7 +1312,7 @@ fn secret_use_is_a_separate_exact_resource_decision() {
             r#"@id("secret-use")
                permit(principal == Dekopon::Principal::"cpetersen",
                       action == Dekopon::Action::"{SECRET_USE_ACTION}",
-                      resource == Dekopon::Secret::"drn:com.xrl:secret:prod:api/token")
+                      resource == Dekopon::Secret::"drn:secret:api/token")
                when {{ context.capability == "cli-probe.upper"
                     && context.provider == "cli-probe"
                     && context.sink == "httpBearer" }};"#
@@ -1318,7 +1328,7 @@ fn secret_use_is_a_separate_exact_resource_decision() {
         r#"@id("names-typo-drn")
            permit(principal == Dekopon::Principal::"cpetersen",
                   action == Dekopon::Action::"secret.use",
-                  resource == Dekopon::Secret::"drn:com.xrl:secret:prod:api/typo");"#,
+                  resource == Dekopon::Secret::"drn:secret:api/typo");"#,
         &world_with_secret(),
     )
     .expect_err("unknown DRN refuses startup");
@@ -1501,11 +1511,13 @@ fn the_digest_moves_when_membership_changes() {
 fn principal_kind_is_required_and_subjectless_peers_are_services() {
     let kinds = world().with_subjects([
         (
-            "slack.team.channel".parse().expect("space subject"),
+            "drn:slack:channel:team:channel"
+                .parse()
+                .expect("space subject"),
             "cpetersen".parse().expect("principal"),
         ),
         (
-            "slack.team.user".parse().expect("person subject"),
+            "drn:slack:user:team:user".parse().expect("person subject"),
             "direct-caller".parse().expect("principal"),
         ),
     ]);
@@ -1551,20 +1563,20 @@ fn principal_kind_is_required_and_subjectless_peers_are_services() {
 #[test]
 fn moving_a_subject_between_same_kind_principals_changes_only_the_identity_digest() {
     let first = world().with_subjects([(
-        "slack.team.user".parse().expect("subject"),
+        "drn:slack:user:team:user".parse().expect("subject"),
         "cpetersen".parse().expect("principal"),
     )]);
     let second = world().with_subjects([(
-        "slack.team.user".parse().expect("subject"),
+        "drn:slack:user:team:user".parse().expect("subject"),
         "direct-caller".parse().expect("principal"),
     )]);
     let extra = [
         (
-            "slack.team.u1".parse().expect("subject"),
+            "drn:slack:user:team:u1".parse().expect("subject"),
             "cpetersen".parse().expect("principal"),
         ),
         (
-            "slack.team.u2".parse().expect("subject"),
+            "drn:slack:user:team:u2".parse().expect("subject"),
             "direct-caller".parse().expect("principal"),
         ),
     ];
@@ -1782,7 +1794,9 @@ fn every_family_sample_validates_strictly_against_the_schema() {
                 secret_request("cpetersen", context.clone()),
             ] {
                 assert!(
-                    engine.build_request(request.clone(), None).is_ok(),
+                    engine
+                        .build_request(request.clone(), super::RequestFacts::Absent)
+                        .is_ok(),
                     "{event}, stripped={stripped}"
                 );
                 assert!(
@@ -1793,7 +1807,10 @@ fn every_family_sample_validates_strictly_against_the_schema() {
                     engine.authorize_http(request.clone(), facts(Some(br#"{"text":"preserved"}"#)));
                 assert!(decision.allowed, "{event}, HTTP stripped={stripped}");
                 let (built, _) = engine
-                    .build_request(request, Some(facts(Some(br#"{"text":"preserved"}"#))))
+                    .build_request(
+                        request,
+                        super::RequestFacts::Known(facts(Some(br#"{"text":"preserved"}"#))),
+                    )
                     .unwrap();
                 let Some(cedar_policy::EvalResult::Record(http)) =
                     built.context().unwrap().get("request")
@@ -1844,7 +1861,7 @@ fn a_world_lists_what_it_registers() {
             .secrets()
             .map(|secret| secret.as_str())
             .collect::<Vec<_>>(),
-        ["drn:com.xrl:secret:prod:api/token"]
+        ["drn:secret:api/token"]
     );
 }
 
@@ -1899,4 +1916,378 @@ fn a_policy_id_annotation_that_is_empty_or_overlong_is_refused() {
             id.len()
         );
     }
+}
+
+fn subject_policy(condition: &str) -> String {
+    format!(
+        "@id(\"subject-fence\")\nforbid(principal, action, resource) when {{ context has subject && {condition} }};"
+    )
+}
+
+#[test]
+fn a_mixed_case_subject_forbid_is_refused_at_load() {
+    let error = PolicyEngine::new(
+        &subject_policy(r#"context.subject == "drn:slack:user:T045P84S5:U07A1MJHNUX""#),
+        &world(),
+    )
+    .expect_err("a mixed-case DRN never matches the lowercase subject");
+    assert!(matches!(
+        error,
+        PolicyBuildError::NonCanonicalDrn { ref policy, ref value }
+            if policy == "subject-fence" && value == "drn:slack:user:T045P84S5:U07A1MJHNUX"
+    ));
+}
+
+#[test]
+fn a_mixed_case_drn_like_pattern_is_refused_at_load() {
+    for condition in [
+        r#"context.subject like "drn:slack:*:T045P84S5:*""#,
+        r#"context.agent like "DRN:slack:*""#,
+    ] {
+        assert!(
+            matches!(
+                PolicyEngine::new(&subject_policy(condition), &world()),
+                Err(PolicyBuildError::NonCanonicalPattern { ref policy }) if policy == "subject-fence"
+            ),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_subject_literal_that_is_not_a_canonical_drn_is_refused_at_load() {
+    for (condition, literal) in [
+        (
+            r#"context.subject == "slack.t045p84s5.u1""#,
+            "slack.t045p84s5.u1",
+        ),
+        (
+            r#""slack.t045p84s5.u1" == context.subject"#,
+            "slack.t045p84s5.u1",
+        ),
+        (
+            r#"context.subject != "DRN:slack:user:t045p84s5:u1""#,
+            "DRN:slack:user:t045p84s5:u1",
+        ),
+        (
+            r#"["drn:slack:user:t045p84s5:u1", "github.owner.repo"].contains(context.subject)"#,
+            "github.owner.repo",
+        ),
+        (
+            r#"[context.subject].containsAny(["drn:slack:user:t045p84s5:u1", "slack.t045p84s5.u2"])"#,
+            "slack.t045p84s5.u2",
+        ),
+        (
+            r#"[context.subject].containsAll(["drn:github:repo:owner:Repo"])"#,
+            "drn:github:repo:owner:Repo",
+        ),
+    ] {
+        assert!(
+            matches!(
+                PolicyEngine::new(&subject_policy(condition), &world()),
+                Err(PolicyBuildError::NonCanonicalDrn { ref value, .. }) if value == literal
+            ),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn canonical_subject_literals_and_patterns_load() {
+    for condition in [
+        r#"context.subject == "drn:slack:user:t045p84s5:u07a1mjhnux""#,
+        r#""drn:github:repo:dekopon-agents:dekopon-agents.github.io" == context.subject"#,
+        r#"context.subject like "drn:slack:*:t045p84s5:*""#,
+        r#"[context.subject].containsAny(["drn:github:repo:o:r", "drn:tel:number::16034700182"])"#,
+    ] {
+        PolicyEngine::new(&subject_policy(condition), &world())
+            .unwrap_or_else(|error| panic!("{condition}: {error}"));
+    }
+}
+
+#[test]
+fn only_a_permit_naming_a_capability_or_its_group_or_any_action_reaches_it() {
+    let named = |policy: &str, world: &PolicyWorld| {
+        let engine = PolicyEngine::new(policy, world).expect("policy loads");
+        ["cli-probe.upper", "cli-probe.reverse"]
+            .map(|capability| engine.names_in_a_permit(&capability.parse().expect("capability")))
+    };
+    assert_eq!(
+        named(
+            r#"@id("upper")
+            permit(principal == Dekopon::Principal::"cpetersen",
+                   action in [Dekopon::Action::"cli-probe.upper"],
+                   resource);
+            @id("no-reverse")
+            forbid(principal, action == Dekopon::Action::"cli-probe.reverse", resource);"#,
+            &world(),
+        ),
+        [true, false]
+    );
+    assert_eq!(
+        named(
+            r#"@id("reads")
+            permit(principal == Dekopon::Principal::"cpetersen",
+                   action in Dekopon::Action::"cli-probe:read-only",
+                   resource);"#,
+            &grouped_world(),
+        ),
+        [true, false]
+    );
+    assert_eq!(
+        named(
+            r#"@id("anything")
+            permit(principal == Dekopon::Principal::"cpetersen", action, resource);"#,
+            &world(),
+        ),
+        [true, true]
+    );
+}
+
+#[test]
+fn an_id_form_compared_with_context_subject_is_refused_at_load() {
+    for condition in [
+        r#"context.subject == "drn:github:repo-id::42""#,
+        r#"[context.subject].containsAny(["drn:github:user-id::7"])"#,
+    ] {
+        assert!(
+            matches!(
+                PolicyEngine::new(&subject_policy(condition), &world()),
+                Err(PolicyBuildError::IdFormSubject { .. })
+            ),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn a_mixed_case_secret_uid_is_refused_at_load() {
+    let error = PolicyEngine::new(
+        r#"@id("mixed-case-secret")
+           forbid(principal,
+                  action == Dekopon::Action::"secret.use",
+                  resource == Dekopon::Secret::"drn:secret:API/token");"#,
+        &world_with_secret(),
+    )
+    .expect_err("a non-canonical secret uid would never match");
+    assert!(matches!(
+        error,
+        PolicyBuildError::NonCanonicalSecret { ref secret, .. } if secret == "drn:secret:API/token"
+    ));
+}
+
+#[test]
+fn an_owner_policy_id_with_the_broker_prefix_is_refused() {
+    let error = PolicyEngine::new(
+        r#"@id("dekopon-broker-default-secret-use")
+           forbid(principal, action == Dekopon::Action::"secret.use", resource);"#,
+        &world_with_secret(),
+    )
+    .expect_err("the broker prefix is reserved");
+    assert!(matches!(error, PolicyBuildError::ReservedPolicyId { .. }));
+}
+
+#[test]
+fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_refuses_it() {
+    let empty = PolicyEngine::new("", &world_with_secret()).expect("an empty set loads");
+    let default = empty.authorize(selected_secret_request(
+        "cpetersen",
+        SecretSelection::Default,
+        session(),
+    ));
+    assert!(default.allowed, "{default:?}");
+    assert_eq!(
+        default.determining_policy_ids,
+        [DEFAULT_SECRET_USE_POLICY_ID]
+    );
+    assert_eq!(empty.policy_count(), 0);
+    let proposed = empty.authorize(selected_secret_request(
+        "cpetersen",
+        SecretSelection::Proposed,
+        session(),
+    ));
+    assert!(!proposed.allowed, "{proposed:?}");
+
+    let narrowed = PolicyEngine::new(
+        r#"@id("narrow-token")
+           forbid(principal,
+                  action == Dekopon::Action::"secret.use",
+                  resource == Dekopon::Secret::"drn:secret:api/token")
+           unless { context has agent && context.agent == "lange-family" };"#,
+        &world_with_secret(),
+    )
+    .expect("a narrowing forbid loads");
+    let refused = narrowed.authorize(selected_secret_request(
+        "cpetersen",
+        SecretSelection::Default,
+        session(),
+    ));
+    assert!(!refused.allowed, "{refused:?}");
+    assert_eq!(refused.determining_policy_ids, ["narrow-token"]);
+}
+
+fn outcome(policies: &str, risk: RiskLevel, context: PolicyContext) -> RequestOutcome {
+    let mut request = capability_request("cpetersen", "cli-probe.upper", context);
+    if let PolicyTarget::Capability { risk: target, .. } = &mut request.target {
+        *target = risk;
+    }
+    PolicyEngine::new(policies, &world())
+        .expect("valid request policies")
+        .request_outcome(request)
+}
+
+const ALLOW: &str = r#"@id("allow") permit(principal, action, resource);"#;
+
+#[test]
+fn a_request_outcome_keeps_request_predicates_and_drops_policies_that_cannot_apply() {
+    let policies = format!(
+        r#"{ALLOW}
+        @id("post-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context.request.method == "POST" }};
+        @id("other-agent") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context.agent == "other" && context.request.method == "GET" }};
+    "#
+    );
+    let RequestOutcome::Open {
+        permit_satisfied,
+        residuals,
+        ..
+    } = outcome(&policies, RiskLevel::Low, session())
+    else {
+        panic!("an unsatisfied request fence leaves the outcome open");
+    };
+    assert!(permit_satisfied);
+    // Golden bytes: a Cedar upgrade that changes residual encoding must fail here, not rotate silently.
+    assert_eq!(
+        residuals.into_iter().collect::<Vec<_>>(),
+        [
+            r#"{"effect":"forbid","principal":{"op":"All"},"action":{"op":"All"},"resource":{"op":"All"},"conditions":[{"kind":"when","body":{"&&":{"left":{"Value":true},"right":{"&&":{"left":{"Value":true},"right":{"&&":{"left":{"Value":true},"right":{"&&":{"left":{"Value":true},"right":{"==":{"left":{".":{"left":{"unknown":[{"Value":"request"}]},"attr":"method"}},"right":{"Value":"POST"}}}}}}}}}}}}]}"#
+        ]
+    );
+}
+
+#[test]
+fn a_label_change_alters_the_outcome_only_through_a_policy_that_reads_it() {
+    let method_only = format!(
+        r#"{ALLOW}
+        @id("post-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context.request.method == "POST" }};
+    "#
+    );
+    assert_eq!(
+        outcome(&method_only, RiskLevel::Low, session()),
+        outcome(&method_only, RiskLevel::High, session())
+    );
+    let risk_fence = format!(
+        r#"{ALLOW}
+        @id("risk-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context.risk == "High" }};
+    "#
+    );
+    assert!(matches!(
+        outcome(&risk_fence, RiskLevel::Low, session()),
+        RequestOutcome::Open { .. }
+    ));
+    assert_eq!(
+        outcome(&risk_fence, RiskLevel::High, session()),
+        RequestOutcome::Denied
+    );
+}
+
+#[test]
+fn an_erroring_request_policy_denies_rather_than_reading_as_false() {
+    let guarded = format!(
+        r#"{ALLOW}
+        @id("thread-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context has conversation && context.conversation has thread && context.conversation.thread == "t" }};
+    "#
+    );
+    let unguarded = format!(
+        r#"{ALLOW}
+        @id("thread-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{ context.conversation.thread == "t" }};
+    "#
+    );
+    assert!(matches!(
+        outcome(&guarded, RiskLevel::Low, session()),
+        RequestOutcome::Open { ref residuals, .. } if residuals.is_empty()
+    ));
+    assert_eq!(
+        outcome(&unguarded, RiskLevel::Low, session()),
+        RequestOutcome::Denied
+    );
+}
+
+fn routing_dependent(fence: &str) -> Vec<String> {
+    PolicyEngine::new(
+        &format!(
+            r#"{ALLOW}
+            @id("fence") forbid(principal, action, resource)
+            when {{ context has request }}
+            when {{ {fence} }};
+        "#
+        ),
+        &world(),
+    )
+    .expect("valid request fence")
+    .routing_dependent_policies()
+}
+
+#[test]
+fn routing_reads_are_found_however_the_context_is_reached() {
+    for fence in [
+        r#"context.request.method == "POST" && context.via == "gateway-b""#,
+        r#"context.request.method == "POST" && ({ routing: context }).routing.via == "gateway-b""#,
+        r#"context.request.method == "POST" && context == {}"#,
+        r#"context.request.method == "POST" && ip(context.via).isLoopback()"#,
+        r#"context.request.method == "POST" && context.conversation.container == "t0123""#,
+        r#"context.request.method == "POST" && context has github"#,
+    ] {
+        assert_eq!(routing_dependent(fence), ["fence"], "{fence}");
+    }
+    for fence in [
+        r#"context.request.method == "POST""#,
+        r#"context.request.method == "POST" && context.conversation.id == "c0123""#,
+    ] {
+        assert!(routing_dependent(fence).is_empty(), "{fence}");
+    }
+}
+
+#[test]
+fn a_membership_a_residual_still_tests_changes_the_request_outcome() {
+    let policies = format!(
+        r#"{ALLOW}
+        @id("selected-fence") forbid(principal, action, resource)
+        when {{ context has request }}
+        when {{
+            (if context.request.method == "POST" then principal
+             else Dekopon::Principal::"direct-caller") in Dekopon::Group::"restricted"
+        }};
+    "#
+    );
+    let outcome_in = |world: PolicyWorld| {
+        PolicyEngine::new(&policies, &world)
+            .expect("valid selector fence")
+            .request_outcome(capability_request(
+                "cpetersen",
+                "cli-probe.upper",
+                session(),
+            ))
+    };
+    let outside = outcome_in(world().with_group_members([(
+        "someone".parse().expect("principal"),
+        "restricted".parse().expect("group"),
+    )]));
+    let inside = outcome_in(world().with_group_members([(
+        "cpetersen".parse().expect("principal"),
+        "restricted".parse().expect("group"),
+    )]));
+    assert!(matches!(outside, RequestOutcome::Open { .. }));
+    assert_ne!(outside, inside);
 }

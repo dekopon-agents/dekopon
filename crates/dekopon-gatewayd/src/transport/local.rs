@@ -1,6 +1,3 @@
-//! The caller-declared subject is only a claim: the broker still needs an attestor grant and owner
-//! mapping to resolve it, and the socket's 0600 mode restricts access to the owner's UID.
-
 use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
@@ -19,8 +16,8 @@ use std::{
 use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
-use dekopon_core::ExternalSubject;
 use dekopon_core::base64::{Base64Display, STANDARD};
+use dekopon_core::{AttestedSubject, Subject};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,12 +50,19 @@ const TRUNCATION_MARKER: char = '…';
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalRequest {
-    subject: ExternalSubject,
+    #[serde(deserialize_with = "one_form")]
+    subject: AttestedSubject,
     #[serde(default = "default_conversation")]
     conversation: Conversation,
     text: Option<String>,
     #[serde(default)]
     stop: bool,
+}
+
+fn one_form<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<AttestedSubject, D::Error> {
+    AttestedSubject::one(Subject::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
 
 fn default_conversation() -> Conversation {
@@ -102,6 +106,10 @@ impl LocalTransport {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one connection task owns the read loop, stop presses and the outbound writer"
+    )]
     fn serve(&self, stream: UnixStream) -> impl Future<Output = ()> + Send + 'static {
         let connection = self.connections.fetch_add(1, Ordering::Relaxed);
         let (outbound_send, mut outbound_receive) = mpsc::channel::<LocalWrite>(OUTBOUND_BUFFER);
@@ -182,7 +190,7 @@ impl LocalTransport {
                         });
                         continue;
                     }
-                    let subject = request.subject.canonical();
+                    let subject = request.subject.name().canonical();
                     let press = CancelPress {
                         target: LivenessTarget::Local { connection },
                         subject: subject.clone(),
@@ -225,7 +233,10 @@ impl LocalTransport {
                 received.record("message.id", message_id.as_str());
                 record_conversation(&received, &request.conversation);
                 let message = InboundMessage {
-                    pull_request_links: None,
+                    control_text: None,
+                    slack_private_follow: false,
+                    slack_room_text: None,
+                    trigger_instructions: None,
                     transport: name.clone(),
                     transport_kind: ChatTransportKind::Local,
                     subject: request.subject,
@@ -243,6 +254,7 @@ impl LocalTransport {
                     constituents: Vec::new(),
                     folded: Vec::new(),
                     asset_overflow: false,
+                    input_refusal: None,
                 };
                 if inbound
                     .send(TransportEvent::Message(Box::new(message)))
@@ -471,13 +483,21 @@ impl LocalDriver {
 
 #[async_trait]
 impl ChatDriver for LocalDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(10, super::HELD_REPLY)
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply { text, images } = reply;
-        super::hydration::validate_types(&images, super::hydration::AcceptedTypes::Files)?;
+        let OutboundReply {
+            text,
+            images,
+            footer: _,
+        } = reply;
+        super::hydration::validate_file_types(&images)?;
         let images = super::hydration::hydrate_images(images).await?;
         let &ReplyTarget::Local { connection } = target else {
             return Err(TransportError::Response);
@@ -680,8 +700,6 @@ fn shown_text(text: &StreamedText) -> String {
     shown
 }
 
-/// These socket checks are kept rather than simplified because a socket another user could reach or
-/// replace would let them forge the subject claim this transport trusts.
 fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), TransportError> {
     let uid = rustix::process::geteuid().as_raw();
     let parent = path
@@ -796,7 +814,7 @@ mod unit_tests {
         },
     };
 
-    const SUBJECT: &str = "tel.16034700182";
+    const SUBJECT: &str = "drn:tel:number::16034700182";
 
     fn private_directory() -> tempfile::TempDir {
         let directory = tempfile::tempdir().expect("a temporary directory");

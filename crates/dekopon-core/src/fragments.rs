@@ -8,10 +8,6 @@ use std::{
 use serde_yaml::{Mapping, Value};
 use thiserror::Error;
 
-/// How a configuration directory's fragments combine. Keys in `merged_by_name` are maps whose
-/// entries union by name, keys in `concatenated` are lists that append, and every other key is set
-/// by exactly one fragment, so no fragment overrides another and file order never changes the
-/// result.
 pub struct MergeRules {
     pub merged_by_name: &'static [&'static str],
     pub concatenated: &'static [&'static str],
@@ -49,8 +45,21 @@ pub enum FragmentError {
     },
     #[error("configuration fragments conflict: {}", render(.conflicts))]
     Conflicts { conflicts: Vec<FragmentConflict> },
+    #[error("configuration directory {directory} holds unrecognised entries: {}", render_entries(.entries))]
+    Unrecognised {
+        directory: PathBuf,
+        entries: Vec<PathBuf>,
+    },
     #[error("configuration fragments disagree on apiVersion")]
     MixedApiVersions,
+}
+
+fn render_entries(entries: &[PathBuf]) -> String {
+    entries
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn render(conflicts: &[FragmentConflict]) -> String {
@@ -66,6 +75,30 @@ pub fn scan_directory(
     expected_uid: u32,
     extension: &str,
 ) -> Result<Vec<PathBuf>, FragmentError> {
+    scan_entries(directory, expected_uid, &[extension], Unmatched::Skip)
+        .map(|mut groups| groups.swap_remove(0))
+}
+
+pub fn scan_recognised(
+    directory: &Path,
+    expected_uid: u32,
+    extensions: &[&str],
+) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
+    scan_entries(directory, expected_uid, extensions, Unmatched::Refuse)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Unmatched {
+    Skip,
+    Refuse,
+}
+
+fn scan_entries(
+    directory: &Path,
+    expected_uid: u32,
+    extensions: &[&str],
+    unmatched: Unmatched,
+) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
     let read = |source| FragmentError::Read {
         path: directory.to_path_buf(),
         source,
@@ -76,18 +109,31 @@ pub fn scan_directory(
             path: directory.to_path_buf(),
         });
     }
-    let mut paths = Vec::new();
+    let mut groups = vec![Vec::new(); extensions.len()];
+    let mut unrecognised = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(read)? {
         let path = entry.map_err(read)?.path();
-        if path
-            .extension()
-            .is_some_and(|candidate| candidate == extension)
-        {
-            paths.push(path);
+        let slot = path.extension().and_then(|candidate| {
+            extensions
+                .iter()
+                .position(|extension| candidate == *extension)
+        });
+        match slot {
+            Some(slot) => groups[slot].push(path),
+            None => unrecognised.push(path),
         }
     }
-    paths.sort();
-    Ok(paths)
+    if unmatched == Unmatched::Refuse && !unrecognised.is_empty() {
+        unrecognised.sort();
+        return Err(FragmentError::Unrecognised {
+            directory: directory.to_path_buf(),
+            entries: unrecognised,
+        });
+    }
+    for paths in &mut groups {
+        paths.sort();
+    }
+    Ok(groups)
 }
 
 pub fn merge(
@@ -98,7 +144,6 @@ pub fn merge(
     refusal.map_or(Ok(merged), Err)
 }
 
-/// Like [`merge`], but hands back the merged mapping beside the refusal.
 pub fn merge_reporting(
     fragments: Vec<(PathBuf, Mapping)>,
     rules: &MergeRules,

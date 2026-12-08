@@ -8,6 +8,7 @@
     )
 )]
 #[cfg(unix)]
+use dekopon_core::offload;
 use dekopon_gatewayd::cli;
 #[cfg(unix)]
 mod auth;
@@ -34,18 +35,15 @@ use thiserror::Error;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
-/// Category targets run at the standard level.
 #[cfg(unix)]
 const OTEL_LOG_FILTER: &str = "job=debug,meter=info";
 
-/// This bounds exit separately from the shutdown grace, since cancelling a session doesn't stop
-/// non-preemptible blocking work already in flight; anything still running past this timeout is
-/// left to die with the process.
 #[cfg(unix)]
 const BLOCKING_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    dekopon_core::install_panic_hook();
     if let Some(code) = dekopon_shell::run_jq_worker_if_requested() {
         return code;
     }
@@ -53,10 +51,19 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
+    if cli.log.log_file.is_some() {
+        match &cli.command {
+            None => {}
+            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
+                eprintln!("dekopon-gatewayd: --log-file is accepted only when serving");
+                return ExitCode::from(2);
+            }
+        }
+    }
     if let Some(env_file) = &cli.env_file {
         match &cli.command {
             None => {}
-            Some(cli::Command::Auth(_) | cli::Command::Check(_)) => {
+            Some(cli::Command::Auth(_) | cli::Command::Check(_) | cli::Command::ControlOpenapi) => {
                 eprintln!("dekopon-gatewayd: --env-file is accepted only when serving");
                 return ExitCode::from(2);
             }
@@ -70,6 +77,17 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
+        Some(cli::Command::ControlOpenapi) => {
+            use std::io::Write as _;
+            let mut stdout = io::stdout().lock();
+            if serde_json::to_writer_pretty(&mut stdout, &dekopon_gatewayd::control_openapi())
+                .is_err()
+                || writeln!(stdout).is_err()
+            {
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
         Some(cli::Command::Auth(options)) => {
             return match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, auth_output::run(options))
             {
@@ -111,10 +129,17 @@ fn main() -> ExitCode {
         eprintln!("dekopon-gatewayd: jq worker executable already supplied");
         return ExitCode::FAILURE;
     }
+    let log = match cli.log.open(dekopon_gatewayd::current_uid()).transpose() {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("dekopon-gatewayd: {}", error_chain(&error));
+            return ExitCode::FAILURE;
+        }
+    };
     match bounded_runtime(
         builder,
         BLOCKING_EXIT_TIMEOUT,
-        serve(config, cli.shell_threads.get()),
+        serve(config, cli.shell_threads.get(), log),
     ) {
         Ok(code) => code,
         Err(error) => {
@@ -204,6 +229,9 @@ struct CheckOutput {
 
 #[cfg(unix)]
 async fn run_check(check: &cli::CheckArgs) -> ExitCode {
+    if let Some(previous) = &check.diff {
+        return run_check_diff(check, previous).await;
+    }
     let scope = check.probe.then(|| match &check.against {
         Some(against) => dekopon_gatewayd::ProbeScope::ChangedFrom(against.clone()),
         None => dekopon_gatewayd::ProbeScope::Every,
@@ -251,16 +279,219 @@ async fn run_check(check: &cli::CheckArgs) -> ExitCode {
 }
 
 #[cfg(unix)]
-async fn serve(config: &std::path::Path, shell_threads: u32) -> ExitCode {
+async fn run_check_diff(check: &cli::CheckArgs, previous: &std::path::Path) -> ExitCode {
+    let changes =
+        match dekopon_gatewayd::check_diff(&check.config, previous, check.catalog.as_deref()).await
+        {
+            Ok(changes) => changes,
+            Err(problems) => {
+                for problem in &problems {
+                    eprintln!("dekopon-gatewayd: {}", diff_problem(problem));
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+    match check.output {
+        cli::CheckFormat::Table => {
+            for category in &changes.restart_required {
+                println!("restart_required\t{category}");
+            }
+            for category in &changes.swap {
+                println!("swap\t{category}");
+            }
+            if changes.restart_required.is_empty() && changes.swap.is_empty() {
+                println!("ok");
+            }
+        }
+        cli::CheckFormat::Json => match serde_json::to_string_pretty(&changes) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("dekopon-gatewayd: could not render check output: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    }
+    if changes.restart_required.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+#[cfg(unix)]
+fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
+    use dekopon_gatewayd::{ConfigError, GatewaydError};
+
+    match problem {
+        GatewaydError::Config(
+            error @ (ConfigError::Decode { source, .. }
+            | ConfigError::DecodeFragment { source, .. }),
+        ) => format!("{error}{}", yaml_location(source)),
+        GatewaydError::Catalog(error) => catalog_diff_problem(error),
+        GatewaydError::AssetStore { .. }
+        | GatewaydError::Config(_)
+        | GatewaydError::Route(_)
+        | GatewaydError::Startup { .. }
+        | GatewaydError::BrokerProbe(_)
+        | GatewaydError::BrokerGeneration
+        | GatewaydError::TransportConnect { .. }
+        | GatewaydError::TransportTask(_)
+        | GatewaydError::TransportsLost
+        | GatewaydError::Journal { .. }
+        | GatewaydError::CacheKeySecret(_)
+        | GatewaydError::Store(_)
+        | GatewaydError::Proxy(_)
+        | GatewaydError::ControlApi(_)
+        | GatewaydError::Probe(_)
+        | GatewaydError::Problems { .. }
+        | GatewaydError::ReloadTask(_) => error_chain(problem),
+    }
+}
+
+#[cfg(unix)]
+fn yaml_location(error: &serde_yaml::Error) -> String {
+    error.location().map_or_else(String::new, |location| {
+        format!(" (line {}, column {})", location.line(), location.column())
+    })
+}
+
+#[cfg(unix)]
+fn catalog_diff_problem(error: &dekopon_config::ConfigError) -> String {
+    use dekopon_config::ConfigError;
+
+    match error {
+        ConfigError::Read { path, source } => {
+            format!("{path}: could not read catalog ({})", source.kind())
+        }
+        ConfigError::Candidate { path, source } => {
+            format!("{path}: could not examine catalog ({})", source.kind())
+        }
+        ConfigError::Parse { path, origin, .. } => {
+            format!("{path}: {origin}: invalid YAML or JSON")
+        }
+        ConfigError::Invalid { path, problems } => {
+            let details = problems
+                .iter()
+                .map(catalog_validation_problem)
+                .collect::<Vec<_>>();
+            format!("{path}: {}", details.join("\n"))
+        }
+        ConfigError::Empty { .. } | ConfigError::NotFound { .. } => error.to_string(),
+        ConfigError::CurrentDirectory(source) => {
+            format!(
+                "could not resolve the catalog's working directory ({})",
+                source.kind()
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+fn catalog_validation_problem(problem: &dekopon_config::CatalogProblem) -> String {
+    use dekopon_config::CatalogProblem;
+
+    match problem {
+        CatalogProblem::MissingKind { origin } => {
+            format!("{origin}: resource is missing string field kind")
+        }
+        CatalogProblem::UnsupportedKind { origin, .. } => {
+            format!("{origin}: unsupported resource kind")
+        }
+        CatalogProblem::InstructionsTwice { .. } => {
+            "agent sets both instructions and instructionsFile".to_owned()
+        }
+        CatalogProblem::Instructions { path, source, .. } => {
+            format!(
+                "{path}: could not read instructionsFile ({})",
+                source.kind()
+            )
+        }
+        CatalogProblem::InstructionsTooLarge {
+            length, maximum, ..
+        } => {
+            format!("instructionsFile is {length} bytes, maximum {maximum}")
+        }
+        CatalogProblem::UnsupportedApiVersion { origin, .. } => {
+            format!("{origin}: unsupported API version")
+        }
+        CatalogProblem::Decode { origin, source } => {
+            format!("{origin}: invalid Agent resource{}", yaml_location(source))
+        }
+        CatalogProblem::InvalidName { origin, .. } => {
+            format!("{origin}: invalid Agent name")
+        }
+        CatalogProblem::DuplicateResource {
+            first, duplicate, ..
+        } => {
+            format!("{duplicate}: duplicate Agent name, first declared at {first}")
+        }
+        CatalogProblem::Skill { source, .. } => catalog_skill_problem(source),
+        CatalogProblem::DuplicateSkill {
+            first, duplicate, ..
+        } => {
+            format!("{duplicate}: duplicate skill mount, first declared at {first}")
+        }
+    }
+}
+
+#[cfg(unix)]
+fn catalog_skill_problem(error: &dekopon_config::SkillError) -> String {
+    use dekopon_config::SkillError;
+
+    match error {
+        SkillError::Read { path, source } => {
+            format!(
+                "{}: could not read skill ({})",
+                path.display(),
+                source.kind()
+            )
+        }
+        SkillError::FrontMatter { path, source } => {
+            format!(
+                "{}: invalid skill front matter{}",
+                path.display(),
+                yaml_location(source)
+            )
+        }
+        SkillError::InvalidName { path, .. } => format!("{}: invalid skill name", path.display()),
+        SkillError::NameMismatch { path, .. } => {
+            format!(
+                "{}: skill name must equal its directory name",
+                path.display()
+            )
+        }
+        SkillError::MetadataValue { path, .. } => {
+            format!("{}: skill metadata must be a scalar value", path.display())
+        }
+        SkillError::NotADirectory { .. }
+        | SkillError::TooLarge { .. }
+        | SkillError::NotUtf8 { .. }
+        | SkillError::NameNotUtf8 { .. }
+        | SkillError::OutsideRoot { .. }
+        | SkillError::Symlink { .. }
+        | SkillError::InsecureProjection { .. }
+        | SkillError::ChangedDuringLoad { .. }
+        | SkillError::NotRegular { .. }
+        | SkillError::TooDeep { .. }
+        | SkillError::TooManyResources { .. }
+        | SkillError::ResourcesTooLarge { .. }
+        | SkillError::MissingFrontMatter { .. }
+        | SkillError::UnterminatedFrontMatter { .. }
+        | SkillError::EmptyDescription { .. }
+        | SkillError::DescriptionTooLong { .. } => error.to_string(),
+    }
+}
+
+#[cfg(unix)]
+async fn serve(
+    config: &std::path::Path,
+    shell_threads: u32,
+    log: Option<dekopon_telemetry::LogFile>,
+) -> ExitCode {
     let settings = dekopon_gatewayd::telemetry_settings(&config, dekopon_gatewayd::current_uid())
         .await
         .ok()
         .flatten();
-
-    let tracer_provider = dekopon_telemetry::optional_tracer_provider(
-        settings.as_ref().map(|telemetry| &telemetry.settings),
-        "dekopon-gatewayd",
-    );
 
     let logger_provider = dekopon_telemetry::optional_logger_provider(
         settings.as_ref().map(|telemetry| &telemetry.settings),
@@ -268,16 +499,20 @@ async fn serve(config: &std::path::Path, shell_threads: u32) -> ExitCode {
     );
     let mut install = Install::new(Console {
         format: ConsoleFormat::Json,
-        writer: ConsoleWriter::Stdout("gw-stdout"),
+        writer: match log {
+            Some(log) => ConsoleWriter::File {
+                thread: "gw-log",
+                log,
+            },
+            None => ConsoleWriter::Stdout("gw-stdout"),
+        },
         filter: ConsoleFilter::Environment("info".to_owned()),
-    });
-    if let Some(provider) = tracer_provider {
-        install = install.with_traces(
-            provider,
-            "dekopon-gatewayd",
-            dekopon_gatewayd::OTEL_TRACE_FILTER,
-        );
-    }
+    })
+    .with_trace_settings(
+        settings.as_ref().map(|telemetry| &telemetry.settings),
+        "dekopon-gatewayd",
+        dekopon_gatewayd::OTEL_TRACE_FILTER,
+    );
     if let Some(provider) = logger_provider {
         install = install.with_logs(provider, OTEL_LOG_FILTER);
     }
@@ -297,14 +532,17 @@ async fn serve(config: &std::path::Path, shell_threads: u32) -> ExitCode {
         }
     };
 
-    match tokio::task::spawn_blocking(move || telemetry.shutdown()).await {
+    match offload(move || telemetry.shutdown()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::error!(
             event = "gateway_telemetry_shutdown_failed",
             error = %error,
             "gateway.telemetry.shutdown.failed"
         ),
-        Err(error) => eprintln!("dekopon-gatewayd: telemetry flush failed: {error}"),
+        Err(error) => eprintln!(
+            "dekopon-gatewayd: telemetry flush failed: {}",
+            dekopon_core::TaskOutcome::from(error)
+        ),
     }
     code
 }

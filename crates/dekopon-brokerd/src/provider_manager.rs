@@ -1,10 +1,8 @@
-//! Network access happens only behind explicit provider-manager commands; daemon startup never
-//! constructs a registry client.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write as _},
+    num::NonZeroUsize,
     os::unix::fs::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
     },
@@ -20,23 +18,28 @@ use dekopon_broker_host::{
 };
 use dekopon_core::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, ProviderId,
-    check_trusted_ancestors, check_trusted_metadata, read_trusted_file,
+    check_trusted_ancestors, check_trusted_metadata, offload,
+    private_file::{
+        TemporarySweep, replace_private_file, replace_private_file_noclobber,
+        sweep_private_temporaries, sync_directory,
+    },
+    read_trusted_file,
+    yaml::{self, YamlError},
 };
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, stream};
 use http_auth::parser::ChallengeParser;
 use reqwest::{
-    StatusCode, Url,
+    Method, StatusCode, Url,
     header::{ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing::Instrument as _;
 
-use crate::{HARD_MAX_PROVIDERS, socket};
+use crate::{CheckPhase, CheckTimings, HARD_MAX_PROVIDERS, socket};
 
 pub const PROVIDER_ARTIFACT_TYPE: &str = "application/vnd.dekopon.provider.v1+wasm";
 pub const PROVIDER_LAYER_MEDIA_TYPE: &str = "application/wasm";
@@ -44,6 +47,8 @@ pub const HARD_MAX_PROVIDER_STATE_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_PROVIDER_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_PROVIDER_STORE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const HARD_MAX_PROVIDER_STORE_BLOBS: usize = 1024;
+
+const BLOB_TEMPORARY_PREFIX: &str = ".provider-";
 
 const REGISTRY_CA_BUNDLE_ENV: &str = "DEKOPON_REGISTRY_CA_BUNDLE";
 
@@ -143,6 +148,9 @@ pub struct ProviderSyncReport {
     pub fetched: usize,
     pub lock_changed: bool,
     pub restart_required: bool,
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    pub removal_failures: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -156,12 +164,6 @@ pub struct ProviderStatus {
     pub local_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderVerifyReport {
-    pub providers: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -192,12 +194,8 @@ pub struct ProviderManager {
 
 impl ProviderManager {
     pub async fn new(options: ProviderManagerOptions) -> Result<Self, ProviderManagerError> {
-        let bundle = load_registry_ca_bundle(
-            std::env::var_os(REGISTRY_CA_BUNDLE_ENV).as_deref(),
-            socket::current_uid(),
-        )
-        .await?;
-        let registry = RegistryClient::new(options.plaintext_loopback_registries, bundle)?;
+        let registry =
+            RegistryClient::with_operator_ca(options.plaintext_loopback_registries).await?;
         Ok(Self {
             paths: options.paths,
             registry,
@@ -205,6 +203,14 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
+        self.sync_for_check(NonZeroUsize::MIN, None).await
+    }
+
+    pub(crate) async fn sync_for_check(
+        &self,
+        concurrency: NonZeroUsize,
+        mut timings: Option<&mut CheckTimings>,
+    ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
         let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
         let desired = load_provider_set(
@@ -227,36 +233,89 @@ impl ProviderManager {
             })
             .unwrap_or_default();
 
-        let mut candidates = Vec::with_capacity(desired.providers.len());
-        let mut fetched = 0_usize;
-        for provider in desired.providers {
-            if let Some(locked) = old_by_source.get(&provider.source) {
-                if store.ensure_locked_blob(&self.registry, locked).await? {
-                    fetched += 1;
+        let provider_count = desired.providers.len();
+        let started = std::time::Instant::now();
+        let mut results = stream::iter(desired.providers.into_iter().enumerate())
+            .map(|(index, provider)| {
+                let store = &store;
+                let old_by_source = &old_by_source;
+                async move {
+                    let source = provider.source;
+                    let result = async {
+                        if let Some(locked) = old_by_source.get(&source) {
+                            let fetched = store.ensure_locked_blob(&self.registry, locked).await?;
+                            Ok((CandidateProvider::from_locked(locked.clone()), fetched))
+                        } else {
+                            let resolved = self.registry.resolve(&source).await?;
+                            let fetched = store.install_resolved(&self.registry, &resolved).await?;
+                            Ok((CandidateProvider::from_resolved(resolved), fetched))
+                        }
+                    }
+                    .await;
+                    (index, source, result)
                 }
-                candidates.push(CandidateProvider::from_locked(locked.clone()));
-            } else {
-                let resolved = self.registry.resolve(&provider.source).await?;
-                if store.install_resolved(&self.registry, &resolved).await? {
-                    fetched += 1;
+            })
+            .buffer_unordered(concurrency.get())
+            .collect::<Vec<_>>()
+            .await;
+        results.sort_unstable_by_key(|(index, _, _)| *index);
+        let mut candidates = Vec::with_capacity(provider_count);
+        let mut fetched = 0;
+        let mut failures = Vec::new();
+        for (_, source, result) in results {
+            match result {
+                Ok((candidate, downloaded)) => {
+                    candidates.push(candidate);
+                    fetched += usize::from(downloaded);
                 }
-                candidates.push(CandidateProvider::from_resolved(resolved));
+                Err(error) => failures.push((source, error)),
             }
         }
-
-        let lock = validate_candidates(candidates, &store).await?;
+        if let Some(timings) = &mut timings {
+            let concurrency = concurrency.get().min(provider_count);
+            timings.download_concurrency = Some(concurrency);
+            timings.sync = Some(CheckPhase::record(
+                "sync",
+                started,
+                provider_count,
+                None,
+                failures.is_empty(),
+                Some(concurrency),
+            ));
+        }
+        if !failures.is_empty() {
+            return Err(ProviderManagerError::SyncFailed { failures });
+        }
+        let started = std::time::Instant::now();
+        let validated = validate_candidates(candidates, &store).await;
+        if let Some(timings) = timings {
+            timings.validate_load = Some(CheckPhase::record(
+                "validate_load",
+                started,
+                provider_count,
+                validated.as_ref().ok().map(|(_, cache)| *cache),
+                validated.is_ok(),
+                None,
+            ));
+        }
+        let (lock, _) = validated?;
         let encoded = encode_lock(&lock)?;
         let previous = old_lock.as_ref().map(encode_lock).transpose()?;
         let lock_changed = previous.as_deref() != Some(encoded.as_slice());
         if lock_changed {
             atomic_write(&self.paths.lock_file, &encoded, uid)?;
         }
-        Ok(ProviderSyncReport {
+        let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
             fetched,
             lock_changed,
             restart_required: lock_changed,
-        })
+            removed_files: 0,
+            removed_bytes: 0,
+            removal_failures: 0,
+        };
+        store.remove_unreferenced(&lock, &mut report);
+        Ok(report)
     }
 
     pub async fn sync_locked(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
@@ -280,12 +339,17 @@ impl ProviderManager {
             }
         }
         validate_lock(&lock, &store, store.cache_options()).await?;
-        Ok(ProviderSyncReport {
+        let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
             fetched,
             lock_changed: false,
             restart_required: false,
-        })
+            removed_files: 0,
+            removed_bytes: 0,
+            removal_failures: 0,
+        };
+        store.remove_unreferenced(&lock, &mut report);
+        Ok(report)
     }
 
     pub async fn list(&self) -> Result<Vec<ProviderStatus>, ProviderManagerError> {
@@ -351,9 +415,19 @@ impl ProviderManager {
             let sources =
                 load_locked_sources(&self.paths.lock_file, &self.paths.store, uid).await?;
             tracing::Span::current().record("providers", sources.len());
-            let report = dekopon_broker_host::precompile(sources, store.root.join("cwasm"))
+            let report = dekopon_broker_host::precompile(sources.clone(), store.root.join("cwasm"))
                 .await
                 .map_err(ProviderManagerError::Host)?;
+            // Loading describes each component, which is what compares its declared provider ID
+            // with the lock; the cache just written spares a second compile.
+            BrokerProviderRegistry::load_locked_with_options(
+                sources,
+                BrokerHostLimits::default(),
+                None,
+                &store.cache_options(),
+            )
+            .await
+            .map_err(ProviderManagerError::Host)?;
             Ok(ProviderPrecompileReport {
                 providers: report.providers,
                 compiled: report.compiled,
@@ -391,20 +465,21 @@ impl ProviderManager {
         )
         .await?;
         let out = out.to_path_buf();
-        tokio::task::spawn_blocking(move || export_skills(&sources, &out))
+        offload(move || export_skills(&sources, &out))
             .await
-            .map_err(|source| ProviderManagerError::SkillExportTask { source })?
+            .map_err(|source| ProviderManagerError::SkillExportTask {
+                source: dekopon_core::TaskOutcome::from(source),
+            })?
     }
+}
 
-    pub async fn verify(&self) -> Result<ProviderVerifyReport, ProviderManagerError> {
-        let uid = socket::current_uid();
-        let lock = load_lock(&self.paths.lock_file, uid).await?;
-        let store = ProviderStore::open(&self.paths.store, uid, false)?;
-        validate_lock(&lock, &store, BrokerHostOptions::default()).await?;
-        Ok(ProviderVerifyReport {
-            providers: lock.providers.len(),
-        })
-    }
+pub(crate) async fn probe_provider_set(
+    path: &Path,
+    concurrency: NonZeroUsize,
+    timings: Option<&mut CheckTimings>,
+) -> Result<(), ProviderManagerError> {
+    let registry = RegistryClient::with_operator_ca(Vec::new()).await?;
+    registry.probe_set(path, concurrency, timings).await
 }
 
 fn export_skills(
@@ -530,15 +605,13 @@ pub(crate) async fn load_locked_sources(
         .map(|(sources, _)| sources)
 }
 
-/// The digest covers the exact bytes the sources were decoded from, so a replacement after this read
-/// still differs.
 pub(crate) async fn load_locked_digest(
     lock_path: &Path,
     store_path: &Path,
     expected_uid: u32,
 ) -> Result<(Vec<LockedProviderSource>, String), ProviderManagerError> {
     let bytes = read_secure_file(lock_path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    let lock = decode_lock(&bytes)?;
+    let lock = decode_lock(lock_path, &bytes)?;
     let store = ProviderStore::open(store_path, expected_uid, false)?;
     let sources = lock.sources(&store)?;
     for source in &sources {
@@ -592,9 +665,10 @@ impl CandidateProvider {
 }
 
 async fn validate_candidates(
-    candidates: Vec<CandidateProvider>,
+    mut candidates: Vec<CandidateProvider>,
     store: &ProviderStore,
-) -> Result<ProviderLock, ProviderManagerError> {
+) -> Result<(ProviderLock, dekopon_broker_host::CompiledCacheCounts), ProviderManagerError> {
+    candidates.sort_by(|left, right| left.source.cmp(&right.source));
     let paths = candidates
         .iter()
         .map(|candidate| store.blob_path(&candidate.component_digest))
@@ -662,7 +736,7 @@ async fn validate_candidates(
         providers,
     };
     validate_lock_shape(&lock)?;
-    Ok(lock)
+    Ok((lock, registry.compiled_cache_counts()))
 }
 
 async fn validate_lock(
@@ -713,9 +787,11 @@ async fn load_provider_set(
     expected_uid: u32,
 ) -> Result<ProviderSet, ProviderManagerError> {
     let bytes = read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    let mut set = serde_yaml::from_slice::<ProviderSet>(&bytes).map_err(|source| {
-        ProviderManagerError::config_source("provider set is not strict valid YAML", source)
-    })?;
+    let mut set = ProviderManagerError::decode_yaml::<ProviderSet>(
+        path,
+        &bytes,
+        "provider set is not strict valid YAML",
+    )?;
     if set.providers.is_empty() {
         return Err(ProviderManagerError::config(
             "provider set must contain at least one provider",
@@ -746,8 +822,6 @@ async fn load_provider_set(
             problems: conflicts.into_iter().collect(),
         });
     }
-    set.providers
-        .sort_by(|left, right| left.source.cmp(&right.source));
     Ok(set)
 }
 
@@ -756,7 +830,7 @@ async fn load_optional_lock(
     expected_uid: u32,
 ) -> Result<Option<ProviderLock>, ProviderManagerError> {
     match read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await {
-        Ok(bytes) => decode_lock(&bytes).map(Some),
+        Ok(bytes) => decode_lock(path, &bytes).map(Some),
         Err(ProviderManagerError::Io { reason, source, .. })
             if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound =>
         {
@@ -771,13 +845,15 @@ pub(crate) async fn load_lock(
     expected_uid: u32,
 ) -> Result<ProviderLock, ProviderManagerError> {
     let bytes = read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await?;
-    decode_lock(&bytes)
+    decode_lock(path, &bytes)
 }
 
-fn decode_lock(bytes: &[u8]) -> Result<ProviderLock, ProviderManagerError> {
-    let mut lock = serde_yaml::from_slice::<ProviderLock>(bytes).map_err(|source| {
-        ProviderManagerError::config_source("provider lock is not strict valid YAML", source)
-    })?;
+fn decode_lock(path: &Path, bytes: &[u8]) -> Result<ProviderLock, ProviderManagerError> {
+    let mut lock = ProviderManagerError::decode_yaml::<ProviderLock>(
+        path,
+        bytes,
+        "provider lock is not strict valid YAML",
+    )?;
     lock.providers
         .sort_by(|left, right| left.source.cmp(&right.source));
     validate_lock_shape(&lock)?;
@@ -869,7 +945,7 @@ fn encode_lock(lock: &ProviderLock) -> Result<Vec<u8>, ProviderManagerError> {
     validate_lock_shape(&lock)?;
     let mut bytes = serde_yaml::to_string(&lock)
         .map_err(|source| {
-            ProviderManagerError::config_source("could not encode provider lock", source)
+            ProviderManagerError::config_decode("could not encode provider lock", source)
         })?
         .into_bytes();
     if !bytes.ends_with(b"\n") {
@@ -1162,6 +1238,91 @@ struct RegistryClient {
 struct RegistryToken(String);
 
 impl RegistryClient {
+    async fn with_operator_ca(plaintext: Vec<String>) -> Result<Self, ProviderManagerError> {
+        let bundle = load_registry_ca_bundle(
+            std::env::var_os(REGISTRY_CA_BUNDLE_ENV).as_deref(),
+            socket::current_uid(),
+        )
+        .await?;
+        Self::new(plaintext, bundle)
+    }
+
+    async fn probe_set(
+        &self,
+        path: &Path,
+        concurrency: NonZeroUsize,
+        timings: Option<&mut CheckTimings>,
+    ) -> Result<(), ProviderManagerError> {
+        let desired = load_provider_set(path, socket::current_uid()).await?;
+        let count = desired.providers.len();
+        let started = std::time::Instant::now();
+        let mut failures = stream::iter(desired.providers.into_iter().enumerate())
+            .map(|(index, provider)| async move {
+                self.probe(&provider.source)
+                    .await
+                    .err()
+                    .map(|error| (index, (provider.source, error.for_probe())))
+            })
+            .buffer_unordered(concurrency.get())
+            .filter_map(std::future::ready)
+            .collect::<Vec<_>>()
+            .await;
+        if let Some(timings) = timings {
+            let concurrency = concurrency.get().min(count);
+            timings.download_concurrency = Some(concurrency);
+            timings.probe = Some(CheckPhase::record(
+                "relaxed_probe",
+                started,
+                count,
+                None,
+                failures.is_empty(),
+                Some(concurrency),
+            ));
+        }
+        if failures.is_empty() {
+            return Ok(());
+        }
+        failures.sort_unstable_by_key(|(index, _)| *index);
+        Err(ProviderManagerError::ProbeFailed {
+            failures: failures.into_iter().map(|(_, failure)| failure).collect(),
+        })
+    }
+
+    async fn probe(&self, source: &str) -> Result<(), ProviderManagerError> {
+        let resolved = self.resolve(source).await?;
+        let parsed = ParsedSource::parse(&resolved.source)?;
+        let url = self.registry_url(
+            &parsed.reference,
+            &format!("blobs/{}", resolved.layer.digest),
+        )?;
+        let response = self
+            .request_authorized(
+                &parsed.reference,
+                Method::HEAD,
+                url,
+                None,
+                RegistryOperation::Blob,
+            )
+            .await?;
+        if let Some(header) = response.headers().get(CONTENT_LENGTH) {
+            let length = header
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    ProviderManagerError::registry("OCI blob Content-Length is invalid")
+                })?;
+            if length != resolved.layer.size {
+                return Err(ProviderManagerError::digest_mismatch(
+                    BLOB_SIZE_MISMATCH,
+                    resolved.layer.size.to_string(),
+                    length.to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn new(
         plaintext: Vec<String>,
         bundle: Option<RegistryCaBundle>,
@@ -1209,11 +1370,12 @@ impl RegistryClient {
             .ok_or_else(|| ProviderManagerError::config_detail(MISSING_SELECTOR, source))?;
         let url = self.registry_url(&parsed.reference, &format!("manifests/{selector}"))?;
         let response = self
-            .get_authorized(
+            .request_authorized(
                 &parsed.reference,
+                Method::GET,
                 url,
                 Some(OCI_MANIFEST_MEDIA_TYPE),
-                "manifest",
+                RegistryOperation::Manifest,
             )
             .await?;
         let headers = response.headers().clone();
@@ -1293,7 +1455,13 @@ impl RegistryClient {
         let parsed = ParsedSource::parse(source)?;
         let url = self.registry_url(&parsed.reference, &format!("blobs/{}", descriptor.digest))?;
         let response = self
-            .get_authorized(&parsed.reference, url, None, "blob")
+            .request_authorized(
+                &parsed.reference,
+                Method::GET,
+                url,
+                None,
+                RegistryOperation::Blob,
+            )
             .await?;
         if let Some(length) = response.content_length()
             && length != descriptor.size
@@ -1371,57 +1539,103 @@ impl RegistryClient {
         })
     }
 
-    async fn get_authorized(
+    async fn request_authorized(
         &self,
         reference: &OciReference,
+        method: Method,
         url: Url,
         accept: Option<&str>,
-        operation: &'static str,
+        operation: RegistryOperation,
     ) -> Result<reqwest::Response, ProviderManagerError> {
         let key = format!("{}/{}", reference.registry(), reference.repository());
         let cached = self.tokens.lock().get(&key).cloned();
+        let mut authentication = if cached.is_some() {
+            RegistryAuthentication::Bearer
+        } else {
+            RegistryAuthentication::Anonymous
+        };
         let mut response = self
-            .send_get(url.clone(), accept, cached.as_ref(), operation)
+            .send_request(
+                method.clone(),
+                url.clone(),
+                accept,
+                cached.as_ref(),
+                operation,
+            )
             .await?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            let challenge = response
-                .headers()
-                .get(WWW_AUTHENTICATE)
-                .ok_or_else(|| ProviderManagerError::registry(MISSING_CHALLENGE))?
-                .to_str()
-                .map_err(|source| {
-                    ProviderManagerError::registry_source(
-                        "OCI registry authentication challenge header is invalid",
-                        source,
-                    )
-                })?
-                .to_owned();
+            let challenge = Self::bearer_challenge(response.headers()).map_err(|error| {
+                ProviderManagerError::RegistryStatus {
+                    status: StatusCode::UNAUTHORIZED,
+                    operation,
+                    authentication,
+                    source: Some(Box::new(error)),
+                }
+            })?;
             // Registry response text is untrusted and must never reach the surfaced error or
             // ordinary logs.
-            bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, operation).await?;
+            bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, operation.label())
+                .await?;
             let token = self.fetch_token(reference, &challenge).await?;
             self.tokens.lock().insert(key, token.clone());
-            response = self.send_get(url, accept, Some(&token), operation).await?;
+            authentication = RegistryAuthentication::Bearer;
+            response = self
+                .send_request(method, url, accept, Some(&token), operation)
+                .await?;
         }
-        if !response.status().is_success() {
-            let status = response.status();
-            bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, operation).await?;
-            return Err(ProviderManagerError::registry_detail(
-                REGISTRY_STATUS,
-                format!("{operation}: HTTP {status}"),
-            ));
-        }
-        Ok(response)
+        Self::require_success(response, operation, authentication).await
     }
 
-    async fn send_get(
+    fn bearer_challenge(
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<String, ProviderManagerError> {
+        headers
+            .get(WWW_AUTHENTICATE)
+            .ok_or_else(|| ProviderManagerError::registry(MISSING_CHALLENGE))?
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|source| {
+                ProviderManagerError::registry_source(
+                    "OCI registry authentication challenge header is invalid",
+                    source,
+                )
+            })
+    }
+
+    async fn require_success(
+        response: reqwest::Response,
+        operation: RegistryOperation,
+        authentication: RegistryAuthentication,
+    ) -> Result<reqwest::Response, ProviderManagerError> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let source =
+            bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, operation.label())
+                .await
+                .err()
+                .map(Box::new);
+        Err(ProviderManagerError::RegistryStatus {
+            status,
+            operation,
+            authentication,
+            source,
+        })
+    }
+
+    async fn send_request(
         &self,
+        method: Method,
         url: Url,
         accept: Option<&str>,
         token: Option<&RegistryToken>,
-        operation: &'static str,
+        operation: RegistryOperation,
     ) -> Result<reqwest::Response, ProviderManagerError> {
-        let mut request = self.client.get(url).timeout(REGISTRY_OPERATION_TIMEOUT);
+        let mut request = self
+            .client
+            .request(method, url)
+            .timeout(REGISTRY_OPERATION_TIMEOUT);
         if let Some(accept) = accept {
             request = request.header(ACCEPT, accept);
         }
@@ -1438,7 +1652,7 @@ impl RegistryClient {
         request.send().await.map_err(|source| {
             ProviderManagerError::registry_transport(
                 REGISTRY_REQUEST_FAILED,
-                operation,
+                operation.label(),
                 source.without_url(),
             )
         })
@@ -1478,26 +1692,14 @@ impl RegistryClient {
             );
         }
         let response = self
-            .client
-            .get(realm)
-            .timeout(REGISTRY_OPERATION_TIMEOUT)
-            .send()
-            .await
-            .map_err(|source| {
-                ProviderManagerError::registry_transport(
-                    REGISTRY_REQUEST_FAILED,
-                    "token",
-                    source.without_url(),
-                )
-            })?;
-        if !response.status().is_success() {
-            let status = response.status();
-            bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, "token").await?;
-            return Err(ProviderManagerError::registry_detail(
-                REGISTRY_STATUS,
-                format!("token: HTTP {status}"),
-            ));
-        }
+            .send_request(Method::GET, realm, None, None, RegistryOperation::Token)
+            .await?;
+        let response = Self::require_success(
+            response,
+            RegistryOperation::Token,
+            RegistryAuthentication::Anonymous,
+        )
+        .await?;
         let bytes = bounded_response_bytes(response, HARD_MAX_TOKEN_BYTES, "token").await?;
         let document = serde_json::from_slice::<TokenDocument>(&bytes).map_err(|source| {
             ProviderManagerError::registry_source("OCI registry token response is invalid", source)
@@ -1668,6 +1870,38 @@ struct ProviderStore {
     root: PathBuf,
     sha256: PathBuf,
     uid: u32,
+    usage: parking_lot::Mutex<StoreUsage>,
+    capacity_changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct StoreUsage {
+    occupied: Option<(usize, u64)>,
+    pending: usize,
+}
+
+struct BlobReservation<'a> {
+    store: &'a ProviderStore,
+    bytes: Option<u64>,
+}
+
+impl BlobReservation<'_> {
+    fn published(mut self) {
+        self.bytes = None;
+    }
+}
+
+impl Drop for BlobReservation<'_> {
+    fn drop(&mut self) {
+        let mut usage = self.store.usage.lock();
+        usage.pending -= 1;
+        if let (Some((blobs, occupied)), Some(bytes)) = (&mut usage.occupied, self.bytes) {
+            *blobs -= 1;
+            *occupied -= bytes;
+        }
+        drop(usage);
+        self.store.capacity_changed.notify_waiters();
+    }
 }
 
 impl ProviderStore {
@@ -1689,6 +1923,8 @@ impl ProviderStore {
             root,
             sha256,
             uid: expected_uid,
+            usage: parking_lot::Mutex::default(),
+            capacity_changed: tokio::sync::Notify::new(),
         })
     }
 
@@ -1744,14 +1980,20 @@ impl ProviderStore {
         descriptor: &LayerDescriptor,
     ) -> Result<bool, ProviderManagerError> {
         let destination = self.blob_path(&descriptor.digest)?;
-        if destination.exists() {
-            verify_component_file(&destination, &descriptor.digest, descriptor.size, self.uid)
-                .await?;
-            return Ok(false);
-        }
-        self.ensure_capacity(descriptor.size)?;
+        let reservation = loop {
+            let capacity_changed = self.capacity_changed.notified();
+            if destination.exists() {
+                verify_component_file(&destination, &descriptor.digest, descriptor.size, self.uid)
+                    .await?;
+                return Ok(false);
+            }
+            if let Some(reservation) = self.ensure_capacity(descriptor.size)? {
+                break reservation;
+            }
+            capacity_changed.await;
+        };
         let temporary = tempfile::Builder::new()
-            .prefix(".provider-")
+            .prefix(BLOB_TEMPORARY_PREFIX)
             .tempfile_in(&self.sha256)
             .map_err(|source| {
                 ProviderManagerError::io_at(
@@ -1768,30 +2010,134 @@ impl ProviderStore {
             )
         })?;
         let mut file = tokio::fs::File::from_std(std_file);
-        registry
-            .download_blob(source, descriptor, &mut file)
-            .await?;
-        file.flush()
-            .await
+        let downloaded = registry.download_blob(source, descriptor, &mut file).await;
+        let flushed = file.flush().await;
+        downloaded?;
+        flushed
             .map_err(|source| ProviderManagerError::io("could not write provider blob", source))?;
         file.sync_all().await.map_err(|source| {
             ProviderManagerError::io("could not synchronize provider blob", source)
         })?;
         drop(file);
-        temporary.persist_noclobber(&destination).map_err(|error| {
-            ProviderManagerError::io_at(
-                "could not atomically publish provider blob",
-                destination.clone(),
-                error.error,
-            )
-        })?;
-        sync_directory(&self.sha256)?;
+        match replace_private_file_noclobber(&destination, temporary.into_temp_path()) {
+            Ok(()) => reservation.published(),
+            Err(error) if error.path == self.sha256 => {
+                reservation.published();
+                return Err(ProviderManagerError::io_at(
+                    SYNC_PROVIDER_DIRECTORY,
+                    error.path,
+                    error.source,
+                ));
+            }
+            Err(error) if error.source.kind() == io::ErrorKind::AlreadyExists => {
+                drop(reservation);
+                verify_component_file(&destination, &descriptor.digest, descriptor.size, self.uid)
+                    .await?;
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(ProviderManagerError::io_at(
+                    "could not atomically publish provider blob",
+                    error.path,
+                    error.source,
+                ));
+            }
+        }
         socket::validate_owned_file(&destination, self.uid)
             .map_err(|error| ProviderManagerError::file_security(&destination, error))?;
         Ok(true)
     }
 
-    fn ensure_capacity(&self, requested: u64) -> Result<(), ProviderManagerError> {
+    fn ensure_capacity(
+        &self,
+        requested: u64,
+    ) -> Result<Option<BlobReservation<'_>>, ProviderManagerError> {
+        let mut usage = self.usage.lock();
+        let (blobs, bytes) = match usage.occupied {
+            Some(occupied) => occupied,
+            None => self.scan_usage(requested)?,
+        };
+        usage.occupied = Some((blobs, bytes));
+        if blobs >= HARD_MAX_PROVIDER_STORE_BLOBS
+            || bytes
+                .checked_add(requested)
+                .is_none_or(|total| total > HARD_MAX_PROVIDER_STORE_BYTES)
+        {
+            if usage.pending > 0 {
+                return Ok(None);
+            }
+            return Err(ProviderManagerError::StoreFull {
+                blobs,
+                bytes,
+                requested,
+                maximum_blobs: HARD_MAX_PROVIDER_STORE_BLOBS,
+                maximum_bytes: HARD_MAX_PROVIDER_STORE_BYTES,
+            });
+        }
+        usage.occupied = Some((blobs + 1, bytes + requested));
+        usage.pending += 1;
+        Ok(Some(BlobReservation {
+            store: self,
+            bytes: Some(requested),
+        }))
+    }
+
+    fn remove_unreferenced(&self, lock: &ProviderLock, report: &mut ProviderSyncReport) {
+        let locked = lock
+            .providers
+            .iter()
+            .filter_map(|provider| digest_hex(&provider.component_digest).ok())
+            .collect::<BTreeSet<_>>();
+        let entries = match fs::read_dir(&self.sha256) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report.removal_failures += 1;
+                warn_blob_not_removed(&self.sha256, &error);
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    report.removal_failures += 1;
+                    warn_blob_not_removed(&self.sha256, &error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some(hex) = name.to_str().and_then(|name| name.strip_suffix(".wasm")) else {
+                continue;
+            };
+            if !is_sha256_hex(hex) || locked.contains(hex) {
+                continue;
+            }
+            let path = entry.path();
+            let removed = socket::validate_owned_file(&path, self.uid)
+                .map_err(|error| ProviderManagerError::file_security(&path, error))
+                .and_then(|()| {
+                    fs::symlink_metadata(&path)
+                        .map_err(|source| ProviderManagerError::io_at(REMOVE_BLOB, &path, source))
+                })
+                .and_then(|metadata| {
+                    fs::remove_file(&path)
+                        .map(|()| metadata.len())
+                        .map_err(|source| ProviderManagerError::io_at(REMOVE_BLOB, &path, source))
+                });
+            match removed {
+                Ok(bytes) => {
+                    report.removed_files += 1;
+                    report.removed_bytes = report.removed_bytes.saturating_add(bytes);
+                }
+                Err(error) => {
+                    report.removal_failures += 1;
+                    warn_blob_not_removed(&path, &error);
+                }
+            }
+        }
+    }
+
+    fn scan_usage(&self, requested: u64) -> Result<(usize, u64), ProviderManagerError> {
         let mut blobs = 0_usize;
         let mut bytes = 0_u64;
         let entries = fs::read_dir(&self.sha256).map_err(|source| {
@@ -1804,6 +2150,20 @@ impl ProviderStore {
             let path = entry.path();
             socket::validate_owned_file(&path, self.uid)
                 .map_err(|error| ProviderManagerError::file_security(&path, error))?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(BLOB_TEMPORARY_PREFIX.as_bytes())
+            {
+                fs::remove_file(&path).map_err(|source| {
+                    ProviderManagerError::io_at(
+                        "could not remove abandoned provider blob temporary file",
+                        &path,
+                        source,
+                    )
+                })?;
+                continue;
+            }
             let metadata = entry.metadata().map_err(|source| {
                 ProviderManagerError::io_at(SCAN_STORE_DIRECTORY, path.clone(), source)
             })?;
@@ -1818,21 +2178,17 @@ impl ProviderStore {
                     maximum_bytes: HARD_MAX_PROVIDER_STORE_BYTES,
                 })?;
         }
-        if blobs >= HARD_MAX_PROVIDER_STORE_BLOBS
-            || bytes
-                .checked_add(requested)
-                .is_none_or(|total| total > HARD_MAX_PROVIDER_STORE_BYTES)
-        {
-            return Err(ProviderManagerError::StoreFull {
-                blobs,
-                bytes,
-                requested,
-                maximum_blobs: HARD_MAX_PROVIDER_STORE_BLOBS,
-                maximum_bytes: HARD_MAX_PROVIDER_STORE_BYTES,
-            });
-        }
-        Ok(())
+        Ok((blobs, bytes))
     }
+}
+
+fn warn_blob_not_removed(path: &Path, error: &dyn std::error::Error) {
+    tracing::warn!(
+        event = "provider_blob_not_removed",
+        path = %path.display(),
+        error = %dekopon_core::error_chain(error),
+        "provider.blob.not_removed"
+    );
 }
 
 struct ProviderOperationLock {
@@ -1954,8 +2310,6 @@ async fn verify_component_file(
     Ok(())
 }
 
-/// These provider-state files are group-readable like broker.yaml; the real bar is that nobody else
-/// can rewrite them.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
@@ -1968,25 +2322,27 @@ async fn read_secure_file(
     let path = absolute(path)?;
     validate_file_parent(&path, expected_uid)?;
     let owned = path.clone();
-    tokio::task::spawn_blocking(move || {
-        read_trusted_file(&owned, expected_uid, FileTier::NotWorldWritable, maximum)
-    })
-    .await
-    .map_err(|join| {
-        ProviderManagerError::io_at(READ_PROVIDER_STATE, path.clone(), io::Error::other(join))
-    })?
-    .map_err(|error| match error {
-        FileHygieneError::Io { path, source } => {
-            ProviderManagerError::io_at(READ_PROVIDER_STATE, path, source)
-        }
-        FileHygieneError::TooLarge {
-            length, maximum, ..
-        } => ProviderManagerError::config_detail(
-            STATE_TOO_LARGE,
-            format!("provider state is {length} bytes; maximum is {maximum}"),
-        ),
-        insecure => ProviderManagerError::file_hygiene(path, insecure),
-    })
+    offload(move || read_trusted_file(&owned, expected_uid, FileTier::NotWorldWritable, maximum))
+        .await
+        .map_err(|join| {
+            ProviderManagerError::io_at(
+                READ_PROVIDER_STATE,
+                path.clone(),
+                io::Error::other(dekopon_core::TaskOutcome::from(join)),
+            )
+        })?
+        .map_err(|error| match error {
+            FileHygieneError::Io { path, source } => {
+                ProviderManagerError::io_at(READ_PROVIDER_STATE, path, source)
+            }
+            FileHygieneError::TooLarge {
+                length, maximum, ..
+            } => ProviderManagerError::config_detail(
+                STATE_TOO_LARGE,
+                format!("provider state is {length} bytes; maximum is {maximum}"),
+            ),
+            insecure => ProviderManagerError::file_hygiene(path, insecure),
+        })
 }
 
 fn validate_file_metadata(
@@ -2034,8 +2390,6 @@ fn validate_directory(
     Ok(())
 }
 
-/// Canonicalizes from path inclusive so aliases like macOS's /var -> /private/var resolve before
-/// the caller's own symlink check.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
@@ -2079,7 +2433,9 @@ fn ensure_private_directory(path: &Path, expected_uid: u32) -> Result<(), Provid
                 }
             }
             validate_directory(path, expected_uid, true)?;
-            sync_directory(parent)
+            sync_directory(parent).map_err(|source| {
+                ProviderManagerError::io_at(SYNC_PROVIDER_DIRECTORY, parent, source)
+            })
         }
         Err(source) => Err(ProviderManagerError::io_at(
             INSPECT_STORE_PATH,
@@ -2095,43 +2451,22 @@ fn atomic_write(path: &Path, bytes: &[u8], expected_uid: u32) -> Result<(), Prov
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         validate_file_metadata(&metadata, &path, expected_uid, false)?;
     }
-    let parent = path.parent().ok_or_else(|| {
-        ProviderManagerError::config_detail(PATH_HAS_NO_PARENT, path.display().to_string())
-    })?;
-    let mut temporary = NamedTempFile::new_in(parent).map_err(|source| {
+    for outcome in sweep_private_temporaries(&path) {
+        if let TemporarySweep::Failed { path, source } = outcome {
+            return Err(ProviderManagerError::io_at(
+                "could not remove abandoned provider-lock temporary file",
+                path,
+                source,
+            ));
+        }
+    }
+    replace_private_file(&path, bytes).map_err(|error| {
         ProviderManagerError::io_at(
-            "could not create provider-lock temporary file",
-            parent,
-            source,
+            "could not durably publish provider lock",
+            error.path,
+            error.source,
         )
-    })?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|source| ProviderManagerError::io(WRITE_LOCK_TEMPORARY, source))?;
-    temporary
-        .write_all(bytes)
-        .map_err(|source| ProviderManagerError::io(WRITE_LOCK_TEMPORARY, source))?;
-    temporary.as_file_mut().sync_all().map_err(|source| {
-        ProviderManagerError::io("could not synchronize provider-lock temporary file", source)
-    })?;
-    temporary.persist(&path).map_err(|error| {
-        ProviderManagerError::io_at(
-            "could not atomically publish provider lock",
-            path.clone(),
-            error.error,
-        )
-    })?;
-    sync_directory(parent)?;
-    Ok(())
-}
-
-fn sync_directory(path: &Path) -> Result<(), ProviderManagerError> {
-    fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| {
-            ProviderManagerError::io_at("could not synchronize provider directory", path, source)
-        })
+    })
 }
 
 async fn bounded_response_bytes(
@@ -2182,17 +2517,17 @@ fn validate_digest(digest: &str) -> Result<(), ProviderManagerError> {
 }
 
 fn digest_hex(digest: &str) -> Result<&str, ProviderManagerError> {
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest));
-    };
-    if hex.len() != 64
-        || !hex
+    match digest.strip_prefix("sha256:") {
+        Some(hex) if is_sha256_hex(hex) => Ok(hex),
+        Some(_) | None => Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest)),
+    }
+}
+
+fn is_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(ProviderManagerError::config_detail(INVALID_DIGEST, digest));
-    }
-    Ok(hex)
 }
 
 fn prefixed_sha256(bytes: &[u8]) -> String {
@@ -2270,13 +2605,12 @@ fn url_authority(url: &Url) -> Result<String, ProviderManagerError> {
     })
 }
 
-/// list, load_optional_lock, and ensure_locked_blob match on this exact reason string to treat
-/// missing state differently from other I/O failures.
 const READ_PROVIDER_STATE: &str = "could not read provider state";
 const INSPECT_STORE_PATH: &str = "could not inspect provider store path";
 const SCAN_STORE_DIRECTORY: &str = "could not inspect provider store directory";
+const REMOVE_BLOB: &str = "could not remove unreferenced provider blob";
 const LOCK_STORE_OPERATION: &str = "could not lock provider store operation";
-const WRITE_LOCK_TEMPORARY: &str = "could not write provider-lock temporary file";
+const SYNC_PROVIDER_DIRECTORY: &str = "could not synchronize provider directory";
 const STATE_TOO_LARGE: &str = "provider state exceeds its hard byte ceiling";
 const COMPONENT_SIZE: &str = "provider component size is outside its hard bounds";
 const INVALID_DIGEST: &str =
@@ -2292,7 +2626,6 @@ const RESOLVED_VERSION_MISMATCH: &str =
     "provider lock resolvedVersion does not match its exact tag";
 const REGISTRY_REQUEST_FAILED: &str = "OCI registry request failed";
 const REGISTRY_STREAM_FAILED: &str = "OCI registry response failed while streaming";
-const REGISTRY_STATUS: &str = "OCI registry returned an unsuccessful HTTP status";
 const RESPONSE_TOO_LARGE: &str = "OCI registry response exceeds its byte ceiling";
 const MISSING_CHALLENGE: &str =
     "OCI registry required authentication without a WWW-Authenticate challenge";
@@ -2318,6 +2651,16 @@ pub enum RegistryCaBundleCause {
 
 #[derive(Debug, Error)]
 pub enum ProviderManagerError {
+    #[error("provider sync failed: {}", render_provider_failures(.failures))]
+    SyncFailed { failures: Vec<(String, Self)> },
+    #[error("relaxed verification failed: {}", render_provider_failures(.failures))]
+    ProbeFailed { failures: Vec<(String, Self)> },
+    #[error("pinned artifact {outcome}")]
+    Probe {
+        outcome: ProbeOutcome,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("{REGISTRY_CA_BUNDLE_ENV} names {}, which cannot be used", path.display())]
     RegistryCaBundle {
         path: PathBuf,
@@ -2327,7 +2670,7 @@ pub enum ProviderManagerError {
     #[error("could not join skill export")]
     SkillExportTask {
         #[source]
-        source: tokio::task::JoinError,
+        source: dekopon_core::TaskOutcome,
     },
     #[error("provider skills refused")]
     SkillRead {
@@ -2347,6 +2690,8 @@ pub enum ProviderManagerError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    #[error("{} has YAML aliases that expand past the {budget}-byte decode budget", path.display())]
+    Expansion { path: PathBuf, budget: usize },
     #[error(
         "provider state has {} conflict(s): {}",
         problems.len(),
@@ -2366,6 +2711,21 @@ pub enum ProviderManagerError {
         detail: Option<String>,
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    #[error("OCI registry returned an unsuccessful HTTP status: {}: HTTP {status}", operation.label())]
+    RegistryStatus {
+        operation: RegistryOperation,
+        status: StatusCode,
+        authentication: RegistryAuthentication,
+        #[source]
+        source: Option<Box<Self>>,
+    },
+    #[error("{reason}: {operation}")]
+    RegistryTransport {
+        reason: &'static str,
+        operation: &'static str,
+        #[source]
+        source: reqwest::Error,
     },
     #[error("{reason}: expected {expected}, got {actual}")]
     DigestMismatch {
@@ -2401,7 +2761,99 @@ pub enum ProviderManagerError {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryOperation {
+    Manifest,
+    Blob,
+    Token,
+}
+
+impl RegistryOperation {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest",
+            Self::Blob => "blob",
+            Self::Token => "token",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryAuthentication {
+    Anonymous,
+    Bearer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeOutcome {
+    Missing,
+    Inconclusive,
+    Invalid,
+}
+
+impl std::fmt::Display for ProbeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "is missing",
+            Self::Inconclusive => "availability is inconclusive",
+            Self::Invalid => "is invalid",
+        })
+    }
+}
+
+fn render_provider_failures(failures: &[(String, ProviderManagerError)]) -> String {
+    failures
+        .iter()
+        .map(|(source, error)| format!("{source}: {}", dekopon_core::error_chain(error)))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl ProviderManagerError {
+    fn for_probe(self) -> Self {
+        let outcome = match &self {
+            Self::RegistryStatus {
+                status: StatusCode::NOT_FOUND,
+                operation: RegistryOperation::Manifest | RegistryOperation::Blob,
+                authentication: RegistryAuthentication::Bearer,
+                source,
+            } => {
+                if let Some(Self::RegistryTransport { .. }) = source.as_deref() {
+                    ProbeOutcome::Inconclusive
+                } else {
+                    ProbeOutcome::Missing
+                }
+            }
+            Self::RegistryStatus { .. } | Self::RegistryTransport { .. } => {
+                ProbeOutcome::Inconclusive
+            }
+            Self::RegistryCaBundle { .. }
+            | Self::SkillExportTask { .. }
+            | Self::SkillRead { .. }
+            | Self::SkillOutputNotDirectory { .. }
+            | Self::SkillOutputNotEmpty { .. }
+            | Self::DuplicateSkill { .. }
+            | Self::Configuration { .. }
+            | Self::Expansion { .. }
+            | Self::StateConflicts { .. }
+            | Self::FileSecurity { .. }
+            | Self::Registry { .. }
+            | Self::DigestMismatch { .. }
+            | Self::LockMismatch { .. }
+            | Self::StoreFull { .. }
+            | Self::OperationInProgress { .. }
+            | Self::Host(_)
+            | Self::Io { .. }
+            | Self::SyncFailed { .. }
+            | Self::ProbeFailed { .. }
+            | Self::Probe { .. } => ProbeOutcome::Invalid,
+        };
+        Self::Probe {
+            outcome,
+            source: Box::new(self),
+        }
+    }
+
     fn config(reason: &'static str) -> Self {
         Self::Configuration {
             reason,
@@ -2418,14 +2870,27 @@ impl ProviderManagerError {
         }
     }
 
-    fn config_source(
+    fn decode_yaml<T: serde::de::DeserializeOwned>(
+        path: &Path,
+        bytes: &[u8],
         reason: &'static str,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
+    ) -> Result<T, Self> {
+        yaml::from_slice(bytes).map_err(|error| match error {
+            YamlError::Syntax(source) => Self::config_decode(reason, source),
+            YamlError::Expansion { budget } => Self::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            },
+        })
+    }
+
+    fn config_decode(reason: &'static str, source: serde_yaml::Error) -> Self {
         Self::Configuration {
             reason,
-            detail: None,
-            source: Some(Box::new(source)),
+            detail: source
+                .location()
+                .map(|location| format!("line {}, column {}", location.line(), location.column())),
+            source: None,
         }
     }
 
@@ -2461,10 +2926,10 @@ impl ProviderManagerError {
         operation: &'static str,
         source: reqwest::Error,
     ) -> Self {
-        Self::Registry {
+        Self::RegistryTransport {
             reason,
-            detail: Some(operation.to_owned()),
-            source: Some(Box::new(source)),
+            operation,
+            source,
         }
     }
 
@@ -2572,11 +3037,12 @@ mod tests {
         let client = RegistryClient::new(Vec::new(), None).expect("client");
         assert!(
             client
-                .send_get(
+                .send_request(
+                    Method::GET,
                     Url::parse(&format!("{}{path}", refused.endpoint)).expect("URL"),
                     None,
                     None,
-                    "manifest"
+                    RegistryOperation::Manifest,
                 )
                 .await
                 .is_err()
@@ -2597,11 +3063,12 @@ mod tests {
             .expect("bundle");
         let client = RegistryClient::new(Vec::new(), bundle).expect("client");
         client
-            .send_get(
+            .send_request(
+                Method::GET,
                 Url::parse(&format!("{}{path}", reached.endpoint)).expect("URL"),
                 None,
                 None,
-                "manifest",
+                RegistryOperation::Manifest,
             )
             .await
             .expect("trusted registry");
@@ -2782,6 +3249,12 @@ mod tests {
         component: Arc<Vec<u8>>,
         manifests: Arc<AtomicUsize>,
         blobs: Arc<AtomicUsize>,
+        heads: Arc<AtomicUsize>,
+        competing_blob: Option<PathBuf>,
+        manifest_failures: Arc<parking_lot::Mutex<BTreeMap<String, (StatusCode, Duration)>>>,
+        manifest_failure_bytes: Arc<AtomicUsize>,
+        blob_head: Arc<parking_lot::Mutex<Option<(StatusCode, u64)>>>,
+        token_status: Arc<parking_lot::Mutex<Option<StatusCode>>>,
     }
 
     #[derive(Clone)]
@@ -2814,6 +3287,13 @@ mod tests {
 
     impl TestRegistry {
         async fn start(component: Vec<u8>) -> Self {
+            Self::start_with_competing_blob(component, None).await
+        }
+
+        async fn start_with_competing_blob(
+            component: Vec<u8>,
+            competing_blob: Option<PathBuf>,
+        ) -> Self {
             let component_digest = prefixed_sha256(&component);
             let manifest = serde_json::to_vec(&serde_json::json!({
                 "schemaVersion": 2,
@@ -2839,9 +3319,16 @@ mod tests {
                 component: Arc::new(component),
                 manifests: Arc::new(AtomicUsize::new(0)),
                 blobs: Arc::new(AtomicUsize::new(0)),
+                heads: Arc::new(AtomicUsize::new(0)),
+                competing_blob,
+                manifest_failures: Arc::default(),
+                manifest_failure_bytes: Arc::default(),
+                blob_head: Arc::default(),
+                token_status: Arc::default(),
             };
             let app = Router::new()
                 .route("/v2/{*path}", get(registry_response))
+                .route("/token", get(registry_token_response))
                 .with_state(state.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -2875,9 +3362,43 @@ mod tests {
     async fn registry_response(
         AxumPath(path): AxumPath<String>,
         State(state): State<RegistryState>,
+        method: Method,
+        headers: AxumHeaderMap,
     ) -> Response<Body> {
+        if state.token_status.lock().is_some()
+            && headers
+                .get(AUTHORIZATION)
+                .is_none_or(|value| value != "Bearer fixture")
+        {
+            let host = headers
+                .get(reqwest::header::HOST)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    WWW_AUTHENTICATE,
+                    format!("Bearer realm=\"http://{host}/token\""),
+                )
+                .body(Body::empty())
+                .unwrap();
+        }
         if path.contains("/manifests/") {
             state.manifests.fetch_add(1, Ordering::Relaxed);
+            let failure = state.manifest_failures.lock().get(&path).copied();
+            if let Some((status, delay)) = failure {
+                tokio::time::sleep(delay).await;
+                return Response::builder()
+                    .status(status)
+                    .body(Body::from(vec![
+                        0;
+                        state
+                            .manifest_failure_bytes
+                            .load(Ordering::Relaxed)
+                    ]))
+                    .unwrap();
+            }
             let mut response = Response::new(Body::from(state.manifest.as_ref().clone()));
             response.headers_mut().insert(
                 reqwest::header::CONTENT_TYPE,
@@ -2890,7 +3411,31 @@ mod tests {
             return response;
         }
         if path.contains("/blobs/") {
-            state.blobs.fetch_add(1, Ordering::Relaxed);
+            if method == Method::HEAD {
+                state.heads.fetch_add(1, Ordering::Relaxed);
+                let (status, length) = state
+                    .blob_head
+                    .lock()
+                    .unwrap_or((StatusCode::OK, state.component.len() as u64));
+                return Response::builder()
+                    .status(status)
+                    .header(CONTENT_LENGTH, length)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let previous = state.blobs.fetch_add(1, Ordering::Relaxed);
+            if previous == 0
+                && let Some(path) = &state.competing_blob
+            {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .expect("publish competing blob")
+                    .write_all(&state.component)
+                    .expect("write competing blob");
+            }
             return Response::new(Body::from(state.component.as_ref().clone()));
         }
         Response::builder()
@@ -2899,13 +3444,53 @@ mod tests {
             .expect("404 fixture")
     }
 
+    async fn registry_token_response(State(state): State<RegistryState>) -> Response<Body> {
+        let status = state
+            .token_status
+            .lock()
+            .unwrap_or(StatusCode::UNAUTHORIZED);
+        Response::builder()
+            .status(status)
+            .body(Body::from(r#"{"token":"fixture"}"#))
+            .unwrap()
+    }
+
     fn cli_probe_component() -> Vec<u8> {
+        example_component("cli-probe")
+    }
+
+    fn example_component(name: &str) -> Vec<u8> {
         fs::read(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
-                .join("examples/providers/cli-probe-provider.wasm"),
+                .join(format!("examples/providers/{name}-provider.wasm")),
         )
-        .expect("checked cli-probe component")
+        .expect("checked example component")
+    }
+
+    fn plant_blob(store: &Path, bytes: &[u8]) -> PathBuf {
+        let path = store.join("blobs/sha256").join(format!(
+            "{}.wasm",
+            hex_digest(Sha256::digest(bytes).as_slice())
+        ));
+        fs::write(&path, bytes).expect("plant blob");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure blob");
+        path
+    }
+
+    fn blob_names(store: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(store.join("blobs/sha256"))
+            .expect("blob directory")
+            .map(|entry| {
+                entry
+                    .expect("blob entry")
+                    .file_name()
+                    .into_string()
+                    .expect("UTF-8 blob name")
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
     }
 
     fn write_set(path: &Path, sources: &[String]) {
@@ -2947,6 +3532,313 @@ mod tests {
         .await
         .expect("manager fixture");
         (manager, paths)
+    }
+
+    #[tokio::test]
+    async fn blob_download_clears_abandoned_staging_and_verifies_a_competing_blob() {
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let store =
+            ProviderStore::open(&directory.path().join("store"), socket::current_uid(), true)
+                .unwrap();
+        let _operation = store.lock().unwrap();
+        let component = cli_probe_component();
+        let descriptor = LayerDescriptor {
+            digest: prefixed_sha256(&component),
+            size: component.len() as u64,
+        };
+        let destination = store.blob_path(&descriptor.digest).unwrap();
+        let abandoned = store
+            .sha256
+            .join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
+        fs::write(&abandoned, b"partial").unwrap();
+        let registry =
+            TestRegistry::start_with_competing_blob(component.clone(), Some(destination.clone()))
+                .await;
+        let client = RegistryClient::new(vec![registry.authority.clone()], None).unwrap();
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+
+        assert!(
+            !store
+                .install_blob(&client, &source, &descriptor)
+                .await
+                .unwrap()
+        );
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(&destination).unwrap(), component);
+        assert!(
+            !store
+                .install_blob(&client, &source, &descriptor)
+                .await
+                .unwrap()
+        );
+
+        fs::remove_file(&destination).unwrap();
+        assert!(
+            store
+                .install_blob(&client, &source, &descriptor)
+                .await
+                .unwrap()
+        );
+        assert_eq!(fs::read(&destination).unwrap(), component);
+        assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(fs::read_dir(&store.sha256).unwrap().count(), 1);
+        registry.stop().await;
+    }
+
+    #[test]
+    fn rejected_blob_holds_its_slot_until_pending_writes_are_drained() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let store = ProviderStore::open(
+                    &directory.path().join("store"),
+                    socket::current_uid(),
+                    true,
+                )
+                .unwrap();
+                let _operation = store.lock().unwrap();
+                store.usage.lock().occupied = Some((HARD_MAX_PROVIDER_STORE_BLOBS - 1, 0));
+                let registry = TestRegistry::start(vec![0]).await;
+                let client = RegistryClient::new(vec![registry.authority.clone()], None).unwrap();
+                let source = format!("{}/test/provider:1.0.0", registry.authority);
+                let descriptor = LayerDescriptor {
+                    digest: prefixed_sha256(&[1]),
+                    size: 1,
+                };
+                let (started, wait_until_started) = oneshot::channel();
+                let (unblock, wait_until_unblocked) = oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    wait_until_unblocked.blocking_recv()
+                });
+                wait_until_started.await.unwrap();
+
+                let mut download =
+                    std::pin::pin!(store.install_blob(&client, &source, &descriptor));
+                let completion =
+                    tokio::time::timeout(Duration::from_secs(1), download.as_mut()).await;
+                let slot_reserved = store.ensure_capacity(1).unwrap().is_none();
+                unblock.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+
+                assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 1);
+                assert!(completion.is_err(), "{completion:?}");
+                assert!(slot_reserved);
+                assert!(matches!(
+                    download.await,
+                    Err(ProviderManagerError::DigestMismatch {
+                        reason: BLOB_DIGEST_MISMATCH,
+                        ..
+                    })
+                ));
+                assert_eq!(fs::read_dir(&store.sha256).unwrap().count(), 0);
+                assert!(store.ensure_capacity(1).unwrap().is_some());
+                registry.stop().await;
+            });
+    }
+
+    #[tokio::test]
+    async fn sync_reports_all_fetch_failures_in_provider_set_order() {
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let sources = [
+            format!("{}/test/throttled:1.0.0", registry.authority),
+            format!("{}/test/missing:1.0.0", registry.authority),
+        ];
+        registry.state.manifest_failures.lock().extend([
+            (
+                "test/throttled/manifests/1.0.0".to_owned(),
+                (StatusCode::TOO_MANY_REQUESTS, Duration::from_millis(40)),
+            ),
+            (
+                "test/missing/manifests/1.0.0".to_owned(),
+                (StatusCode::NOT_FOUND, Duration::ZERO),
+            ),
+        ]);
+        let (manager, paths) = test_manager(directory.path(), &registry.authority, &sources).await;
+        let err = manager
+            .sync_for_check(NonZeroUsize::new(2).unwrap(), None)
+            .await
+            .unwrap_err();
+        let ProviderManagerError::SyncFailed { failures } = err else {
+            panic!("expected provider failures, got {err:?}");
+        };
+        assert_eq!(
+            failures
+                .iter()
+                .map(|(source, _)| source)
+                .collect::<Vec<_>>(),
+            sources.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(registry.state.manifests.load(Ordering::Relaxed), 2);
+        assert!(!paths.lock_file.exists());
+        registry.stop().await;
+    }
+
+    #[tokio::test]
+    async fn relaxed_probe_uses_head_and_refuses_a_size_mismatch() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let client = RegistryClient::new(vec![registry.authority.clone()], None).unwrap();
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        client.probe(&source).await.unwrap();
+        *registry.state.blob_head.lock() = Some((StatusCode::OK, 1));
+        assert!(matches!(
+            client.probe(&source).await,
+            Err(ProviderManagerError::DigestMismatch {
+                reason: BLOB_SIZE_MISMATCH,
+                ..
+            })
+        ));
+        assert_eq!(registry.state.heads.load(Ordering::Relaxed), 2);
+        assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 0);
+        registry.stop().await;
+    }
+
+    #[tokio::test]
+    async fn relaxed_probe_distinguishes_authenticated_missing_from_inconclusive_responses() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        let manifest = "test/provider/manifests/1.0.0".to_owned();
+        let oversized = HARD_MAX_REGISTRY_ERROR_BYTES + 1;
+        registry
+            .state
+            .manifest_failure_bytes
+            .store(oversized, Ordering::Relaxed);
+        for (token, failure, operation, authentication, outcome) in [
+            (
+                None,
+                StatusCode::NOT_FOUND,
+                RegistryOperation::Manifest,
+                RegistryAuthentication::Anonymous,
+                ProbeOutcome::Inconclusive,
+            ),
+            (
+                Some(StatusCode::UNAUTHORIZED),
+                StatusCode::UNAUTHORIZED,
+                RegistryOperation::Token,
+                RegistryAuthentication::Anonymous,
+                ProbeOutcome::Inconclusive,
+            ),
+            (
+                Some(StatusCode::FORBIDDEN),
+                StatusCode::FORBIDDEN,
+                RegistryOperation::Token,
+                RegistryAuthentication::Anonymous,
+                ProbeOutcome::Inconclusive,
+            ),
+            (
+                Some(StatusCode::OK),
+                StatusCode::NOT_FOUND,
+                RegistryOperation::Manifest,
+                RegistryAuthentication::Bearer,
+                ProbeOutcome::Missing,
+            ),
+            (
+                Some(StatusCode::OK),
+                StatusCode::NOT_FOUND,
+                RegistryOperation::Blob,
+                RegistryAuthentication::Bearer,
+                ProbeOutcome::Missing,
+            ),
+            (
+                Some(StatusCode::OK),
+                StatusCode::TOO_MANY_REQUESTS,
+                RegistryOperation::Blob,
+                RegistryAuthentication::Bearer,
+                ProbeOutcome::Inconclusive,
+            ),
+            (
+                Some(StatusCode::OK),
+                StatusCode::SERVICE_UNAVAILABLE,
+                RegistryOperation::Manifest,
+                RegistryAuthentication::Bearer,
+                ProbeOutcome::Inconclusive,
+            ),
+        ] {
+            *registry.state.token_status.lock() = token;
+            registry.state.manifest_failures.lock().clear();
+            *registry.state.blob_head.lock() = None;
+            match operation {
+                RegistryOperation::Manifest => {
+                    registry
+                        .state
+                        .manifest_failures
+                        .lock()
+                        .insert(manifest.clone(), (failure, Duration::ZERO));
+                }
+                RegistryOperation::Blob => {
+                    *registry.state.blob_head.lock() = Some((failure, oversized as u64))
+                }
+                RegistryOperation::Token => {}
+            }
+            let client = RegistryClient::new(vec![registry.authority.clone()], None).unwrap();
+            let error = client.probe(&source).await.unwrap_err().for_probe();
+            assert!(
+                matches!(
+                    &error,
+                    ProviderManagerError::Probe { outcome: result, source }
+                        if *result == outcome && matches!(
+                            &**source,
+                            ProviderManagerError::RegistryStatus {
+                                operation: actual_operation, status, authentication: actual_authentication, ..
+                            } if *actual_operation == operation && *status == failure && *actual_authentication == authentication
+                        )
+                ),
+                "{error:?}"
+            );
+        }
+        let client = RegistryClient::new(vec![registry.authority.clone()], None).unwrap();
+        registry.stop().await;
+        let probe = client.probe(&source).await.unwrap_err().for_probe();
+        let ProviderManagerError::Probe {
+            outcome: ProbeOutcome::Inconclusive,
+            source: transport,
+        } = probe
+        else {
+            panic!("expected an inconclusive transport failure, got {probe:?}");
+        };
+        assert!(matches!(
+            *transport,
+            ProviderManagerError::RegistryTransport { .. }
+        ));
+        let interrupted_404 = ProviderManagerError::RegistryStatus {
+            operation: RegistryOperation::Manifest,
+            status: StatusCode::NOT_FOUND,
+            authentication: RegistryAuthentication::Bearer,
+            source: Some(transport),
+        };
+        assert!(matches!(
+            interrupted_404.for_probe(),
+            ProviderManagerError::Probe {
+                outcome: ProbeOutcome::Inconclusive,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_provider_lock_write_leaves_sibling_locks_named_like_legacy_temporaries() {
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let uid = socket::current_uid();
+        let sibling = directory.path().join("providers.tmp-123");
+        let path = directory.path().join("providers.tmp-456");
+        atomic_write(&sibling, b"sibling lock", uid).unwrap();
+        atomic_write(&path, b"previous lock", uid).unwrap();
+
+        let abandoned = directory
+            .path()
+            .join("providers.tmp-456.tmp-private-abandoned");
+        fs::write(&abandoned, b"partial").unwrap();
+        atomic_write(&path, b"replacement lock", uid).unwrap();
+
+        assert!(!abandoned.exists());
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling lock");
+        assert_eq!(fs::read(&path).unwrap(), b"replacement lock");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3354,6 +4246,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn check_loads_cached_components_and_compiles_only_when_needed() {
+        use crate::tests::write_owner_only;
+
+        for (seeded, compile_on_load, expected) in
+            [(2, false, [0, 0]), (1, false, [0, 1]), (2, true, [1, 1])]
+        {
+            let directory = tempfile::tempdir().expect("candidate store");
+            let (_, paths) =
+                local_precompile_fixture(directory.path(), &["cli-probe", "clock-probe"]).await;
+            let uid = socket::current_uid();
+            let lock = load_lock(&paths.lock_file, uid)
+                .await
+                .expect("fixture lock");
+            let provider_set = directory.path().join("providers.yaml");
+            write_set(
+                &provider_set,
+                &lock
+                    .providers
+                    .into_iter()
+                    .map(|provider| provider.source)
+                    .collect::<Vec<_>>(),
+            );
+            let sources = load_locked_sources(&paths.lock_file, &paths.store, uid)
+                .await
+                .expect("candidate sources");
+            dekopon_broker_host::precompile(sources[..seeded].to_vec(), paths.store.join("cwasm"))
+                .await
+                .expect("seed compiled cache");
+
+            let config = directory.path().join("broker.yaml");
+            write_owner_only(
+                &config,
+                &serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": crate::config::CONFIG_API_VERSION,
+                    "socketPath": "broker.sock",
+                    "providerSet": {"lockPath": "runtime.lock.yaml", "storePath": "runtime-store"},
+                    "compileOnLoad": compile_on_load,
+                }))
+                .expect("encode broker config"),
+            );
+            let orphan = plant_blob(&paths.store, b"orphan");
+            let probe = sync_compile_probe();
+            for source in &sources {
+                probe.lock().stages.insert(source.path().to_owned(), 0);
+            }
+            let report = crate::check(
+                &config,
+                Some(crate::CheckProviders {
+                    provider_set,
+                    store: directory.path().to_owned(),
+                    download_concurrency: crate::DEFAULT_DOWNLOAD_CONCURRENCY,
+                    verification: crate::ProviderVerification::Strict,
+                }),
+                None,
+            )
+            .await;
+            let counts = sources
+                .iter()
+                .map(|source| {
+                    probe
+                        .lock()
+                        .stages
+                        .remove(source.path())
+                        .expect("tracked source")
+                })
+                .collect::<Vec<_>>();
+            assert!(report.problems.is_empty(), "{report:?}");
+            assert_eq!(
+                counts, expected,
+                "seeded: {seeded}, compileOnLoad: {compile_on_load}"
+            );
+            assert!(!orphan.exists(), "check removes an unreferenced blob");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn precompile_repairs_a_truncated_object_and_a_dangling_index() {
         let directory = tempfile::tempdir().expect("fixture");
@@ -3421,6 +4389,22 @@ mod tests {
         let report = manager.precompile().await.expect("repair short object");
         assert_eq!((report.compiled, report.repaired), (1, 1));
         boot_locked(&paths).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn precompile_refuses_a_component_whose_declared_id_differs_from_its_lock() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let (manager, _) = local_locked_fixture(
+            directory.path(),
+            &[("clock-probe", example_component("cli-probe"))],
+        )
+        .await;
+        assert!(matches!(
+            manager.precompile().await,
+            Err(ProviderManagerError::Host(
+                BrokerHostError::ProviderIdentityMismatch { .. }
+            ))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3543,7 +4527,7 @@ mod tests {
         let url = Url::parse(&format!("http://{authority}/{sentinel}?token={sentinel}"))
             .expect("request URL");
         let error = registry
-            .send_get(url, None, None, "manifest")
+            .send_request(Method::GET, url, None, None, RegistryOperation::Manifest)
             .await
             .expect_err("closed port refuses request");
         let mut rendered = error.to_string();
@@ -3616,11 +4600,12 @@ mod tests {
         )
         .expect("redirect client");
         let response = client
-            .send_get(
+            .send_request(
+                Method::GET,
                 Url::parse(&format!("http://{source_authority}/source")).expect("source URL"),
                 None,
                 Some(&RegistryToken("bearer-secret-sentinel".to_owned())),
-                "blob",
+                RegistryOperation::Blob,
             )
             .await
             .expect("approved cross-authority redirect follows");
@@ -3663,15 +4648,19 @@ mod tests {
         let client =
             RegistryClient::new(vec![loop_authority.to_string()], None).expect("loop client");
         let error = client
-            .send_get(
+            .send_request(
+                Method::GET,
                 Url::parse(&format!("http://{loop_authority}/loop")).expect("loop URL"),
                 None,
                 None,
-                "manifest",
+                RegistryOperation::Manifest,
             )
             .await
             .expect_err("redirect loop reaches the hard hop ceiling");
-        assert!(matches!(error, ProviderManagerError::Registry { .. }));
+        assert!(matches!(
+            error,
+            ProviderManagerError::RegistryTransport { .. }
+        ));
         loop_task.abort();
         assert!(
             loop_task
@@ -3780,6 +4769,18 @@ mod tests {
     }
 
     #[test]
+    fn an_alias_bomb_provider_state_file_is_refused_as_expansion() {
+        assert!(matches!(
+            ProviderManagerError::decode_yaml::<serde_yaml::Value>(
+                Path::new("providers.lock"),
+                crate::config::alias_bomb().as_bytes(),
+                "provider lock is not strict valid YAML",
+            ),
+            Err(ProviderManagerError::Expansion { path, .. }) if path == Path::new("providers.lock")
+        ));
+    }
+
+    #[test]
     fn strict_yaml_rejects_unknown_fields() {
         let error = serde_yaml::from_str::<ProviderSet>(
             r#"
@@ -3852,12 +4853,6 @@ providers:
             "locked sync must not fetch a tag manifest"
         );
         assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 2);
-        manager
-            .verify()
-            .await
-            .expect("offline complete verification");
-        assert_eq!(registry.state.manifests.load(Ordering::Relaxed), 1);
-        assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 2);
 
         registry.stop().await;
     }
@@ -3884,7 +4879,7 @@ providers:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn offline_verification_rejects_missing_insecure_linked_and_symlinked_blobs() {
+    async fn precompile_rejects_missing_insecure_linked_and_symlinked_blobs() {
         use std::os::unix::fs::symlink;
 
         let registry = TestRegistry::start(cli_probe_component()).await;
@@ -3901,7 +4896,7 @@ providers:
         assert_eq!(status[0].local_status, "invalid");
         assert_eq!(status[0].local_reason.as_deref(), Some("insecure-metadata"));
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).expect("restore blob");
@@ -3909,7 +4904,7 @@ providers:
         let hard_link = blob.with_extension("hard-link");
         fs::hard_link(&blob, &hard_link).expect("hard-link blob");
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::remove_file(&hard_link).expect("remove hard link");
@@ -3920,7 +4915,7 @@ providers:
         fs::remove_file(&blob).expect("remove blob for symlink");
         symlink(&target, &blob).expect("symlink blob");
         assert!(matches!(
-            manager.verify().await,
+            manager.precompile().await,
             Err(ProviderManagerError::FileSecurity { .. })
         ));
         fs::remove_file(&blob).expect("remove symlink");
@@ -3933,9 +4928,8 @@ providers:
         assert_eq!(status[0].local_status, "missing");
         assert_eq!(status[0].local_reason.as_deref(), Some("not-installed"));
         assert!(matches!(
-            manager.verify().await,
-            Err(ProviderManagerError::Io { reason, source, .. })
-                if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound
+            manager.precompile().await,
+            Err(ProviderManagerError::FileSecurity { .. })
         ));
 
         registry.stop().await;
@@ -3980,6 +4974,164 @@ providers:
         registry.stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_replaces_a_provider_leaves_only_the_locked_blobs() {
+        let first = TestRegistry::start(cli_probe_component()).await;
+        let second = TestRegistry::start(example_component("clock-probe")).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let (manager, _) = test_manager(
+            directory.path(),
+            &first.authority,
+            &[format!("{}/test/cli:1.0.0", first.authority)],
+        )
+        .await;
+        manager.sync().await.expect("first provider activates");
+        let (manager, paths) = test_manager(
+            directory.path(),
+            &second.authority,
+            &[format!("{}/test/clock:1.0.0", second.authority)],
+        )
+        .await;
+        let report = manager.sync().await.expect("replacement activates");
+        assert!(report.lock_changed);
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, cli_probe_component().len() as u64, 0)
+        );
+        let lock = load_lock(&paths.lock_file, socket::current_uid())
+            .await
+            .expect("lock");
+        assert_eq!(
+            blob_names(&paths.store),
+            [format!(
+                "{}.wasm",
+                digest_hex(&lock.providers[0].component_digest).expect("digest")
+            )]
+        );
+        first.stop().await;
+        second.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreferenced_blob_goes_on_the_next_sync_and_other_files_stay() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
+        manager.sync().await.expect("provider activates");
+        let sha256 = paths.store.join("blobs/sha256");
+        let temporary = sha256.join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
+        let other = sha256.join("notes.txt");
+        for path in [&temporary, &other] {
+            fs::write(path, b"kept").expect("plant file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure file");
+        }
+
+        let orphan = plant_blob(&paths.store, b"orphan");
+        let report = manager.sync().await.expect("unchanged sync");
+        assert!(!report.lock_changed);
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 6, 0)
+        );
+        assert!(!orphan.exists());
+
+        let orphan = plant_blob(&paths.store, b"locked orphan");
+        let report = manager.sync_locked().await.expect("locked sync");
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 13, 0)
+        );
+        assert!(!orphan.exists());
+        assert!(temporary.exists());
+        assert!(other.exists());
+        registry.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_sync_removes_an_unreferenced_blob_and_other_files_stay() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let source = format!("{}/test/provider:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
+        manager
+            .sync_for_check(NonZeroUsize::MIN, None)
+            .await
+            .expect("candidate syncs");
+        let sha256 = paths.store.join("blobs/sha256");
+        let temporary = sha256.join(format!("{BLOB_TEMPORARY_PREFIX}abandoned"));
+        let other = sha256.join("notes.txt");
+        for path in [&temporary, &other] {
+            fs::write(path, b"kept").expect("plant file");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure file");
+        }
+
+        let orphan = plant_blob(&paths.store, b"orphan");
+        let report = manager
+            .sync_for_check(NonZeroUsize::MIN, None)
+            .await
+            .expect("unchanged candidate syncs");
+        assert_eq!(
+            (
+                report.removed_files,
+                report.removed_bytes,
+                report.removal_failures
+            ),
+            (1, 6, 0)
+        );
+        assert!(!orphan.exists());
+        assert!(temporary.exists());
+        assert!(other.exists());
+        registry.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_cannot_be_removed_is_reported_and_the_new_lock_stays_active() {
+        let registry = TestRegistry::start(cli_probe_component()).await;
+        let directory = tempfile::tempdir().expect("manager fixture");
+        let replacement = format!("{}/test/two:1.0.0", registry.authority);
+        let (manager, paths) = test_manager(
+            directory.path(),
+            &registry.authority,
+            &[format!("{}/test/one:1.0.0", registry.authority)],
+        )
+        .await;
+        manager.sync().await.expect("first provider activates");
+        let linked = plant_blob(&paths.store, b"hard-linked orphan");
+        fs::hard_link(&linked, directory.path().join("second-link")).expect("hard-link orphan");
+        let orphan = plant_blob(&paths.store, b"orphan");
+
+        write_set(
+            paths.provider_set.as_deref().expect("provider set path"),
+            std::slice::from_ref(&replacement),
+        );
+        let report = manager
+            .sync()
+            .await
+            .expect("a refused removal does not fail the sync");
+        assert!(report.lock_changed);
+        assert_eq!((report.removed_files, report.removal_failures), (1, 1));
+        assert!(linked.exists());
+        assert!(!orphan.exists());
+        let lock = load_lock(&paths.lock_file, socket::current_uid())
+            .await
+            .expect("lock");
+        assert_eq!(lock.providers[0].source, replacement);
+        registry.stop().await;
+    }
+
     #[test]
     fn store_lifetime_capacity_bounds_orphan_growth() {
         let directory = tempfile::tempdir().expect("store fixture");
@@ -4007,6 +5159,29 @@ providers:
             store.ensure_capacity(1),
             Err(ProviderManagerError::StoreFull { .. })
         ));
+    }
+
+    #[test]
+    fn store_reserves_bytes_and_slots_until_downloads_publish_or_drop() {
+        let directory = tempfile::tempdir().expect("store fixture");
+        let store =
+            ProviderStore::open(&directory.path().join("store"), socket::current_uid(), true)
+                .expect("store opens");
+        let _operation = store.lock().unwrap();
+        for occupied in [
+            (0, HARD_MAX_PROVIDER_STORE_BYTES - 1),
+            (HARD_MAX_PROVIDER_STORE_BLOBS - 1, 0),
+        ] {
+            store.usage.lock().occupied = Some(occupied);
+            let first = store.ensure_capacity(1).unwrap().unwrap();
+            assert!(store.ensure_capacity(1).unwrap().is_none());
+            drop(first);
+            store.ensure_capacity(1).unwrap().unwrap().published();
+            assert!(matches!(
+                store.ensure_capacity(1),
+                Err(ProviderManagerError::StoreFull { .. })
+            ));
+        }
     }
 
     #[test]

@@ -4,26 +4,24 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuditEvent, AuthenticatedContext, Broker,
-    BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
-    CredentialRefreshError, CredentialStore, IdentityDirectory, InMemoryAuditLog,
-    InvocationRequest, Leniency, PolicyEngine, PolicyWorld, RefreshingCredential, SecretCatalog,
-    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, StartupWarning,
+    AssetInvocationResult, Attestation, AttestorGrant, AuditEvent, AuditSink, AuthenticatedContext,
+    Broker, BrokerBuildError, BrokerError, BrokerLimits, CapabilityRoute, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, InMemoryAuditLog, InvocationRequest, Leniency, PolicyEngine,
+    PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
+    SecretUseBinding, StartupWarning,
 };
-use dekopon_broker_host::BoundCredential;
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
 use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ExternalSubject, InvocationId, PrincipalId,
-    ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretDrn, SecretSinkKind,
-    SecretUseProposal,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
+    Redacted, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use serde_json::json;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
-const SLACK_SUBJECT: &str = "slack.t0123abc.u9xyz";
+const SLACK_SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
 const GATEWAY: &str = "gateway";
 
@@ -36,14 +34,17 @@ fn agent(name: &str) -> AgentId {
     name.parse::<AgentId>().expect("valid agent fixture")
 }
 
-fn subject(canonical: &str) -> ExternalSubject {
+fn subject(canonical: &str) -> Subject {
     canonical
-        .parse::<ExternalSubject>()
+        .parse::<Subject>()
         .expect("canonical subject fixture")
 }
 
-fn caller_subject(name: &str) -> ExternalSubject {
-    subject(&format!("slack.t0123abc.u{}", name.replace('-', "")))
+fn caller_subject(name: &str) -> Subject {
+    subject(&format!(
+        "drn:slack:user:t0123abc:u{}",
+        name.replace('-', "")
+    ))
 }
 
 fn callers<'a>(names: impl IntoIterator<Item = &'a str>) -> IdentityDirectory {
@@ -78,13 +79,16 @@ fn direct_peer(name: &str, agent_name: &str) -> AuthenticatedContext {
 }
 
 async fn invoke_as(
-    broker: &Broker<InMemoryAuditLog>,
+    broker: &Broker,
     name: &str,
     agent_name: &str,
     request: InvocationRequest,
 ) -> Result<AssetInvocationResult, BrokerError> {
-    let attestation = Attestation::for_subject(caller_subject(name), agent(agent_name))
-        .bound_to(request.id.clone());
+    let attestation = Attestation::for_subject(
+        dekopon_core::AttestedSubject::one(caller_subject(name)).expect("one-form subject"),
+        agent(agent_name),
+    )
+    .bound_to(request.id.clone());
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().expect("test stdout pipe");
     let capture = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -145,6 +149,7 @@ fn set_with_metadata(
     constraints: ExecutionConstraints,
 ) -> ConstraintSet {
     ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider
@@ -152,16 +157,8 @@ fn set_with_metadata(
             .expect("valid provider fixture"),
         effect,
         risk,
-        credential: None,
         constraints,
     }
-}
-
-fn rebind_for_nestedset(name: &str, rebound: &str) -> BTreeMap<AgentId, BTreeMap<String, String>> {
-    BTreeMap::from([(
-        agent("nestedset-github"),
-        BTreeMap::from([(name.to_owned(), rebound.to_owned())]),
-    )])
 }
 
 fn catalog<'a>(entries: impl IntoIterator<Item = (&'a str, ConstraintSet)>) -> ConstraintCatalog {
@@ -215,7 +212,7 @@ fn http_probe_engine(policies: &str) -> PolicyEngine {
 }
 
 fn secret_drn() -> SecretDrn {
-    "drn:com.xrl:secret:test:http-probe/token"
+    "drn:secret:http-probe/token"
         .parse()
         .expect("canonical secret fixture")
 }
@@ -318,12 +315,21 @@ fn attested_policy(name: &str, agent_name: &str, via: &str, capability: &str) ->
 
 fn attestor_grant<'a>(namespaces: impl IntoIterator<Item = &'a str>) -> AttestorGrant {
     AttestorGrant {
-        namespaces: Some(namespaces.into_iter().map(str::to_owned).collect()),
+        namespaces: Some(
+            namespaces
+                .into_iter()
+                .map(|scope| scope.parse().expect("valid scope"))
+                .collect(),
+        ),
     }
 }
 
-fn attestation(subject: &ExternalSubject, agent_name: &str, invocation: &str) -> Attestation {
-    Attestation::for_subject(subject.clone(), agent(agent_name)).bound_to(
+fn attestation(subject: &Subject, agent_name: &str, invocation: &str) -> Attestation {
+    Attestation::for_subject(
+        dekopon_core::AttestedSubject::one(subject.clone()).expect("one-form subject"),
+        agent(agent_name),
+    )
+    .bound_to(
         invocation
             .parse::<InvocationId>()
             .expect("valid invocation fixture"),
@@ -346,13 +352,87 @@ async fn probe_registry(limits: BrokerHostLimits) -> BrokerProviderRegistry {
         .expect("cli-probe provider fixture loads")
 }
 
-async fn attested_broker(
+struct TestBroker {
+    registry: BrokerProviderRegistry,
+    policy: PolicyEngine,
+    constraints: ConstraintCatalog,
     identities: IdentityDirectory,
     audit: Arc<InMemoryAuditLog>,
-) -> Broker<InMemoryAuditLog> {
-    Broker::new(
+}
+
+impl TestBroker {
+    fn new(
+        registry: BrokerProviderRegistry,
+        policy: PolicyEngine,
+        constraints: ConstraintCatalog,
+    ) -> Self {
+        Self {
+            registry,
+            policy,
+            constraints,
+            identities: callers(["caller"]),
+            audit: Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
+        }
+    }
+
+    async fn cli_probe_upper<'a>(principals: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::new(
+            probe_registry(BrokerHostLimits::default()).await,
+            probe_engine(
+                &probe_policy("caller", "provider-test", "cli-probe.upper"),
+                principals,
+            ),
+            catalog([(
+                "cli-probe.upper",
+                set("cli-probe", ExecutionConstraints::default()),
+            )]),
+        )
+    }
+
+    fn with_identities(mut self, identities: IdentityDirectory) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    fn with_audit(mut self, audit: &Arc<InMemoryAuditLog>) -> Self {
+        self.audit = Arc::clone(audit);
+        self
+    }
+
+    fn with_audit_capacity(mut self, capacity: usize) -> Self {
+        self.audit = Arc::new(InMemoryAuditLog::new(capacity).expect("valid audit bound"));
+        self
+    }
+
+    fn build(self) -> Result<Broker, BrokerBuildError> {
+        Broker::new(
+            self.registry,
+            principal("broker-test"),
+            self.policy,
+            self.constraints,
+            self.identities,
+            Arc::new(AuditSink::InMemory(self.audit)),
+            BrokerLimits::default(),
+        )
+    }
+
+    fn start(self, leniency: Leniency) -> Result<(Broker, Vec<StartupWarning>), BrokerBuildError> {
+        Broker::start(
+            self.registry,
+            principal("broker-test"),
+            self.policy,
+            self.constraints,
+            self.identities,
+            Arc::new(AuditSink::InMemory(self.audit)),
+            BrokerLimits::default(),
+            leniency,
+        )
+    }
+}
+
+async fn attested_broker(identities: IdentityDirectory, audit: Arc<InMemoryAuditLog>) -> Broker {
+    TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &format!(
                 "{}\n{}\n{}\n{}\n{}",
@@ -375,37 +455,21 @@ async fn attested_broker(
             "cli-probe.upper",
             set("cli-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        identities,
-        audit,
-        BrokerLimits::default(),
     )
+    .with_identities(identities)
+    .with_audit(&audit)
+    .build()
     .expect("attested policy is coherent")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn policy_authorizes_and_audits_no_payloads() {
-    let registry = probe_registry(BrokerHostLimits::default()).await;
     let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-    let broker = Broker::new(
-        registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.upper"),
-            ["caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
-    )
-    .expect("the policy matches loaded provider metadata");
+    let broker = TestBroker::cli_probe_upper(["caller"])
+        .await
+        .with_audit(&audit)
+        .build()
+        .expect("the policy matches loaded provider metadata");
 
     let result = invoke_as(
         &broker,
@@ -443,11 +507,8 @@ async fn policy_authorizes_and_audits_no_payloads() {
 async fn unmatched_identity_is_denied_before_provider_execution() {
     let registry = probe_registry(BrokerHostLimits::default()).await;
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
         probe_engine(
             &format!(
                 "{}\n{}",
@@ -460,11 +521,10 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
             "cli-probe.upper",
             set("cli-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["allowed-caller", "other-caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_identities(callers(["allowed-caller", "other-caller"]))
+    .with_audit(&audit)
+    .build()
     .expect("policy is coherent");
 
     let allowed = broker.capabilities(&session("allowed-caller", "provider-test"));
@@ -507,22 +567,15 @@ async fn unmatched_identity_is_denied_before_provider_execution() {
 async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     dekopon_broker_host::enable_test_component_memoization();
     let registry = probe_registry(BrokerHostLimits::default()).await;
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let error = Broker::new(
+    let error = TestBroker::new(
         registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
         probe_engine("", ["caller"]),
         catalog([(
             "cli-probe.upper",
             set("different-provider", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        audit,
-        BrokerLimits::default(),
     )
+    .build()
     .expect_err("trusted provider mismatch must fail broker construction");
     assert!(matches!(error, BrokerBuildError::ProviderMismatch { .. }));
 
@@ -531,12 +584,8 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
         ..BrokerHostLimits::default()
     })
     .await;
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let error = Broker::new(
+    let error = TestBroker::new(
         registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
         probe_engine("", ["caller"]),
         catalog([(
             "cli-probe.upper",
@@ -548,11 +597,8 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
                 },
             ),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        audit,
-        BrokerLimits::default(),
     )
+    .build()
     .expect_err("constraints cannot exceed the independent host timeout");
     assert!(matches!(error, BrokerBuildError::HostConstraint { .. }));
 
@@ -562,12 +608,8 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     )
     .await
     .expect("checked HTTP provider loads");
-    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let error = Broker::new(
+    let error = TestBroker::new(
         registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
         engine(
             "",
             ["caller"],
@@ -580,11 +622,8 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
             "http-probe.conditional-write",
             set("http-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        audit,
-        BrokerLimits::default(),
     )
+    .build()
     .expect_err("external-write metadata cannot be downgraded to read-only");
     assert!(matches!(
         error,
@@ -661,16 +700,13 @@ async fn broker_request_policy_narrows_untemplated_post_and_admits_json_reply() 
                 && !(context.request.url has query)
                 && context.request.body.thread_ts == "1" };"#
     );
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&policies),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(32).expect("audit")),
-        BrokerLimits::default(),
     )
+    .with_audit_capacity(32)
+    .build()
     .expect("request forbid loads");
     let capture = CaptureLayer::new();
     for (id, uri, method, content_type, body) in [
@@ -974,16 +1010,13 @@ async fn request_body_fences_read_decide_and_canvas_bodies_and_deny_an_opaque_on
             when { context has request }
             when { context.request.url.path == "/api/blocked" };"#
     );
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&policies),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(64).expect("audit")),
-        BrokerLimits::default(),
     )
+    .with_audit_capacity(64)
+    .build()
     .expect("body fences load");
     let capture = CaptureLayer::new();
     for (id, path, body, admitted) in [
@@ -1156,19 +1189,16 @@ async fn request_audit_sink_failure_is_reported_and_denied_before_dns() {
     )
     .await
     .expect("HTTP provider loads");
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints("no-such-egress.invalid")),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(1).expect("one invocation decision")),
-        BrokerLimits::default(),
     )
+    .with_audit_capacity(1)
+    .build()
     .expect("broker loads");
     let capture = CaptureLayer::new();
     let result = invoke_as(
@@ -1246,16 +1276,12 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
         .as_mut()
         .expect("HTTP grant")
         .max_response_bytes = 128;
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
-        BrokerLimits::default(),
     )
+    .build()
     .expect("HTTP constraints match the provider and host ceilings");
     let result = invoke_as(
         &broker,
@@ -1270,6 +1296,14 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     .await
     .expect("the host refusal is returned as an invocation result");
     assert_eq!(result.result.error.as_deref(), Some("byte-limit"));
+    assert_eq!(
+        result
+            .result
+            .detail
+            .as_ref()
+            .map(|detail| detail.code.as_str()),
+        Some("maxResponseBytes")
+    );
     let wire = server.request_text();
     let mut lines = wire.lines();
     assert_eq!(lines.next(), Some("GET /large HTTP/1.1"));
@@ -1310,18 +1344,13 @@ async fn http_audit_contains_only_sanitized_call_metadata() {
         secret_use: None,
     };
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        "broker-test"
-            .parse::<PrincipalId>()
-            .expect("valid broker principal"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_audit(&audit)
+    .build()
     .expect("the HTTP constraint set matches trusted metadata and host ceilings");
 
     let result = invoke_as(
@@ -1399,16 +1428,13 @@ async fn a_request_template_pins_the_attested_conversation_and_needs_a_chat_scop
         .expect("template fixture"),
     ];
     let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([("http-probe.fetch", set("http-probe", constraints))]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_audit(&audit)
+    .build()
     .expect("a templated HTTP constraint set is coherent");
     let fetch = |id: &str| {
         request(
@@ -1432,7 +1458,7 @@ async fn a_request_template_pins_the_attested_conversation_and_needs_a_chat_scop
 
     let request = fetch("invoke-scoped");
     let attestation = Attestation::for_chat(
-        caller_subject("caller"),
+        dekopon_core::AttestedSubject::one(caller_subject("caller")).expect("one-form subject"),
         agent("provider-test"),
         dekopon_broker::ChatScopeClaim {
             participant: None,
@@ -1519,9 +1545,8 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
             .expect("HTTP constraints")
             .allowed_methods = vec!["DELETE".to_owned()];
         let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-        let broker = Broker::new(
+        let broker = TestBroker::new(
             registry,
-            principal("broker-test"),
             engine(
                 &provider_policy("caller", "provider-test", "http-probe", "http-probe.purge"),
                 ["caller"],
@@ -1545,11 +1570,9 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                     ),
                 ),
             ]),
-            CredentialStore::empty(),
-            callers(["caller"]),
-            Arc::clone(&audit),
-            BrokerLimits::default(),
         )
+        .with_audit(&audit)
+        .build()
         .expect("the external-write constraint set exactly matches trusted provider metadata");
         if expected == Succeeded {
             let available = broker.capabilities(&session("caller", "provider-test"));
@@ -1653,58 +1676,53 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
 }
 
 #[derive(Debug)]
-struct ScriptedRefreshingCredential {
-    destinations: Vec<String>,
+struct ChatgptSecretResolver {
     resolutions: Arc<std::sync::atomic::AtomicUsize>,
-    script: parking_lot::Mutex<Vec<Result<&'static str, CredentialRefreshError>>>,
-}
-
-impl ScriptedRefreshingCredential {
-    fn new(
-        destinations: Vec<String>,
-        script: Vec<Result<&'static str, CredentialRefreshError>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            destinations,
-            resolutions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            script: parking_lot::Mutex::new(script),
-        })
-    }
 }
 
 #[async_trait]
-impl RefreshingCredential for ScriptedRefreshingCredential {
-    fn destinations(&self) -> &[String] {
-        &self.destinations
-    }
-
-    async fn resolve(&self) -> Result<BoundCredential, CredentialRefreshError> {
+impl SecretResolver for ChatgptSecretResolver {
+    async fn resolve(&self, _secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
         self.resolutions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let next = {
-            let mut script = self.script.lock();
-            assert!(
-                !script.is_empty(),
-                "the broker resolved more times than the script allows"
-            );
-            script.remove(0)
-        };
-        let access = next?;
-        BoundCredential::chatgpt_subscription(
-            Redacted::new(access.to_owned()),
-            "acct-fixture",
-            self.destinations.clone(),
-        )
-        .map_err(|source| {
-            panic!("the fixture access token must be presentable: {source}");
-        })
+        Ok(SecretMaterial::new(CHATGPT_ACCESS.as_bytes().to_vec())
+            .with_chatgpt_account(Redacted::new("acct-fixture".to_owned())))
+    }
+}
+
+const CHATGPT_ACCESS: &str = "refreshed-access-token-audit-must-never-see";
+
+fn secret_binding(id: &str, secret: &str, authority: &str, path: &str) -> SecretUseBinding {
+    SecretUseBinding {
+        binding_id: id.to_owned(),
+        secret: secret.parse().expect("secret DRN"),
+        capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
+        sink: SecretSinkKind::HttpBearer,
+        basic_username: None,
+        allowed_hosts: vec![authority.to_owned()],
+        allowed_methods: vec!["GET".to_owned()],
+        allowed_paths: vec![HttpPathRule::Exact {
+            path: path.to_owned(),
+        }],
+        allow_query: false,
+        max_injections: 1,
+    }
+}
+
+fn defaulted(authority: &str, secret: &str) -> ConstraintSet {
+    ConstraintSet {
+        egress_profile: None,
+        default_secret_use: Some(dekopon_broker::DefaultSecretUse {
+            drn: secret.parse().expect("secret DRN"),
+            sink: dekopon_broker::DefaultSecretSink::HttpBearer,
+        }),
+        ..set("http-probe", loopback_constraints(authority))
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refreshing_credential_resolves_once_per_invocation_outside_the_guest_budget() {
+async fn a_chatgpt_default_carries_its_account_header_once_per_invocation_outside_the_audit() {
     dekopon_broker_host::enable_test_component_memoization();
-    const ACCESS: &str = "refreshed-access-token-audit-must-never-see";
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("http-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -1715,70 +1733,56 @@ async fn a_refreshing_credential_resolves_once_per_invocation_outside_the_guest_
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
     let authority = server.authority().to_owned();
-    let constraints = loopback_constraints(&authority);
-    assert_eq!(
-        constraints
-            .http
-            .as_ref()
-            .expect("the fixture grants HTTP")
-            .max_requests,
-        1,
-        "the whole point is one guest call and no headroom for a renewal"
-    );
-    let source = ScriptedRefreshingCredential::new(vec![authority.clone()], vec![Ok(ACCESS)]);
-    let resolutions = Arc::clone(&source.resolutions);
-    let credentials = CredentialStore::new([(
-        "chatgpt-fixture".to_owned(),
-        source as Arc<dyn RefreshingCredential>,
-    )])
-    .expect("credential store builds");
+    let resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
         catalog([(
             "http-probe.fetch",
-            ConstraintSet {
-                default_secret_use: None,
-                route: CapabilityRoute::Generic,
-                credential: Some("chatgpt-fixture".to_owned()),
-                ..set("http-probe", constraints)
-            },
+            defaulted(&authority, "drn:secret:chatgpt/gpt-image"),
         )]),
-        credentials,
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
-    .expect("a refreshing credential proves its destinations at startup");
+    .with_audit(&audit)
+    .build()
+    .expect("broker")
+    .with_secret_catalog(
+        SecretCatalog::new(
+            vec![secret_binding(
+                "chatgpt-image",
+                "drn:secret:chatgpt/gpt-image",
+                &authority,
+                "/images/generations",
+            )],
+            Arc::new(ChatgptSecretResolver {
+                resolutions: Arc::clone(&resolutions),
+            }),
+        )
+        .expect("catalog"),
+    )
+    .expect("the default has exactly one binding");
 
     let result = invoke_as(
         &broker,
         "caller",
         "provider-test",
         request(
-            "invoke-refreshing",
+            "invoke-chatgpt",
             "http-probe.fetch",
             json!({ "uri": format!("http://{authority}/images/generations"), "method": "GET" }),
         ),
     )
     .await
-    .expect("the renewed credential serves the invocation");
+    .expect("the default serves the invocation");
 
     assert_eq!(
         result.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded
     );
-    assert_eq!(
-        resolutions.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "one invocation must resolve the credential exactly once"
-    );
-
+    assert_eq!(resolutions.load(std::sync::atomic::Ordering::SeqCst), 1);
     let wire = server.request_text();
     assert!(
-        wire.contains(&format!("authorization: Bearer {ACCESS}")),
+        wire.contains(&format!("authorization: Bearer {CHATGPT_ACCESS}")),
         "{wire}"
     );
     assert!(wire.contains("chatgpt-account-id: acct-fixture"), "{wire}");
@@ -1786,24 +1790,21 @@ async fn a_refreshing_credential_resolves_once_per_invocation_outside_the_guest_
 
     let records = audit.records();
     let AuditEvent::Execution {
-        credential,
-        http_calls,
-        ..
+        secret, http_calls, ..
     } = &records[2]
     else {
         panic!("the terminal record is an execution event");
     };
-    assert_eq!(credential.as_deref(), Some("chatgpt-fixture"));
     assert_eq!(
-        http_calls.len(),
-        1,
-        "the renewal must not appear as a second call"
+        secret.as_ref().map(SecretDrn::as_str),
+        Some("drn:secret:chatgpt/gpt-image")
     );
+    assert_eq!(http_calls.len(), 1);
     assert!(http_calls[0].credential_injected);
     let serialized = serde_json::to_string(&records).expect("audit serializes");
     assert!(
-        !serialized.contains(ACCESS),
-        "audit leaked the access token"
+        !serialized.contains(CHATGPT_ACCESS),
+        "audit leaked the token"
     );
     assert!(
         !serialized.contains("acct-fixture"),
@@ -1812,111 +1813,234 @@ async fn a_refreshing_credential_resolves_once_per_invocation_outside_the_guest_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unrenewable_credential_fails_its_invocation_and_classifies_why() {
+async fn an_http_bot_default_injects_a_bot_authorization_header() {
     dekopon_broker_host::enable_test_component_memoization();
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
+    const DISCORD: &str = "drn:secret:discord/dekopon";
+    let server = LoopbackServer::once(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+    );
+    let authority = server.authority().to_owned();
+    let mut set = defaulted(&authority, DISCORD);
+    if let Some(default) = set.default_secret_use.as_mut() {
+        default.sink = dekopon_broker::DefaultSecretSink::HttpBot;
+    }
+    let broker = TestBroker::new(
+        BrokerProviderRegistry::load(
+            [provider_fixture("http-probe-provider.wasm")],
+            BrokerHostLimits::default(),
+        )
+        .await
+        .expect("HTTP provider fixture loads"),
+        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
+        catalog([("http-probe.fetch", set)]),
+    )
+    .build()
+    .expect("broker")
+    .with_secret_catalog(
+        SecretCatalog::new(
+            vec![SecretUseBinding {
+                sink: SecretSinkKind::HttpBot,
+                ..secret_binding("discord-bot", DISCORD, &authority, "/api/v1/thing")
+            }],
+            Arc::new(StaticSecretResolver(b"discord-bot-token-sentinel")),
+        )
+        .expect("a Bot binding builds a catalog"),
+    )
+    .expect("the Bot default has exactly one binding");
+
+    let result = invoke_as(
+        &broker,
+        "caller",
+        "provider-test",
+        request(
+            "invoke-bot",
+            "http-probe.fetch",
+            json!({ "uri": format!("http://{authority}/api/v1/thing"), "method": "GET" }),
+        ),
     )
     .await
-    .expect("HTTP provider fixture loads");
-    let authority = "127.0.0.1:9".to_owned();
-    let source = ScriptedRefreshingCredential::new(
-        vec![authority.clone()],
-        vec![
-            Err(CredentialRefreshError::ReauthorizationRequired),
-            Err(CredentialRefreshError::Unavailable {
-                category: "transport",
-            }),
-        ],
-    );
-    let resolutions = Arc::clone(&source.resolutions);
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-    let broker = Broker::new(
-        registry,
-        principal("broker-test"),
-        http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
-        catalog([(
-            "http-probe.fetch",
-            ConstraintSet {
-                default_secret_use: None,
-                route: CapabilityRoute::Generic,
-                credential: Some("chatgpt-fixture".to_owned()),
-                ..set("http-probe", loopback_constraints(&authority))
-            },
-        )]),
-        CredentialStore::new([(
-            "chatgpt-fixture".to_owned(),
-            source as Arc<dyn RefreshingCredential>,
-        )])
-        .expect("credential store builds"),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
-    )
-    .expect("the constraint set matches the credential's destinations");
+    .expect("the Bot default serves the invocation");
 
-    let invoke = |id: &'static str| {
-        invoke_as(
+    assert_eq!(
+        result.result.outcome,
+        dekopon_capability::InvocationOutcome::Succeeded
+    );
+    let wire = server.request_text();
+    assert!(
+        wire.contains("authorization: Bot discord-bot-token-sentinel"),
+        "{wire}"
+    );
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drn_that_is_not_the_agents_effective_default_needs_an_owner_grant() {
+    dekopon_broker_host::enable_test_component_memoization();
+    const APP_VILLE: &str = "drn:secret:github/app-ville";
+    const PAT_CHAT: &str = "drn:secret:github/pat-chat-is-this-real";
+    let server = LoopbackServer::serving(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        4,
+    );
+    let authority = server.authority().to_owned();
+    let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
+    let broker = TestBroker::new(
+        BrokerProviderRegistry::load(
+            [provider_fixture("http-probe-provider.wasm")],
+            BrokerHostLimits::default(),
+        )
+        .await
+        .expect("HTTP provider fixture loads"),
+        http_probe_engine(&format!(
+            "{}\n{}",
+            http_policy("caller", "ville-github", "http-probe.fetch"),
+            http_policy("caller", "lange-family", "http-probe.fetch"),
+        )),
+        catalog([("http-probe.fetch", defaulted(&authority, APP_VILLE))]).with_agent_secrets(
+            std::collections::BTreeMap::from([(
+                agent("lange-family"),
+                std::collections::BTreeMap::from([(drn(APP_VILLE), drn(PAT_CHAT))]),
+            )]),
+        ),
+    )
+    .with_audit_capacity(16)
+    .build()
+    .expect("broker")
+    .with_secret_catalog(
+        SecretCatalog::new(
+            vec![
+                secret_binding("app-ville", APP_VILLE, &authority, "/api/v1/thing"),
+                secret_binding("pat-chat", PAT_CHAT, &authority, "/api/v1/thing"),
+            ],
+            Arc::new(StaticSecretResolver(b"default-private-sentinel")),
+        )
+        .expect("catalog"),
+    )
+    .expect("the default and the swap target each have one binding");
+    let fetch = |id: &str, secret: Option<&str>| {
+        let mut proposal = request(
+            id,
+            "http-probe.fetch",
+            json!({ "uri": format!("http://{authority}/api/v1/thing"), "method": "GET" }),
+        );
+        proposal.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
+            secret: drn(secret),
+        });
+        proposal
+    };
+    let outcome = |result: AssetInvocationResult| result.result.outcome;
+    use dekopon_capability::InvocationOutcome::{Denied, Succeeded};
+
+    for (agent_name, named) in [("ville-github", PAT_CHAT), ("lange-family", APP_VILLE)] {
+        let refused = invoke_as(
             &broker,
             "caller",
-            "provider-test",
-            request(
-                id,
-                "http-probe.fetch",
-                json!({ "uri": format!("http://{authority}/"), "method": "GET" }),
-            ),
+            agent_name,
+            fetch(&format!("invoke-{agent_name}-names"), Some(named)),
         )
-    };
-
-    let permanent = invoke("invoke-reauth")
         .await
-        .expect("an unrenewable credential is a failed invocation, not a broker error");
-    assert_eq!(
-        permanent.result.outcome,
-        dekopon_capability::InvocationOutcome::Failed
-    );
-    assert_eq!(
-        permanent.result.error.as_deref(),
-        Some("credential-unavailable")
-    );
-    assert!(
-        !permanent
-            .result
-            .evidence
-            .iter()
-            .any(|evidence| evidence.kind == "http-calls"),
-        "the component must never have run"
-    );
-
-    let transient = invoke("invoke-transient")
-        .await
-        .expect("the broker keeps serving after an unusable credential");
-    assert_eq!(
-        transient.result.outcome,
-        dekopon_capability::InvocationOutcome::Failed
-    );
-    assert_eq!(
-        transient.result.error.as_deref(),
-        Some("credential-refresh-failed"),
-        "a transient renewal failure must not read as one an operator has to fix"
-    );
-    assert_eq!(resolutions.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-    let records = audit.records();
-    for record in &records {
-        if let AuditEvent::Execution { credential, .. } = record {
+        .expect("a refusal is a result");
+        assert_eq!(outcome(refused), Denied, "{agent_name} naming {named}");
+    }
+    for (agent_name, default) in [("ville-github", APP_VILLE), ("lange-family", PAT_CHAT)] {
+        for (suffix, secret) in [("omits", None), ("names", Some(default))] {
+            let served = invoke_as(
+                &broker,
+                "caller",
+                agent_name,
+                fetch(&format!("invoke-{agent_name}-{suffix}-default"), secret),
+            )
+            .await
+            .expect("the effective default needs no grant");
             assert_eq!(
-                credential.as_deref(),
-                Some("chatgpt-fixture"),
-                "a failed invocation still records which credential it would have presented"
+                outcome(served),
+                Succeeded,
+                "{agent_name} {suffix} {default}"
+            );
+            assert!(
+                server
+                    .request_text()
+                    .contains("authorization: Bearer default-private-sentinel")
             );
         }
+    }
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_or_swap_target_without_exactly_one_binding_refuses_the_catalog() {
+    dekopon_broker_host::enable_test_component_memoization();
+    const APP_VILLE: &str = "drn:secret:github/app-ville";
+    const PAT_CHAT: &str = "drn:secret:github/pat-chat-is-this-real";
+    let authority = "127.0.0.1:1";
+    let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
+    let basic = |id: &str, username: &str| SecretUseBinding {
+        sink: SecretSinkKind::HttpBasic,
+        basic_username: Some(username.to_owned()),
+        ..secret_binding(id, APP_VILLE, authority, "/api/v1/thing")
+    };
+    for (name, sink, swap, bindings) in [
+        (
+            "a default with no binding",
+            dekopon_broker::DefaultSecretSink::HttpBearer,
+            false,
+            vec![],
+        ),
+        (
+            "a Basic default with two usernames",
+            dekopon_broker::DefaultSecretSink::HttpBasic,
+            false,
+            vec![basic("user-a", "user-a"), basic("user-b", "user-b")],
+        ),
+        (
+            "a swap target with no binding",
+            dekopon_broker::DefaultSecretSink::HttpBearer,
+            true,
+            vec![secret_binding(
+                "app-ville",
+                APP_VILLE,
+                authority,
+                "/api/v1/thing",
+            )],
+        ),
+    ] {
+        let mut set = defaulted(authority, APP_VILLE);
+        if let Some(default) = set.default_secret_use.as_mut() {
+            default.sink = sink;
+        }
+        let mut constraints = catalog([("http-probe.fetch", set)]);
+        if swap {
+            constraints = constraints.with_agent_secrets(std::collections::BTreeMap::from([(
+                agent("lange-family"),
+                std::collections::BTreeMap::from([(drn(APP_VILLE), drn(PAT_CHAT))]),
+            )]));
+        }
+        let error = TestBroker::new(
+            BrokerProviderRegistry::load(
+                [provider_fixture("http-probe-provider.wasm")],
+                BrokerHostLimits::default(),
+            )
+            .await
+            .expect("HTTP provider fixture loads"),
+            http_probe_engine(&http_policy("caller", "provider-test", "http-probe.fetch")),
+            constraints,
+        )
+        .build()
+        .expect("broker")
+        .with_secret_catalog(
+            SecretCatalog::new(bindings, Arc::new(StaticSecretResolver(b"unused")))
+                .expect("catalog"),
+        )
+        .expect_err(name);
+        assert!(
+            matches!(error, BrokerBuildError::DefaultSecretBindings { .. }),
+            "{name}: {error}"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_omitted_secret_proposal_uses_the_configured_default_only_with_binding_and_cedar() {
+async fn a_default_or_a_proposal_equal_to_it_needs_no_grant_but_still_needs_the_capability() {
     dekopon_broker_host::enable_test_component_memoization();
     use dekopon_broker::{DefaultSecretSink, DefaultSecretUse};
     use dekopon_test_support::CaptureLayer;
@@ -1934,15 +2058,14 @@ async fn an_omitted_secret_proposal_uses_the_configured_default_only_with_bindin
     ) in [
         (false, true, true, false, true, Succeeded),
         (true, true, true, false, true, Succeeded),
-        (true, true, false, false, true, Denied),
-        (true, false, true, false, true, Denied),
-        (true, true, true, true, true, Succeeded),
+        (true, true, false, false, true, Succeeded),
+        (true, true, false, true, true, Succeeded),
         (true, true, true, false, false, Denied),
     ] {
         let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
         let authority = server.authority().to_owned();
         let secret_policy = if grant_present {
-            r#"@id("caller-secret-use") permit(principal == Dekopon::Principal::"caller", action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:com.xrl:secret:test:http-probe/token") when { context.capability == "http-probe.fetch" && context.provider == "http-probe" && context.sink == "httpBearer" };"#
+            r#"@id("caller-secret-use") permit(principal == Dekopon::Principal::"caller", action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:http-probe/token") when { context.capability == "http-probe.fetch" && context.provider == "http-probe" && context.sink == "httpBearer" };"#
         } else {
             ""
         };
@@ -1960,24 +2083,16 @@ async fn an_omitted_secret_proposal_uses_the_configured_default_only_with_bindin
         let mut set = set("http-probe", loopback_constraints(&authority));
         if default_present {
             set.default_secret_use = Some(DefaultSecretUse {
-                drn: if explicit {
-                    "drn:com.xrl:secret:test:unbound/token".parse().unwrap()
-                } else {
-                    secret_drn()
-                },
+                drn: secret_drn(),
                 sink: DefaultSecretSink::HttpBearer,
             });
         }
-        let broker = Broker::new(
+        let broker = TestBroker::new(
             registry,
-            principal("broker-test"),
             http_probe_secret_engine(&format!("{capability_policy}\n{secret_policy}")),
             catalog([("http-probe.fetch", set)]),
-            CredentialStore::empty(),
-            callers(["caller"]),
-            Arc::new(InMemoryAuditLog::new(4).unwrap()),
-            BrokerLimits::default(),
         )
+        .build()
         .unwrap()
         .with_secret_catalog(
             SecretCatalog::new(
@@ -1985,7 +2100,7 @@ async fn an_omitted_secret_proposal_uses_the_configured_default_only_with_bindin
                     vec![SecretUseBinding {
                         binding_id: "http-probe-token".to_owned(),
                         secret: secret_drn(),
-                        capability: "http-probe.fetch".parse().unwrap(),
+                        capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                         sink: SecretSinkKind::HttpBearer,
                         basic_username: None,
                         allowed_hosts: vec![authority.clone()],
@@ -2080,32 +2195,29 @@ async fn model_selected_drn_requires_dual_policy_and_exact_private_binding() {
         r#"@id("caller-secret-use")
            permit(principal == Dekopon::Principal::"caller",
                   action == Dekopon::Action::"secret.use",
-                  resource == Dekopon::Secret::"drn:com.xrl:secret:test:http-probe/token")
+                  resource == Dekopon::Secret::"drn:secret:http-probe/token")
            when { context.capability == "http-probe.fetch"
                && context.provider == "http-probe"
                && context.sink == "httpBearer" };"#,
     );
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("audit"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_secret_engine(&policy),
         catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(&authority)),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_audit(&audit)
+    .build()
     .expect("broker")
     .with_secret_catalog(
         SecretCatalog::new(
             vec![SecretUseBinding {
                 binding_id: "http-probe-token".to_owned(),
                 secret: secret_drn(),
-                capability: "http-probe.fetch".parse().expect("capability"),
+                capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBearer,
                 basic_username: None,
                 allowed_hosts: vec![authority.clone()],
@@ -2174,7 +2286,7 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
             r#"@id("caller-secret-use")
             permit(principal == Dekopon::Principal::"caller",
                    action == Dekopon::Action::"secret.use",
-                   resource == Dekopon::Secret::"drn:com.xrl:secret:test:http-probe/token");"#,
+                   resource == Dekopon::Secret::"drn:secret:http-probe/token");"#,
             Arc::new(MissingSecretResolver),
             Failed,
             "secret-resolution",
@@ -2187,9 +2299,8 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
         .await
         .expect("HTTP provider fixture loads");
         let audit = Arc::new(InMemoryAuditLog::new(4).expect("audit"));
-        let broker = Broker::new(
+        let broker = TestBroker::new(
             registry,
-            principal("broker-test"),
             http_probe_secret_engine(&format!(
                 "{}\n{policy}",
                 http_policy("caller", "provider-test", "http-probe.fetch")
@@ -2198,18 +2309,16 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
                 "http-probe.fetch",
                 set("http-probe", loopback_constraints("127.0.0.1:9")),
             )]),
-            CredentialStore::empty(),
-            callers(["caller"]),
-            Arc::clone(&audit),
-            BrokerLimits::default(),
         )
+        .with_audit(&audit)
+        .build()
         .expect("broker")
         .with_secret_catalog(
             SecretCatalog::new(
                 vec![SecretUseBinding {
                     binding_id: "http-probe-token".to_owned(),
                     secret: secret_drn(),
-                    capability: "http-probe.fetch".parse().expect("capability"),
+                    capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                     sink: SecretSinkKind::HttpBearer,
                     basic_username: None,
                     allowed_hosts: vec!["127.0.0.1:9".to_owned()],
@@ -2260,7 +2369,6 @@ async fn secret_policy_denial_and_source_failure_have_distinct_audited_outcomes(
     }
 }
 
-/// The secret [`basic_secret_broker`] resolves; at least the 16 bytes the native sink requires.
 const BASIC_SECRET: &[u8] = b"drn-secret-never-visible";
 
 fn basic_fetch_argv(uri: &str) -> Vec<String> {
@@ -2275,38 +2383,35 @@ fn basic_secret_broker(
     authority: &str,
     username: &str,
     audit: &Arc<InMemoryAuditLog>,
-) -> Broker<InMemoryAuditLog> {
+) -> Broker {
     let policy = format!(
         "{}\n{}",
         http_policy("caller", "provider-test", "http-probe.fetch"),
         r#"@id("caller-basic-secret-use")
            permit(principal == Dekopon::Principal::"caller",
                   action == Dekopon::Action::"secret.use",
-                  resource == Dekopon::Secret::"drn:com.xrl:secret:test:http-probe/token")
+                  resource == Dekopon::Secret::"drn:secret:http-probe/token")
            when { context.capability == "http-probe.fetch"
                && context.provider == "http-probe"
                && context.sink == "httpBasic" };"#,
     );
-    Broker::new(
+    TestBroker::new(
         registry,
-        principal("broker-test"),
         http_probe_secret_engine(&policy),
         catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(authority)),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(audit),
-        BrokerLimits::default(),
     )
+    .with_audit(audit)
+    .build()
     .expect("broker")
     .with_secret_catalog(
         SecretCatalog::new(
             vec![SecretUseBinding {
                 binding_id: "http-probe-basic".to_owned(),
                 secret: secret_drn(),
-                capability: "http-probe.fetch".parse().expect("capability"),
+                capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
                 sink: SecretSinkKind::HttpBasic,
                 basic_username: Some(username.to_owned()),
                 allowed_hosts: vec![authority.to_owned()],
@@ -2445,332 +2550,14 @@ async fn a_command_word_s_basic_proposal_needs_a_binding_for_its_exact_username(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
-async fn per_agent_credentials_select_only_a_named_credential_and_never_expose_it() {
-    dekopon_broker_host::enable_test_component_memoization();
-    const DEFAULT_SECRET: &str = "dekopon-agents-token";
-    const OVERRIDE_SECRET: &str = "scientist-hq-token";
-    for credential in [Some("github-pat"), None] {
-        let registry = BrokerProviderRegistry::load(
-            [provider_fixture("http-probe-provider.wasm")],
-            BrokerHostLimits::default(),
-        )
-        .await
-        .expect("HTTP provider fixture loads");
-        let server = LoopbackServer::serving(
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
-        2,
-    );
-        let authority = server.authority().to_owned();
-        let credentials = CredentialStore::new(
-            [
-                (
-                    "github-pat".to_owned(),
-                    BoundCredential::bearer(
-                        "Bearer",
-                        Redacted::new(DEFAULT_SECRET.to_owned()),
-                        vec![authority.clone()],
-                    )
-                    .expect("valid credential fixture"),
-                ),
-                (
-                    "github-pat-scientist-hq".to_owned(),
-                    BoundCredential::bearer(
-                        "Bearer",
-                        Redacted::new(OVERRIDE_SECRET.to_owned()),
-                        vec![authority.clone()],
-                    )
-                    .expect("valid credential fixture"),
-                ),
-            ]
-            .into_iter()
-            .filter(|(name, _)| credential.is_some() || name != "github-pat"),
-        )
-        .expect("credential store builds");
-        let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-        let broker = Broker::new(
-            registry,
-            principal("broker-test"),
-            engine(
-                &format!(
-                    "{}\n{}",
-                    http_policy("caller", "dekoponville-github", "http-probe.fetch"),
-                    http_policy("caller", "nestedset-github", "http-probe.fetch"),
-                ),
-                ["caller"],
-                [("http-probe.fetch", "http-probe")],
-            ),
-            catalog([(
-                "http-probe.fetch",
-                ConstraintSet {
-                    default_secret_use: None,
-                    route: CapabilityRoute::Generic,
-                    credential: credential.map(str::to_owned),
-                    ..set("http-probe", loopback_constraints(&authority))
-                },
-            )])
-            .with_agent_credentials(rebind_for_nestedset(
-                "github-pat",
-                "github-pat-scientist-hq",
-            )),
-            credentials,
-            callers(["caller"]),
-            Arc::clone(&audit),
-            BrokerLimits::default(),
-        )
-        .expect("both the default and the override match the store and its destinations");
-
-        for (id, agent_name) in [
-            ("invoke-nestedset", "nestedset-github"),
-            ("invoke-dekoponville", "dekoponville-github"),
-        ] {
-            let result = invoke_as(
-                &broker,
-                "caller",
-                agent_name,
-                request(
-                    id,
-                    "http-probe.fetch",
-                    json!({ "uri": format!("http://{authority}/pulls/7"), "method": "GET" }),
-                ),
-            )
-            .await
-            .expect("the authorized request is accounted");
-            assert_eq!(
-                result.result.outcome,
-                dekopon_capability::InvocationOutcome::Succeeded
-            );
-            let public = serde_json::to_string(&result.result).expect("result serializes");
-            for secret in [DEFAULT_SECRET, OVERRIDE_SECRET] {
-                assert!(!public.contains(secret), "result leaked the secret");
-            }
-        }
-
-        let wire = || server.request_text();
-        for (index, (present, absent)) in [
-            (OVERRIDE_SECRET, DEFAULT_SECRET),
-            (DEFAULT_SECRET, OVERRIDE_SECRET),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let request = wire();
-            if credential.is_some() {
-                assert!(
-                    request.contains(&format!("authorization: Bearer {present}")),
-                    "request {index} presented the wrong credential: {request}"
-                );
-                assert!(
-                    !request.contains(absent),
-                    "request {index} leaked the other organization's token: {request}"
-                );
-            } else {
-                assert!(
-                    !request.to_ascii_lowercase().contains("authorization"),
-                    "request {index} carried a credential its set never named: {request}"
-                );
-            }
-        }
-        server.join();
-
-        let records = audit.records();
-        let encoded = serde_json::to_value(&records).expect("audit serializes");
-        let selected = encoded
-            .as_array()
-            .expect("records serialize as an array")
-            .iter()
-            .filter_map(|record| record["credential"].as_str())
-            .collect::<Vec<_>>();
-        let serialized = serde_json::to_string(&records).expect("audit serializes");
-        if credential.is_some() {
-            assert_eq!(
-                selected,
-                ["github-pat-scientist-hq", "github-pat"],
-                "each terminal record names the credential its own invocation selected"
-            );
-            assert!(
-                serialized.contains("\"credentialInjected\":true"),
-                "{serialized}"
-            );
-        } else {
-            assert!(
-                !serialized.contains("\"credential\""),
-                "an invocation with no credential names none: {serialized}"
-            );
-        }
-        for secret in [DEFAULT_SECRET, OVERRIDE_SECRET] {
-            assert!(!serialized.contains(secret), "audit leaked a secret");
-        }
-        assert!(!serialized.contains("Bearer"), "audit leaked the scheme");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn credentialed_constraint_sets_fail_closed_at_construction() {
-    dekopon_broker_host::enable_test_component_memoization();
-    let http = |hosts: Vec<String>| ExecutionConstraints {
-        asset: None,
-        timeout_ms: 5_000,
-        http: Some(HttpConstraints {
-            allowed_hosts: hosts,
-            propagate_trace: false,
-            allowed_methods: vec!["GET".to_owned()],
-            max_requests: 1,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: false,
-            request_templates: Vec::new(),
-            signed_download: None,
-        }),
-        storage: None,
-        secret_use: None,
-    };
-    let store = || {
-        CredentialStore::new([
-            (
-                "fetch-token".to_owned(),
-                BoundCredential::bearer(
-                    "Bearer",
-                    Redacted::new("fetch-token-secret-value".to_owned()),
-                    vec!["api.example.test".to_owned()],
-                )
-                .expect("valid credential fixture"),
-            ),
-            (
-                "other-token".to_owned(),
-                BoundCredential::bearer(
-                    "Bearer",
-                    Redacted::new("other-token-secret-value".to_owned()),
-                    vec!["other.example.test".to_owned()],
-                )
-                .expect("valid credential fixture"),
-            ),
-        ])
-        .expect("credential store builds")
-    };
-    let build_set = |set: ConstraintSet, store: CredentialStore, rebound: Option<String>| {
-        let registry_limits = BrokerHostLimits::default();
-        let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-        async move {
-            let registry = BrokerProviderRegistry::load(
-                [provider_fixture("http-probe-provider.wasm")],
-                registry_limits,
-            )
-            .await
-            .expect("HTTP provider fixture loads");
-            Broker::new(
-                registry,
-                "broker-test"
-                    .parse::<PrincipalId>()
-                    .expect("valid broker principal"),
-                http_probe_engine(""),
-                catalog([("http-probe.fetch", set)]).with_agent_credentials(
-                    rebound.map_or_else(BTreeMap::new, |credential| {
-                        rebind_for_nestedset("fetch-token", &credential)
-                    }),
-                ),
-                store,
-                IdentityDirectory::empty(),
-                audit,
-                BrokerLimits::default(),
-            )
-        }
-    };
-    let build = |credential: String, constraints: ExecutionConstraints, store: CredentialStore| {
-        build_set(
-            ConstraintSet {
-                default_secret_use: None,
-                route: CapabilityRoute::Generic,
-                credential: Some(credential),
-                ..set("http-probe", constraints)
-            },
-            store,
-            None,
-        )
-    };
-    let build_override = |credential: String, constraints: ExecutionConstraints| {
-        build_set(
-            ConstraintSet {
-                default_secret_use: None,
-                route: CapabilityRoute::Generic,
-                credential: Some("fetch-token".to_owned()),
-                ..set("http-probe", constraints)
-            },
-            store(),
-            Some(credential),
-        )
-    };
-
-    let error = build(
-        "missing-token".to_owned(),
-        http(vec!["api.example.test".to_owned()]),
-        store(),
-    )
-    .await
-    .expect_err("unknown credential names are refused");
-    assert!(matches!(error, BrokerBuildError::UnknownCredential { .. }));
-
-    let error = build_override(
-        "missing-token".to_owned(),
-        http(vec!["api.example.test".to_owned()]),
-    )
-    .await
-    .expect_err("an override naming an unknown credential is refused");
-    assert!(matches!(
-        error,
-        BrokerBuildError::UnknownCredential { name, .. } if name == "missing-token"
-    ));
-
-    let error = build(
-        "fetch-token".to_owned(),
-        ExecutionConstraints::default(),
-        store(),
-    )
-    .await
-    .expect_err("credentialed constraint sets require HTTP authority");
-    assert!(matches!(
-        error,
-        BrokerBuildError::CredentialWithoutHttp { .. }
-    ));
-
-    let error = build(
-        "fetch-token".to_owned(),
-        http(vec![
-            "api.example.test".to_owned(),
-            "other.example.test".to_owned(),
-        ]),
-        store(),
-    )
-    .await
-    .expect_err("allowed hosts outside the binding are refused");
-    assert!(matches!(
-        error,
-        BrokerBuildError::CredentialDestinationMismatch { host, .. } if host == "other.example.test"
-    ));
-
-    let error = build_override(
-        "other-token".to_owned(),
-        http(vec!["api.example.test".to_owned()]),
-    )
-    .await
-    .expect_err("an override that does not cover the set's hosts is refused");
-    assert!(matches!(
-        error,
-        BrokerBuildError::CredentialDestinationMismatch { name, host, .. }
-            if name == "other-token" && host == "api.example.test"
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_policy() {
     use dekopon_test_support::CaptureLayer;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     let audit = Arc::new(InMemoryAuditLog::new(16).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &format!(
                 "{}\n{}\n{}",
@@ -2790,15 +2577,14 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
                 set("cli-probe", ExecutionConstraints::default()),
             ),
         ]),
-        CredentialStore::empty(),
-        directory([(SLACK_SUBJECT, "cpetersen")]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_identities(directory([(SLACK_SUBJECT, "cpetersen")]))
+    .with_audit(&audit)
+    .build()
     .expect("an unconditional grant and an attested grant coexist in one policy set");
 
     let gateway = service_context(GATEWAY);
-    let grant = attestor_grant(["slack.t0123abc"]);
+    let grant = attestor_grant(["drn:slack:*:t0123abc:*"]);
     let subject = subject(SLACK_SUBJECT);
 
     let (attested_stdout, mut attested_reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -2861,7 +2647,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
-                subject.clone(),
+                dekopon_core::AttestedSubject::one(subject.clone()).expect("one-form subject"),
                 agent("some-agent"),
             )),
         )
@@ -2937,7 +2723,7 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
         ("invoke-no-grant", None),
         (
             "invoke-out-of-scope",
-            Some(attestor_grant(["slack.t0999zzz"])),
+            Some(attestor_grant(["drn:slack:*:t0999zzz:*"])),
         ),
     ] {
         let result = broker
@@ -2984,7 +2770,7 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
             "a refusal derived no attested context, so there is no `via` to record"
         );
         assert_eq!(
-            attested_subject.as_ref().map(ExternalSubject::canonical),
+            attested_subject.as_ref().map(Subject::canonical),
             Some(SLACK_SUBJECT.to_owned())
         );
         assert!(!allowed);
@@ -2996,7 +2782,7 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
     let unmapped = broker
         .invoke(
             &gateway,
-            Some(&attestor_grant(["slack.t0123abc"])),
+            Some(&attestor_grant(["drn:slack:*:t0123abc:*"])),
             Some(&attestation(&subject, "some-agent", "invoke-unmapped")),
             request(
                 "invoke-unmapped",
@@ -3025,7 +2811,7 @@ async fn attestation_refusals_are_audited_denials_under_the_peer() {
     };
     assert_eq!(principal.as_ref().map(PrincipalId::as_str), Some("gateway"));
     assert_eq!(
-        attested_subject.as_ref().map(ExternalSubject::canonical),
+        attested_subject.as_ref().map(Subject::canonical),
         Some(SLACK_SUBJECT.to_owned())
     );
     assert_eq!(reason.as_deref(), Some("unmapped-subject"));
@@ -3048,7 +2834,7 @@ async fn attested_success_audits_via_and_subject() {
     let result = broker
         .invoke(
             &service_context("gateway"),
-            Some(&attestor_grant(["slack.t0123abc"])),
+            Some(&attestor_grant(["drn:slack:*:t0123abc:*"])),
             Some(&attestation(
                 &subject(SLACK_SUBJECT),
                 "some-agent",
@@ -3104,7 +2890,7 @@ async fn attested_success_audits_via_and_subject() {
 
 fn smoke_claim() -> Attestation {
     Attestation::for_chat(
-        subject(SLACK_SUBJECT),
+        dekopon_core::AttestedSubject::one(subject(SLACK_SUBJECT)).expect("one-form subject"),
         agent("some-agent"),
         dekopon_broker::ChatScopeClaim {
             participant: None,
@@ -3132,7 +2918,7 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     )
     .await;
     let peer = service_context("gateway");
-    let grant = attestor_grant(["slack.t0123abc"]);
+    let grant = attestor_grant(["drn:slack:*:t0123abc:*"]);
     let literal = smoke_claim();
     assert_eq!(
         broker
@@ -3253,7 +3039,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     .await;
     let console = service_context("dekopon-console");
     let gateway = service_context("gateway");
-    let grant = attestor_grant(["slack.t0123abc"]);
+    let grant = attestor_grant(["drn:slack:*:t0123abc:*"]);
     let mut real = smoke_claim();
     let scope = real.scope.as_mut().expect("chat scope");
     scope.transport = "scientist-slack".parse().expect("transport");
@@ -3281,7 +3067,8 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
                 &console,
                 Some(&grant),
                 Some(&Attestation::for_subject(
-                    subject(SLACK_SUBJECT),
+                    dekopon_core::AttestedSubject::one(subject(SLACK_SUBJECT))
+                        .expect("one-form subject"),
                     agent("some-agent")
                 ))
             )
@@ -3308,7 +3095,8 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     };
     let refused_run_command = status == 2 && stderr.starts_with("dekopon sandbox:");
     let unknown = Attestation::for_chat(
-        subject("slack.t0123abc.unmapped"),
+        dekopon_core::AttestedSubject::one(subject("drn:slack:user:t0123abc:unmapped"))
+            .expect("one-form subject"),
         agent("some-agent"),
         real.scope.clone().expect("scope"),
     );
@@ -3425,12 +3213,15 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
 async fn attested_capabilities_distinguishes_refusal_from_empty() {
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
     let broker = attested_broker(
-        directory([(SLACK_SUBJECT, "cpetersen"), ("tel.16034700182", "oncall")]),
+        directory([
+            (SLACK_SUBJECT, "cpetersen"),
+            ("drn:tel:number::16034700182", "oncall"),
+        ]),
         audit,
     )
     .await;
     let gateway = service_context("gateway");
-    let grant = attestor_grant(["slack.t0123abc", "tel"]);
+    let grant = attestor_grant(["drn:slack:*:t0123abc:*", "drn:tel:*:*:*"]);
     let mapped = subject(SLACK_SUBJECT);
 
     assert!(
@@ -3439,7 +3230,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                 &gateway,
                 None,
                 Some(&Attestation::for_subject(
-                    mapped.clone(),
+                    dekopon_core::AttestedSubject::one(mapped.clone()).expect("one-form subject"),
                     agent("some-agent"),
                 )),
             )
@@ -3452,7 +3243,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
-                mapped.clone(),
+                dekopon_core::AttestedSubject::one(mapped.clone()).expect("one-form subject"),
                 agent("some-agent"),
             )),
         )
@@ -3466,7 +3257,8 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
-                subject("tel.16034700182"),
+                dekopon_core::AttestedSubject::one(subject("drn:tel:number::16034700182"))
+                    .expect("one-form subject"),
                 agent("some-agent"),
             )),
         )
@@ -3476,58 +3268,76 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
 }
 
 #[test]
-fn attestor_scopes_match_on_segment_boundaries() {
-    let grant = attestor_grant(["slack.t0123abc"]);
-    grant
+fn an_attestation_is_refused_unless_the_grant_covers_every_form() {
+    let website = dekopon_core::AttestedSubject::github_repository(
+        "dekopon-agents",
+        "dekopon-agents.github.io",
+        42,
+    )
+    .expect("webhook facts");
+    assert!(!attestor_grant(["drn:github:repo:dekopon-agents:*"]).permits(&website));
+    assert!(
+        !attestor_grant([
+            "drn:github:repo:dekopon-agents:dekopon-agents",
+            "drn:github:repo-id::*"
+        ])
+        .permits(&website)
+    );
+    assert!(
+        attestor_grant(["drn:github:repo:dekopon-agents:*", "drn:github:repo-id::*"])
+            .permits(&website)
+    );
+    assert!(
+        AttestorGrant {
+            namespaces: Some(Vec::new())
+        }
         .validate()
-        .expect("a service plus one canonical segment is a valid scope");
-    assert!(grant.permits(&ExternalSubject::slack("T0123ABC", "U9XYZ").expect("slack subject")));
-    assert!(!grant.permits(&ExternalSubject::slack("T0123ABCX", "U9").expect("slack subject")));
-
-    for invalid in [
-        vec![],
-        vec!["sms".to_owned()],
-        vec!["slack.T0123ABC".to_owned()],
-        vec!["slack..u9xyz".to_owned()],
-        vec!["slack.t0123abc.u9xyz.extra".to_owned()],
-    ] {
-        let grant = AttestorGrant {
-            namespaces: Some(invalid.clone()),
-        };
-        assert!(
-            grant.validate().is_err(),
-            "accepted attestor namespaces {invalid:?}"
-        );
-    }
+        .is_err()
+    );
 }
 
-#[test]
-fn github_attestor_scopes_accept_canonical_owner_and_repo_namespaces() {
-    let owner = attestor_grant(["github.dekopon-agents"]);
-    owner.validate().expect("canonical GitHub owner scope");
-    let repo = attestor_grant(["github.dekopon-agents.my_repo"]);
-    repo.validate().expect("canonical GitHub repo scope");
-    let matched = ExternalSubject::github("dekopon-agents", "my_repo").unwrap();
-    assert!(owner.permits(&matched));
-    assert!(repo.permits(&matched));
-    assert!(!repo.permits(&ExternalSubject::github("dekopon-agents", "my_repo-extra").unwrap()));
-    for scope in [
-        "github.Owner".to_owned(),
-        format!("github.{}", "o".repeat(40)),
-    ] {
-        let error = attestor_grant([scope.as_str()])
-            .validate()
-            .expect_err("noncanonical owner scope");
-        assert!(
-            matches!(error, BrokerBuildError::InvalidAttestorScope { scope: rejected } if rejected == scope)
-        );
-    }
+#[tokio::test]
+async fn a_twin_whose_forms_map_to_different_principals_is_refused_as_split() {
+    const WEBSITE: &str = "drn:github:repo:dekopon-agents:dekopon-agents.github.io";
+    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let broker = attested_broker(
+        directory([(WEBSITE, "cpetersen"), ("drn:github:repo-id::42", "oncall")]),
+        audit,
+    )
+    .await;
+    let grant = attestor_grant(["drn:github:repo:dekopon-agents:*", "drn:github:repo-id::*"]);
+    let claim = Attestation::for_subject(
+        dekopon_core::AttestedSubject::github_repository(
+            "dekopon-agents",
+            "dekopon-agents.github.io",
+            42,
+        )
+        .expect("webhook facts"),
+        agent("some-agent"),
+    );
+    let (_, refusal) = broker.resolve_context(&service_context("gateway"), Some(&grant), &claim);
+    assert_eq!(
+        refusal.expect("a split subject is refused").reason,
+        "split-subject"
+    );
+
+    let one_principal = attested_broker(
+        directory([
+            (WEBSITE, "cpetersen"),
+            ("drn:github:repo-id::42", "cpetersen"),
+        ]),
+        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
+    )
+    .await;
+    let (context, _) =
+        one_principal.resolve_context(&service_context("gateway"), Some(&grant), &claim);
+    assert_eq!(context.principal(), &principal("cpetersen"));
 }
 
 #[test]
 fn identity_directory_rejects_duplicates_and_resolves_exactly() {
     let slack = subject(SLACK_SUBJECT);
-    let telephone = subject("tel.16034700182");
+    let telephone = subject("drn:tel:number::16034700182");
     let resolved = IdentityDirectory::new([
         (slack.clone(), principal("cpetersen")),
         (telephone.clone(), principal("oncall")),
@@ -3536,7 +3346,9 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
     assert_eq!(resolved.resolve(&slack), Some(&principal("cpetersen")));
     assert_eq!(resolved.resolve(&telephone), Some(&principal("oncall")));
     assert!(
-        resolved.resolve(&subject("slack.t0123abc.u0000")).is_none(),
+        resolved
+            .resolve(&subject("drn:slack:user:t0123abc:u0000"))
+            .is_none(),
         "an unmapped subject in a mapped workspace resolves to nothing"
     );
     assert!(IdentityDirectory::empty().resolve(&slack).is_none());
@@ -3554,9 +3366,8 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
-    let error = Broker::new(
+    let error = TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.reverse"),
             ["caller"],
@@ -3565,11 +3376,8 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
             "cli-probe.upper",
             set("cli-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
-        BrokerLimits::default(),
     )
+    .build()
     .expect_err("a grant nothing knows how to execute must refuse startup");
     assert!(matches!(
         error,
@@ -3586,25 +3394,26 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
         ),
     ] {
         let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-        let (broker, warnings) = Broker::start(
+        let (broker, warnings) = TestBroker::new(
             probe_registry(BrokerHostLimits::default()).await,
-            principal("broker-test"),
             probe_engine(&policy, ["caller"]),
             catalog([(
                 "cli-probe.upper",
                 set("cli-probe", ExecutionConstraints::default()),
             )]),
-            CredentialStore::empty(),
-            callers(["caller"]),
-            Arc::clone(&audit),
-            BrokerLimits::default(),
-            leniency,
         )
+        .with_audit(&audit)
+        .start(leniency)
         .expect("an unnamed or tolerated unexecutable grant starts");
         if leniency == Leniency::Tolerant {
-            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
             assert!(matches!(
                 &warnings[0],
+                StartupWarning::UnreachableCapability { capability }
+                    if capability.as_str() == "cli-probe.upper"
+            ));
+            assert!(matches!(
+                &warnings[1],
                 StartupWarning::UnconstrainedCapability { capability }
                     if capability.as_str() == "cli-probe.reverse"
             ));
@@ -3642,9 +3451,8 @@ async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
     let audit = Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &format!(
                 "{}\n{}",
@@ -3657,11 +3465,10 @@ async fn audit_records_carry_determining_policy_ids_and_the_policy_digest() {
             "cli-probe.upper",
             set("cli-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["caller", "other-caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_identities(callers(["caller", "other-caller"]))
+    .with_audit(&audit)
+    .build()
     .expect("the named policy validates");
     let digest = broker.policy_digest().to_owned();
     assert!(digest.starts_with("sha256:"));
@@ -3727,19 +3534,15 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
         ),
     ];
 
-    let error = Broker::new(
+    let error = TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.upper"),
             ["caller"],
         ),
         catalog(unrouted.clone()),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
-        BrokerLimits::default(),
     )
+    .build()
     .expect_err("strict startup refuses a set naming no loaded route");
     assert!(matches!(
         error,
@@ -3747,20 +3550,15 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
             if capability.as_str() == "gh.pull-request.read"
     ));
 
-    let (broker, warnings) = Broker::start(
+    let (broker, warnings) = TestBroker::new(
         probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
         probe_engine(
             &probe_policy("caller", "provider-test", "cli-probe.upper"),
             ["caller"],
         ),
         catalog(unrouted),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound")),
-        BrokerLimits::default(),
-        Leniency::Tolerant,
     )
+    .start(Leniency::Tolerant)
     .expect("tolerating an unrouted constraint set starts");
 
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -3788,24 +3586,11 @@ async fn tolerating_a_constraint_set_that_routes_nowhere_drops_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn command_words_are_filtered_by_policy_and_unknown_words_are_refused() {
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = Broker::start(
-        probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.upper"),
-            ["caller", "stranger"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
-        Leniency::Strict,
-    )
-    .expect("broker starts");
+    let (broker, _) = TestBroker::cli_probe_upper(["caller", "stranger"])
+        .await
+        .with_audit(&audit)
+        .start(Leniency::Strict)
+        .expect("broker starts");
 
     assert_eq!(
         broker.command_words(&session("caller", "provider-test")),
@@ -3843,26 +3628,45 @@ async fn command_words_are_filtered_by_policy_and_unknown_words_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_installed_but_ungranted_word_renders_only_its_word_at_exit_127() {
+    let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
+    let (broker, _) = TestBroker::cli_probe_upper(["caller", "stranger"])
+        .await
+        .with_audit(&audit)
+        .start(Leniency::Strict)
+        .expect("broker starts");
+    let stranger = session("stranger", "provider-test");
+    for argv in [
+        vec!["--help".to_owned()],
+        vec!["--not-valid".to_owned()],
+        Vec::new(),
+    ] {
+        let outcome = broker
+            .run_command(&stranger, None, None, "probe", &argv, false)
+            .await
+            .expect("an installed ungranted word is rendered before parsing");
+        assert_eq!(
+            outcome,
+            CommandRunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: "dekopon-shell: probe: not granted in this conversation\n".to_owned(),
+                status: 127,
+            }
+        );
+    }
+    assert!(broker.command_words(&stranger).is_empty());
+    assert!(broker.command_word_help(&stranger).is_empty());
+    assert!(audit.records().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_command_word_is_refused_without_running_anything() {
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = Broker::start(
-        probe_registry(BrokerHostLimits::default()).await,
-        principal("broker-test"),
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.upper"),
-            ["caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
-        Leniency::Strict,
-    )
-    .expect("broker starts");
+    let (broker, _) = TestBroker::cli_probe_upper(["caller"])
+        .await
+        .with_audit(&audit)
+        .start(Leniency::Strict)
+        .expect("broker starts");
 
     let error = broker
         .run_command(
@@ -3875,10 +3679,10 @@ async fn an_unknown_command_word_is_refused_without_running_anything() {
         )
         .await
         .expect_err("no loaded provider declares this word");
-    assert!(
-        format!("{error}").contains("gh"),
-        "the refusal names the word: {error}"
-    );
+    let dekopon_broker_host::BrokerHostError::UnknownCommandWord { word } = error else {
+        panic!("the unknown word has a typed refusal");
+    };
+    assert_eq!(word, "gh");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3895,20 +3699,19 @@ async fn a_command_word_renders_help_and_reads_the_piped_value_through_the_broke
     .await
     .expect("cli-probe fixture loads");
     let audit = Arc::new(InMemoryAuditLog::new(4).expect("valid audit bound"));
-    let (broker, _) = Broker::start(
+    let (broker, _) = TestBroker::new(
         registry,
-        principal("broker-test"),
-        engine("", ["caller"], [("cli-probe.upper", "cli-probe")]),
+        probe_engine(
+            &probe_policy("caller", "provider-test", "cli-probe.upper"),
+            ["caller"],
+        ),
         catalog([(
             "cli-probe.upper",
             set("cli-probe", ExecutionConstraints::default()),
         )]),
-        CredentialStore::empty(),
-        callers(["caller"]),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
-        Leniency::Strict,
     )
+    .with_audit(&audit)
+    .start(Leniency::Strict)
     .expect("broker starts");
     let caller = session("caller", "provider-test");
 
@@ -3983,7 +3786,10 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
         LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     let mappings = [
         (subject(SLACK_SUBJECT), principal("caller")),
-        (subject("slack.t0123abc.c0123abc"), principal("space")),
+        (
+            subject("drn:slack:channel:t0123abc:c0123abc"),
+            principal("space"),
+        ),
     ];
     let world = PolicyWorld::new(
         [principal("caller"), principal("space")],
@@ -3997,22 +3803,20 @@ async fn a_spaces_request_forbid_stops_http_before_the_network() {
     let policy = r#"@id("both") permit(principal, action, resource);
         @id("space-request") forbid(principal == Dekopon::Principal::"space", action == Dekopon::Action::"http-probe.fetch", resource) when { context has request };"#;
     let audit = Arc::new(InMemoryAuditLog::new(32).expect("audit"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         PolicyEngine::new(policy, &world).expect("policy"),
         catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(server.authority())),
         )]),
-        CredentialStore::empty(),
-        IdentityDirectory::new(mappings).expect("directory"),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_identities(IdentityDirectory::new(mappings).expect("directory"))
+    .with_audit(&audit)
+    .build()
     .expect("broker");
     let claim = Attestation::for_chat(
-        subject(SLACK_SUBJECT),
+        dekopon_core::AttestedSubject::one(subject(SLACK_SUBJECT)).expect("one-form subject"),
         agent("provider-test"),
         dekopon_broker::ChatScopeClaim {
             participant: None,
@@ -4071,7 +3875,10 @@ async fn a_space_only_policy_error_records_its_id() {
         LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     let mappings = [
         (subject(SLACK_SUBJECT), principal("caller")),
-        (subject("slack.t0123abc.c0123abc"), principal("space")),
+        (
+            subject("drn:slack:channel:t0123abc:c0123abc"),
+            principal("space"),
+        ),
     ];
     let world = PolicyWorld::new(
         [principal("caller"), principal("space")],
@@ -4085,22 +3892,20 @@ async fn a_space_only_policy_error_records_its_id() {
     let policy = r#"@id("both") permit(principal, action, resource);
         @id("space-error") forbid(principal == Dekopon::Principal::"space", action == Dekopon::Action::"http-probe.fetch", resource) when { context has request } when { 9223372036854775807 + 1 > 0 };"#;
     let audit = Arc::new(InMemoryAuditLog::new(32).expect("audit"));
-    let broker = Broker::new(
+    let broker = TestBroker::new(
         registry,
-        principal("broker-test"),
         PolicyEngine::new(policy, &world).expect("policy"),
         catalog([(
             "http-probe.fetch",
             set("http-probe", loopback_constraints(server.authority())),
         )]),
-        CredentialStore::empty(),
-        IdentityDirectory::new(mappings).expect("directory"),
-        Arc::clone(&audit),
-        BrokerLimits::default(),
     )
+    .with_identities(IdentityDirectory::new(mappings).expect("directory"))
+    .with_audit(&audit)
+    .build()
     .expect("broker");
     let claim = Attestation::for_chat(
-        subject(SLACK_SUBJECT),
+        dekopon_core::AttestedSubject::one(subject(SLACK_SUBJECT)).expect("one-form subject"),
         agent("provider-test"),
         dekopon_broker::ChatScopeClaim {
             participant: None,

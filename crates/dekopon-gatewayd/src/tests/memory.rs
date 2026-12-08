@@ -23,25 +23,8 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
         );
         return;
     }
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let telemetry = dekopon_telemetry::Install::new(dekopon_telemetry::Console {
         format: dekopon_telemetry::ConsoleFormat::Json,
         writer: dekopon_telemetry::ConsoleWriter::Stderr,
@@ -123,6 +106,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
     generated.source = Some(AssetSourceRef::Generated {
         capability: "image.generate".into(),
         invocation: "synthetic".into(),
+        derivation: None,
     });
     let registered = store.assets_for(
         &key,
@@ -176,7 +160,8 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         (Summarize, Summarize, None, Everything, vec![0, 0, 0, 0]),
         (Summarize, Summarize, Some(plan), ExchangesOnly, vec![]),
     ] {
-        let planned = plan.is_some() && keep == Everything;
+        let keeps_everything = matches!(keep, Everything);
+        let planned = plan.is_some() && keeps_everything;
         journal
             .append(
                 &stem,
@@ -206,7 +191,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         for asset in &head.arrived {
             assert!(asset.summaries.iter().all(|slot| *slot == Slot::Queued));
         }
-        if keep == Everything {
+        if keeps_everything {
             assert_eq!(
                 head.arrived
                     .iter()
@@ -216,7 +201,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
                     (1, 1, AssetKind::Image, Some(3)),
                     (2, 2, AssetKind::TextDocument, Some(3)),
                     (4, 3, AssetKind::BinaryDocument, Some(3)),
-                    (5, 4, AssetKind::Other, Some(3))
+                    (5, 4, AssetKind::Video, Some(3))
                 ]
             );
             let records = journal_records(&journal_path(dir.path(), &stem));
@@ -1587,6 +1572,236 @@ fn reasoning_details(body: &Value) -> Vec<Value> {
         .collect()
 }
 
+#[derive(Clone, Debug, Default)]
+struct MeterLogSink(Arc<Mutex<Vec<opentelemetry_sdk::logs::SdkLogRecord>>>);
+
+impl opentelemetry_sdk::logs::LogExporter for MeterLogSink {
+    async fn export(
+        &self,
+        batch: opentelemetry_sdk::logs::LogBatch<'_>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.lock().extend(
+            batch
+                .iter()
+                .filter(|(record, _)| record.target().is_some_and(|target| target == "meter"))
+                .map(|(record, _)| record.clone()),
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_only_restart_preserves_the_openrouter_history_prefix() {
+    use crate::config::memory::JournalProjection::NativeOnly;
+
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let vendor = vendor(vec![
+        router_answer("first answer"),
+        router_answer("second answer"),
+    ])
+    .await;
+    let router = Arc::new(Router::new(&vendor));
+    let mut route = router_route(recall_window(RecallSource::Journal));
+    let knobs = route.memory_knobs.as_mut().unwrap();
+    knobs.journal_projection = NativeOnly;
+    knobs.hot_turns = std::num::NonZeroUsize::MIN;
+    let driver = Arc::new(RecordingDriver::default());
+
+    for (index, text) in ["first question", "second question"]
+        .into_iter()
+        .enumerate()
+    {
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::<Router>::clone(&router),
+            journal_dir.path(),
+        );
+        if index == 0 {
+            let journal = runner.journal.as_ref().unwrap();
+            for original in ["older original", "newer original"] {
+                append_captured(
+                    journal,
+                    &dev_stem(),
+                    &["cli-probe.upper"],
+                    &captured(original, Some("saved answer")),
+                );
+            }
+        }
+        let mut inbound = message(text);
+        inbound.message_id = MessageId::Native(format!("native-restart-{index}"));
+        run_session(
+            runner,
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let bodies = vendor.bodies.lock();
+    let [first, second] = bodies.as_slice() else {
+        panic!("expected two OpenRouter requests");
+    };
+    let old = first["messages"].as_array().unwrap();
+    let new = second["messages"].as_array().unwrap();
+    assert_eq!(&old[..old.len() - 1], &new[..old.len() - 1]);
+    for text in ["older original", "newer original", "first answer"] {
+        assert!(new.iter().any(|message| message.to_string().contains(text)));
+    }
+    assert_eq!(driver.replies(), ["first answer", "second answer"]);
+}
+
+#[tokio::test]
+async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
+    if std::env::var_os("DEKOPON_TEST_COMPLETION_SUBSCRIBER").is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::memory::openrouter_calls_export_known_cache_counts_and_session_coordinates",
+            ])
+            .env("DEKOPON_TEST_COMPLETION_SUBSCRIBER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "subscriber test: stdout={} stderr={}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    }
+
+    use opentelemetry::{Value as SpanValue, logs::AnyValue};
+    use opentelemetry_sdk::logs::SdkLoggerProvider;
+
+    let (provider, exported) = exporting_provider();
+    let logs = MeterLogSink::default();
+    let telemetry = dekopon_telemetry::Install::new(dekopon_telemetry::Console {
+        format: dekopon_telemetry::ConsoleFormat::Json,
+        writer: dekopon_telemetry::ConsoleWriter::Stderr,
+        filter: dekopon_telemetry::ConsoleFilter::Directive("off".into()),
+    })
+    .with_traces(provider, "completion-test", crate::OTEL_TRACE_FILTER)
+    .with_logs(
+        SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build(),
+        "job=debug,meter=info",
+    )
+    .install()
+    .unwrap();
+    let cases = [("zero-cache", 0), ("positive-cache", 75)];
+    let mut responses = cases
+        .map(|(_, cached)| {
+            router_sse(json!({"model":"vendor/model",
+                "choices":[{"delta":{"content":"answered"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":100,"completion_tokens":12,
+                    "prompt_tokens_details":{"cached_tokens":cached,"cache_write_tokens":0},
+                    "completion_tokens_details":{"reasoning_tokens":0}}
+            }))
+        })
+        .to_vec();
+    responses.push(format!(
+        "data: {}\n\n",
+        json!({"model":"vendor/model","choices":[{"delta":{"content":"partial"}}]})
+    ));
+    let vendor = vendor(responses).await;
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let router = Arc::new(Router::new(&vendor));
+    let runner = journaled_runner(broker, Arc::<Router>::clone(&router), journal_dir.path());
+    let route = router_route(recall_window(RecallSource::Journal));
+    let driver = Arc::new(RecordingDriver::default());
+    for (id, _) in cases {
+        let mut message = message("answer this");
+        message.conversation.id = id.to_owned();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["answered", "answered"]);
+
+    let (_cancel, cancellation) = tokio::sync::watch::channel(false);
+    let model = router
+        .build_bound(
+            &route.model,
+            tokio::runtime::Handle::current(),
+            cancellation,
+        )
+        .unwrap();
+    let model = crate::metering::ChatProviderGovernor::wrap(
+        model,
+        &runner.metering,
+        &route.agent,
+        &route.model,
+    );
+    let cancelled = tokio::task::spawn_blocking(move || {
+        model.complete(
+            &[ModelMessage::user("stop after the first delta")],
+            &[],
+            &CompletionOptions::default(),
+            &mut |_| ControlFlow::Break(()),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(cancelled, Err(InferenceError::Cancelled)));
+    assert_eq!(vendor.bodies.lock().len(), 3);
+    telemetry.shutdown().unwrap();
+
+    let spans = exported.0.lock();
+    let completions = spans
+        .iter()
+        .filter(|span| span.name == "model.complete")
+        .collect::<Vec<_>>();
+    let logs = logs.0.lock();
+    assert_eq!(completions.len(), 3);
+    assert_eq!(logs.len(), 3);
+    for (index, (span, log)) in completions.iter().zip(logs.iter()).enumerate() {
+        let span_field = |name| {
+            span.attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == name)
+                .map(|attribute| &attribute.value)
+        };
+        let log_field = |name| {
+            log.attributes_iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| value)
+        };
+        let expected_cache = cases.get(index).map(|&(_, cached)| cached);
+        for (name, expected) in [
+            ("usage.cached_input_tokens", expected_cache),
+            ("usage.cache_write_tokens", expected_cache.map(|_| 0)),
+            ("usage.reasoning_output_tokens", expected_cache.map(|_| 0)),
+        ] {
+            assert_eq!(
+                span_field(name),
+                expected
+                    .map(|count| SpanValue::String(count.to_string().into()))
+                    .as_ref(),
+            );
+            assert_eq!(log_field(name), expected.map(AnyValue::Int).as_ref());
+        }
+        if let Some(&(id, _)) = cases.get(index) {
+            for (key, value) in [
+                ("gen_ai.agent.name", "reviewer"),
+                ("conversation.id", id),
+                ("conversation.kind", "directMessage"),
+            ] {
+                assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn opaque_replays_as_an_object_and_never_reaches_the_trace() {
     const SENTINEL: &str = "opaque-sentinel-7f3a";
@@ -1812,9 +2027,11 @@ fn followed(
     journal: &Path,
 ) -> (Arc<SessionRunner>, Arc<crate::follow::FollowTable>) {
     let mut runner = Arc::into_inner(journaled_runner(broker, models, journal)).unwrap();
-    let table = Arc::new(
-        crate::follow::FollowTable::load(Arc::clone(runner.journal.as_ref().unwrap())).unwrap(),
-    );
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     runner.follow = Some(Arc::clone(&table));
     (Arc::new(runner), table)
 }
@@ -1832,10 +2049,6 @@ fn dev_follow_key(route: &crate::routes::BoundRoute) -> String {
         &route.conversation,
         &message("").conversation.key(),
     )
-}
-
-fn marker_path(journal: &Path, key: &str) -> PathBuf {
-    journal.join(format!("{key}.followed"))
 }
 
 struct Held {
@@ -1893,10 +2106,12 @@ async fn a_follow_left_mid_turn_is_not_revived() {
     let (runner, table) = followed(broker, Arc::new(factory), journal_dir.path());
     assert!(table_slot.set(Arc::clone(&table)).is_ok());
     let driver = Arc::new(RecordingDriver::default());
+    let mut inbound = message("please stay");
+    inbound.conversation.kind = ConversationKind::Channel;
     run_session(
         runner,
         route,
-        message("please stay"),
+        inbound,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
@@ -1906,26 +2121,11 @@ async fn a_follow_left_mid_turn_is_not_revived() {
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
     );
-    assert!(!marker_path(journal_dir.path(), &key).exists());
-    let reloaded = crate::follow::FollowTable::load(Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap(),
-    ))
-    .unwrap();
-    assert_eq!(
-        reloaded.ticket(&key, SystemTime::now()),
-        crate::follow::FollowTicket::Absent
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_journal_write_precedes_delivery() {
     let route = follow_route();
-    let key = dev_follow_key(&route);
     let stem = dev_stem();
 
     let directory = temporary();
@@ -1963,7 +2163,6 @@ async fn no_journal_write_precedes_delivery() {
     })
     .await;
     assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(!marker_path(journal_dir.path(), &key).exists());
     held.release();
     session.await.unwrap();
     assert_eq!(driver.replies(), ["invited and pinned"]);
@@ -1973,7 +2172,6 @@ async fn no_journal_write_precedes_delivery() {
             .iter()
             .any(|line| line.get("p").is_some())
     );
-    assert!(marker_path(journal_dir.path(), &key).exists());
 
     let directory = temporary();
     let journal_dir = temporary();
@@ -2030,10 +2228,8 @@ async fn no_journal_write_precedes_delivery() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
     until("the task failure delivered", || driver.replies().len() == 1).await;
-    assert!(!marker_path(journal_dir.path(), &key).exists());
     held.release();
     session.await.unwrap();
-    assert!(marker_path(journal_dir.path(), &key).exists());
     assert!(!journal_path(journal_dir.path(), &stem).exists());
 }
 
@@ -2281,6 +2477,7 @@ async fn a_degrade_never_orphans_a_call() {
     let mut sent = 0;
     loop {
         let projected = crate::memory::project::project(&crate::memory::project::ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior: &[],
@@ -2376,7 +2573,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
         journal
             .recall(
                 &stem,
-                grant,
+                &crate::memory::journal::records::Audience::Grant(grant.clone()),
                 recall_window(RecallSource::Journal),
                 SystemTime::now(),
             )
@@ -2387,7 +2584,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             &journal,
             stem.clone(),
             crate::memory::journal::tools::Admission {
-                grant: grant.clone(),
+                audience: crate::memory::journal::records::Audience::Grant(grant.clone()),
                 horizon_ms: 0,
                 sealed_at_ms,
             },
@@ -2646,7 +2843,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         &world.journal,
         world.stem.clone(),
         Admission {
-            grant: fixture().grant,
+            audience: crate::memory::journal::records::Audience::Grant(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -2668,6 +2865,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     let snapshot = world.snapshot();
     let make_projection = |prior| {
         project(&ProjectionInput {
+            projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
             prior,

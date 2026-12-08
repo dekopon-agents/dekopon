@@ -3,8 +3,8 @@ broker:
     inline: ""
   configDirectory:
     configMap: dekopon-broker-d
-  credentials:
-    existingSecret: dekopon-broker-credentials
+  secretMap:
+    existingSecret: dekopon-broker-secret-map
 
 gateway:
   enabled: true
@@ -14,12 +14,15 @@ gateway:
     existingConfigMap: dekopon-agents
     existingConfigMapKey: dekopon.yaml
   skills:
-    configMap: dekopon-skills
-    items:
-      - key: review-skill
-        path: pull-request-review/SKILL.md
-      - key: review-reference
-        path: pull-request-review/references/review.cjs
+    gh:
+      configMap: dekopon-skill-gh
+    pull-request-review:
+      configMap: dekopon-skill-pull-request-review
+      items:
+        - key: SKILL.md
+          path: SKILL.md
+        - key: review-reference
+          path: references/review.cjs
 
 drainBudget:
   assumedBrokerShutdownGraceMs: 120000
@@ -29,4 +32,4 @@ console:
   enabled: true
   image:
     tag: v0.1.0
-  subject: discord.1
+  subject: drn:discord:user::1

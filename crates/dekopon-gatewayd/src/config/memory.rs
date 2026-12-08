@@ -14,11 +14,30 @@ pub(crate) const ATTACHMENT_QUEUE_DIVISOR: usize = 2;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemorySettings {
     #[serde(default)]
+    pub journal_projection: JournalProjection,
+    #[serde(default)]
     pub retention: Retention,
     #[serde(default)]
     pub summaries: SummaryEngine,
     #[serde(default)]
     pub agents: BTreeMap<AgentId, AgentMemory>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum JournalProjection {
+    #[default]
+    Ladder,
+    NativeOnly,
+}
+
+impl JournalProjection {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ladder => "ladder",
+            Self::NativeOnly => "nativeOnly",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,7 +181,7 @@ impl AttachmentSummaries {
         match match kind {
             AssetKind::Image => self.images,
             AssetKind::TextDocument | AssetKind::BinaryDocument => self.documents,
-            AssetKind::Other => Toggle::Off,
+            AssetKind::Audio | AssetKind::Video | AssetKind::Other => Toggle::Off,
         } {
             Toggle::Off => false,
             Toggle::Summarize => true,
@@ -214,7 +233,6 @@ pub struct Decider {
     pub require_probabilities: bool,
 }
 
-/// The route-level memory keys that override the agent's; each is optional on both.
 #[derive(Clone, Debug, Default)]
 pub struct KnobOverrides {
     pub hot_turns: Option<NonZeroUsize>,
@@ -276,6 +294,7 @@ pub enum Selection {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryKnobs {
+    pub journal_projection: JournalProjection,
     pub hot_turns: NonZeroUsize,
     pub summaries: Option<ResolvedSummaries>,
     pub capture_max_item_bytes: NonZeroU32,
@@ -372,6 +391,7 @@ pub fn resolve_settings(
 }
 
 pub struct KnobInputs<'a> {
+    pub journal_projection: JournalProjection,
     pub route: &'a KnobOverrides,
     pub agent: Option<&'a AgentMemory>,
     pub max_turns: usize,
@@ -465,6 +485,7 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
         }
     };
     Ok(MemoryKnobs {
+        journal_projection: inputs.journal_projection,
         hot_turns,
         summaries,
         capture_max_item_bytes,
@@ -520,6 +541,7 @@ mod tests {
                 ..KnobOverrides::default()
             };
             let resolved = resolve_knobs(&KnobInputs {
+                journal_projection: JournalProjection::Ladder,
                 route: &route,
                 agent: Some(&agent),
                 max_turns: 4,

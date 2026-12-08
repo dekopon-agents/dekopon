@@ -1,24 +1,24 @@
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
-    collections::{HashMap, HashSet},
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::HashMap,
+    sync::{Arc, Weak, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_broker_protocol::ConversationMatch;
-use dekopon_process::TreeContext;
+use dekopon_broker_protocol::{ConversationMatch, SendDecision, SendGate};
+use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
     Streams,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
+use tokio::sync::{RwLock, watch};
 
 use crate::{
-    journal::{FollowMarker, Journal, JournalError},
+    journal::FollowMarker,
+    store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId},
 };
 
@@ -26,10 +26,12 @@ const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
 const QUIET: Duration = Duration::from_secs(30);
 const MAX_WAIT: Duration = Duration::from_secs(120);
+pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
 
 struct Pending {
+    invitation: u64,
     message: InboundMessage,
-    speakers: Vec<dekopon_core::ExternalSubject>,
+    speakers: Vec<dekopon_core::Subject>,
     text: String,
     first: tokio::time::Instant,
     latest: tokio::time::Instant,
@@ -44,18 +46,26 @@ impl Debounce {
     pub(crate) fn offer(
         &mut self,
         key: String,
+        invitation: u64,
         message: InboundMessage,
         now: tokio::time::Instant,
     ) -> bool {
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|pending| pending.invitation != invitation)
+        {
+            self.pending.remove(&key);
+        }
         if let Some(pending) = self.pending.get_mut(&key) {
             let speaker = pending
                 .speakers
                 .iter()
-                .position(|subject| subject == &message.subject);
+                .position(|subject| subject == message.subject.name());
             let label = speaker.unwrap_or(pending.speakers.len()) + 1;
             if pending.text.len() < MAX_INBOUND_TEXT_BYTES {
                 if speaker.is_none() {
-                    pending.speakers.push(message.subject.clone());
+                    pending.speakers.push(message.subject.name().clone());
                 }
                 pending
                     .text
@@ -76,7 +86,8 @@ impl Debounce {
         self.pending.insert(
             key,
             Pending {
-                speakers: vec![message.subject.clone()],
+                invitation,
+                speakers: vec![message.subject.name().clone()],
                 text: crate::transport::bound_inbound(&format!(
                     "[follow speaker 1]\n{}",
                     message.text
@@ -89,11 +100,11 @@ impl Debounce {
         true
     }
 
-    pub(crate) fn cancel(&mut self, key: &str, subject: &dekopon_core::ExternalSubject) {
+    pub(crate) fn cancel(&mut self, key: &str, subject: &dekopon_core::Subject) {
         if self
             .pending
             .get(key)
-            .is_some_and(|pending| &pending.message.subject == subject)
+            .is_some_and(|pending| pending.message.subject.name() == subject)
         {
             self.pending.remove(key);
         }
@@ -122,7 +133,7 @@ impl Debounce {
             .map(|mut pending| {
                 pending.message.text = pending.text;
                 if let MessageId::Native(id) = pending.message.message_id {
-                    pending.message.message_id = MessageId::Follow(id);
+                    pending.message.message_id = MessageId::Follow(id, pending.invitation);
                 }
                 pending.message
             })
@@ -132,18 +143,96 @@ impl Debounce {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FollowTicket {
-    Active { until_ms: u64 },
+    Active { until_ms: u64, invitation: u64 },
     Lapsed,
     Absent,
+}
+
+impl FollowTicket {
+    pub(crate) fn invitation(self) -> Option<u64> {
+        match self {
+            Self::Active { invitation, .. } => Some(invitation),
+            Self::Absent | Self::Lapsed => None,
+        }
+    }
+
+    pub(crate) fn admits(self, message: &MessageId) -> bool {
+        matches!((self, message), (Self::Active { invitation, .. }, MessageId::Follow(_, accepted)) if invitation == *accepted)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MarkerSeq(u64);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FollowHome {
+    Conversation(ConversationKey),
+    Retained,
+    Memory,
+}
+
+#[derive(Clone)]
 struct Marked {
+    invitation: MarkerSeq,
     marker: FollowMarker,
     seq: MarkerSeq,
+    home: FollowHome,
+    writes: Arc<RwLock<()>>,
+    stopping: Weak<watch::Sender<()>>,
+    cancel: CancelHandle,
+    signal: CancelSignal,
+}
+
+#[derive(Clone)]
+pub(crate) struct RunningInvitation {
+    pub(crate) key: String,
+    pub(crate) id: u64,
+    pub(crate) signal: CancelSignal,
+    pub(crate) gate: SendGate,
+}
+
+pub(crate) struct GroupStop {
+    writes: Arc<RwLock<()>>,
+    pub(crate) invitation: u64,
+    _pending: Arc<watch::Sender<()>>,
+}
+
+impl GroupStop {
+    pub(crate) async fn drain_writes(&self) {
+        drop(self.writes.write().await);
+    }
+
+    pub(crate) async fn suspend<'a>(
+        &'a self,
+        table: &FollowTable,
+        key: &str,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'a, ()>> {
+        let exclusive = self.writes.write().await;
+        table
+            .suspend_invitation(key, self.invitation)
+            .then_some(exclusive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FollowError {
+    Store,
+    Full,
+    Leaving,
+    Absent,
+    Clock,
+}
+
+impl FollowError {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Store => "store",
+            Self::Full => "over-capacity",
+            Self::Leaving => "leaving",
+            Self::Absent => "absent",
+            Self::Clock => "clock",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -166,24 +255,22 @@ impl LeaveCause {
 }
 
 pub(crate) struct FollowTable {
-    journal: Arc<Journal>,
+    store: Option<Arc<DurableStore>>,
     resident: Mutex<HashMap<String, Marked>>,
     written: Mutex<HashMap<String, MarkerSeq>>,
-    writer: Mutex<HashSet<String>>,
+    leaving: Mutex<HashMap<String, Marked>>,
     disk: Mutex<()>,
     next_seq: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     sweeping: AtomicBool,
 }
 
-/// An invite accepted in memory during a turn; its marker is written after delivery, and only
-/// while it is still the key's newest marker.
 #[must_use]
 pub(crate) struct PendingFollow {
     table: Arc<FollowTable>,
     key: String,
     marked: Marked,
-    lapsed: Vec<String>,
+    lapsed: Vec<(String, FollowHome)>,
     route: usize,
 }
 
@@ -191,13 +278,13 @@ impl PendingFollow {
     pub(crate) fn write(self) {
         let table = &self.table;
         let _disk = table.disk.lock();
-        for old in &self.lapsed {
+        for (old, home) in &self.lapsed {
             if table.resident.lock().contains_key(old) {
                 continue;
             }
             #[cfg(test)]
             table.sweeping.store(true, Ordering::Release);
-            let removed = table.journal.remove_follow(old);
+            let removed = table.persist(old, home, Persist::Unfollow);
             #[cfg(test)]
             table.sweeping.store(false, Ordering::Release);
             if removed.is_ok() {
@@ -209,10 +296,14 @@ impl PendingFollow {
             .lock()
             .get(&self.key)
             .is_some_and(|marked| marked.seq == self.marked.seq);
-        if !current || table.writer.lock().contains(&self.key) {
+        if !current || table.leaving.lock().contains_key(&self.key) {
             return;
         }
-        match table.journal.write_follow(&self.key, self.marked.marker) {
+        match table.persist(
+            &self.key,
+            &self.marked.home,
+            Persist::Follow(self.marked.marker),
+        ) {
             Ok(()) => {
                 table
                     .written
@@ -239,37 +330,112 @@ impl PendingFollow {
     }
 }
 
+enum Persist {
+    Follow(FollowMarker),
+    Unfollow,
+}
+
 impl FollowTable {
-    pub(crate) fn load(journal: Arc<Journal>) -> Result<Self, JournalError> {
+    pub(crate) fn active_invitations(&self, now: SystemTime) -> Arc<[u64]> {
+        self.resident
+            .lock()
+            .values()
+            .filter(|entry| millis(now) < entry.marker.until_ms)
+            .map(|entry| entry.invitation.0)
+            .collect::<Vec<_>>()
+            .into()
+    }
+    pub(crate) fn restored(
+        store: Option<Arc<DurableStore>>,
+        follows: Vec<(FollowHome, FollowRow)>,
+        now: SystemTime,
+    ) -> Self {
         let mut resident = HashMap::new();
         let mut written = HashMap::new();
-        for (index, (key, marker)) in journal.load_follow(MAX_TICKETS)?.into_iter().enumerate() {
-            let seq = MarkerSeq(index as u64);
-            resident.insert(key.clone(), Marked { marker, seq });
-            written.insert(key, seq);
+        let mut live: Vec<_> = follows
+            .into_iter()
+            .filter(|(_, row)| row.marker.until_ms > millis(now))
+            .collect();
+        live.sort_by_key(|(_, row)| std::cmp::Reverse(row.marker.until_ms));
+        for (home, row) in live {
+            if resident.len() == MAX_TICKETS {
+                break;
+            }
+            if resident.contains_key(&row.key) {
+                continue;
+            }
+            let seq = MarkerSeq(resident.len() as u64);
+            let (cancel, signal) = CancelSignal::pair();
+            resident.insert(
+                row.key.clone(),
+                Marked {
+                    invitation: seq,
+                    marker: row.marker,
+                    seq,
+                    home,
+                    writes: Arc::default(),
+                    stopping: Weak::new(),
+                    cancel,
+                    signal,
+                },
+            );
+            written.insert(row.key, seq);
         }
-        Ok(Self {
+        Self {
             next_seq: std::sync::atomic::AtomicU64::new(resident.len() as u64),
             resident: Mutex::new(resident),
             written: Mutex::new(written),
-            writer: Mutex::new(HashSet::new()),
+            leaving: Mutex::new(HashMap::new()),
             disk: Mutex::new(()),
             #[cfg(test)]
             sweeping: AtomicBool::new(false),
-            journal,
-        })
+            store,
+        }
     }
 
-    fn mark(&self, now: SystemTime) -> Result<Marked, JournalError> {
+    fn persist(&self, key: &str, home: &FollowHome, persist: Persist) -> Result<(), FollowError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let result = match (home, persist) {
+            (FollowHome::Memory, _) => Ok(()),
+            (FollowHome::Conversation(conversation), Persist::Follow(marker)) => {
+                store.commit(vec![(
+                    conversation.clone(),
+                    Change::Follow(FollowRow {
+                        key: key.to_owned(),
+                        marker,
+                    }),
+                )])
+            }
+            (FollowHome::Conversation(conversation), Persist::Unfollow) => store.commit(vec![(
+                conversation.clone(),
+                Change::Unfollow {
+                    follow: key.to_owned(),
+                },
+            )]),
+            (FollowHome::Retained, Persist::Unfollow) => store.forget_retained_follow(key),
+            (FollowHome::Retained, Persist::Follow(marker)) => store.retain_follow(key, marker),
+        };
+        result.map_err(|StoreFailed| FollowError::Store)
+    }
+
+    fn mark(&self, now: SystemTime, home: FollowHome) -> Result<Marked, FollowError> {
         let at_ms = millis(now);
         let until_ms = at_ms
             .checked_add(LAPSE.as_millis() as u64)
-            .ok_or(JournalError::Io {
-                kind: io::ErrorKind::InvalidInput,
-            })?;
+            .ok_or(FollowError::Clock)?;
+        let seq = MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
+        let (cancel, signal) = CancelSignal::pair();
         Ok(Marked {
+            invitation: seq,
             marker: FollowMarker { at_ms, until_ms },
-            seq: MarkerSeq(self.next_seq.fetch_add(1, Ordering::Relaxed)),
+            seq,
+            home,
+            writes: Arc::default(),
+            stopping: Weak::new(),
+            cancel,
+            signal,
         })
     }
 
@@ -277,35 +443,117 @@ impl FollowTable {
         match self.resident.lock().get(key) {
             Some(marked) if millis(now) < marked.marker.until_ms => FollowTicket::Active {
                 until_ms: marked.marker.until_ms,
+                invitation: marked.invitation.0,
             },
             Some(_) => FollowTicket::Lapsed,
             None => FollowTicket::Absent,
         }
     }
 
-    /// Never takes `disk`: `refresh` and `leave` hold it across the journal lock, so a `stay`
-    /// that took it could wait behind another conversation's maintenance.
+    pub(crate) fn running_invitation(
+        self: &Arc<Self>,
+        key: String,
+        id: u64,
+    ) -> Option<RunningInvitation> {
+        let resident = self.resident.lock();
+        let marked = resident.get(&key).filter(|entry| {
+            entry.invitation.0 == id && millis(SystemTime::now()) < entry.marker.until_ms
+        })?;
+        let table = Arc::clone(self);
+        let room = key.clone();
+        let gate = SendGate::new(Arc::clone(&marked.writes), move || {
+            let resident = table.resident.lock();
+            let Some(entry) = resident.get(&room).filter(|entry| {
+                entry.invitation.0 == id && millis(SystemTime::now()) < entry.marker.until_ms
+            }) else {
+                return SendDecision::Ended;
+            };
+            match entry.stopping.upgrade() {
+                Some(stop) => SendDecision::Pending(stop.subscribe()),
+                None => SendDecision::Admit,
+            }
+        });
+        Some(RunningInvitation {
+            key,
+            id,
+            signal: marked.signal.clone(),
+            gate,
+        })
+    }
+
+    pub(crate) fn begin_group_stop(
+        &self,
+        key: &str,
+        expected: u64,
+        now: SystemTime,
+    ) -> Option<GroupStop> {
+        let mut resident = self.resident.lock();
+        let marked = resident.get_mut(key)?;
+        let invitation = marked.invitation.0;
+        if marked.marker.until_ms <= millis(now) || expected != invitation {
+            return None;
+        }
+        let pending = marked.stopping.upgrade().unwrap_or_else(|| {
+            let pending = Arc::new(watch::Sender::new(()));
+            marked.stopping = Arc::downgrade(&pending);
+            pending
+        });
+        Some(GroupStop {
+            invitation,
+            writes: Arc::clone(&marked.writes),
+            _pending: pending,
+        })
+    }
+
+    pub(crate) async fn wait_for_group_stop(&self, key: &str) {
+        loop {
+            let mut waiting = {
+                let leaving = self.leaving.lock();
+                let resident = self.resident.lock();
+                let Some(pending) = leaving
+                    .get(key)
+                    .or_else(|| resident.get(key))
+                    .and_then(|marked| marked.stopping.upgrade())
+                else {
+                    return;
+                };
+                pending.subscribe()
+            };
+            let _decision = waiting.changed().await;
+        }
+    }
+
     pub(crate) fn stay(
         self: &Arc<Self>,
         key: &str,
+        home: FollowHome,
         now: SystemTime,
         route: usize,
-    ) -> Result<PendingFollow, JournalError> {
-        let marked = self.mark(now)?;
-        let writer = self.writer.lock();
-        if writer.contains(key) {
-            return Err(JournalError::Io {
-                kind: io::ErrorKind::PermissionDenied,
-            });
+        expected: Option<u64>,
+    ) -> Result<PendingFollow, FollowError> {
+        let mut marked = self.mark(now, home)?;
+        let leaving = self.leaving.lock();
+        if leaving.contains_key(key) {
+            return Err(FollowError::Leaving);
         }
         let mut resident = self.resident.lock();
-        let lapsed: Vec<String> = resident
+        if let Some(expected) = expected
+            && !resident.get(key).is_some_and(|entry| {
+                entry.invitation.0 == expected && millis(now) < entry.marker.until_ms
+            })
+        {
+            return Err(FollowError::Absent);
+        }
+        let lapsed: Vec<(String, FollowHome)> = resident
             .iter()
             .filter(|(_, marked)| marked.marker.until_ms <= millis(now))
-            .map(|(key, _)| key.clone())
+            .map(|(key, marked)| (key.clone(), marked.home.clone()))
             .collect();
-        for old in &lapsed {
-            if resident.remove(old).is_some() {
+        for (old, _) in &lapsed {
+            if let Some(removed) = resident.remove(old) {
+                if let Some(pending) = removed.stopping.upgrade() {
+                    pending.send_replace(());
+                }
                 tracing::info!(
                     audit.event = "gateway.follow",
                     operation = "banished",
@@ -314,12 +562,17 @@ impl FollowTable {
                 );
             }
         }
-        if !resident.contains_key(key) && resident.len() + writer.len() >= MAX_TICKETS {
-            return Err(JournalError::Io {
-                kind: io::ErrorKind::OutOfMemory,
-            });
+        if !resident.contains_key(key) && resident.len() + leaving.len() >= MAX_TICKETS {
+            return Err(FollowError::Full);
         }
-        resident.insert(key.to_owned(), marked);
+        if let Some(active) = resident.get(key) {
+            marked.invitation = active.invitation;
+            marked.writes.clone_from(&active.writes);
+            marked.stopping.clone_from(&active.stopping);
+            marked.cancel.clone_from(&active.cancel);
+            marked.signal.clone_from(&active.signal);
+        }
+        resident.insert(key.to_owned(), marked.clone());
         Ok(PendingFollow {
             table: Arc::clone(self),
             key: key.to_owned(),
@@ -329,25 +582,39 @@ impl FollowTable {
         })
     }
 
-    pub(crate) fn refresh(&self, key: &str, now: SystemTime) -> Result<(), JournalError> {
+    pub(crate) fn refresh(
+        &self,
+        key: &str,
+        now: SystemTime,
+        expected: Option<u64>,
+    ) -> Result<(), FollowError> {
         let _disk = self.disk.lock();
-        if self.writer.lock().contains(key)
-            || !matches!(self.ticket(key, now), FollowTicket::Active { .. })
-        {
-            return Err(JournalError::Io {
-                kind: io::ErrorKind::NotFound,
-            });
-        }
-        let marked = self.mark(now)?;
-        match self.journal.write_follow(key, marked.marker) {
+        let current = self.resident.lock().get(key).cloned();
+        let Some(current) = current.filter(|current| {
+            expected.is_none_or(|id| current.invitation.0 == id)
+                && !self.leaving.lock().contains_key(key)
+                && millis(now) < current.marker.until_ms
+        }) else {
+            return Err(FollowError::Absent);
+        };
+        let mut marked = self.mark(now, current.home)?;
+        marked.invitation = current.invitation;
+        marked.writes.clone_from(&current.writes);
+        marked.cancel.clone_from(&current.cancel);
+        marked.signal.clone_from(&current.signal);
+        match self.persist(key, &marked.home, Persist::Follow(marked.marker)) {
             Ok(()) => {
-                if self.writer.lock().contains(key) {
-                    return Err(JournalError::Io {
-                        kind: io::ErrorKind::PermissionDenied,
-                    });
+                if self.leaving.lock().contains_key(key) {
+                    return Err(FollowError::Leaving);
                 }
-                self.resident.lock().insert(key.to_owned(), marked);
                 self.written.lock().insert(key.to_owned(), marked.seq);
+                let mut resident = self.resident.lock();
+                if let Some(entry) = resident.get_mut(key)
+                    && entry.seq == current.seq
+                {
+                    marked.stopping.clone_from(&entry.stopping);
+                    *entry = marked;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -363,24 +630,77 @@ impl FollowTable {
         }
     }
 
-    pub(crate) fn leave(&self, key: &str) -> Result<(), JournalError> {
+    pub(crate) fn leave(&self, key: &str) -> Result<(), FollowError> {
         self.suspend(key);
         let _disk = self.disk.lock();
-        self.journal.remove_follow(key)?;
+        self.persist_leave(key, None)
+    }
+
+    pub(crate) fn finish_group_stop(&self, key: &str, invitation: u64) -> Result<(), FollowError> {
+        let _disk = self.disk.lock();
+        self.persist_leave(key, Some(invitation))
+    }
+
+    fn persist_leave(&self, key: &str, expected: Option<u64>) -> Result<(), FollowError> {
+        let home = self.leaving.lock().get(key).and_then(|marked| {
+            expected
+                .is_none_or(|id| id == marked.invitation.0)
+                .then(|| marked.home.clone())
+        });
+        let Some(home) = home else {
+            return Ok(());
+        };
+        if let Some(store) = &self.store {
+            let owner = match &home {
+                FollowHome::Conversation(owner) => Some(owner),
+                FollowHome::Retained | FollowHome::Memory => None,
+            };
+            store
+                .leave_follow(key, owner)
+                .map_err(|StoreFailed| FollowError::Store)?;
+        }
         self.written.lock().remove(key);
-        let mut writer = self.writer.lock();
-        writer.remove(key);
-        self.resident.lock().remove(key);
+        if let Some(removed) = self.leaving.lock().remove(key)
+            && let Some(stopping) = removed.stopping.upgrade()
+        {
+            stopping.send_replace(());
+        }
         Ok(())
     }
 
     pub(crate) fn suspend(&self, key: &str) -> bool {
-        let mut writer = self.writer.lock();
-        let removed = self.resident.lock().remove(key).is_some();
-        if removed {
-            writer.insert(key.to_owned());
+        self.suspend_if(key, |_| true)
+    }
+
+    pub(crate) fn suspend_invitation(&self, key: &str, invitation: u64) -> bool {
+        self.suspend_if(key, |entry| {
+            if entry.invitation.0 == invitation {
+                entry.cancel.cancel();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
+        self.suspend_if(key, |entry| entry.marker.until_ms <= millis(now))
+    }
+
+    fn suspend_if(&self, key: &str, eligible: impl FnOnce(&Marked) -> bool) -> bool {
+        let mut leaving = self.leaving.lock();
+        let mut resident = self.resident.lock();
+        if !resident.get(key).is_some_and(eligible) {
+            return false;
         }
-        removed
+        if let Some(marked) = resident.remove(key) {
+            if let Some(pending) = marked.stopping.upgrade() {
+                pending.send_replace(());
+            }
+            leaving.insert(key.to_owned(), marked);
+            return true;
+        }
+        false
     }
 }
 
@@ -440,20 +760,40 @@ pub(crate) fn follow_key(
 
 pub(crate) type PendingFollows = Arc<Mutex<Vec<PendingFollow>>>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum LeaveTarget {
+    Route,
+    Invitation(Option<u64>),
+}
+
+impl LeaveTarget {
+    fn invitation(self) -> Option<u64> {
+        match self {
+            Self::Route => None,
+            Self::Invitation(id) => id,
+        }
+    }
+}
+
 pub(crate) struct FollowInvoker<I> {
     inner: I,
-    ticket: Option<(Arc<FollowTable>, String, usize)>,
-    leave: Arc<AtomicBool>,
+    ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
+    admission: Option<u64>,
+    leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
     subscriptions: Option<crate::wake::ReviewSubscriptions>,
 }
 
 impl<I> FollowInvoker<I> {
-    pub(crate) fn new(inner: I, ticket: Option<(Arc<FollowTable>, String, usize)>) -> Self {
+    pub(crate) fn new(
+        inner: I,
+        ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
+    ) -> Self {
         Self {
             inner,
             ticket,
-            leave: Arc::new(AtomicBool::new(false)),
+            admission: None,
+            leave: Arc::default(),
             pending: PendingFollows::default(),
             subscriptions: None,
         }
@@ -467,7 +807,23 @@ impl<I> FollowInvoker<I> {
         self
     }
 
-    pub(crate) fn leave_request(&self) -> Arc<AtomicBool> {
+    pub(crate) fn with_admission(mut self, invitation: Option<u64>) -> Self {
+        self.admission = invitation;
+        self
+    }
+
+    fn leave_target(&self) -> LeaveTarget {
+        if let Some((table, key, FollowHome::Retained, _)) = &self.ticket {
+            LeaveTarget::Invitation(
+                self.admission
+                    .or_else(|| table.ticket(key, SystemTime::now()).invitation()),
+            )
+        } else {
+            LeaveTarget::Route
+        }
+    }
+
+    pub(crate) fn leave_request(&self) -> Arc<Mutex<Option<LeaveTarget>>> {
         Arc::clone(&self.leave)
     }
 
@@ -506,12 +862,14 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
         use dekopon_shell::RunResult;
-        if call.word == "follow" && self.ticket.is_none() {
+        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
+        {
             return RunResult::Returned(CapabilityCallResult::Failed {
                 error: "follow is not enabled on this route".to_owned(),
                 detail: None,
             });
         }
+        let target = self.leave_target();
         match self.inner.run(call, streams, tree) {
             RunResult::Invoked {
                 capability,
@@ -519,7 +877,7 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
                 secret_use,
                 result,
             } => {
-                let result = self.mark(&capability, &input, secret_use.as_ref(), result);
+                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
                 RunResult::Invoked {
                     capability,
                     input,
@@ -535,6 +893,10 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.inner.describe(capability)
     }
+    fn has_local_progress(&self) -> bool {
+        self.inner.has_local_progress()
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
         self.inner.note(text, eta);
     }
@@ -563,14 +925,16 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         let capability = proposal.capability.clone();
         let input = proposal.input.clone();
         let secret_use = proposal.secret_use.clone();
+        let target = self.leave_target();
         let result = self.inner.invoke(proposal, streams, tree);
-        self.mark(&capability, &input, secret_use.as_ref(), result)
+        self.mark(target, &capability, &input, secret_use.as_ref(), result)
     }
 }
 
 impl<I: CapabilityInvoker> FollowInvoker<I> {
     fn mark(
         &self,
+        target: LeaveTarget,
         capability: &str,
         input: &serde_json::Value,
         secret_use: Option<&dekopon_core::SecretUseProposal>,
@@ -583,7 +947,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         let stay = capability == "dekopon-provider-follow.stay"
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
-        let leave = capability == "dekopon-provider-follow.leave"
+        let leave = capability == LEAVE
             && secret_use.is_none()
             && input.as_object().is_some_and(serde_json::Map::is_empty);
         if leave
@@ -593,16 +957,22 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             )
             && self.ticket.is_some()
         {
-            self.leave.store(true, Ordering::Release);
+            *self.leave.lock() = Some(target);
         }
         if stay
             && matches!(
                 result,
                 CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
             )
-            && let Some((table, key, route)) = &self.ticket
+            && let Some((table, key, home, route)) = &self.ticket
         {
-            match table.stay(key, SystemTime::now(), *route) {
+            match table.stay(
+                key,
+                home.clone(),
+                SystemTime::now(),
+                *route,
+                target.invitation().or(self.admission),
+            ) {
                 Ok(pending) => {
                     self.pending.lock().push(pending);
                     tracing::info!(
@@ -640,14 +1010,24 @@ impl FollowTable {
     pub(crate) fn stay_and_write(
         self: &Arc<Self>,
         key: &str,
+        home: FollowHome,
         now: SystemTime,
-    ) -> Result<(), JournalError> {
-        self.stay(key, now, 0)?.write();
+    ) -> Result<(), FollowError> {
+        self.stay(key, home, now, 0, None)?.write();
         Ok(())
     }
 
     pub(crate) fn writing_for_test(&self) -> bool {
         self.disk.try_lock().is_none()
+    }
+
+    pub(crate) fn waiting_for_group_stop_for_test(&self, key: &str) -> bool {
+        self.resident.lock().get(key).is_some_and(|marked| {
+            marked
+                .stopping
+                .upgrade()
+                .is_some_and(|pending| pending.receiver_count() > 0)
+        })
     }
 }
 
@@ -767,6 +1147,9 @@ mod tests {
         fn granted(&self) -> Vec<String> {
             Vec::new()
         }
+        fn command_words(&self) -> Vec<String> {
+            vec!["follow".to_owned()]
+        }
         fn run(
             &self,
             _: dekopon_shell::RunCall,
@@ -824,20 +1207,194 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
+    async fn assert_unresolved_follow_refusal(
+        outcome: dekopon_broker_protocol::RunOutcome,
+        expected: &str,
+    ) {
+        use dekopon_broker_protocol::{
+            Arg, BrokerClient, BrokerRequest, BrokerResponse, FrameLimits, ProtocolVersion,
+            ResponseEnvelope,
+        };
+
+        let directory = crate::tests::temporary();
+        let response = ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran { outcome },
+        };
+        let mut broker = dekopon_test_support::BrokerFixture::answering(
+            directory.path(),
+            [
+                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), Default::default()),
+                response.clone(),
+                response,
+            ],
+        );
+        let client = BrokerClient::new(
+            broker.socket(),
+            crate::current_uid(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let inner = dekopon_agent::BrokerLeg::connect(client, None)
+            .await
+            .unwrap();
+        let invoker = Arc::new(FollowInvoker::new(inner, None));
+        drop(broker.request().await);
+        for (script, arguments) in [
+            ("follow", Vec::new()),
+            ("follow --help", vec![Arg::Text("--help".to_owned())]),
+        ] {
+            let invoker = Arc::clone(&invoker);
+            let result = tokio::task::spawn_blocking(move || {
+                dekopon_shell::Interpreter::new(
+                    dekopon_process::Limits::default(),
+                    dekopon_test_support::shell_threads(),
+                )
+                .run(script, invoker.as_ref())
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.exit_code, dekopon_process::ExitCode::NOT_FOUND);
+            assert_eq!(result.output, expected);
+            let BrokerRequest::Run { word, argv, .. } = broker.request().await.request else {
+                panic!("the unresolved follow word reaches the existing run request");
+            };
+            assert_eq!(word, "follow");
+            assert_eq!(argv, arguments);
+        }
+        assert!(broker.recorded().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absent_follow_word_and_its_help_keep_command_not_found_without_a_ticket() {
+        assert_unresolved_follow_refusal(
+            dekopon_broker_protocol::RunOutcome::NotFound,
+            "dekopon-shell: follow: command not found",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ungranted_follow_word_and_its_help_keep_the_broker_refusal_without_a_ticket() {
+        assert_unresolved_follow_refusal(
+            dekopon_broker_protocol::RunOutcome::Rendered {
+                stdout: String::new(),
+                stderr: "dekopon-shell: follow: not granted in this conversation\n".to_owned(),
+                status: 127,
+            },
+            "dekopon-shell: follow: not granted in this conversation",
+        )
+        .await;
+    }
+
+    fn follow_table() -> (tempfile::TempDir, Arc<DurableStore>, Arc<FollowTable>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = acquire(dir.path());
+        let table = Arc::new(FollowTable::restored(
+            Some(Arc::clone(&store)),
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        (dir, store, table)
+    }
+
+    fn acquire(dir: &std::path::Path) -> Arc<DurableStore> {
+        DurableStore::acquire(
+            &crate::store::DurableSettings {
+                path: dir.join("state.sqlite"),
+                sync: crate::store::SyncMode::Normal,
+            },
+            &crate::store::LegacyInputs::default(),
+        )
+        .expect("the store opens")
+        .store
+    }
+
+    fn home() -> FollowHome {
+        FollowHome::Conversation(ConversationKey::of(
+            &"dev".parse().unwrap(),
+            &dekopon_broker_protocol::Conversation {
+                kind: ConversationKind::DirectMessage,
+                container: None,
+                id: "follow".to_owned(),
+                thread: None,
+            },
+        ))
+    }
+
+    fn ticket(
+        table: &Arc<FollowTable>,
+        key: &str,
+    ) -> Option<(Arc<FollowTable>, String, FollowHome, usize)> {
+        Some((Arc::clone(table), key.to_owned(), home(), 0))
+    }
+
+    fn reloaded(
+        dir: &std::path::Path,
+        store: Arc<DurableStore>,
+        table: Arc<FollowTable>,
+        key: &str,
+        now: SystemTime,
+    ) -> FollowTicket {
+        drop(table);
+        drop(store);
+        let store = acquire(dir);
+        let follows = store
+            .restore(now)
+            .unwrap()
+            .follows
+            .into_iter()
+            .map(|(key, row)| {
+                (
+                    key.map_or(FollowHome::Retained, FollowHome::Conversation),
+                    row,
+                )
+            })
+            .collect();
+        FollowTable::restored(Some(store), follows, now).ticket(key, now)
+    }
+
+    fn lapse(table: &FollowTable, key: &str, now: SystemTime) {
+        let marker = FollowMarker {
+            at_ms: millis(now) - 2,
+            until_ms: millis(now) - 1,
+        };
+        table
+            .persist(key, &home(), Persist::Follow(marker))
+            .unwrap();
+        let seq = MarkerSeq(table.next_seq.fetch_add(1, Ordering::Relaxed));
+        let (cancel, signal) = CancelSignal::pair();
+        table.resident.lock().insert(
+            key.to_owned(),
+            Marked {
+                marker,
+                invitation: seq,
+                seq,
+                home: home(),
+                writes: Arc::default(),
+                stopping: Weak::new(),
+                cancel,
+                signal,
+            },
+        );
+        table.written.lock().insert(key.to_owned(), seq);
+    }
+
+    fn stored_keys(store: &DurableStore) -> Vec<String> {
+        let FollowHome::Conversation(key) = home() else {
+            return Vec::new();
+        };
+        store
+            .snapshot_for_test(&key)
+            .map(|snapshot| snapshot.follows.into_iter().map(|row| row.key).collect())
+            .unwrap_or_default()
+    }
+
     #[test]
     fn follow_marks_stay_from_the_reported_proposal() {
-        let directory = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                directory.path(),
-                Duration::from_secs(604800),
-                Duration::from_secs(604800),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(journal).unwrap());
+        let (_dir, _store, table) = follow_table();
         let secret = dekopon_core::SecretUseProposal::HttpBasic {
-            secret: "drn:com.xrl:secret:prod:api/token".parse().unwrap(),
+            secret: "drn:secret:api/token".parse().unwrap(),
             username: "deploy".to_owned(),
         };
         for (index, (input, secret_use, result, expected)) in [
@@ -874,7 +1431,7 @@ mod tests {
                     secret_use,
                     result,
                 },
-                Some((Arc::clone(&table), key.clone(), 0)),
+                ticket(&table, &key),
             );
             assert!(matches!(
                 run_word(&invoker, "another-word"),
@@ -934,30 +1491,23 @@ mod tests {
 
     #[test]
     fn only_a_successful_same_leg_no_argument_stay_invites_and_persists() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(Arc::clone(&journal)).unwrap());
+        let (dir, store, table) = follow_table();
         let key = "c".repeat(64);
-        let ticket = Some((Arc::clone(&table), key.clone(), 0));
         let denied = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Denied {
                 reason: "policy".into(),
             }),
-            ticket.clone(),
+            ticket(&table, &key),
         );
         assert!(matches!(
             call(&denied, "dekopon-provider-follow.stay", json!({})),
             CapabilityCallResult::Denied { .. }
         ));
         assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-        let success = FollowInvoker::new(ResultLeg(CapabilityCallResult::Succeeded), ticket);
+        let success = FollowInvoker::new(
+            ResultLeg(CapabilityCallResult::Succeeded),
+            ticket(&table, &key),
+        );
         assert!(matches!(
             call(&success, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Succeeded
@@ -985,33 +1535,25 @@ mod tests {
         for pending in std::mem::take(&mut *success.pending_follows().lock()) {
             pending.write();
         }
+        drop((denied, success));
         assert!(matches!(
-            FollowTable::load(journal)
-                .unwrap()
-                .ticket(&key, SystemTime::now()),
+            reloaded(dir.path(), store, table, &key, SystemTime::now()),
             FollowTicket::Active { .. }
         ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn refresh_racing_a_banish_cannot_reinsert_its_ticket() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(Arc::clone(&journal)).unwrap());
+        let (_dir, store, table) = follow_table();
         let key = "c".repeat(64);
-        table.stay_and_write(&key, SystemTime::now()).unwrap();
+        table
+            .stay_and_write(&key, home(), SystemTime::now())
+            .unwrap();
         let (locked, ready) = tokio::sync::oneshot::channel();
         let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-        let held = Arc::clone(&journal);
+        let held = Arc::clone(&store);
         let blocker = tokio::task::spawn_blocking(move || {
-            let _lock = held.hold_io_for_test();
+            let _lock = held.hold_for_test();
             locked.send(()).unwrap();
             unblock
                 .recv_timeout(Duration::from_secs(8))
@@ -1023,8 +1565,9 @@ mod tests {
             .unwrap();
         let writing = Arc::clone(&table);
         let writing_key = key.clone();
-        let refresh =
-            tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now()));
+        let refresh = tokio::task::spawn_blocking(move || {
+            writing.refresh(&writing_key, SystemTime::now(), None)
+        });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !table.writing_for_test() {
                 tokio::task::yield_now().await;
@@ -1040,97 +1583,162 @@ mod tests {
             .unwrap()
             .unwrap();
         // The disk lock is taken one statement before the writer check, so the banish can land
-        // on either side of it: NotFound before, PermissionDenied after the marker write.
+        // on either side of it: absent before, leaving after the marker write.
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(3), refresh)
                 .await
                 .unwrap()
                 .unwrap(),
-            Err(JournalError::Io {
-                kind: io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-            })
+            Err(FollowError::Leaving | FollowError::Absent)
         ));
         assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
         table.leave(&key).unwrap();
-        assert!(!dir.path().join(format!("{key}.followed")).exists());
+        assert!(stored_keys(&store).is_empty());
     }
 
     #[test]
     fn a_banished_ticket_cannot_be_reinvited_before_marker_removal() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(journal).unwrap());
+        let (_dir, _store, table) = follow_table();
         let now = SystemTime::now();
         let key = "c".repeat(64);
-        table.stay_and_write(&key, now).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
         table.suspend(&key);
         assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
         assert!(matches!(
-            table.stay_and_write(&key, now),
-            Err(JournalError::Io {
-                kind: io::ErrorKind::PermissionDenied
-            })
+            table.stay_and_write(&key, home(), now),
+            Err(FollowError::Leaving)
         ));
         table.leave(&key).unwrap();
-        assert!(table.stay_and_write(&key, now).is_ok());
+        assert!(table.stay_and_write(&key, home(), now).is_ok());
+    }
+
+    #[test]
+    fn a_stale_lapse_cannot_suspend_a_new_invitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "d".repeat(64);
+        let now = SystemTime::now();
+        lapse(&table, &key, now);
+        assert_eq!(table.ticket(&key, now), FollowTicket::Lapsed);
+        table.stay_and_write(&key, home(), now).unwrap();
+        let renewed = table.ticket(&key, now);
+        assert!(!table.suspend_lapsed(&key, now));
+        assert_eq!(table.ticket(&key, now), renewed);
+        assert!(matches!(renewed, FollowTicket::Active { .. }));
+    }
+
+    #[test]
+    fn duplicate_restored_homes_keep_the_latest_ticket_and_reinvitation_has_a_fresh_id() {
+        let now = SystemTime::now();
+        let key = "a".repeat(64);
+        let row = |duration| FollowRow {
+            key: key.clone(),
+            marker: FollowMarker {
+                at_ms: millis(now),
+                until_ms: millis(now) + duration,
+            },
+        };
+        let (_dir, store, seed) = follow_table();
+        let rows = vec![(home(), row(10_000)), (FollowHome::Retained, row(20_000))];
+        for (home, row) in &rows {
+            seed.persist(&key, home, Persist::Follow(row.marker))
+                .unwrap();
+        }
+        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), rows, now));
+        let FollowTicket::Active {
+            invitation,
+            until_ms,
+        } = table.ticket(&key, now)
+        else {
+            panic!("latest ticket restored");
+        };
+        assert_eq!(until_ms, millis(now) + 20_000);
+        table.leave(&key).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
+        table.stay_and_write(&key, home(), now).unwrap();
+        assert!(
+            !table
+                .ticket(&key, now)
+                .admits(&MessageId::Follow("old".into(), invitation))
+        );
+    }
+
+    #[test]
+    fn leaving_a_reinvited_overflow_key_erases_both_durable_markers() {
+        let (_dir, store, seed) = follow_table();
+        let now = SystemTime::now();
+        let key = "f".repeat(64);
+        let marker = FollowMarker {
+            at_ms: millis(now),
+            until_ms: millis(now) + 60_000,
+        };
+        for home in [home(), FollowHome::Retained] {
+            seed.persist(&key, &home, Persist::Follow(marker)).unwrap();
+        }
+        let mut rows: Vec<_> = (0..MAX_TICKETS)
+            .map(|i| {
+                (
+                    FollowHome::Memory,
+                    FollowRow {
+                        key: format!("{i:064x}"),
+                        marker: FollowMarker {
+                            until_ms: marker.until_ms + 1,
+                            ..marker
+                        },
+                    },
+                )
+            })
+            .collect();
+        for home in [home(), FollowHome::Retained] {
+            rows.push((
+                home,
+                FollowRow {
+                    key: key.clone(),
+                    marker,
+                },
+            ));
+        }
+        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), rows, now));
+        assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
+        table.leave(&format!("{:064x}", 0)).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
+        table.leave(&key).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
     }
 
     #[test]
     fn a_failed_refresh_removes_the_resident_ticket() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(journal).unwrap());
+        let (_dir, store, table) = follow_table();
         let key = "d".repeat(64);
         let now = SystemTime::now();
-        table.stay_and_write(&key, now).unwrap();
-        std::fs::remove_file(dir.path().join(format!("{key}.followed"))).unwrap();
-        std::fs::create_dir(dir.path().join(format!("{key}.followed"))).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
+        store.deny_writes_for_test(true);
         assert!(matches!(
-            table.refresh(&key, now),
-            Err(JournalError::Io { .. })
+            table.refresh(&key, now, None),
+            Err(FollowError::Store)
         ));
         assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
     }
 
     #[test]
     fn a_successful_leave_waits_for_delivery_before_expiring_its_ticket() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(journal).unwrap());
+        let (_dir, _store, table) = follow_table();
         let key = "a".repeat(64);
         let other = "b".repeat(64);
-        table.stay_and_write(&key, SystemTime::now()).unwrap();
-        table.stay_and_write(&other, SystemTime::now()).unwrap();
+        table
+            .stay_and_write(&key, home(), SystemTime::now())
+            .unwrap();
+        table
+            .stay_and_write(&other, home(), SystemTime::now())
+            .unwrap();
         let success = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Succeeded),
-            Some((Arc::clone(&table), key.clone(), 0)),
+            ticket(&table, &key),
         );
         assert!(matches!(
             call(&success, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Succeeded
         ));
-        assert!(success.leave_request().load(Ordering::Acquire));
+        assert!(success.leave_request().lock().is_some());
         assert!(matches!(
             table.ticket(&key, SystemTime::now()),
             FollowTicket::Active { .. }
@@ -1145,16 +1753,16 @@ mod tests {
             ResultLeg(CapabilityCallResult::Denied {
                 reason: "policy".into(),
             }),
-            Some((Arc::clone(&table), other.clone(), 0)),
+            ticket(&table, &other),
         );
         assert!(matches!(
             call(&failed, "dekopon-provider-follow.leave", json!({})),
             CapabilityCallResult::Denied { .. }
         ));
-        assert!(!failed.leave_request().load(Ordering::Acquire));
+        assert!(!failed.leave_request().lock().is_some());
         let invalid = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Succeeded),
-            Some((Arc::clone(&table), other.clone(), 0)),
+            ticket(&table, &other),
         );
         assert!(matches!(
             call(
@@ -1164,7 +1772,7 @@ mod tests {
             ),
             CapabilityCallResult::Succeeded
         ));
-        assert!(!invalid.leave_request().load(Ordering::Acquire));
+        assert!(!invalid.leave_request().lock().is_some());
         let unavailable = FollowInvoker::new(ResultLeg(CapabilityCallResult::Succeeded), None);
         assert!(matches!(
             call(&unavailable, "dekopon-provider-follow.stay", json!({})),
@@ -1174,21 +1782,12 @@ mod tests {
 
     #[test]
     fn a_failed_follow_write_leaves_the_ticket_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(journal).unwrap());
+        let (_dir, store, table) = follow_table();
         let key = "d".repeat(64);
-        std::fs::create_dir(dir.path().join(format!("{key}.followed"))).unwrap();
+        store.deny_writes_for_test(true);
         let success = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Succeeded),
-            Some((Arc::clone(&table), key.clone(), 0)),
+            ticket(&table, &key),
         );
         let (capture, _guard) = crate::tests::capture_spans();
         assert!(matches!(
@@ -1204,6 +1803,113 @@ mod tests {
             &[("audit.event", "gateway.follow"), ("operation", "refused")],
         );
         assert_eq!(refused.len(), 1);
+    }
+
+    #[test]
+    fn an_invitation_survives_renewal_and_excludes_pending_work_after_stop_or_expiry() {
+        let (_dir, _store, table) = follow_table();
+        let key = "e".repeat(64);
+        let now = SystemTime::now();
+        let invite = |at| {
+            table.stay_and_write(&key, home(), at).unwrap();
+            let FollowTicket::Active { invitation, .. } = table.ticket(&key, at) else {
+                panic!("invite should be active")
+            };
+            MessageId::Follow("message".into(), invitation)
+        };
+        let original = invite(now);
+        table.refresh(&key, now, None).unwrap();
+        assert!(table.ticket(&key, now).admits(&original));
+        assert_eq!(invite(now), original);
+        table.leave(&key).unwrap();
+        let second = invite(now);
+        assert!(!table.ticket(&key, now).admits(&original));
+        let after_lapse = now + LAPSE;
+        assert!(!table.ticket(&key, after_lapse).admits(&second));
+        let fresh = invite(after_lapse);
+        assert!(!table.ticket(&key, after_lapse).admits(&second));
+        assert!(table.ticket(&key, after_lapse).admits(&fresh));
+    }
+
+    #[test]
+    fn delayed_room_follow_results_cannot_change_the_replacement_invitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "c".repeat(64);
+        let now = SystemTime::now();
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let old = table.ticket(&key, now).invitation().unwrap();
+        let invoker = FollowInvoker::new(
+            ResultLeg(CapabilityCallResult::Succeeded),
+            Some((Arc::clone(&table), key.clone(), FollowHome::Retained, 0)),
+        );
+        // A reply from the provider for this explicit request is still in flight.
+        let target = invoker.leave_target();
+        table.leave(&key).unwrap();
+        assert!(matches!(
+            invoker.mark(
+                target,
+                "dekopon-provider-follow.stay",
+                &json!({}),
+                None,
+                CapabilityCallResult::Succeeded
+            ),
+            CapabilityCallResult::Failed { .. }
+        ));
+        assert_eq!(table.ticket(&key, now), FollowTicket::Absent);
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let replacement = table.ticket(&key, now);
+        assert_ne!(replacement.invitation(), Some(old));
+        invoker.mark(
+            target,
+            LEAVE,
+            &json!({}),
+            None,
+            CapabilityCallResult::Succeeded,
+        );
+        let Some(LeaveTarget::Invitation(Some(id))) = *invoker.leave_request().lock() else {
+            panic!("leave should carry the invitation seen before the request was sent");
+        };
+        assert_eq!(id, old);
+        assert!(table.begin_group_stop(&key, id, now).is_none());
+        assert_eq!(
+            table.refresh(&key, now, Some(old)),
+            Err(FollowError::Absent)
+        );
+        let admitted = invoker.with_admission(Some(old));
+        assert!(matches!(
+            call(&admitted, "dekopon-provider-follow.stay", json!({})),
+            CapabilityCallResult::Failed { .. }
+        ));
+        assert_eq!(table.ticket(&key, now), replacement);
+    }
+
+    #[test]
+    fn stop_signal_survives_renewal_but_not_reinvitation() {
+        let (_dir, _store, table) = follow_table();
+        let key = "c".repeat(64);
+        let now = SystemTime::now();
+        table.stay_and_write(&key, home(), now).unwrap();
+        let old = table.ticket(&key, now).invitation().unwrap();
+        let signal = table.running_invitation(key.clone(), old).unwrap().signal;
+        table.refresh(&key, now, None).unwrap();
+        assert!(!signal.is_cancelled());
+        assert!(table.suspend_invitation(&key, old));
+        assert!(signal.is_cancelled());
+        table.finish_group_stop(&key, old).unwrap();
+        table.stay_and_write(&key, home(), now).unwrap();
+        let new = table.ticket(&key, now).invitation().unwrap();
+        assert_ne!(old, new);
+        assert!(
+            !table
+                .running_invitation(key.clone(), new)
+                .unwrap()
+                .signal
+                .is_cancelled()
+        );
     }
 
     #[test]
@@ -1239,221 +1945,74 @@ mod tests {
     }
 
     #[test]
-    fn a_live_marker_with_an_old_mtime_survives_journal_boot() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = SystemTime::now();
-        let key = "f".repeat(64);
-        let journal = Journal::open(
-            dir.path(),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap();
-        journal
-            .write_follow(
-                &key,
-                FollowMarker {
-                    at_ms: millis(at),
-                    until_ms: millis(at + LAPSE),
-                },
-            )
-            .unwrap();
-        let path = dir.path().join(format!("{key}.followed"));
-        std::fs::File::open(&path)
-            .unwrap()
-            .set_modified(at - Duration::from_secs(2 * 86400))
-            .unwrap();
-        let restarted = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        assert!(matches!(
-            FollowTable::load(restarted).unwrap().ticket(&key, at),
-            FollowTicket::Active { .. }
-        ));
-        assert!(path.exists());
-        let later = Arc::new(
-            Journal::open_at(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-                at + LAPSE,
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            FollowTable::load(later).unwrap().ticket(&key, at + LAPSE),
-            FollowTicket::Absent
-        );
-        assert!(!path.exists());
-    }
-
-    fn follow_table() -> (tempfile::TempDir, Arc<Journal>, Arc<FollowTable>) {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(Arc::clone(&journal)).unwrap());
-        (dir, journal, table)
-    }
-
-    fn lapse(table: &FollowTable, dir: &std::path::Path, key: &str, now: SystemTime) {
-        let marker = FollowMarker {
-            at_ms: millis(now) - 2,
-            until_ms: millis(now) - 1,
-        };
-        std::fs::write(
-            dir.join(format!("{key}.followed")),
-            serde_json::to_vec(&marker).unwrap(),
-        )
-        .unwrap();
-        let seq = MarkerSeq(table.next_seq.fetch_add(1, Ordering::Relaxed));
-        table
-            .resident
-            .lock()
-            .insert(key.to_owned(), Marked { marker, seq });
-        table.written.lock().insert(key.to_owned(), seq);
-    }
-
-    fn reloaded(journal: &Arc<Journal>, key: &str, now: SystemTime) -> FollowTicket {
-        FollowTable::load(Arc::clone(journal))
-            .unwrap()
-            .ticket(key, now)
-    }
-
-    #[test]
     fn lapsed_tickets_never_block_a_new_invite() {
-        let (dir, journal, table) = follow_table();
+        let (dir, store, table) = follow_table();
         let now = SystemTime::now();
         let lapsed: Vec<String> = (0..MAX_TICKETS)
             .map(|index| format!("{index:064x}"))
             .collect();
         for key in &lapsed {
-            lapse(&table, dir.path(), key, now);
+            lapse(&table, key, now);
         }
         let fresh = "f".repeat(64);
-        let pending = table.stay(&fresh, now, 0).unwrap();
+        let pending = table.stay(&fresh, home(), now, 0, None).unwrap();
         assert!(matches!(
             table.ticket(&fresh, now),
             FollowTicket::Active { .. }
         ));
-        assert!(dir.path().join(format!("{}.followed", lapsed[0])).exists());
-        assert!(!dir.path().join(format!("{fresh}.followed")).exists());
+        assert!(stored_keys(&store).contains(&lapsed[0]));
+        assert!(!stored_keys(&store).contains(&fresh));
         pending.write();
-        for key in &lapsed {
-            assert!(!dir.path().join(format!("{key}.followed")).exists());
-        }
+        assert_eq!(stored_keys(&store), vec![fresh.clone()]);
         assert!(matches!(
-            reloaded(&journal, &fresh, now),
+            reloaded(dir.path(), store, table, &fresh, now),
             FollowTicket::Active { .. }
         ));
     }
 
     #[test]
     fn a_lapsed_unlink_never_drops_a_rewritten_marker() {
-        let (dir, journal, table) = follow_table();
+        let (dir, store, table) = follow_table();
         let now = SystemTime::now();
         let key = "a".repeat(64);
-        lapse(&table, dir.path(), &key, now);
-        let first = table.stay(&"b".repeat(64), now, 0).unwrap();
-        let second = table.stay(&key, now, 1).unwrap();
+        lapse(&table, &key, now);
+        let first = table.stay(&"b".repeat(64), home(), now, 0, None).unwrap();
+        let second = table.stay(&key, home(), now, 1, None).unwrap();
         second.write();
         first.write();
         assert!(matches!(
-            reloaded(&journal, &key, now),
+            reloaded(dir.path(), store, table, &key, now),
             FollowTicket::Active { .. }
         ));
     }
 
     #[test]
-    fn a_failed_refresh_never_drops_a_new_invite() {
-        for held in [true, false] {
-            let (dir, journal, table) = follow_table();
-            let now = SystemTime::now();
-            let key = "c".repeat(64);
-            table.stay_and_write(&key, now).unwrap();
-            let marker = dir.path().join(format!("{key}.followed"));
-            std::fs::remove_file(&marker).unwrap();
-            std::fs::create_dir(&marker).unwrap();
-            let pending = if held {
-                std::thread::scope(|scope| {
-                    let (locked, ready) = std::sync::mpsc::sync_channel(1);
-                    let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-                    let held = &journal;
-                    let holder = scope.spawn(move || {
-                        let _lock = held.hold_io_for_test();
-                        locked.send(()).unwrap();
-                        unblock.recv_timeout(Duration::from_secs(8)).unwrap();
-                    });
-                    ready.recv_timeout(Duration::from_secs(2)).unwrap();
-                    let refresh = scope.spawn(|| table.refresh(&key, now));
-                    while !table.writing_for_test() {
-                        std::thread::yield_now();
-                    }
-                    let pending = table.stay(&key, now, 1).unwrap();
-                    release.send(()).unwrap();
-                    holder.join().unwrap();
-                    assert!(matches!(
-                        refresh.join().unwrap(),
-                        Err(JournalError::Io { .. })
-                    ));
-                    pending
-                })
-            } else {
-                let pending = table.stay(&key, now, 1).unwrap();
-                assert!(matches!(
-                    table.refresh(&key, now),
-                    Err(JournalError::Io { .. })
-                ));
-                pending
-            };
-            assert!(matches!(
-                table.ticket(&key, now),
-                FollowTicket::Active { .. }
-            ));
-            std::fs::remove_dir(&marker).unwrap();
-            pending.write();
-            assert!(matches!(
-                reloaded(&journal, &key, now),
-                FollowTicket::Active { .. }
-            ));
-        }
-    }
-
-    #[test]
     fn stay_never_waits_on_disk() {
-        let (dir, journal, table) = follow_table();
+        let (dir, store, table) = follow_table();
         let now = SystemTime::now();
         let other = "d".repeat(64);
         let key = "e".repeat(64);
-        table.stay_and_write(&other, now).unwrap();
+        table.stay_and_write(&other, home(), now).unwrap();
         let pending = std::thread::scope(|scope| {
             let (locked, ready) = std::sync::mpsc::sync_channel(1);
             let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-            let held = &journal;
+            let held = &store;
             let holder = scope.spawn(move || {
-                let _lock = held.hold_io_for_test();
+                let _lock = held.hold_for_test();
                 locked.send(()).unwrap();
                 unblock.recv_timeout(Duration::from_secs(8)).unwrap();
             });
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
-            let refresh = scope.spawn(|| table.refresh(&other, now));
+            let refresh = scope.spawn(|| table.refresh(&other, now, None));
             while !table.writing_for_test() {
                 std::thread::yield_now();
             }
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
-            let staying =
-                scope.spawn(move || sent.send(staying.stay(staying_key, now, 0)).unwrap());
+            let staying = scope.spawn(move || {
+                sent.send(staying.stay(staying_key, home(), now, 0, None))
+                    .unwrap()
+            });
             let pending = stayed.recv_timeout(Duration::from_secs(2));
             assert!(table.writing_for_test());
             release.send(()).unwrap();
@@ -1462,177 +2021,71 @@ mod tests {
             refresh.join().unwrap().unwrap();
             pending.expect("stay never waits on disk").unwrap()
         });
-        assert!(!dir.path().join(format!("{key}.followed")).exists());
+        assert!(!stored_keys(&store).contains(&key));
         pending.write();
-        assert!(dir.path().join(format!("{key}.followed")).exists());
+        assert!(stored_keys(&store).contains(&key));
         assert!(matches!(
-            reloaded(&journal, &key, now),
+            reloaded(dir.path(), store, table, &key, now),
             FollowTicket::Active { .. }
         ));
     }
 
     #[test]
-    fn corrupt_marker_is_removed_and_missing_marker_stays_absent() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let key = "b".repeat(64);
-        std::fs::write(dir.path().join(format!("{key}.followed")), b"{broken").unwrap();
-        let (capture, _guard) = crate::tests::capture_spans();
-        let table = Arc::new(FollowTable::load(journal).unwrap());
-        let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_follow")]);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].field("reason"), Some("corrupt"));
-        assert!(events[0].field("subject").is_none());
-        assert_eq!(table.ticket(&key, SystemTime::now()), FollowTicket::Absent);
-        assert!(!dir.path().join(format!("{key}.followed")).exists());
-        std::fs::write(dir.path().join(format!("{key}.followed")), vec![b'x'; 4097]).unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            FollowTable::load(journal)
-                .unwrap()
-                .ticket(&key, SystemTime::now()),
-            FollowTicket::Absent
-        );
-        assert!(!dir.path().join(format!("{key}.followed")).exists());
-    }
-
-    #[test]
-    fn boot_keeps_latest_deadlines_and_removes_one_excess_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
+    fn a_restore_keeps_the_latest_deadlines_up_to_capacity_and_an_invite_past_it_is_refused() {
         let now = SystemTime::now();
-        for index in 0..=MAX_TICKETS {
-            let key = format!("{index:064x}");
-            journal
-                .write_follow(
-                    &key,
-                    FollowMarker {
-                        at_ms: millis(now),
-                        until_ms: millis(now)
-                            + 500_000
-                            + if index == MAX_TICKETS / 2 {
-                                0
-                            } else {
-                                index as u64 + 1
-                            },
+        let follows = (0..=MAX_TICKETS)
+            .map(|index| {
+                (
+                    home(),
+                    FollowRow {
+                        key: format!("{index:064x}"),
+                        marker: FollowMarker {
+                            at_ms: millis(now),
+                            until_ms: millis(now) + 500_000 + index as u64,
+                        },
                     },
                 )
-                .unwrap();
-        }
-        let (capture, _guard) = crate::tests::capture_spans();
-        let table =
-            Arc::new(FollowTable::load(journal).expect("valid overflow must not refuse boot"));
+            })
+            .collect();
+        let table = Arc::new(FollowTable::restored(None, follows, now));
         assert_eq!(table.resident.lock().len(), MAX_TICKETS);
-        let earliest = format!("{:064x}", MAX_TICKETS / 2);
-        let latest = format!("{:064x}", MAX_TICKETS);
-        assert_eq!(table.ticket(&earliest, now), FollowTicket::Absent);
+        assert_eq!(
+            table.ticket(&format!("{:064x}", 0), now),
+            FollowTicket::Absent
+        );
         assert!(matches!(
-            table.ticket(&latest, now),
+            table.ticket(&format!("{MAX_TICKETS:064x}"), now),
             FollowTicket::Active { .. }
         ));
-        assert!(!dir.path().join(format!("{earliest}.followed")).exists());
-        let events = capture.events_where(
-            "dekopon_gatewayd",
-            &[("event", "gateway_follow"), ("reason", "over-capacity")],
-        );
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].field("count"), Some("1"));
-        assert!(events[0].field("subject").is_none());
-    }
-
-    #[test]
-    fn unreadable_marker_refuses_boot_and_capacity_refuses_an_invite() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let key = "e".repeat(64);
-        std::fs::create_dir(dir.path().join(format!("{key}.followed"))).unwrap();
         assert!(matches!(
-            FollowTable::load(Arc::clone(&journal)),
-            Err(JournalError::Io { .. })
+            table.stay_and_write(&"e".repeat(64), FollowHome::Memory, now),
+            Err(FollowError::Full)
         ));
-        std::fs::remove_dir(dir.path().join(format!("{key}.followed"))).unwrap();
-        let table = Arc::new(FollowTable::load(journal).unwrap());
-        let at = SystemTime::now();
-        for index in 0..MAX_TICKETS {
-            table.resident.lock().insert(
-                format!("{index:064x}"),
-                Marked {
-                    marker: FollowMarker {
-                        at_ms: millis(at),
-                        until_ms: millis(at) + 86_400_000,
-                    },
-                    seq: MarkerSeq(u64::MAX - index as u64),
-                },
-            );
-        }
-        assert!(matches!(
-            table.stay_and_write(&key, at),
-            Err(JournalError::Io {
-                kind: io::ErrorKind::OutOfMemory
-            })
-        ));
-        assert_eq!(table.ticket(&key, at), FollowTicket::Absent);
     }
 
     #[test]
     fn persisted_ticket_lapses_on_injected_clock_and_leaves_without_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal = Arc::new(
-            Journal::open(
-                dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(FollowTable::load(Arc::clone(&journal)).unwrap());
+        let (dir, store, table) = follow_table();
         let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert_eq!(table.ticket("test", at), FollowTicket::Absent);
         let key = "a".repeat(64);
-        table.stay_and_write(&key, at).unwrap();
-        let restarted = FollowTable::load(Arc::clone(&journal)).unwrap();
-        std::fs::remove_file(dir.path().join(format!("{key}.followed"))).unwrap();
-        assert!(matches!(
-            restarted.ticket(&key, at),
-            FollowTicket::Active { .. }
-        ));
-        journal
-            .write_follow(
-                &key,
-                FollowMarker {
-                    at_ms: millis(at),
-                    until_ms: millis(at + LAPSE),
-                },
-            )
-            .unwrap();
+        table.stay_and_write(&key, home(), at).unwrap();
+        drop(table);
+        drop(store);
+        let store = acquire(dir.path());
+        let follows = store
+            .restore(at)
+            .unwrap()
+            .follows
+            .into_iter()
+            .map(|(key, row)| {
+                (
+                    key.map_or(FollowHome::Retained, FollowHome::Conversation),
+                    row,
+                )
+            })
+            .collect();
+        let restarted = FollowTable::restored(Some(Arc::clone(&store)), follows, at);
         assert!(matches!(
             restarted.ticket(&key, at),
             FollowTicket::Active { .. }
@@ -1640,5 +2093,6 @@ mod tests {
         assert_eq!(restarted.ticket(&key, at + LAPSE), FollowTicket::Lapsed);
         restarted.leave(&key).unwrap();
         assert_eq!(restarted.ticket(&key, at), FollowTicket::Absent);
+        assert!(stored_keys(&store).is_empty());
     }
 }

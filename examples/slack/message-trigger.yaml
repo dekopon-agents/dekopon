@@ -1,0 +1,8 @@
+# Optional fragment on a Slack channel route. Omit to leave unaddressed messages alone.
+# Only unmentioned top-level messages are tested; the regex sees bounded raw Slack text.
+# For keywords use a pattern such as '(?i)\breview-me\b'.
+trigger:
+  match: 'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(?:[/?#<>|\s]|$)'
+  instructions: >-
+    Verify the linked pull requests, review each at its current head, and
+    summarize the findings here.

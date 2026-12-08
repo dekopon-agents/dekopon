@@ -1,6 +1,7 @@
 use super::*;
-use crate::{session::TaskFailure, transport::TransportError};
+use crate::transport::TransportError;
 use dekopon_agent::attachment::GeneratedAssetStore;
+use dekopon_core::TaskOutcome;
 use futures_util::future::BoxFuture;
 use std::sync::atomic::AtomicUsize;
 
@@ -55,7 +56,7 @@ fn access(name: &str) -> AssetAccess {
             &"reviewer".parse().unwrap(),
             "dev",
             name,
-            &"tel.15550000001".parse().unwrap(),
+            &"drn:tel:number::15550000001".parse().unwrap(),
         ),
         1,
         Arc::new(AssetFence::new()),
@@ -108,6 +109,7 @@ fn received(bytes: &[u8], encoding: AssetEncoding) -> (OwnedFd, NewAsset) {
             encoding,
             bytes: bytes.len() as u64,
             sha256: "0".repeat(64),
+            derivation: None,
         },
     )
 }
@@ -129,15 +131,19 @@ fn downloading(store: &AssetStore) -> usize {
         .count()
 }
 
-async fn settle(store: &AssetStore) {
+async fn settle(store: &AssetStore, fixture_owned: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            {
+            let tasks_empty = {
                 let mut tasks = store.downloads.tasks.lock();
                 while tasks.try_join_next().is_some() {}
-                if tasks.is_empty() {
-                    break;
-                }
+                tasks.is_empty()
+            };
+            if tasks_empty
+                && store.downloads.permits.available_permits()
+                    == MAX_CONCURRENT_DOWNLOADS - fixture_owned
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -147,7 +153,7 @@ async fn settle(store: &AssetStore) {
 }
 
 async fn assert_idle(store: &AssetStore, bytes: usize) {
-    settle(store).await;
+    settle(store, 0).await;
     assert_eq!(
         store.downloads.permits.available_permits(),
         MAX_CONCURRENT_DOWNLOADS
@@ -230,7 +236,7 @@ async fn cancelling_the_sole_waiter_while_it_waits_for_a_permit_returns_the_entr
     stays_pending(&mut pending).await;
     assert_eq!(downloading(&store), 1);
     drop(pending);
-    settle(&store).await;
+    settle(&store, held.num_permits()).await;
     drop(held);
     assert_idle(&store, 0).await;
     assert_eq!(gate.fetches(), 0);
@@ -306,6 +312,14 @@ async fn a_cancel_racing_a_completion_never_publishes_twice_or_strands_a_downloa
     let session = session(&store, &access, &gate);
     for round in 0..32_usize {
         let id = register(&store, &access, None);
+        let asset = store.get_access(&access, id, Instant::now()).unwrap();
+        assert_eq!(
+            store
+                .retention
+                .lock()
+                .publication_count(&access.key, &asset),
+            0
+        );
         let before = gate.fetches();
         let mut pending = session.resolve_input(id);
         let _raced =
@@ -313,6 +327,16 @@ async fn a_cancel_racing_a_completion_never_publishes_twice_or_strands_a_downloa
         drop(pending);
         let resolved = session.resolve_input(id).await.unwrap();
         assert_eq!(resolved.row.bytes, Some(4));
+        assert_eq!(resolved.blob.read().unwrap(), b"race");
+        assert_idle(&store, 4).await;
+        assert_eq!(
+            store
+                .retention
+                .lock()
+                .publication_count(&access.key, &asset),
+            1,
+            "each round publishes its asset exactly once"
+        );
         assert!((1..=2).contains(&(gate.fetches() - before)));
     }
     assert_idle(&store, 4).await;
@@ -321,7 +345,7 @@ async fn a_cancel_racing_a_completion_never_publishes_twice_or_strands_a_downloa
 #[tokio::test]
 async fn an_idle_one_shot_releases_its_bytes_before_a_live_resident_is_evicted() {
     let store = store(6);
-    let expired = AssetAccess::one_shot(access("expired").key.conversation);
+    let expired = AssetAccess::one_shot(access("expired").key.conversation, String::new());
     let live = access("live");
     let kept = register(&store, &live, Some(3));
     drop(store.admit(&live, kept, b"kkk").unwrap());
@@ -361,7 +385,7 @@ async fn five_generated_base64_images_spend_their_decoded_length_against_the_mod
         Handle::current(),
         true,
     ));
-    let raw = vec![0; dekopon_model::asset::MAX_ATTACHMENT_BYTES];
+    let raw = vec![0; dekopon_core::asset::MAX_DECODED_ASSET_BYTES];
     let encoded = STANDARD.encode(&raw);
     for _ in 0..5 {
         let (descriptor, metadata) = received(encoded.as_bytes(), AssetEncoding::Base64);
@@ -473,13 +497,13 @@ fn a_second_completion_keeps_the_resident_length_and_charges_once() {
 }
 
 #[tokio::test]
-async fn a_panicking_session_task_surfaces_as_panicked_with_its_cause() {
+async fn a_panicking_session_task_surfaces_only_its_class() {
     let error = tokio::task::spawn(async { panic!("asset store exploded") })
         .await
         .unwrap_err();
     assert!(matches!(
-        TaskFailure::from(error),
-        TaskFailure::Panicked { cause } if cause == "asset store exploded"
+        TaskOutcome::from_join_error(error),
+        TaskOutcome::Panicked
     ));
 }
 
@@ -636,13 +660,13 @@ async fn a_retired_refetch_refuses_revoked_without_downloading() {
 }
 
 struct ServiceFailure {
-    code: &'static str,
+    error: fn() -> TransportError,
     calls: AtomicUsize,
 }
 impl ServiceFailure {
-    fn new(code: &'static str) -> Self {
+    fn new(error: fn() -> TransportError) -> Self {
         Self {
-            code,
+            error,
             calls: AtomicUsize::new(0),
         }
     }
@@ -650,19 +674,42 @@ impl ServiceFailure {
 impl AssetFetcher for ServiceFailure {
     fn fetch(&self, _: &AssetSourceRef, _: u64) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
-            Err(TransportError::Service {
-                code: self.code.into(),
-            })
-        })
+        let error = (self.error)();
+        Box::pin(async { Err(error) })
     }
 }
 
 #[tokio::test]
 async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryable() {
-    for code in [
-        "404", "410", "401", "403", "http-404", "http-410", "http-401", "http-403", "500",
-    ] {
+    use crate::transport::MediaRefusal;
+    fn service(code: &'static str) -> TransportError {
+        TransportError::Service { code: code.into() }
+    }
+    fn typed(status: u16) -> TransportError {
+        TransportError::AssetRefused {
+            cause: match status {
+                404 => MediaRefusal::Gone,
+                status => MediaRefusal::Download { status },
+            },
+        }
+    }
+    type Failure = fn() -> TransportError;
+    let failures: [(&str, Failure); 13] = [
+        ("404", || service("404")),
+        ("410", || service("410")),
+        ("401", || service("401")),
+        ("403", || service("403")),
+        ("http-404", || service("http-404")),
+        ("http-410", || service("http-410")),
+        ("http-401", || service("http-401")),
+        ("http-403", || service("http-403")),
+        ("500", || service("500")),
+        ("typed-gone", || typed(404)),
+        ("typed-401", || typed(401)),
+        ("typed-403", || typed(403)),
+        ("typed-500", || typed(500)),
+    ];
+    for (code, error) in failures {
         let store = store(3);
         let access = access(code);
         let id = register(&store, &access, Some(3));
@@ -670,11 +717,11 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
         let session = SessionAssets::new(
             Arc::clone(&store),
             access.clone(),
-            Some(Arc::new(ServiceFailure::new(code))),
+            Some(Arc::new(ServiceFailure::new(error))),
             Handle::current(),
             true,
         );
-        let expected = if code == "500" {
+        let expected = if code.ends_with("500") {
             ChatAssetRefusal::Unavailable
         } else {
             ChatAssetRefusal::PlatformGone
@@ -695,7 +742,7 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
         let retry = self::session(&store, &access, &gate)
             .resolve_input(id)
             .await;
-        if code == "500" {
+        if code.ends_with("500") {
             assert_eq!(retry.unwrap().blob.read().unwrap(), b"aaa");
             assert_eq!(gate.fetches(), 1);
         } else {
@@ -849,7 +896,9 @@ async fn encoding_a_history_image_refills_bytes_or_reports_platform_gone() {
         drop(store.admit(&access, id, b"aaa").unwrap());
         let gate = Gate::open(b"aaa");
         let mut session = session(&store, &access, &gate);
-        let service = Arc::new(ServiceFailure::new("404"));
+        let service = Arc::new(ServiceFailure::new(|| TransportError::Service {
+            code: "404".into(),
+        }));
         if gone {
             session.fetcher = Some(Arc::clone(&service) as Arc<dyn AssetFetcher>);
         }
@@ -1210,7 +1259,7 @@ async fn a_larger_refill_cannot_sneak_duplicate_history_images_past_the_request_
         let text_bytes = 256 * 1024;
         let mut parts = Vec::new();
         for index in 0..5 {
-            let size = dekopon_model::asset::MAX_ATTACHMENT_BYTES
+            let size = dekopon_core::asset::MAX_DECODED_ASSET_BYTES
                 - if index == 0 { text_bytes + 3 } else { 0 };
             let carried = register(&store, &access, Some(size as u64));
             drop(
@@ -1351,7 +1400,9 @@ async fn platform_gone_is_cached_across_later_history_requests() {
     let access = access("gone-history");
     let id = register(&store, &access, Some(3));
     drop(store.admit(&access, id, b"aaa").unwrap());
-    let service = Arc::new(ServiceFailure::new("404"));
+    let service = Arc::new(ServiceFailure::new(|| TransportError::Service {
+        code: "404".into(),
+    }));
     let session = SessionAssets::new(
         Arc::clone(&store),
         access.clone(),
@@ -1412,7 +1463,7 @@ async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budg
             _: u64,
         ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(vec![b'z'; dekopon_model::asset::MAX_ATTACHMENT_BYTES]) })
+            Box::pin(async { Ok(vec![b'z'; dekopon_core::asset::MAX_DECODED_ASSET_BYTES]) })
         }
     }
     let store = store(64 * 1024 * 1024);
@@ -1430,7 +1481,7 @@ async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budg
         let mut parts = Vec::new();
         let mut smaller = 0;
         for index in 0..5 {
-            let size = dekopon_model::asset::MAX_ATTACHMENT_BYTES - if index == 4 { text_bytes } else { 0 };
+            let size = dekopon_core::asset::MAX_DECODED_ASSET_BYTES - if index == 4 { text_bytes } else { 0 };
             let id = register(&store, &access, Some(size as u64));
             drop(store.admit(&access, id, &vec![index as u8; size]).unwrap());
             let image = session.fetch(id).unwrap();
@@ -1450,4 +1501,102 @@ async fn a_larger_history_refill_counts_retained_text_against_the_same_byte_budg
         assert_eq!(messages[1].content().unwrap().len(), text_bytes);
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 1);
     }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_fetch_up_to_one_hundred_mib_while_images_keep_their_limit() {
+    use dekopon_agent::attachment::{ChatAssetRefusal, ChatAssetSource as _};
+    struct Limits(parking_lot::Mutex<Vec<u64>>);
+    impl AssetFetcher for Limits {
+        fn fetch(
+            &self,
+            source: &AssetSourceRef,
+            max_bytes: u64,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            self.0.lock().push(max_bytes);
+            let png =
+                matches!(source, AssetSourceRef::WhatsApp { mime, .. } if mime == "image/png");
+            let bytes = if png {
+                b"\x89PNG\r\n\x1a\n".to_vec()
+            } else {
+                b"%PDF-1.7\n".to_vec()
+            };
+            Box::pin(async move { Ok(bytes) })
+        }
+    }
+    const DOCUMENT: u64 = 100 * 1024 * 1024;
+    let store = store(1 << 30);
+    let access = access("document-limit");
+    let fetcher = Arc::new(Limits(parking_lot::Mutex::new(Vec::new())));
+    let session = SessionAssets::new(
+        Arc::clone(&store),
+        access.clone(),
+        Some(Arc::clone(&fetcher) as Arc<dyn AssetFetcher>),
+        Handle::current(),
+        true,
+    );
+    let pending = |name: &str, mime: &str, size| PendingAsset {
+        name: name.into(),
+        mime: mime.into(),
+        size: Some(size),
+        source: Some(AssetSourceRef::WhatsApp {
+            media_id: name.into(),
+            mime: mime.into(),
+        }),
+    };
+    let mut ids: Vec<u64> = store
+        .assets_for_access(
+            &access,
+            vec![
+                pending("fits.pdf", "application/pdf", DOCUMENT),
+                pending("over.pdf", "application/pdf", DOCUMENT + 1),
+                pending("photo.png", "image/png", 8),
+            ],
+            Instant::now(),
+        )
+        .inventory
+        .iter()
+        .map(|asset| asset.id)
+        .collect();
+    ids.sort_unstable();
+    let [fits, over, photo] = ids[..] else {
+        panic!("three registered assets");
+    };
+    assert!(session.resolve_input(fits).await.is_ok());
+    assert!(matches!(
+        session.resolve_input(over).await,
+        Err(ChatAssetRefusal::Unavailable)
+    ));
+    drop(session.resolve_input(photo).await);
+    assert_eq!(
+        *fetcher.0.lock(),
+        [
+            DOCUMENT,
+            dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64
+        ]
+    );
+}
+
+#[test]
+fn every_image_type_keeps_the_image_ceiling_and_other_media_get_the_document_ceiling() {
+    let image = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+    let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
+    for mime in [
+        "image/png",
+        "image/heic",
+        "image/avif",
+        "image/svg+xml",
+        "Image/JPEG; quality=high",
+        " image/webp",
+    ] {
+        assert_eq!(byte_limit(mime, None), image, "{mime}");
+    }
+    for mime in [
+        "application/pdf",
+        "text/plain; charset=utf-8",
+        "video/mp4",
+        "imagefile",
+    ] {
+        assert_eq!(byte_limit(mime, None), document, "{mime}");
+    }
 }

@@ -1,6 +1,3 @@
-//! In its own test binary behind one async mutex, since tracing checks interest against one global
-//! dispatcher a sibling test could disable, and interleaved loads there look like a double
-//! instantiation.
 #![allow(clippy::disallowed_methods)]
 #![allow(clippy::unwrap_used)]
 
@@ -745,6 +742,14 @@ async fn clock_probe_reads_the_host_clock_inside_the_invoke_window() {
 }
 
 fn memory_component(body: &str, failed: bool) -> tempfile::NamedTempFile {
+    memory_component_with_command(body, failed, "")
+}
+
+fn memory_component_with_command(
+    body: &str,
+    failed: bool,
+    command_body: &str,
+) -> tempfile::NamedTempFile {
     use std::io::Write as _;
     let manifest = serde_json::to_string(&json!({
         "apiVersion": dekopon_provider_sdk::ProviderApiVersion::V1Alpha1,
@@ -753,6 +758,10 @@ fn memory_component(body: &str, failed: bool) -> tempfile::NamedTempFile {
         "commandWords": ["memprobe"],
         "capabilities": [{
             "id": "memory-probe.run", "description": "Synthetic execution",
+            "effect": dekopon_capability::EffectKind::ReadOnly,
+            "risk": dekopon_core::RiskLevel::Low, "inputSchema": {"type": "object"}
+        }, {
+            "id": "memory-probe.other", "description": "Synthetic default execution",
             "effect": dekopon_capability::EffectKind::ReadOnly,
             "risk": dekopon_core::RiskLevel::Low, "inputSchema": {"type": "object"}
         }]
@@ -785,8 +794,9 @@ fn memory_component(body: &str, failed: bool) -> tempfile::NamedTempFile {
             (data (i32.const 2048) "{response}")
             (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
             (func (export "describe") (result i32) i32.const 0)
-            (func (export "invoke") (param i32 i32 i32 i32) (result i32) {body} i32.const 16)
-            (func (export "command") (param i32 i32 i32) (result i32) i32.const 8))
+            (func (export "invoke") (param i32 i32 i32 i32) (result i32) (local i32) {body} i32.const 16)
+            (func (export "command") (param i32 i32 i32) (result i32) (local i32)
+                {command_body} i32.const 8))
         (core instance $i (instantiate $m))
         (func (export "describe") (result string)
             (canon lift (core func $i "describe") (memory (core memory $i "memory"))))
@@ -804,6 +814,73 @@ fn memory_component(body: &str, failed: bool) -> tempfile::NamedTempFile {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(wat.as_bytes()).unwrap();
     file
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capability_fuel_override_only_applies_to_that_capability_store() {
+    let _sequential = SEQUENTIAL.lock().await;
+    let capture = capture();
+    capture.clear();
+
+    let burn = "i32.const 10000 local.set 3
+        (loop $burn local.get 3 i32.const 1 i32.sub local.tee 3 br_if $burn)";
+    let component = memory_component_with_command(
+        burn,
+        false,
+        &format!("local.get 1 i32.const 2 i32.eq if {burn} end"),
+    );
+    let capability: CapabilityId = "memory-probe.run".parse().unwrap();
+    let base_fuel = 20_000;
+    let override_fuel = std::num::NonZeroU64::new(100_000).unwrap();
+    let registry = BrokerProviderRegistry::load(
+        [component.path()],
+        BrokerHostLimits {
+            fuel: base_fuel,
+            fuel_by_capability: [(capability.clone(), override_fuel)].into(),
+            ..BrokerHostLimits::default()
+        },
+    )
+    .await
+    .expect("manifest description and command help use the default store");
+    registry
+        .invoke(
+            authorized("memory-probe", capability, json!({})),
+            None,
+            Default::default(),
+        )
+        .await
+        .expect("the selected capability has enough fuel");
+    let error = registry
+        .invoke(
+            authorized(
+                "memory-probe",
+                "memory-probe.other".parse().unwrap(),
+                json!({}),
+            ),
+            None,
+            Default::default(),
+        )
+        .await
+        .expect_err("another capability on the same component has only the default fuel");
+    assert!(error.error.is_fuel_exhausted(), "{error:?}");
+    let error = registry
+        .run_command("memprobe", &["one".to_owned(), "two".to_owned()], false)
+        .await
+        .expect_err("command execution also has only the default fuel");
+    assert!(matches!(
+        error,
+        BrokerHostError::RunCommand { source, .. }
+            if source.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel)
+    ));
+
+    assert_eq!(
+        recorded(&capture, "provider.invoke", "fuel.limit"),
+        [override_fuel.get(), base_fuel]
+    );
+    let consumed = recorded(&capture, "provider.invoke", "fuel.consumed");
+    assert_eq!(consumed.len(), 2);
+    assert!(consumed[0] > base_fuel && consumed[0] < override_fuel.get());
+    assert_eq!(consumed[1], base_fuel);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -839,7 +916,12 @@ async fn memory_store_reports_invocation_fuel_and_high_water_without_payloads() 
             [component.path()],
             BrokerHostLimits {
                 max_memory_bytes: 3 * 65_536,
-                fuel: 100_000,
+                fuel: 80_000,
+                fuel_by_capability: [(
+                    "memory-probe.run".parse().unwrap(),
+                    std::num::NonZeroU64::new(100_000).unwrap(),
+                )]
+                .into(),
                 ..BrokerHostLimits::default()
             },
         )

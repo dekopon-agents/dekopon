@@ -12,9 +12,10 @@ use dekopon_broker_protocol::{
     ConversationKind, Trigger,
 };
 use dekopon_core::{
-    AgentId, CapabilityId, ExternalSubject, FileHygieneError, PrincipalId, ProviderId, TransportId,
-    error_chain,
+    AgentId, AttestedSubject, CapabilityId, FileHygieneError, PrincipalId, ProviderId, Subject,
+    TransportId, error_chain,
     fragments::{self, FragmentError},
+    yaml::{self, YamlError},
 };
 use semver::Version;
 use serde::Deserialize;
@@ -32,7 +33,7 @@ pub(crate) struct EssentialWorkflows {
     #[serde(rename = "kind")]
     _kind: Kind,
     agent: AgentId,
-    subject: ExternalSubject,
+    subject: Subject,
     via: PrincipalId,
     scope: Scope,
     workflows: BTreeMap<String, Vec<Step>>,
@@ -103,8 +104,16 @@ pub enum WorkflowFileError {
         #[source]
         source: serde_yaml::Error,
     },
+    #[error(
+        "essential workflows file {path} has YAML aliases that expand past the {budget}-byte decode budget"
+    )]
+    Expansion { path: PathBuf, budget: usize },
     #[error("essential workflows file {path} has an empty workflow map or step list")]
     Incomplete { path: PathBuf },
+    #[error(
+        "essential workflows file {path} names an id-form subject; name the repository or login"
+    )]
+    IdSubject { path: PathBuf },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,14 +270,22 @@ pub(crate) async fn load(
             .await
             .map_err(WorkflowFileError::Read)?;
         // Through a Value, whose mappings refuse a duplicate key; a typed map keeps the last.
-        let file = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
-            .and_then(serde_yaml::from_value::<EssentialWorkflows>)
-            .map_err(|source| WorkflowFileError::Decode {
-                path: path.clone(),
-                source,
-            })?;
+        let file = match yaml::from_slice::<serde_yaml::Value>(&bytes) {
+            Ok(value) => serde_yaml::from_value::<EssentialWorkflows>(value),
+            Err(YamlError::Syntax(source)) => Err(source),
+            Err(YamlError::Expansion { budget }) => {
+                return Err(WorkflowFileError::Expansion { path, budget });
+            }
+        }
+        .map_err(|source| WorkflowFileError::Decode {
+            path: path.clone(),
+            source,
+        })?;
         if file.workflows.is_empty() || file.workflows.values().any(Vec::is_empty) {
             return Err(WorkflowFileError::Incomplete { path });
+        }
+        if file.subject.kind().is_id_form() {
+            return Err(WorkflowFileError::IdSubject { path });
         }
         files.push(file);
     }
@@ -307,7 +324,7 @@ pub(crate) async fn run(
     let mut refusals = Vec::new();
     for file in files {
         let claim = Attestation {
-            subject: file.subject.clone(),
+            subjects: AttestedSubject::configured(file.subject.clone()),
             agent: file.agent.clone(),
             scope: Some(ChatScopeClaim {
                 participant: None,
@@ -352,6 +369,9 @@ async fn run_step(
     if let Some(refusal) = refusal {
         return Err(grant(refusal));
     }
+    let decision = broker
+        .authorize_invocation(&context, &step.capability)
+        .map_err(grant)?;
     let Argv { word, arguments } = &step.argv;
     let parse = |failure| {
         Refused::Parse(Box::new(ParseRefusal {
@@ -389,9 +409,6 @@ async fn run_step(
         Err(error) => Err(ParseFailure::Host(error)),
     };
     proposed.map_err(parse)?;
-    let decision = broker
-        .authorize_invocation(&context, &step.capability)
-        .map_err(grant)?;
     match step.requests {
         Some(declared) => {
             let maximum = max_requests(&decision.set);
@@ -463,7 +480,7 @@ fn provider(
 fn conversation(
     transport: ChatTransportKind,
     kind: ConversationKind,
-    subject: &ExternalSubject,
+    subject: &Subject,
 ) -> Conversation {
     let part = |value: &str| Some(value.to_owned());
     let team = || part(subject.tenant().unwrap_or("t0"));
@@ -499,7 +516,7 @@ fn conversation(
         (
             ChatTransportKind::Telegram,
             ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage,
-        ) => (None, subject.subject().to_owned(), None),
+        ) => (None, subject.id().to_owned(), None),
         (ChatTransportKind::Telegram, ConversationKind::Channel) => (None, "-1".to_owned(), None),
         (ChatTransportKind::Telegram, ConversationKind::Thread) => {
             (None, "-1".to_owned(), part("1"))
@@ -510,7 +527,7 @@ fn conversation(
             | ConversationKind::GroupDirectMessage
             | ConversationKind::Channel
             | ConversationKind::Thread,
-        ) => (part("1:1"), subject.subject().to_owned(), None),
+        ) => (part("1:1"), subject.id().to_owned(), None),
         (
             ChatTransportKind::Github,
             ConversationKind::DirectMessage
@@ -519,11 +536,7 @@ fn conversation(
             | ConversationKind::Thread,
         ) => (
             subject.tenant().map(str::to_owned),
-            format!(
-                "{}.{}",
-                subject.tenant().unwrap_or_default(),
-                subject.subject()
-            ),
+            format!("{}.{}", subject.tenant().unwrap_or_default(), subject.id()),
             part("1"),
         ),
         (
@@ -539,5 +552,26 @@ fn conversation(
         container,
         id,
         thread,
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_alias_bomb_workflow_file_is_refused_before_it_expands() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("private directory");
+        let path = directory.path().join("bomb.yaml");
+        fs::write(&path, config::alias_bomb()).expect("write fixture");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
+        assert!(matches!(
+            load(directory.path(), crate::socket::current_uid()).await,
+            Err(WorkflowFileError::Expansion { path: refused, .. }) if refused.ends_with("bomb.yaml")
+        ));
     }
 }

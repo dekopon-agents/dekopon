@@ -10,12 +10,14 @@
 )]
 pub mod asset;
 pub mod github;
+pub mod strict_json;
 
 #[cfg(feature = "native")]
 pub mod base64;
 
 mod accept;
 mod attribute;
+mod backoff;
 #[cfg(feature = "cli")]
 mod cli_error;
 mod diagnostics;
@@ -24,15 +26,26 @@ pub mod env_file;
 mod failure;
 #[cfg(unix)]
 pub mod fragments;
+#[cfg(feature = "tokio-task")]
+mod offload;
 #[cfg(unix)]
 pub mod private_file;
+#[cfg(unix)]
+pub mod projection;
 mod redaction;
 mod skill;
 mod space;
+pub mod standin;
 mod subject;
+#[cfg(feature = "tokio-task")]
+mod supervisor;
+mod task;
 mod trace;
 #[cfg(unix)]
 mod trusted_file;
+mod vm;
+#[cfg(unix)]
+pub mod yaml;
 
 use std::{fmt, str::FromStr};
 
@@ -41,10 +54,15 @@ use thiserror::Error;
 
 pub use accept::{ACCEPT_BACKOFF_MS, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error};
 pub use attribute::{BoundedDisplay, MAX_ATTRIBUTE_BYTES, bounded_attribute, bounded_display};
+pub use backoff::Backoff;
 #[cfg(feature = "cli")]
 pub use cli_error::render_cli_error;
 pub use diagnostics::{MAX_PROBLEM_BYTES, MAX_RENDERED_PROBLEMS, bounded_problems, error_chain};
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
+#[cfg(feature = "offload-tracing")]
+pub use offload::OffloadTrace;
+#[cfg(feature = "tokio-task")]
+pub use offload::{Offload, OffloadError, offload};
 pub use redaction::{REDACTION_MARKER, Redacted, redaction_marker, serialize_exposed};
 pub use skill::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_NAME_LENGTH, MAX_SKILL_RESOURCE_BYTES,
@@ -52,13 +70,20 @@ pub use skill::{
     SkillIdError,
 };
 pub use space::{SpaceBinding, SpaceChannel, SpaceKey, SpaceTransport, SpaceWorkspace};
-pub use subject::{ExternalSubject, PrincipalKind, SubjectError, SubjectSegment, SubjectService};
+pub use subject::{
+    AttestedSubject, Namespace, PrincipalKind, Subject, SubjectError, SubjectField, SubjectKind,
+    SubjectScope,
+};
+#[cfg(feature = "tokio-task")]
+pub use supervisor::{ChildExit, OnShutdown, Shutdown, ShutdownGrace, Supervisor, SupervisorError};
+pub use task::{TaskOutcome, install_panic_hook};
 pub use trace::{TraceId, TraceIdError};
 #[cfg(unix)]
 pub use trusted_file::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, check_trusted_ancestors,
     check_trusted_metadata, read_trusted_file,
 };
+pub use vm::{VM_SESSION_HEADER, VmSession};
 
 pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 253;
 pub const MAX_SECRET_DRN_LENGTH: usize = 512;
@@ -66,8 +91,6 @@ pub const MAX_SECRET_USERNAME_LENGTH: usize = 256;
 
 pub const PROVIDER_COMPONENT_EXTENSION: &str = "wasm";
 
-/// Must mirror dekopon-shell's own builtin and reserved-word tables exactly; a bidirectional test
-/// fails the build if the two disagree.
 pub const RESERVED_COMMAND_WORDS: &[&str] = &[
     ".", ":", "[", "[[", "]]", "awk", "base64", "bg", "break", "cap", "case", "cat", "continue",
     "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit",
@@ -257,8 +280,6 @@ identifier!(
 );
 identifier!(GroupId, "group", "A validated principal group identifier.");
 
-/// A DRN is deliberately inert: knowing or copying one grants no authority; the actual backend
-/// location stays in the broker's private secret map.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SecretDrn(String);
@@ -280,15 +301,15 @@ impl FromStr for SecretDrn {
     type Err = SecretDrnError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        validate_secret_drn(value)?;
-        Ok(Self(value.to_owned()))
+        Self::try_from(value.to_owned())
     }
 }
 
 impl TryFrom<String> for SecretDrn {
     type Error = SecretDrnError;
 
-    fn try_from(value: String) -> Result<Self, Self::Error> {
+    fn try_from(mut value: String) -> Result<Self, Self::Error> {
+        value.make_ascii_lowercase();
         validate_secret_drn(&value)?;
         Ok(Self(value))
     }
@@ -310,37 +331,16 @@ fn validate_secret_drn(value: &str) -> Result<(), SecretDrnError> {
             maximum: MAX_SECRET_DRN_LENGTH,
         });
     }
-    let mut parts = value.splitn(5, ':');
-    if parts.next() != Some("drn")
-        || parts.next().is_none_or(|part| !valid_drn_authority(part))
-        || parts.next() != Some("secret")
-        || parts.next().is_none_or(|part| !valid_drn_component(part))
-    {
-        return Err(SecretDrnError::Malformed);
-    }
-    let path = parts.next().ok_or(SecretDrnError::Malformed)?;
-    if path.is_empty()
-        || path.bytes().any(|byte| {
-            byte.is_ascii_uppercase()
-                || byte.is_ascii_control()
-                || byte.is_ascii_whitespace()
-                || matches!(byte, b'%' | b'?' | b'#' | b'\\')
-        })
-        || path
-            .split('/')
-            .any(|segment| !valid_drn_component(segment) || matches!(segment, "." | ".."))
+    let path = value
+        .strip_prefix("drn:secret:")
+        .ok_or(SecretDrnError::Malformed)?;
+    if path
+        .split('/')
+        .any(|segment| !valid_drn_component(segment) || matches!(segment, "." | ".."))
     {
         return Err(SecretDrnError::Malformed);
     }
     Ok(())
-}
-
-fn valid_drn_authority(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_IDENTIFIER_LENGTH
-        && value
-            .split('.')
-            .all(|segment| valid_drn_component(segment) && !segment.as_bytes().contains(&b'_'))
 }
 
 fn valid_drn_component(value: &str) -> bool {
@@ -361,14 +361,12 @@ fn valid_drn_component(value: &str) -> bool {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum SecretDrnError {
-    #[error("secret DRN must be canonical `drn:<authority>:secret:<realm>:<logical-path>`")]
+    #[error("secret DRN must be `drn:secret:<path>`")]
     Malformed,
     #[error("secret DRN is {length} bytes; maximum is {maximum}")]
     TooLong { length: usize, maximum: usize },
 }
 
-/// Deliberately has no serialization and no public way back to an owned byte vector; ordinary
-/// rendering reveals neither content nor length.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SecretBytes(Vec<u8>);
 
@@ -395,6 +393,9 @@ impl fmt::Debug for SecretBytes {
 pub enum SecretSinkKind {
     HttpBearer,
     HttpBasic,
+    HttpBot,
+    VmExecStdin,
+    VmEgressProfile,
 }
 
 impl fmt::Display for SecretSinkKind {
@@ -402,12 +403,13 @@ impl fmt::Display for SecretSinkKind {
         formatter.write_str(match self {
             Self::HttpBearer => "httpBearer",
             Self::HttpBasic => "httpBasic",
+            Self::HttpBot => "httpBot",
+            Self::VmExecStdin => "vmExecStdin",
+            Self::VmEgressProfile => "vmEgressProfile",
         })
     }
 }
 
-/// Untrusted intent only; never authority and never passed to a provider, since the broker must
-/// separately authorize secret.use against an owner-authored binding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SecretUseProposal {
@@ -419,13 +421,22 @@ pub enum SecretUseProposal {
         #[serde(deserialize_with = "deserialize_secret_username")]
         username: String,
     },
+    HttpBot {
+        secret: SecretDrn,
+    },
+    VmExecStdin {
+        secret: SecretDrn,
+    },
 }
 
 impl SecretUseProposal {
     #[must_use]
     pub const fn secret(&self) -> &SecretDrn {
         match self {
-            Self::HttpBearer { secret } | Self::HttpBasic { secret, .. } => secret,
+            Self::HttpBearer { secret }
+            | Self::HttpBasic { secret, .. }
+            | Self::HttpBot { secret }
+            | Self::VmExecStdin { secret } => secret,
         }
     }
 
@@ -434,6 +445,8 @@ impl SecretUseProposal {
         match self {
             Self::HttpBearer { .. } => SecretSinkKind::HttpBearer,
             Self::HttpBasic { .. } => SecretSinkKind::HttpBasic,
+            Self::HttpBot { .. } => SecretSinkKind::HttpBot,
+            Self::VmExecStdin { .. } => SecretSinkKind::VmExecStdin,
         }
     }
 
@@ -441,7 +454,7 @@ impl SecretUseProposal {
     pub fn username(&self) -> Option<&str> {
         match self {
             Self::HttpBasic { username, .. } => Some(username),
-            Self::HttpBearer { .. } => None,
+            Self::HttpBearer { .. } | Self::HttpBot { .. } | Self::VmExecStdin { .. } => None,
         }
     }
 }
@@ -550,10 +563,11 @@ mod tests {
     }
 
     #[test]
-    fn secret_drns_have_one_logical_backend_independent_spelling() {
-        let value = "drn:com.xrl:secret:prod:payments/blah-api-basic";
-        let parsed = value.parse::<SecretDrn>().expect("canonical DRN");
-        assert_eq!(parsed.to_string(), value);
+    fn secret_drns_fold_to_one_lowercase_spelling() {
+        let parsed = "DRN:Secret:Payments/Blah-API-basic"
+            .parse::<SecretDrn>()
+            .expect("mixed case folds");
+        assert_eq!(parsed.as_str(), "drn:secret:payments/blah-api-basic");
         let round_trip = serde_json::from_str::<SecretDrn>(
             &serde_json::to_string(&parsed).expect("serialize DRN"),
         )
@@ -562,17 +576,18 @@ mod tests {
     }
 
     #[test]
-    fn secret_drns_reject_physical_or_ambiguous_spellings() {
+    fn secret_drns_reject_physical_ambiguous_or_legacy_spellings() {
         for value in [
-            "drn::secret:prod:name",
-            "drn:com.xrl:secret:Prod:name",
-            "drn:com.xrl:secret:prod:",
-            "drn:com.xrl:secret:prod:a//b",
-            "drn:com.xrl:secret:prod:a/../b",
-            "drn:com.xrl:secret:prod:a%2fb",
-            "drn:com.xrl:secret:prod:a?version=2",
-            "drn:com..xrl:secret:prod:name",
-            "drn:com_xrl:secret:prod:name",
+            "drn:secret:",
+            "drn:secret:a//b",
+            "drn:secret:a/../b",
+            "drn:secret:a/./b",
+            "drn:secret:a%2fb",
+            "drn:secret:a?version=2",
+            "drn:secret:a:b",
+            "drn:secret:-a",
+            "drn:com.xrl:secret:prod:name",
+            "drn:slack:user:t1:u1",
         ] {
             assert!(value.parse::<SecretDrn>().is_err(), "accepted {value}");
         }
@@ -581,7 +596,7 @@ mod tests {
     #[test]
     fn typed_secret_use_rejects_basic_username_confusion() {
         let valid = serde_json::from_str::<SecretUseProposal>(
-            r#"{"kind":"httpBasic","secret":"drn:com.xrl:secret:prod:api/basic","username":"user-a"}"#,
+            r#"{"kind":"httpBasic","secret":"drn:secret:api/basic","username":"user-a"}"#,
         )
         .expect("valid Basic proposal");
         assert_eq!(valid.sink(), SecretSinkKind::HttpBasic);
@@ -589,7 +604,7 @@ mod tests {
 
         for username in ["", "user:password", "line\nbreak"] {
             let document = format!(
-                r#"{{"kind":"httpBasic","secret":"drn:com.xrl:secret:prod:api/basic","username":{}}}"#,
+                r#"{{"kind":"httpBasic","secret":"drn:secret:api/basic","username":{}}}"#,
                 serde_json::to_string(username).expect("username JSON")
             );
             assert!(
@@ -634,8 +649,6 @@ pub struct CommandWordConflict {
     pub kind: CommandWordConflictKind,
 }
 
-/// Reports every conflict rather than silently picking a winner for the operator, and reports all
-/// of them at once so one fix pass suffices.
 #[must_use]
 pub fn command_word_conflicts(declared: &[(String, Vec<String>)]) -> Vec<CommandWordConflict> {
     use std::collections::BTreeMap;

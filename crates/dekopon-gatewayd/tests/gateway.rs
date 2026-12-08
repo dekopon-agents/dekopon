@@ -26,9 +26,9 @@ use serde_json::{Value, json};
 use tokio::sync::{MutexGuard, oneshot};
 use tracing_subscriber::layer::SubscriberExt as _;
 
-const MAPPED_SUBJECT: &str = "tel.16034700182";
-const OTHER_MAPPED_SUBJECT: &str = "tel.16035550100";
-const UNMAPPED_SUBJECT: &str = "tel.19999999999";
+const MAPPED_SUBJECT: &str = "drn:tel:number::16034700182";
+const OTHER_MAPPED_SUBJECT: &str = "drn:tel:number::16035550100";
+const UNMAPPED_SUBJECT: &str = "drn:tel:number::19999999999";
 const MAPPED_PRINCIPAL: &str = "cpetersen";
 const OTHER_MAPPED_PRINCIPAL: &str = "jortega";
 const GATEWAY_PRINCIPAL: &str = "dekopon-gatewayd";
@@ -97,7 +97,7 @@ fn broker_config(directory: &Path, uid: u32) -> Value {
             "uid": uid,
             "principal": GATEWAY_PRINCIPAL,
             "actor": {"type": "service", "principal": GATEWAY_PRINCIPAL},
-            "attestor": {"namespaces": ["tel"]}
+            "attestor": {"namespaces": ["drn:tel:*:*:*"]}
         }],
         "principals": {
             MAPPED_PRINCIPAL: {"subjects": [MAPPED_SUBJECT]},
@@ -273,6 +273,10 @@ fn spawn_model(
                     Err(error) => panic!("model accept: {error}"),
                 }
             };
+            // Some kernels inherit the listener's nonblocking flag across accept.
+            stream
+                .set_nonblocking(false)
+                .expect("model request reads block");
             counted.fetch_add(1, Ordering::SeqCst);
             let Some((request, authorization)) = read_request(&mut stream) else {
                 return;
@@ -471,7 +475,7 @@ fn ask(socket: &Path, subject: &str, text: &str) -> String {
 fn ask_when_idle(socket: &Path, subject: &str, text: &str) -> String {
     for _ in 0..3_000 {
         let reply = ask(socket, subject, text);
-        if reply != "I'm busy — try again shortly." {
+        if reply != "Hands full with another request. Try me again in a moment." {
             return reply;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -512,8 +516,6 @@ impl Audit {
             .collect()
     }
 
-    /// The gateway's own receipt record carries the inbound text by design, but broker records must
-    /// never contain any of it.
     fn broker_records(&self) -> Vec<String> {
         self.capture
             .records()
@@ -747,8 +749,6 @@ async fn boot_shared(responses: Vec<Value>) -> Fixture {
     .await
 }
 
-/// Timing this race is unreliable, since an instant answer can finish before a second caller's line
-/// is written; the hold makes mid-run a fact, not a bet on scheduling.
 #[derive(Clone)]
 struct ModelHold(Arc<(Mutex<bool>, Condvar, tokio::sync::Notify)>);
 
@@ -795,9 +795,13 @@ struct Timing {
     fauxlack: Option<dekopon_gatewayd::fauxlack::Fauxlack>,
     #[cfg(feature = "fauxlack")]
     fauxlack_servers: Vec<String>,
+    #[cfg(feature = "fauxlack")]
+    fauxlack_memory: bool,
     jobs: bool,
+    grant_progress: Option<bool>,
     route_seen_only: bool,
     keep_alive: Option<Value>,
+    max_concurrent_sessions: Option<usize>,
     model_delay: Duration,
     model_hold: Option<ModelHold>,
     first_delta_hold: Option<ModelHold>,
@@ -821,21 +825,72 @@ async fn boot_in_with_scope(
     .await
 }
 
-async fn boot_with(
-    directory: tempfile::TempDir,
-    responses: Vec<Value>,
-    conversation_scope: Option<&str>,
-    progress_detail: &str,
-    stream: bool,
-    timing: &Timing,
-) -> Fixture {
-    let _already_set =
-        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
-    let uid = dekopon_brokerd::current_uid();
+fn configure_gateway_actions(
+    broker: &mut Value,
+    policies: &mut String,
+    jobs: bool,
+    wakes: bool,
+    progress: Option<bool>,
+) {
+    let mut actions = Vec::new();
+    if jobs {
+        actions.extend([
+            "start-job",
+            "start-read-only-probe-job",
+            "list-jobs",
+            "wait-jobs",
+            "cancel-job",
+        ]);
+    }
+    if wakes {
+        actions.extend([
+            "schedule-wake",
+            "watch",
+            "schedule-digest",
+            "list-wakes",
+            "cancel-wake",
+            "list-subscriptions",
+            "cancel-subscription",
+            "check-watch",
+            "deliver-wake",
+        ]);
+    }
+    if progress.is_some() {
+        actions.push("progress");
+    }
+    if actions.is_empty() {
+        return;
+    }
+    broker["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(provider("gateway-actions")));
+    let mut capabilities = serde_json::Map::new();
+    for name in actions {
+        let id = format!("gateway-actions.{name}");
+        capabilities.insert(id.clone(), json!({}));
+        use std::fmt::Write as _;
+        writeln!(policies, r#"
+@id("fixture-{name}")
+permit(principal, action == Dekopon::Action::"{id}", resource == Dekopon::Provider::"gateway-actions")
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#).unwrap();
+    }
+    if progress == Some(false) {
+        policies.push_str(
+            r#"
+@id("fixture-deny-progress")
+forbid(principal, action == Dekopon::Action::"gateway-actions.progress", resource);
+"#,
+        );
+    }
+    broker["capabilities"]["gateway-actions"] =
+        json!({"constraints": {"timeoutMs": 2_000}, "capabilities": capabilities});
+}
 
-    let broker_path = directory.path().join("broker.json");
+fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String) {
     let mut policies = broker_policies();
-    let mut broker_document = broker_config(directory.path(), uid);
+    let mut broker_document = broker_config(directory, uid);
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_broker(
@@ -856,6 +911,34 @@ async fn boot_with(
             timing.digest_api.as_deref(),
         );
     }
+    #[cfg(feature = "fauxlack")]
+    let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
+    #[cfg(not(feature = "fauxlack"))]
+    let wakes = false;
+    configure_gateway_actions(
+        &mut broker_document,
+        &mut policies,
+        timing.jobs,
+        wakes,
+        timing.grant_progress,
+    );
+    (broker_document, policies)
+}
+
+async fn boot_with(
+    directory: tempfile::TempDir,
+    responses: Vec<Value>,
+    conversation_scope: Option<&str>,
+    progress_detail: &str,
+    stream: bool,
+    timing: &Timing,
+) -> Fixture {
+    let _already_set =
+        dekopon_shell::set_jq_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());
+    let uid = dekopon_brokerd::current_uid();
+
+    let broker_path = directory.path().join("broker.json");
+    let (broker_document, policies) = fixture_broker(directory.path(), uid, timing);
     write_owner_only(
         &directory.path().join("policies.cedar"),
         policies.as_bytes(),
@@ -904,9 +987,17 @@ async fn boot_with(
         progress_detail,
         stream,
     );
+    if let Some(max_concurrent) = timing.max_concurrent_sessions {
+        config["sessions"]["maxConcurrent"] = json!(max_concurrent);
+    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
+        if timing.fauxlack_memory {
+            for route in config["routes"].as_array_mut().unwrap() {
+                route["memory"] = json!({"mode":"persistent"});
+            }
+        }
     }
     #[cfg(feature = "fauxlack")]
     if let Some(settings) = &timing.subscriptions {
@@ -919,8 +1010,11 @@ async fn boot_with(
     if let Some(keep_alive) = &timing.keep_alive {
         config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
     }
+    if timing.grant_progress.is_some() {
+        config["transports"][0]["indicators"]["progress"] = json!("off");
+    }
     if timing.jobs {
-        config["routes"][0]["limits"]["jobTimeoutMs"] = json!(20_000);
+        config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
     }
     if timing.route_seen_only {
         config["transports"][0]
@@ -1198,7 +1292,13 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
     .expect("the follow-up completes");
     assert_eq!(second, "The second one was the database.");
 
-    let follow_up = fixture.prompt(1);
+    let mut follow_up = fixture.prompt(1);
+    let (_, current) = follow_up.last_mut().expect("current user context");
+    let (payload, sample) = current
+        .rsplit_once("\n\n[gateway: Dekopon runtime time reference, sampled for this task: ")
+        .expect("gateway time reference follows the current payload");
+    assert!(sample.ends_with("otherwise state the sample's age limitation.]"));
+    *current = payload.to_owned();
     assert_eq!(
         follow_up
             .iter()
@@ -1209,7 +1309,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
                 "system",
                 concat!(
                     "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps and 4 capability calls per message.]"
+                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
                 )
             ),
             ("system", FIDELITY_NOTICE),
@@ -1262,14 +1362,21 @@ async fn explicit_shared_scope_replays_attributed_history_across_two_principals(
     let second_prompt = format!(
         "[gateway: authenticated participant: {OTHER_MAPPED_PRINCIPAL}]\nand the second one?"
     );
+    let mut follow_up = fixture.prompt(1);
+    let (_, current) = follow_up.last_mut().expect("current user context");
+    let (payload, sample) = current
+        .rsplit_once("\n\n[gateway: Dekopon runtime time reference, sampled for this task: ")
+        .expect("gateway time reference follows the current payload");
+    assert!(sample.ends_with("otherwise state the sample's age limitation.]"));
+    *current = payload.to_owned();
     assert_eq!(
-        fixture.prompt(1),
+        follow_up,
         vec![
             (
                 "system".to_owned(),
                 concat!(
                     "Answer in one short sentence. You have no authority of your own.\n\n",
-                    "[gateway: 4 steps and 4 capability calls per message.]"
+                    "[gateway: 4 steps, 4 capability calls and 30 minutes per message.]"
                 )
                 .to_owned(),
             ),
@@ -1322,7 +1429,7 @@ async fn an_unmapped_subject_is_refused_before_a_model_is_ever_asked() {
         .expect("the request completes");
     assert_eq!(
         reply,
-        "I only talk to the Lange family. I've let my owner know you stopped by."
+        "I only answer people my operator has let in. You're not on the list, so I'll pass."
     );
     assert_eq!(
         fixture.model_requests.load(Ordering::SeqCst),
@@ -1514,6 +1621,42 @@ async fn the_local_driver_streams_a_whole_run_and_finalizes_the_answer_in_place(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_auto_is_off() {
+    let _audit = Audit::exclusive().await;
+    for grant in [Some(true), Some(false), None] {
+        let fixture = boot_with(
+            temporary(),
+            vec![
+                bash_tool_call("note", "chat-progress 'Checking the sources' --eta 30"),
+                final_answer("Done."),
+            ],
+            None,
+            "off",
+            false,
+            &Timing {
+                grant_progress: grant,
+                ..Timing::default()
+            },
+        )
+        .await;
+        let socket = fixture.socket();
+        let lines = tokio::task::spawn_blocking(move || {
+            ask_lines(&socket, MAPPED_SUBJECT, "check sources")
+        })
+        .await
+        .expect("the request completes");
+        assert_eq!(
+            texts(&lines, "progress")
+                .iter()
+                .any(|text| text.contains("Checking the sources")),
+            grant == Some(true),
+            "permission {grant:?}, frames {lines:?}",
+        );
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_progress_message_carries_the_run_and_becomes_the_answer_in_place() {
     let _audit = Audit::exclusive().await;
     let fixture = boot_progress(tool_run()).await;
@@ -1572,8 +1715,6 @@ async fn a_progress_message_carries_the_run_and_becomes_the_answer_in_place() {
     fixture.shutdown().await;
 }
 
-/// Without the grant check gating the progress line, a model could inject arbitrary text onto the
-/// chat surface simply by naming a fake capability.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_identifier_the_model_invented_never_reaches_the_progress_line() {
     const PLANTED_MARKER: &str = "zarquon";
@@ -1603,8 +1744,6 @@ async fn a_capability_identifier_the_model_invented_never_reaches_the_progress_l
     fixture.shutdown().await;
 }
 
-/// Uses real time, not a paused tokio clock, since a paused clock only auto-advances on a park
-/// nothing wakes it from, which never happens here.
 #[tokio::test(flavor = "multi_thread")]
 async fn keep_alive_ticks_edit_one_message_until_the_budget_stops_them() {
     let _audit = Audit::exclusive().await;
@@ -1832,8 +1971,6 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
         "the word reached the gateway but stopped no session: {:?}",
         audit.records()
     );
-    // Every stop origin, native, button, operator shutdown, or wall-clock bound, writes the same
-    // record; via is the only field that shows a person typed the word.
     let requested = audit
         .records()
         .into_iter()
@@ -1850,7 +1987,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
             .last()
             .and_then(|line| line["reply"].as_str())
             .expect("the answer carries text"),
-        "Stopped.",
+        "Stopped. Anything I already did was not undone.",
         "the policy is the only terminal writer on a cancel: {lines:?}"
     );
     assert_eq!(
@@ -2108,17 +2245,93 @@ mod subscriptions;
 
 #[cfg(feature = "fauxlack")]
 fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
-    config["sessions"]["wakes"] = json!({"path":directory.join("wakes.jsonl")});
+    let state = directory.join("state");
+    config["sessions"]["wakes"] = json!({});
+    config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
+    config["sessions"]["journal"] = json!({"path": directory.join("journal")});
+    config["sessions"]["assets"] = json!({"path": directory.join("assets")});
     for route in config["routes"].as_array_mut().unwrap() {
-        route["wakes"] = json!(true);
+        route["memory"] = json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+    }
+    fs::create_dir_all(&state).unwrap();
+    for name in [
+        "state.sqlite",
+        "state.sqlite-wal",
+        "state.sqlite-shm",
+        "wakes.jsonl.converted",
+    ] {
+        match fs::remove_file(state.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("reset {name}: {error}"),
+        }
     }
     let encoded = rows
         .iter()
         .map(|row| format!("{row}\n"))
         .collect::<String>();
-    write_owner_only(&directory.join("wakes.jsonl"), encoded.as_bytes());
+    write_owner_only(&state.join("wakes.jsonl"), encoded.as_bytes());
 }
 
+#[cfg(feature = "fauxlack")]
+fn stored_wakes(directory: &Path) -> Vec<Value> {
+    let path = directory.join("state").join("state.sqlite");
+    let connection = rusqlite::Connection::open(&path).expect("the stopped gateway's store opens");
+    let mut statement = connection
+        .prepare("SELECT snapshot FROM conversations ORDER BY key")
+        .unwrap();
+    let snapshots: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut rows: Vec<Value> = snapshots
+        .iter()
+        .flat_map(|snapshot| {
+            serde_json::from_str::<Value>(snapshot).unwrap()["wakes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(legacy_row)
+        .collect();
+    rows.sort_by_key(|row| row["id"].as_u64());
+    rows
+}
+
+#[cfg(feature = "fauxlack")]
+fn legacy_row(row: Value) -> Value {
+    let mut legacy = row["anchor"].clone();
+    for field in ["id", "note", "nextAtMs"] {
+        legacy[field] = row[field].clone();
+    }
+    let space = legacy["subject"]
+        .as_str()
+        .is_some_and(|subject| subject.contains(":channel:"));
+    let kind = &row["kind"];
+    match kind["type"].as_str() {
+        Some("watch") => {
+            let mut watch = kind.clone();
+            watch.as_object_mut().unwrap().remove("type");
+            legacy["watch"] = watch;
+        }
+        Some("digest") => {
+            let mut watch = kind.clone();
+            watch.as_object_mut().unwrap().remove("type");
+            watch["script"] = json!(format!(
+                "# dekopon: daily-digest\n{}",
+                watch["script"].as_str().unwrap()
+            ));
+            legacy["watch"] = watch;
+        }
+        Some("subscription") => legacy["subscription"] = kind["target"].clone(),
+        _ => {}
+    }
+    if space && legacy.get("subscription").is_none() {
+        legacy["run_as"] = json!("space");
+    }
+    legacy
+}
 #[cfg(feature = "fauxlack")]
 #[path = "gateway/digests.rs"]
 mod digests;

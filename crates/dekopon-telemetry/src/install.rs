@@ -25,14 +25,26 @@ use tracing_subscriber::{
 
 use crate::ExporterSettings;
 
-/// This is appended to every OTLP filter so these SDK-internal failure logs are never re-exported,
-/// which would otherwise loop when the receiver is down.
+#[cfg(unix)]
+#[path = "log_file.rs"]
+mod log_file;
+
+#[cfg(all(unix, feature = "cli"))]
+pub use log_file::LogFileArgs;
+#[cfg(unix)]
+pub use log_file::{LogFile, LogFileError, LogFileOperation};
+
 const EXPORTER_DIAGNOSTICS_OFF: &str = "opentelemetry=off";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum ConsoleWriter {
     Stdout(&'static str),
     Stderr,
+    #[cfg(unix)]
+    File {
+        thread: &'static str,
+        log: LogFile,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,23 +63,33 @@ pub enum ConsoleFilter {
     Directive(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Console {
     pub format: ConsoleFormat,
     pub writer: ConsoleWriter,
     pub filter: ConsoleFilter,
 }
 
-impl Console {
-    fn layer(self, writer: BoxMakeWriter) -> Box<dyn Layer<Registry> + Send + Sync> {
-        let filter = match self.filter {
-            ConsoleFilter::Environment(default) => {
+impl ConsoleFilter {
+    fn env_filter(&self) -> EnvFilter {
+        match self {
+            Self::Environment(default) => {
                 EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default))
             }
-            ConsoleFilter::Directive(directive) => EnvFilter::new(directive),
-        };
-        match self.format {
-            ConsoleFormat::Json => fmt::layer()
+            Self::Directive(directive) => EnvFilter::new(directive),
+        }
+    }
+}
+
+impl ConsoleFormat {
+    fn layer(
+        self,
+        filter: &ConsoleFilter,
+        writer: BoxMakeWriter,
+    ) -> Box<dyn Layer<Registry> + Send + Sync> {
+        let filter = filter.env_filter();
+        match self {
+            Self::Json => fmt::layer()
                 .json()
                 .flatten_event(true)
                 .with_current_span(true)
@@ -80,7 +102,7 @@ impl Console {
                 .with_writer(writer)
                 .with_filter(filter)
                 .boxed(),
-            ConsoleFormat::Text {
+            Self::Text {
                 ansi,
                 target,
                 timestamps,
@@ -100,7 +122,36 @@ impl Console {
     }
 }
 
-type ConsoleOutput = Box<dyn io::Write + Send>;
+enum ConsoleOutput {
+    Stream(Box<dyn io::Write + Send>),
+    #[cfg(unix)]
+    File(LogFile),
+}
+
+impl ConsoleOutput {
+    fn write_counted(&mut self, line: &[u8], dropped: &AtomicU64) {
+        match self {
+            Self::Stream(output) => {
+                if output.write_all(line).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            #[cfg(unix)]
+            Self::File(log) => {
+                if log.write_line(line).is_err() {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                // Written straight to the file: a tracing event here would re-enter the sink.
+                if let Some(notice) = log.take_notice()
+                    && log.write_line(&notice.line()).is_err()
+                {
+                    log.keep_notice(notice);
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
 
 thread_local! {
     static CONSOLE_WRITER_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -158,9 +209,7 @@ impl ConsoleSink {
                             reported = total;
                         }
                     }
-                    if output.write_all(&line).is_err() {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                    output.write_counted(&line, &dropped);
                     bytes.fetch_sub(line.len(), Ordering::Relaxed);
                 }
                 match completed.send(()) {
@@ -207,8 +256,13 @@ impl io::Write for &ConsoleSink {
                     }
                 }
             }
-            ConsoleState::Direct(output) => {
+            ConsoleState::Direct(ConsoleOutput::Stream(output)) => {
                 output.write_all(line)?;
+                return Ok(line.len());
+            }
+            #[cfg(unix)]
+            ConsoleState::Direct(output @ ConsoleOutput::File(_)) => {
+                output.write_counted(line, &self.dropped);
                 return Ok(line.len());
             }
             ConsoleState::Closed => {}
@@ -252,11 +306,8 @@ impl ConsoleWorker {
                 )));
             }
         }
-        let (output, reported) = self.handle.join().map_err(|payload| {
-            ShutdownError(format!(
-                "console writer shutdown: writer panicked: {}",
-                crate::exporter::panic_message(&*payload)
-            ))
+        let (output, reported) = self.handle.join().map_err(|_payload| {
+            ShutdownError("console writer shutdown: writer panicked".to_owned())
         })?;
         *self.state.lock() = ConsoleState::Direct(output);
         let total = self.dropped.load(Ordering::Relaxed);
@@ -332,7 +383,31 @@ where
 struct TraceExport {
     provider: SdkTracerProvider,
     tracer_name: String,
-    filter: String,
+    spans: Spans,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Spans {
+    Filtered(String),
+    Ids,
+}
+
+impl TraceExport {
+    fn log_level(&self, console: &ConsoleFilter) -> Option<log::LevelFilter> {
+        match self.spans {
+            Spans::Filtered(_) => None,
+            Spans::Ids => Some(console_log_level(console)),
+        }
+    }
+
+    fn into_layer(self) -> (Box<dyn Layer<Registry> + Send + Sync>, SdkTracerProvider) {
+        let layer = trace_layer(self.provider.tracer(self.tracer_name));
+        let layer = match self.spans {
+            Spans::Filtered(filter) => layer.with_filter(otlp_filter(&filter)).boxed(),
+            Spans::Ids => layer.with_filter(id_spans()).boxed(),
+        };
+        (layer, self.provider)
+    }
 }
 
 struct LogExport {
@@ -340,8 +415,6 @@ struct LogExport {
     filter: String,
 }
 
-/// The OTLP span layer installs before the log bridge deliberately, so an entered span has already
-/// activated the OpenTelemetry context the log bridge correlates against.
 pub struct Install {
     console: Console,
     extra: Option<Box<dyn Layer<Registry> + Send + Sync>>,
@@ -372,9 +445,33 @@ impl Install {
         self.traces = Some(TraceExport {
             provider,
             tracer_name: tracer_name.into(),
-            filter: filter.into(),
+            spans: Spans::Filtered(filter.into()),
         });
         self
+    }
+
+    #[must_use]
+    pub fn with_trace_settings(
+        mut self,
+        settings: Option<&ExporterSettings>,
+        program: &str,
+        filter: impl Into<String>,
+    ) -> Self {
+        let Some(settings) = settings else {
+            self.traces = Some(TraceExport {
+                provider: SdkTracerProvider::builder().build(),
+                tracer_name: program.to_owned(),
+                spans: Spans::Ids,
+            });
+            return self;
+        };
+        match settings.tracer_provider() {
+            Ok(provider) => self.with_traces(provider, program, filter),
+            Err(error) => {
+                eprintln!("{program}: telemetry disabled: {error}");
+                self
+            }
+        }
     }
 
     #[must_use]
@@ -403,30 +500,39 @@ impl Install {
 
     pub fn install(self) -> Result<TelemetryGuard, InstallError> {
         let Self {
-            console,
+            console:
+                Console {
+                    format,
+                    writer,
+                    filter,
+                },
             extra,
             traces,
             logs,
             shutdown_timeout,
         } = self;
 
-        let (writer, console_worker) = match console.writer {
+        let (writer, console_worker) = match writer {
             ConsoleWriter::Stdout(thread_name) => {
-                let (sink, worker) = ConsoleSink::new(thread_name, Box::new(io::stdout()))?;
+                let (sink, worker) =
+                    ConsoleSink::new(thread_name, ConsoleOutput::Stream(Box::new(io::stdout())))?;
                 (BoxMakeWriter::new(sink), Some(worker))
             }
             ConsoleWriter::Stderr => (BoxMakeWriter::new(io::stderr), None),
+            #[cfg(unix)]
+            ConsoleWriter::File { thread, log } => {
+                let (sink, worker) = ConsoleSink::new(thread, ConsoleOutput::File(log))?;
+                (BoxMakeWriter::new(sink), Some(worker))
+            }
         };
-        let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = vec![console.layer(writer)];
+        let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> =
+            vec![format.layer(&filter, writer)];
         layers.extend(extra);
+        let log_level = traces.as_ref().and_then(|traces| traces.log_level(&filter));
         let tracer_provider = traces.map(|traces| {
-            let tracer = traces.provider.tracer(traces.tracer_name);
-            layers.push(
-                trace_layer(tracer)
-                    .with_filter(otlp_filter(&traces.filter))
-                    .boxed(),
-            );
-            traces.provider
+            let (layer, provider) = traces.into_layer();
+            layers.push(layer);
+            provider
         });
         let logger_provider = logs.map(|logs| {
             layers.push(
@@ -446,6 +552,11 @@ impl Install {
         if let Err(error) = tracing_subscriber::registry().with(layers).try_init() {
             drop(guard.shutdown());
             return Err(InstallError::from(error));
+        }
+        // `try_init` copied the id layer's TRACE hint into `log`, which would route every Cranelift `log::trace!`
+        // through tracing at provider compile.
+        if let Some(level) = log_level {
+            log::set_max_level(level);
         }
         Ok(guard)
     }
@@ -497,20 +608,6 @@ impl TelemetryGuard {
 }
 
 #[must_use]
-pub fn optional_tracer_provider(
-    settings: Option<&ExporterSettings>,
-    program: &str,
-) -> Option<SdkTracerProvider> {
-    match settings?.tracer_provider() {
-        Ok(provider) => Some(provider),
-        Err(error) => {
-            eprintln!("{program}: telemetry disabled: {error}");
-            None
-        }
-    }
-}
-
-#[must_use]
 pub fn optional_logger_provider(
     settings: Option<&ExporterSettings>,
     program: &str,
@@ -521,6 +618,23 @@ pub fn optional_logger_provider(
             eprintln!("{program}: log export disabled: {error}");
             None
         }
+    }
+}
+
+// Without an exporter the layer only activates span contexts, so every span gets ids whatever the console shows.
+fn id_spans() -> tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
+    tracing_subscriber::filter::filter_fn(|metadata| metadata.is_span())
+}
+
+fn console_log_level(console: &ConsoleFilter) -> log::LevelFilter {
+    use tracing_subscriber::filter::LevelFilter;
+    match console.env_filter().max_level_hint() {
+        Some(level) if level == LevelFilter::OFF => log::LevelFilter::Off,
+        Some(level) if level == LevelFilter::ERROR => log::LevelFilter::Error,
+        Some(level) if level == LevelFilter::WARN => log::LevelFilter::Warn,
+        Some(level) if level == LevelFilter::INFO => log::LevelFilter::Info,
+        Some(level) if level == LevelFilter::DEBUG => log::LevelFilter::Debug,
+        Some(_) | None => log::LevelFilter::Trace,
     }
 }
 
@@ -587,26 +701,10 @@ mod tests {
 
     #[test]
     fn an_error_field_on_an_event_does_not_set_its_span_status() {
+        use crate::span_sink::exporting_provider;
         use opentelemetry::trace::{Status, TracerProvider as _};
-        use opentelemetry_sdk::{
-            error::OTelSdkResult,
-            trace::{SdkTracerProvider, SpanData, SpanExporter},
-        };
 
-        #[derive(Clone, Debug, Default)]
-        struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-        impl SpanExporter for Exported {
-            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-                self.0.lock().extend(batch);
-                Ok(())
-            }
-        }
-
-        let exported = Exported::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exported.clone())
-            .build();
+        let (provider, exported) = exporting_provider();
         tracing::subscriber::with_default(
             registry().with(super::trace_layer(provider.tracer("status-test"))),
             || {
@@ -695,13 +793,13 @@ mod tests {
         let (written, writes) = std::sync::mpsc::sync_channel(super::ConsoleSink::MAX_LINES + 2);
         let (sink, worker) = super::ConsoleSink::new(
             "test-stdout",
-            Box::new(StalledOutput {
+            super::ConsoleOutput::Stream(Box::new(StalledOutput {
                 output: output.clone(),
                 started: Some(started),
                 release: released,
                 written,
                 dispatch: None,
-            }),
+            })),
         )
         .expect("console writer spawned");
         assert_eq!(worker.handle.thread().name(), Some("test-stdout"));
@@ -755,13 +853,13 @@ mod tests {
         let (written, _writes) = std::sync::mpsc::sync_channel(4);
         let (sink, worker) = super::ConsoleSink::new(
             "test-stdout",
-            Box::new(StalledOutput {
+            super::ConsoleOutput::Stream(Box::new(StalledOutput {
                 output: output.clone(),
                 started: Some(started),
                 release: released,
                 written,
                 dispatch: None,
-            }),
+            })),
         )
         .expect("console writer spawned");
         let state = Arc::clone(&sink.state);
@@ -805,13 +903,13 @@ mod tests {
         let (dispatch_sender, dispatch_receiver) = std::sync::mpsc::sync_channel(1);
         let (sink, worker) = super::ConsoleSink::new(
             "test-stdout",
-            Box::new(StalledOutput {
+            super::ConsoleOutput::Stream(Box::new(StalledOutput {
                 output: output.clone(),
                 started: Some(started),
                 release: released,
                 written,
                 dispatch: Some(dispatch_receiver),
-            }),
+            })),
         )
         .expect("console writer spawned");
         let state = Arc::clone(&sink.state);
@@ -892,6 +990,145 @@ mod tests {
         assert!(lines[1].get("github.actor.id").is_none());
         assert!(lines[1].get("github.repository.names").is_none());
         assert!(lines[1].get("github.deliveries").is_none());
+    }
+
+    #[cfg(unix)]
+    fn file_sink(log: super::LogFile) -> (super::ConsoleSink, TelemetryGuard) {
+        let (sink, worker) = super::ConsoleSink::new("test-log", super::ConsoleOutput::File(log))
+            .expect("console writer spawned");
+        (sink, console_guard(worker))
+    }
+
+    #[cfg(unix)]
+    fn file_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .expect("log file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON record"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn squatted_backup(directory: &std::path::Path) {
+        let squatter = directory.join("gateway.log.1");
+        std::fs::create_dir(&squatter).unwrap();
+        std::fs::write(squatter.join("occupied"), b"x").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn assert_one_rename_warning(lines: &[serde_json::Value]) {
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line["audit.event"] == "telemetry.console.rotation.failed")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(warnings[0]["console.rotation.step"], "rename");
+        assert_eq!(warnings[0]["error.kind"], "IsADirectory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_file_receives_the_bytes_the_stdout_sink_writes() {
+        use crate::install::log_file::tests::{directory, open};
+        let directory = directory();
+        let path = directory.root.join("gateway.log");
+        let stream = Output::default();
+        let (stream_sink, stream_worker) = super::ConsoleSink::new(
+            "test-stdout",
+            super::ConsoleOutput::Stream(Box::new(stream.clone())),
+        )
+        .expect("console writer spawned");
+        let (file_sink, file_guard) = file_sink(open(&path, 1 << 20, 1));
+        for sink in [stream_sink, file_sink] {
+            let layer = tracing_subscriber::fmt::layer()
+                .json()
+                .flatten_event(true)
+                .without_time()
+                .with_writer(sink);
+            tracing::subscriber::with_default(registry().with(layer), || {
+                tracing::info!(sequence = 1, text = "a \"quoted\" line");
+                tracing::warn!(sequence = 2, "second");
+            });
+        }
+        console_guard(stream_worker)
+            .shutdown()
+            .expect("stream drained");
+        file_guard.shutdown().expect("file drained");
+        assert_eq!(std::fs::read(&path).unwrap(), *stream.0.lock());
+        assert_eq!(json_lines(&stream).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_failure_on_the_writer_thread_is_written_once_before_shutdown_returns() {
+        use crate::install::log_file::tests::{directory, open};
+        let directory = directory();
+        let path = directory.root.join("gateway.log");
+        let log = open(&path, 1, 1);
+        squatted_backup(&directory.root);
+        let (sink, guard) = file_sink(log);
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_writer(sink);
+        tracing::subscriber::with_default(registry().with(layer), || {
+            for sequence in 0..4 {
+                tracing::info!(sequence);
+            }
+            guard.shutdown().expect("console drained");
+        });
+        let lines = file_lines(&path);
+        assert_eq!(lines.len(), 5);
+        assert_one_rename_warning(&lines);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_failure_after_shutdown_is_written_once_without_tracing() {
+        use crate::install::log_file::tests::{directory, open};
+        let directory = directory();
+        let path = directory.root.join("gateway.log");
+        let log = open(&path, 1, 1);
+        squatted_backup(&directory.root);
+        let (sink, guard) = file_sink(log);
+        let layer = tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_writer(sink);
+        tracing::subscriber::with_default(registry().with(layer), || {
+            guard.shutdown().expect("console drained");
+            for sequence in 0..3 {
+                tracing::info!(sequence);
+            }
+        });
+        let lines = file_lines(&path);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1]["sequence"], 1);
+        assert_one_rename_warning(&lines[2..3]);
+        assert_eq!(lines[3]["sequence"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_record_written_directly_is_dropped_and_counted() {
+        use std::io::Write as _;
+
+        use crate::install::log_file::tests::{directory, open};
+        let directory = directory();
+        let path = directory.root.join("gateway.log");
+        let (sink, guard) = file_sink(open(&path, 1 << 20, 1));
+        let dropped = Arc::clone(&sink.dropped);
+        let state = Arc::clone(&sink.state);
+        guard.shutdown().expect("console drained");
+        assert!(matches!(
+            &*state.lock(),
+            super::ConsoleState::Direct(super::ConsoleOutput::File(_))
+        ));
+        let record = vec![b'x'; super::ConsoleSink::MAX_BYTES + 1];
+        assert_eq!((&sink).write(&record).unwrap(), record.len());
+        assert_eq!(dropped.load(super::Ordering::Relaxed), 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 
     fn wait_until_console_is_closed(state: &Mutex<super::ConsoleState>) {
@@ -1173,5 +1410,275 @@ mod tests {
         assert!(stopped.is_err());
         assert_eq!(*timed_out.lock(), Some(timeout));
         release.send(()).ok();
+    }
+
+    const EXPORT_FILTER: &str = "dekopon_gatewayd=trace,h2=off";
+    const CONSOLE_FILTER: &str = "info,h2=debug";
+
+    fn console_filter() -> super::ConsoleFilter {
+        super::ConsoleFilter::Directive(CONSOLE_FILTER.into())
+    }
+
+    struct IdHarness {
+        console: Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
+        trace: Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
+        provider: opentelemetry_sdk::trace::SdkTracerProvider,
+    }
+
+    fn ids_under(console: &super::ConsoleFilter, output: &Output) -> IdHarness {
+        let (trace, provider) = super::Install::new(super::Console {
+            format: super::ConsoleFormat::Json,
+            writer: super::ConsoleWriter::Stderr,
+            filter: console.clone(),
+        })
+        .with_trace_settings(None, "trace-test", EXPORT_FILTER)
+        .traces
+        .expect("ids without a block")
+        .into_layer();
+        let writer = output.clone();
+        IdHarness {
+            console: super::ConsoleFormat::Json.layer(
+                console,
+                tracing_subscriber::fmt::writer::BoxMakeWriter::new(move || writer.clone()),
+            ),
+            trace,
+            provider,
+        }
+    }
+
+    fn assert_warning_has_ids(console: &str, hidden: impl FnOnce() -> tracing::Span) {
+        let output = Output::default();
+        let IdHarness {
+            console,
+            trace,
+            provider,
+        } = ids_under(&super::ConsoleFilter::Directive(console.into()), &output);
+        let parts =
+            tracing::subscriber::with_default(registry().with(vec![console, trace]), || {
+                let span = hidden();
+                let _entered = span.enter();
+                tracing::warn!(target: "dekopon_gatewayd", "gateway.session.failed");
+                crate::current_trace_context()
+            });
+        provider.shutdown().expect("shutdown");
+        let (trace_id, span_id) = hex_ids(parts.expect("the hidden span still has ids"));
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["trace_id"], trace_id.as_str());
+        assert_eq!(lines[0]["span_id"], span_id.as_str());
+    }
+
+    fn trace_layer_for(
+        settings: Option<&crate::ExporterSettings>,
+    ) -> Option<(
+        Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
+        opentelemetry_sdk::trace::SdkTracerProvider,
+    )> {
+        super::Install::new(super::Console {
+            format: super::ConsoleFormat::Json,
+            writer: super::ConsoleWriter::Stderr,
+            filter: console_filter(),
+        })
+        .with_trace_settings(settings, "trace-test", EXPORT_FILTER)
+        .traces
+        .map(super::TraceExport::into_layer)
+    }
+
+    fn json_console(
+        writer: tracing_subscriber::fmt::writer::BoxMakeWriter,
+    ) -> Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync> {
+        super::ConsoleFormat::Json.layer(&console_filter(), writer)
+    }
+
+    fn output_console(
+        output: &Output,
+    ) -> Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync> {
+        let writer = output.clone();
+        json_console(tracing_subscriber::fmt::writer::BoxMakeWriter::new(
+            move || writer.clone(),
+        ))
+    }
+
+    fn hex_ids(parts: crate::TraceContextParts) -> (String, String) {
+        (
+            opentelemetry::trace::TraceId::from_bytes(parts.trace_id).to_string(),
+            opentelemetry::trace::SpanId::from_bytes(parts.span_id).to_string(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn console_records_inside_a_span_carry_trace_ids_without_an_exporter() {
+        use crate::install::log_file::tests::{directory, open};
+        let directory = directory();
+        let path = directory.root.join("gateway.log");
+        let (sink, guard) = file_sink(open(&path, 1 << 20, 1));
+        let (trace, provider) = trace_layer_for(None).expect("ids without a block");
+        let console = json_console(tracing_subscriber::fmt::writer::BoxMakeWriter::new(sink));
+        let parts =
+            tracing::subscriber::with_default(registry().with(vec![console, trace]), || {
+                let span = tracing::info_span!(target: "dekopon_gatewayd", "gateway.message");
+                let _entered = span.enter();
+                tracing::info!(target: "dekopon_gatewayd", "turn");
+                crate::current_trace_context()
+            });
+        guard.shutdown().expect("file drained");
+        provider.shutdown().expect("shutdown");
+        let (trace_id, span_id) = hex_ids(parts.expect("the layer minted ids"));
+        let lines = file_lines(&path);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["trace_id"], trace_id.as_str());
+        assert_eq!(lines[0]["span_id"], span_id.as_str());
+    }
+
+    #[test]
+    fn a_span_the_trace_filter_excludes_still_gives_its_records_trace_ids_without_an_exporter() {
+        let output = Output::default();
+        let (trace, provider) = trace_layer_for(None).expect("ids without a block");
+        let subscriber = registry().with(vec![output_console(&output), trace]);
+        let parts = tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::debug_span!(target: "h2", "Connection");
+            let _entered = span.enter();
+            tracing::debug!(target: "h2", "connection.state");
+            crate::current_trace_context()
+        });
+        provider.shutdown().expect("shutdown");
+        let (trace_id, span_id) = hex_ids(parts.expect("the excluded span still has ids"));
+        let lines = json_lines(&output);
+        assert_eq!(lines[0]["trace_id"], trace_id.as_str());
+        assert_eq!(lines[0]["span_id"], span_id.as_str());
+    }
+
+    #[test]
+    fn a_warning_inside_a_span_the_console_hides_carries_trace_ids() {
+        assert_warning_has_ids(
+            "warn",
+            || tracing::info_span!(target: "dekopon_gatewayd", "gateway.session"),
+        );
+        assert_warning_has_ids("info", || tracing::debug_span!(target: "h2", "Connection"));
+        assert_warning_has_ids("info", || tracing::trace_span!(target: "h2", "poll"));
+    }
+
+    #[test]
+    fn a_record_outside_any_span_carries_no_trace_ids() {
+        let output = Output::default();
+        let (trace, provider) = trace_layer_for(None).expect("ids without a block");
+        tracing::subscriber::with_default(
+            registry().with(vec![output_console(&output), trace]),
+            || tracing::info!(target: "dekopon_gatewayd", "startup"),
+        );
+        provider.shutdown().expect("shutdown");
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].get("trace_id").is_none());
+        assert!(lines[0].get("span_id").is_none());
+    }
+
+    #[test]
+    fn a_remote_parent_joins_console_records_to_its_trace_without_an_exporter() {
+        let sender = Output::default();
+        let receiver = Output::default();
+        let (trace, sender_provider) = trace_layer_for(None).expect("ids without a block");
+        let parts = tracing::subscriber::with_default(
+            registry().with(vec![output_console(&sender), trace]),
+            || {
+                let span = tracing::info_span!(target: "dekopon_gatewayd", "gateway.message");
+                let _entered = span.enter();
+                tracing::info!(target: "dekopon_gatewayd", "turn");
+                crate::current_trace_context().expect("the sender minted ids")
+            },
+        );
+        let (trace, receiver_provider) = trace_layer_for(None).expect("ids without a block");
+        tracing::subscriber::with_default(
+            registry().with(vec![output_console(&receiver), trace]),
+            || {
+                let span = tracing::info_span!(target: "dekopon_brokerd", "broker.invocation");
+                crate::parent_remote(&span, parts).expect("the parent context is well formed");
+                let _entered = span.enter();
+                tracing::info!(target: "dekopon_brokerd", "broker.decision");
+            },
+        );
+        sender_provider.shutdown().expect("shutdown");
+        receiver_provider.shutdown().expect("shutdown");
+        let sent = json_lines(&sender);
+        let received = json_lines(&receiver);
+        assert_eq!(received[0]["trace_id"], sent[0]["trace_id"]);
+        assert_ne!(received[0]["span_id"], sent[0]["span_id"]);
+    }
+
+    #[test]
+    fn console_ids_equal_exported_span_ids_with_an_exporter() {
+        let (provider, exported) = crate::span_sink::exporting_provider();
+        let output = Output::default();
+        let (trace, provider) = super::Install::new(super::Console {
+            format: super::ConsoleFormat::Json,
+            writer: super::ConsoleWriter::Stderr,
+            filter: console_filter(),
+        })
+        .with_traces(provider, "trace-test", EXPORT_FILTER)
+        .traces
+        .map(super::TraceExport::into_layer)
+        .expect("trace layer");
+        tracing::subscriber::with_default(
+            registry().with(vec![output_console(&output), trace]),
+            || {
+                let span = tracing::info_span!(target: "dekopon_gatewayd", "gateway.message");
+                let _entered = span.enter();
+                tracing::info!(target: "dekopon_gatewayd", "turn");
+            },
+        );
+        provider.shutdown().expect("shutdown");
+        let spans = exported.0.lock().clone();
+        assert_eq!(spans.len(), 1);
+        let lines = json_lines(&output);
+        assert_eq!(
+            lines[0]["trace_id"],
+            spans[0].span_context.trace_id().to_string().as_str()
+        );
+        assert_eq!(
+            lines[0]["span_id"],
+            spans[0].span_context.span_id().to_string().as_str()
+        );
+    }
+
+    #[test]
+    fn trace_settings_select_ids_without_a_block_export_with_one_and_nothing_when_it_fails_to_build()
+     {
+        let settings = crate::ExporterSettings::new(
+            "http://127.0.0.1:4318",
+            crate::Transport::Http,
+            "trace-test",
+            "trace-test",
+            "",
+            std::time::Duration::from_secs(1),
+        )
+        .expect("valid settings");
+        let selected = |settings| {
+            super::Install::new(super::Console {
+                format: super::ConsoleFormat::Json,
+                writer: super::ConsoleWriter::Stderr,
+                filter: super::ConsoleFilter::Directive("info".into()),
+            })
+            .with_trace_settings(settings, "trace-test", EXPORT_FILTER)
+            .traces
+        };
+
+        let ids = selected(None).expect("ids without a block");
+        assert_eq!(ids.spans, super::Spans::Ids);
+        ids.provider.shutdown().expect("shutdown");
+
+        assert!(
+            selected(Some(&settings)).is_none(),
+            "outside a runtime the exporter fails to build"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let exported = selected(Some(&settings)).expect("an exporter with a block");
+        assert_eq!(exported.spans, super::Spans::Filtered(EXPORT_FILTER.into()));
+        exported.provider.shutdown().expect("shutdown");
     }
 }

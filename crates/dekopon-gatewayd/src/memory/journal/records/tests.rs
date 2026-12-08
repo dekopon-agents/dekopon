@@ -12,6 +12,7 @@ pub(crate) fn fixture() -> TurnRecord {
         turn: TurnId(1),
         at_ms: 1,
         grant: GrantDigest([0; 8]),
+        room_message: None,
         model: ModelKey::new(Backend::Codex, "fixture"),
         original: vec![Item::User(Kept::new("a\n🦀\\\"z", 1024))],
         summaries: vec![Slot::Queued; 3],
@@ -858,6 +859,30 @@ fn boot_pending_work_is_bounded_and_overflow_finalizes_later_parts() {
 }
 
 #[test]
+fn boot_requeues_running_summaries_in_room_journals() {
+    let hex = "0123456789abcdef".repeat(4);
+    for stem in [format!("agent/room-{hex}"), format!("agent/{hex}")] {
+        let (dir, journal) = journal();
+        let mut record = fixture();
+        record.summaries[0] = Slot::Running;
+        journal.append_record(&stem, &record, Vec::new()).unwrap();
+        drop(journal);
+        let (journal, boot) = reopen(dir.path());
+        assert_eq!(boot.requeued, 1, "{stem}");
+        assert_eq!(boot.tasks.len(), 1, "{stem}");
+        let snapshot = journal.record_snapshot(&stem, true).unwrap().unwrap();
+        assert_eq!(snapshot.records[0].header.summaries[0], Slot::Queued);
+    }
+    assert!(valid_stem(&format!("agent/room-{hex}")));
+    assert!(!valid_stem(&format!("agent/room-{}", &hex[1..])));
+    assert!(!valid_stem(&format!("agent/room-{hex}0")));
+    assert!(!valid_stem(&format!("agent/room-{}", hex.to_uppercase())));
+    assert!(!valid_stem(&format!("agent/room-{}g", &hex[1..])));
+    assert!(!valid_stem(&format!("agent/{}", &hex[1..])));
+    assert!(!valid_stem(&format!("agent/room-room-{hex}")));
+}
+
+#[test]
 fn boot_resets_an_inconsistent_plan_instead_of_leaving_a_loading_marker() {
     let (dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
@@ -1035,6 +1060,7 @@ fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
         source: Some(crate::asset::AssetSourceRef::Generated {
             capability: "fixture".to_owned(),
             invocation: "fixture".to_owned(),
+            derivation: None,
         }),
     });
     record.next_asset_id = 2;

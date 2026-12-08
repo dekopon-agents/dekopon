@@ -33,8 +33,10 @@ struct LineProgress {
     matches: usize,
     last_emitted: usize,
     after_until: usize,
-    before: std::collections::VecDeque<(usize, Vec<u8>, Vec<RetainedBytes>)>,
+    before: std::collections::VecDeque<BeforeLine>,
 }
+
+type BeforeLine = (usize, Vec<u8>, RetainedBytes);
 
 pub(crate) fn run_parsed(
     operation: Operation,
@@ -44,7 +46,7 @@ pub(crate) fn run_parsed(
     mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<ExitCode, CommandFailure> {
     let mut pending = Vec::new();
-    let mut charges: Vec<RetainedBytes> = Vec::new();
+    let mut pending_charge = None;
     let mut progress = LineProgress::default();
     while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
         budget.charge_step()?;
@@ -52,30 +54,31 @@ pub(crate) fn run_parsed(
         while !rest.is_empty() {
             let end = rest.iter().position(|byte| *byte == b'\n').map(|at| at + 1);
             let part = &rest[..end.unwrap_or(rest.len())];
-            charges.push(budget.charge_value_bytes(part.len() as u64)?);
+            let charge = budget.charge_entry::<()>(pending_charge.take(), part.len() as u64)?;
             pending.extend_from_slice(part);
             rest = &rest[part.len()..];
-            if end.is_some() {
-                progress.index += 1;
-                if !process_line(
-                    &operation,
-                    (&pending, &mut charges),
-                    &mut progress,
-                    budget,
-                    &mut emit,
-                )? {
-                    return Ok(ExitCode::SUCCESS);
-                }
-                pending.clear();
-                charges.clear();
+            if end.is_none() {
+                pending_charge = Some(charge);
+                continue;
             }
+            progress.index += 1;
+            if !process_line(
+                &operation,
+                (&pending, charge),
+                &mut progress,
+                budget,
+                &mut emit,
+            )? {
+                return Ok(ExitCode::SUCCESS);
+            }
+            pending.clear();
         }
     }
-    if !pending.is_empty() {
+    if let Some(charge) = pending_charge {
         progress.index += 1;
         if !process_line(
             &operation,
-            (&pending, &mut charges),
+            (&pending, charge),
             &mut progress,
             budget,
             &mut emit,
@@ -104,13 +107,13 @@ pub(crate) fn run_parsed(
 
 fn process_line(
     operation: &Operation,
-    line_bytes: (&[u8], &mut Vec<RetainedBytes>),
+    line_bytes: (&[u8], RetainedBytes),
     progress: &mut LineProgress,
     budget: &mut Budget,
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
-    let (bytes, charges) = line_bytes;
+    let (bytes, charge) = line_bytes;
     let terminated = bytes.ends_with(b"\n");
     let line = std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(bytes)).map_err(
         |_invalid_utf8| CommandFailure::failed("standard input is not valid UTF-8 text"),
@@ -129,7 +132,7 @@ fn process_line(
             }
             if matches!(config.mode, GrepMode::Lines) && (config.before > 0 || config.after > 0) {
                 if selected {
-                    for (index, saved, _charges) in std::mem::take(&mut progress.before) {
+                    for (index, saved, _charge) in std::mem::take(&mut progress.before) {
                         if !emit_grep(config, progress, (index, &saved, false), budget, emit)? {
                             return Ok(false);
                         }
@@ -147,11 +150,10 @@ fn process_line(
                         return Ok(false);
                     }
                 } else if config.before > 0 {
-                    progress.before.push_back((
-                        progress.index,
-                        bytes.to_vec(),
-                        std::mem::take(charges),
-                    ));
+                    let charge = budget.charge_entry::<BeforeLine>(Some(charge), 0)?;
+                    progress
+                        .before
+                        .push_back((progress.index, bytes.to_vec(), charge));
                     if progress.before.len() > config.before {
                         progress.before.pop_front();
                     }
@@ -259,28 +261,28 @@ mod tests {
     use dekopon_process::{LimitExceeded, Limits};
 
     #[test]
-    fn case_insensitive_sed_charges_unicode_fold_before_allocation() {
+    fn case_insensitive_sed_charges_unicode_fold_and_offset_map_before_allocation() {
         let arguments = ["s/i/y/i".to_owned()];
         let input = "İ\n".as_bytes().to_vec();
         let mut reader =
             PipeReader::from_bytes(input.clone(), None, crate::interp::telemetry::stage_read);
         let mut budget = Budget::start(Limits {
-            max_value_bytes: 5,
+            max_value_bytes: 37,
             ..Limits::default()
         });
         let error = Builtin::Sed
             .run_text(&arguments, &mut reader, &mut budget, |_| Ok(true))
-            .expect_err("folded scratch exceeds retention after pending input");
+            .expect_err("offset map exceeds retention after pending input and folded scratch");
         assert!(matches!(
             error,
             CommandFailure::Fatal(crate::builtins::FatalError::Limit(
-                LimitExceeded::ValueBytes { maximum: 5 }
+                LimitExceeded::ValueBytes { maximum: 37 }
             ))
         ));
 
         let mut reader = PipeReader::from_bytes(input, None, crate::interp::telemetry::stage_read);
         let mut budget = Budget::start(Limits {
-            max_value_bytes: 6,
+            max_value_bytes: 38,
             ..Limits::default()
         });
         let mut output = Vec::new();
@@ -289,7 +291,7 @@ mod tests {
                 output.extend_from_slice(chunk);
                 Ok(true)
             })
-            .expect("pending input and folded scratch fit");
+            .expect("pending input, folded scratch and offset map fit");
         assert_eq!(status, ExitCode::SUCCESS);
         assert_eq!(output, "İ\n".as_bytes());
     }

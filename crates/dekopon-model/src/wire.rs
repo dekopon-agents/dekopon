@@ -44,7 +44,6 @@ impl From<ResponsesUsage> for ModelUsage {
     }
 }
 
-/// `CacheWrite` is `u64` only for OpenRouter: compatible endpoints put arbitrary values there.
 #[derive(Debug, Deserialize)]
 pub struct ChatUsage<CacheWrite = serde::de::IgnoredAny> {
     #[serde(default)]
@@ -102,8 +101,6 @@ impl ChatUsage<u64> {
     }
 }
 
-/// Anthropic Messages usage, from `message_start` or `message_delta`. Its `input_tokens` excludes
-/// cache reads and writes, so normalization adds them back.
 #[derive(Debug, Deserialize)]
 pub struct MessagesUsage {
     #[serde(default)]
@@ -148,7 +145,6 @@ pub enum PeekError {
     Duplicate(Field),
 }
 
-/// The top-level keys a proxy reads or edits. Every other key is skipped without being stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Field {
     Model,
@@ -156,6 +152,11 @@ pub enum Field {
     Store,
     Models,
     Route,
+    MaxTokens,
+    Temperature,
+    TopP,
+    Reasoning,
+    Provider,
 }
 
 impl Field {
@@ -167,6 +168,11 @@ impl Field {
             Self::Store => "store",
             Self::Models => "models",
             Self::Route => "route",
+            Self::MaxTokens => "max_tokens",
+            Self::Temperature => "temperature",
+            Self::TopP => "top_p",
+            Self::Reasoning => "reasoning",
+            Self::Provider => "provider",
         }
     }
 }
@@ -178,33 +184,50 @@ impl std::fmt::Display for Field {
 }
 
 #[derive(Deserialize)]
-#[serde(field_identifier, rename_all = "lowercase")]
+#[serde(field_identifier, rename_all = "snake_case")]
 enum TopKey {
     Model,
     Stream,
     Store,
     Models,
     Route,
+    MaxTokens,
+    Temperature,
+    TopP,
+    Reasoning,
+    Provider,
     #[serde(other)]
     Other,
 }
 
+#[derive(Clone, Copy)]
+enum Keys {
+    Routing,
+    Settings,
+}
+
 impl TopKey {
-    const fn field(self) -> Option<Field> {
-        match self {
-            Self::Model => Some(Field::Model),
-            Self::Stream => Some(Field::Stream),
-            Self::Store => Some(Field::Store),
-            Self::Models => Some(Field::Models),
-            Self::Route => Some(Field::Route),
-            Self::Other => None,
+    const fn field(self, keys: Keys) -> Option<Field> {
+        match (self, keys) {
+            (Self::Model, _) => Some(Field::Model),
+            (Self::Stream, _) => Some(Field::Stream),
+            (Self::Store, _) => Some(Field::Store),
+            (Self::Models, _) => Some(Field::Models),
+            (Self::Route, _) => Some(Field::Route),
+            (Self::MaxTokens, Keys::Settings) => Some(Field::MaxTokens),
+            (Self::Temperature, Keys::Settings) => Some(Field::Temperature),
+            (Self::TopP, Keys::Settings) => Some(Field::TopP),
+            (Self::Reasoning, Keys::Settings) => Some(Field::Reasoning),
+            (Self::Provider, Keys::Settings) => Some(Field::Provider),
+            (
+                Self::MaxTokens | Self::Temperature | Self::TopP | Self::Reasoning | Self::Provider,
+                Keys::Routing,
+            )
+            | (Self::Other, _) => None,
         }
     }
 }
 
-/// What a proxy reads from a request before forwarding it: the configured model it names, its
-/// stream flag, its image count, and where each recorded top-level field sits so a rewrite can
-/// leave every other byte as the client sent it.
 #[derive(Debug)]
 pub struct RequestPeek {
     pub model: String,
@@ -215,10 +238,20 @@ pub struct RequestPeek {
 
 impl RequestPeek {
     pub fn of(body: &[u8]) -> Result<Self, PeekError> {
+        Self::peek(body, Keys::Routing)
+    }
+
+    // Only a caller that replaces generation settings may refuse their duplicates; elsewhere a
+    // repeated settings key is the guest's own business and is forwarded untouched.
+    pub fn with_settings(body: &[u8]) -> Result<Self, PeekError> {
+        Self::peek(body, Keys::Settings)
+    }
+
+    fn peek(body: &[u8], keys: Keys) -> Result<Self, PeekError> {
         let images = serde_json::from_slice::<Scan>(body)
             .map_err(|_invalid| PeekError::NotJson)?
             .images;
-        let fields = top_level_fields(body)?;
+        let fields = top_level_fields(body, keys)?;
         let raw = |wanted: Field| {
             fields
                 .iter()
@@ -242,8 +275,6 @@ impl RequestPeek {
         self.fields.iter().any(|(field, _)| *field == wanted)
     }
 
-    /// Replaces each named top-level value with the given raw JSON, inserting a field the request
-    /// lacks at the front of the object, which always holds `model`.
     #[must_use]
     pub fn rewrite(&self, body: &[u8], replacements: &[(Field, &str)]) -> Vec<u8> {
         let mut edits = Vec::new();
@@ -279,8 +310,6 @@ impl RequestPeek {
     }
 }
 
-/// Validates the body and counts its image blocks in one pass; a `serde_json::Value` tree of the
-/// same body costs many times its size.
 #[derive(Default)]
 struct Scan {
     images: usize,
@@ -362,9 +391,10 @@ impl<'de> serde::de::Visitor<'de> for ScanVisitor {
     }
 }
 
-/// Walks a body serde_json already accepted, so every step is on valid JSON. Only the recorded
-/// keys are kept, once each, so the list never outgrows `Field`.
-fn top_level_fields(body: &[u8]) -> Result<Vec<(Field, std::ops::Range<usize>)>, PeekError> {
+fn top_level_fields(
+    body: &[u8],
+    keys: Keys,
+) -> Result<Vec<(Field, std::ops::Range<usize>)>, PeekError> {
     let mut fields = Vec::new();
     let mut at = skip_space(body, 0);
     if body.get(at) != Some(&b'{') {
@@ -380,7 +410,7 @@ fn top_level_fields(body: &[u8]) -> Result<Vec<(Field, std::ops::Range<usize>)>,
         at = skip_space(body, key_end);
         at = skip_space(body, at + 1);
         let value_end = value_end(body, at).ok_or(PeekError::NotObject)?;
-        if let Some(field) = key.field() {
+        if let Some(field) = key.field(keys) {
             if fields.iter().any(|(seen, _)| *seen == field) {
                 return Err(PeekError::Duplicate(field));
             }
@@ -567,6 +597,16 @@ mod tests {
         }
         let peek = RequestPeek::of(br#"{"model":"astra","x":1,"x":2}"#).unwrap();
         assert_eq!(peek.fields.len(), 1);
+    }
+
+    #[test]
+    fn only_a_settings_peek_refuses_a_repeated_settings_key() {
+        let body = br#"{"model":"astra","temperature":0.1,"temperature":0.2}"#;
+        assert_eq!(RequestPeek::of(body).unwrap().fields.len(), 1);
+        assert_eq!(
+            RequestPeek::with_settings(body).unwrap_err(),
+            PeekError::Duplicate(Field::Temperature)
+        );
     }
 
     #[test]

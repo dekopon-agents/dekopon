@@ -75,7 +75,7 @@ jobs:
           elif [ -z "$TAP_APP_ID" ] || [ "$TAP_APP_KEY_SET" != "true" ]; then
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::warning::TAP_APP_ID or TAP_APP_PRIVATE_KEY is unset; skipping the Homebrew tap update." \
-              "See README.md#homebrew-tap-automation to install the tap GitHub App."
+              "See docs/development.md#homebrew-tap-github-app to install the tap GitHub App."
           else
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi
@@ -87,7 +87,7 @@ jobs:
         id: tap-token
         if: steps.credential.outputs.present == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.TAP_APP_ID }}
           private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
@@ -112,7 +112,7 @@ jobs:
           echo "present=false" >> "$GITHUB_OUTPUT"
           echo "::warning::Could not mint an installation token for $TAP_REPOSITORY; skipping the Homebrew tap update." \
             "Both secrets are set, so the App exists but is probably not installed on $TAP_REPOSITORY." \
-            "See README.md#the-cross-repository-credential, step 6."
+            "See docs/development.md#homebrew-tap-github-app, step 3."
           {
             echo "### Homebrew tap skipped"
             echo

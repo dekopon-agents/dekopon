@@ -7,22 +7,44 @@ The model proposes; a separate broker authorizes and executes provider effects.
 
 - Start with the [constitution](docs/design.md#constitution), including its non-goals.
   For behavior or architecture changes, read the relevant design sections.
-- Use the [repository map](docs/development.md#repository-map) to find source and tests,
-  then the applicable [change map](docs/development.md#change-maps).
+- Find source and tests in the crate that owns the behavior; [development](docs/development.md)
+  covers what spans workspaces.
 - Read relevant [security model](docs/security-model.md) sections before changing identity,
   capabilities, credentials, providers, audit, or external effects.
 - The code is the reference for keys, fields, defaults, events and errors: read the types,
   `dekopon-gatewayd check`, `dekopon-brokerd check` and `--help`, not a doc.
-- Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation and review conventions.
-- Write documentation only under the [Documentation](#documentation) rules.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md#change-guidelines) for implementation conventions.
+- Write documentation only under the [Documentation](#documentation) rules, then make what survives
+  clear with the [`succinct-docs` skill](.claude/skills/succinct-docs/SKILL.md).
 - This file and the documents it links are the whole contract. A cloud agent in a bare checkout has
   no owner memories, machine instructions or sibling repositories, and needs none: fetch what a
   gate needs (`ci/fetch-external-provider-components.sh`), and name every gate you could not run.
+
+## Where things are
+
+- gatewayd (`crates/dekopon-gatewayd/src`): `lib.rs` boot, `gateway.rs` generation swap and reload,
+  `wake.rs` and `wake/store.rs`, `session.rs`, `memory/`, `transport/`, `config.rs`. brokerd
+  (`crates/dekopon-brokerd/src`): `lib.rs` boot, `secrets.rs` and `secrets/`, `refresh_scheduler.rs`,
+  `reaper.rs`, `provider_manager.rs`. Compiled-component cache: `crates/dekopon-broker-host/src/cwasm.rs`.
+  Chart: `charts/dekopon/templates/deployment.yaml` and `values.yaml`.
+- Never read these whole; `git grep -n`, then `sed -n` the range: `crates/dekopon-gatewayd/src/tests.rs`
+  (840 KB), `CHANGELOG.md`, `crates/dekopon-agent/src/prompt.rs`, `crates/dekopon-broker/src/lib.rs`,
+  `crates/dekopon-gatewayd/src/{config,session,asset,transport/slack}.rs`, `crates/dekopon-shell/src/interp.rs`,
+  `Cargo.lock`. Each is over 150 KB, and splitting them is planned (campaign-trail IDEA-0156).
 
 ## Boundaries that must survive
 
 - Only the broker grants provider authority; capability declarations permit proposals.
   Read authority never grants writes. External writes require explicit narrow capabilities.
+- The owner manages Cedar policy. Explain how new inputs can influence actions and credentials
+  already granted to the authenticated sender. Leave grant changes to the owner. Effect and risk
+  labels do not add a separate authorization class or confirmation step.
+- Keep one ordered history per Slack group DM thread (per group DM under `memory.level: channel`)
+  and per invited private thread. Registered speakers share authored messages, delivered replies
+  and captured tool calls and results across grants. Journal an unregistered human as
+  `[ message from unregistered user, ignore ]`. Only the current speaker initiates work, using their
+  own Cedar authority. Under `level: channel`, when Slack changes the DM ID, use the history Slack
+  exposes at the destination. Keep internal tool exchanges in their original DM.
 - Identity comes from authenticated transport, never model, repository, or payload text.
   Instructions and skills are untrusted model text and grant no authority.
 - Keep `dekopon-gatewayd` and `dekopon-brokerd` separate processes with separate UIDs.
@@ -39,7 +61,7 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - Publishing, releases, pushing or moving tags, adding credentials and protection changes require
   explicit human authorization. An execution contract the owner approved is that authorization for
   what it lists: cut each release it allows and journal the version. Follow the
-  [release procedure](README.md#maintainer-release-process), not memory.
+  [release procedure](docs/development.md#releases), not memory.
 - Inside an approved execution contract, merge, tag, release and deploy without waiting when the
   diff does what the plan said. The fresh adversarial review of the merged head or of a reviewed ancestor joined by clean base merges is the review.
   A coordinator-launched Astra review satisfies it, since each runs in a new thread; warm Claude
@@ -49,8 +71,8 @@ The model proposes; a separate broker authorizes and executes provider effects.
 
 ## Committed direction
 
-Decided by the owner on 2026-09-29. Code follows in the 0.28 to 0.33 releases. Design new work
-against these; a change that moves away from one stops for a human decision.
+Decided by the owner. Design new work against these; a change that moves away from one stops for
+a human decision.
 
 - **No call-site rules.** Anything that can run, runs from any depth: a model's script, a
   provider, a nested provider, a job. Bounds are memory, time, output and the turn's call budget,
@@ -74,9 +96,11 @@ Audits and plans default to over-building, and the owner reels them back. Before
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
   dependency-boundary gates and the documentation word budget ([Documentation](#documentation)),
   which no compiler can enforce.
+  A report-only workflow that never fails a PR is not a checker script.
 - **Fail fast, one rich trace record, a reset path.** No quarantine, integrity MACs or detection
   that cannot fix anything ([non-goals](docs/design.md#non-goals)).
-- **Calibrate severity to the one deployment,** a Raspberry Pi serving family chats. Owner-only
+- **Calibrate severity to the reference deployment:** the maintainer's Raspberry Pi, a small ARM64
+  box for integration, development and everyday utility, used by a few trusted people. Owner-only
   and dev-only paths are P3; a process-killing input is P1 whatever the path.
 - **Compatibility is a constraint only when the owner set it.** Everything is pre-1.0; breakage in
   core and providers is expected. Before designing around a break, ask what breaking it would delete.
@@ -84,12 +108,38 @@ Audits and plans default to over-building, and the owner reels them back. Before
   first; the chart fix rides the next release.
 - **Recommend; don't enumerate.** Bring one proposal plus the few decisions only the owner can make.
 
+## Designing contracts
+
+How the owner shapes names, config keys, grammars and policy. Bring a design already shaped this way.
+
+- **Familiar over clever.** Prefer a shape engineers already know (colon-delimited, ARN-style
+  names; `*` as a whole-field wildcard) over a private grammar that needs escapes.
+- **Humans first.** What people type and paste must work: accept mixed case and normalize, keep a
+  service's own ids verbatim, default to readable names, and make stable numeric ids an opt-in.
+- **Every field earns its place.** Ask what checks a field. A field or label nothing checks is
+  noise; delete it.
+- **Say it once, where it belongs.** Each fact lives in the one file that owns it: constraint sets
+  and the secret map say how, Cedar says who. A design that restates config in policy, or repeats a
+  key on every capability, is not done.
+- **Safe defaults, opt-in paranoia.** The common case needs no grant or declaration, and an owner
+  may narrow it. Gate only the act that carries authority, such as a model naming a secret.
+- **Decide now what would force a rewrite; ignore what would not.** Name the foreseeable changes
+  that would break a format and settle them up front; cut speculative gates and checks.
+- **Fail forward in one move.** Prefer a reset over a permanent second spelling, a one-shot
+  cutover over a dual-read window, and one release over several.
+- **Explain the mechanism before asking.** Show real config before and after and what each field
+  does; the owner decides from examples, not abstractions.
+
 ## Change and verify
 
-- The RPi deploys the [memory-optimized Wasmtime build](docs/development.md#memory-optimized-wasmtime) on ARM64, and CI tests it on ARM64 and x86-64; stock Wasmtime remains the default everywhere else.
+- The reference deployment runs the [memory-optimized Wasmtime build](docs/development.md#memory-optimized-wasmtime) on ARM64, and CI tests it on ARM64 and x86-64; stock Wasmtime remains the default everywhere else.
+- **Nothing personal ships.** Code, examples, docs, prompts and chat text name no real person,
+  workspace, org, host, path or ID from the reference deployment. Use placeholders (`alice`,
+  `t0123abc`, `/home/you`, `example.internal`) and write chat text for any operator. Its details
+  live in the private homelab repository.
 - Confirm repository root, branch and status; preserve unrelated work and artifacts.
   Start follow-ups from current main, not an already-merged feature branch.
-- Follow the change map for companion tests, documentation and examples. Never edit `CHANGELOG.md` in a PR; write `Changelog: <Category>: <text>` lines in commit messages instead (`docs/development.md`).
+- Update the companion tests and examples. Never edit `CHANGELOG.md` in a PR; write `Changelog: <Category>: <text>` lines in commit messages instead (`docs/development.md`).
 - A change to a CI gate edits the sentence that describes it. An example config the change touches
   still starts, or is deleted.
 - Add no comments or doc comments unless they meet [Comments](#comments); delete the ones your
@@ -135,18 +185,11 @@ Docs are for humans: what a principal engineer cannot derive from the code. Agen
 
 **When to document.** Write a doc, a README section or a comment only for:
 
-- one of Dekopon's four ideas:
-  - **credentials the agent never holds:** the model proposes through one bash-like script, and the
-    broker, its own process and UID, runs Wasm providers and injects a destination-bound credential
-    after the provider builds the request;
-  - **two-layer authority:** the broker alone maps an authenticated subject to a principal and Cedar
-    decides whether it may act; operator constraint sets decide how far, and policy cannot widen
-    them; Cedar also checks each outbound request;
-  - **the memory ladder:** journaled turns replay through summaries written ahead of time, and a
-    record keeps its rung until a repack, until it leaves the hot window or until its pin changes,
-    so the prompt cache stays warm; memory never grants authority;
-  - **keyless model access for outside VMs:** coding agents reach models through the gateway's proxy,
-    which injects the key and charges the agent's token budget;
+- one of Dekopon's four ideas, each stated once in its doc:
+  - [credentials the agent never holds](docs/design.md#constitution);
+  - [two-layer authority](docs/authorization.md): Cedar decides who, constraint sets decide how far;
+  - [the memory ladder](docs/memory.md#the-ladder);
+  - [keyless model access for outside VMs](docs/design.md#keyless-model-access-for-outside-vms);
 - a design reason the code cannot show;
 - a security limit: what Dekopon deliberately does not protect;
 - a step a human performs outside the repository.
@@ -154,8 +197,8 @@ Docs are for humans: what a principal engineer cannot derive from the code. Agen
 Everything else is the code, `check` and `--help`. Errors are loud and name the key.
 
 1. **Budget.** Tracked Markdown, except the files the `docs` CI job excludes (`CHANGELOG.md`, this
-   file and fixtures), stays within the word budget that job enforces. A change over budget cuts as
-   much as it adds, or cites the owner's raise.
+   file, agent skills and fixtures), stays within the word budget that job enforces, with at most seven Markdown
+   files in `docs/`. A change over budget cuts as much as it adds, or cites the owner's raise.
 2. **Whole file first.** A pull request that touches a doc gives it a KEEP, MERGE or DELETE verdict
    in its body before any line is edited.
 3. **Derivation test.** No doc states a key, field, default, event, error, limit or command that a
@@ -172,6 +215,8 @@ Everything else is the code, `check` and `--help`. Errors are loud and name the 
    3–5. A doc diff that adds more words than it removes says why.
 
 - **No documentation in Rust.** See [Comments](#comments).
+- **WIT doc comments stay.** When hunting for text to cut, never remove `///` in a `.wit` file:
+  it is part of the published interface contract.
 - **Deployment positioning.** Kubernetes is the preferred deployment; the Mac path serves people
   moving from OpenClaw or Hermes. The root README and the website's `/deploy/` link both before
   their first section, Kubernetes first.
@@ -209,7 +254,8 @@ Typed variants are what callers match on to refuse; a string can only be printed
       Io { kind: io::ErrorKind },
   }
   ```
-- No: `Err(format!("asset too large: {bytes}"))`, `anyhow!("read failed")`, `Io(io::Error)` across the broker boundary, `assert!(msg.contains("too large"))` in a test.
+- No: `Err(format!("asset too large: {bytes}"))`, `Io(io::Error)` across the broker boundary, `assert!(msg.contains("too large"))` in a test.
+- No: `anyhow`, binaries included; a `main` prints a typed error with `dekopon_core::error_chain`.
 - Yes: an exhaustive `category()` on an error enum; callers match variants, never formatted strings.
 
 ### Dispatch
@@ -218,11 +264,22 @@ A closed enum makes the compiler find every match arm when the next kind arrives
 
 - Yes: `enum Source { File { fd: OwnedFd, cursor: u64, len: u64 } }` … `match source { Source::File { .. } => … }`
 - No: `Box<dyn AssetSource>` with one implementer, or `trait Source { fn read(&mut self, …) }` plus generics threaded through every caller.
+- Yes: a trait with two implementers today, or one for a backend family the owner named.
 - Yes: an implementation declares its capabilities once and callers consult that declaration; content counting passes `TextUnit::Chars` or `TextUnit::Bytes` to the implementation, not a transport-name branch.
-- Yes: a produced outcome is an enum with its label derived by exhaustive match, not a string used for dispatch.
 - Yes: `match state { State::Open => true, State::Draining | State::Closed => false }` on an enum this crate defines.
 - No: `matches!(state, State::Open)`, a wildcard arm or a `let … else` refusal on an enum this crate defines; each hides the next variant instead of making the match exhaustive.
 - Yes: an exhaustive `match (kind, shape)` with explicit `false` arms for permissions on enums this crate owns.
+
+### Tables
+
+Adding a case should add a row, and a string another system reads is a contract.
+
+- Yes: parallel cases in scope as rows and one runner, like brokerd's `const LINTS: &[Lint]` and `run`, when that cuts net lines and adds no crate.
+- No: repeated match arms, copied check functions or a block per case.
+- Yes: a string that leaves the process (wire, Cedar context, dashboards, names) as a hand-written exhaustive `match`: it is the literal table, and a missing arm fails to compile.
+- No: a label derived from a variant's name; strum, a derive or a label crate.
+- Yes: a documented knob, even when no deployment sets it.
+- No: an undocumented seam with one plug: a hook no production code calls, a generic with one instantiation.
 
 ### Newtypes
 
@@ -254,29 +311,30 @@ change exists to remove.
 
 Own only what you store; a clone that satisfies the borrow checker is a design smell.
 
-- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<Mutex<Table>>`; lock, copy the field out, unlock, then `.await`.
-- No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`; `let g = m.lock(); client.send(&*g).await`.
+- Yes: `fn register(&mut self, content_type: &str, blob: DiskBlob)`; `Arc<parking_lot::Mutex<Table>>`.
+- No: `fn register(&mut self, content_type: String, blob: &DiskBlob) { … blob.clone() … }`; `Rc`.
 - Yes: fixed lifecycle steps encoded as types or consumed tickets, not a `finished: bool` checked at run time.
 
 ### Async
 
 tokio is the runtime; the `bindgen!` host traits are already `async fn` in traits, so ours are too.
 
-- Yes: `trait Sink { fn write(&mut self, chunk: &[u8]) -> impl Future<Output = io::Result<()>> + Send; }` where a spawn needs it; `tokio::task::spawn_blocking(move || blob.read())`.
+- Yes: `async fn` in a trait [Dispatch](#dispatch) admits, spelled `-> impl Future<Output = …> + Send` where a spawn needs it; `dekopon_core::offload(move || blob.read()).await`.
 - No: `#[async_trait]`, `Pin<Box<dyn Future<Output = …>>>` in a signature, `std::fs::read` inside an `async fn`.
 
 ### Concurrency
 
 Every task, thread, queue and lock has an owner, a bound and a shutdown path. Before adding one,
-name what already bounds the work (a session gate, `&mut self`, a lock that already serializes
-it); if something does, add nothing, and prefer deleting a redundant primitive to adding a new one.
+apply [Delete before adding](#proportionate-remedies).
 [`clippy.toml`](clippy.toml) bans the raw forms below through `disallowed-methods` and
 `disallowed-types`, beside the workspace `await_holding_*` lints. A production use needs a site
 `#[expect(clippy::disallowed_methods, reason = "owner: …; bound: …")]`: the reason is the registry,
-and rustc fails an expectation that stops firing. Tests are exempt at each crate root.
+and rustc fails an expectation that stops firing. Raw Tokio blocking spawns are confined to
+`dekopon_core::offload`. Tests are exempt at each crate root.
 
-- Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `spawn_blocking`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
-- No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `tokio::sync::Mutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation); a CI script, registry file or grep gate to enforce any of this.
+- Yes: tasks in a `JoinSet` the owner joins at shutdown; `mpsc::channel(N)` with the full-queue policy named; `Arc::clone(&permits).try_acquire_owned()` **before** spawning, the permit moved into the task; `parking_lot::Mutex` for bookkeeping, locked, copied out and dropped; `watch` for latest state, `oneshot` for one reply; an awaited `dekopon_core::offload`, carrying its permit into the closure when the job can outlive its caller; `Handle::block_on` only on a blocking thread.
+- No: `tokio::spawn` with a dropped `JoinHandle`; `unbounded_channel`; a `Condvar` drain; a lock held across `block_on`, network I/O or a channel wait; `tokio::sync::Mutex` for plain bookkeeping; `std::thread::spawn`; cancellation machinery for native work that is correct to let finish (a token rotation).
+- Yes: a peer-claimed length enforced, never preallocated from; state kept across turns deduplicated or evicted; deadlines and exit observers on spawned threads, connections and network reads.
 - Yes: one owner of a terminal race's compare-and-swap, returning a `#[must_use]` result.
 
 ### Dependencies
@@ -354,16 +412,19 @@ config keys and values, chart values and mounts, a deletion, a proof-gate invari
 must-holds, a P1 under [Proportionate remedies](#proportionate-remedies) (a process-killing input,
 whatever the path), the repository's own boundaries section, and three sections of this file:
 [Errors](#errors), [Panics](#panics) and [Boundaries that must survive](#boundaries-that-must-survive).
-`guideline` is any other rule in this section, quoted by heading. `taste` is advisory. Only an
-`introduced` or `exposed` `contract` finding makes the verdict `FIX REQUIRED`; it carries
-`file:line`, the concrete failure and the exact fix. Every other finding goes under `Follow-ups` in the report and never blocks.
+`guideline` is any other rule in this section, quoted by heading. `taste` is advisory. The verdict
+is the report's last line, `ACCEPT` or `FIX REQUIRED`, and only an `introduced` or `exposed`
+`contract` finding makes it `FIX REQUIRED`; that finding carries `file:line`, the concrete failure
+and the exact fix. Every other finding goes under `Follow-ups` in the report and never blocks.
 
 **Evidence standard.** A finding names what it saw, not what it suspects; "this could leak" is not
 a finding until the line that leaks is named. A claim in the editor's report ("mirrors
-`DiskBlob::reclaim`") is checked, not trusted.
+`DiskBlob::reclaim`") is checked, not trusted. A claim about a dependency's behaviour is checked
+against its source at the locked version and cites the line.
 
-**Two fix passes.** An editor gets two resumed passes on `FIX REQUIRED`. A third `FIX REQUIRED`
-reports the lane as blocked with both verdicts side by side; the disagreement is the owner's.
+**Test findings.** For each new test, name the change that would make it fail; a test that cannot
+fail is a finding, even when the brief named it. Check each new test against [Tests](#tests) and
+the brief, one required assertion at a time.
 
 **The lane report** ends with one fixed heading, `Choices I made`: every place the editor read
 the brief's intent over its text and did something the text did not say, one line each with the
@@ -376,7 +437,33 @@ rewording.
 **Concurrency findings** name the owner and bound the change is missing, or the existing owner that
 makes a new primitive redundant; "this could race" is not a finding until the interleaving is named.
 
+**Recurring failures.**
+
+- A discarded error (`map_err(|_| …)`, `let _ = fallible()`, a bool or `Option` from a multi-cause
+  check) keeps its cause in a returned error naming the failed check, or in a tracing event at the
+  discard site with the cause kind or errno. Each refusal or failure cause is emitted once.
+- Errors are classified on the axis callers act on, retryable or permanent and executed or not:
+  never permanent exhaustion as transient, completed work as timed out, or a clean exit with daemon
+  work dead.
+- Validation reports every conflict together, then fails; never only the first, never last-wins
+  duplicate keys.
+- HTTP and model clients, Wasmtime engines, linkers, compiled components and workers are built once
+  per process or session, not per request.
+- Every new public item, dependency, config field and error variant has a non-test consumer in the
+  same PR: code that reads it, not a deployment that sets it ([Tables](#tables)). Otherwise it is
+  private or deleted; parsed-but-unread config and unreachable variants are not scaffolding.
+- One definition per fact: a validator or constant mirroring an authority shares its definition or
+  carries an equality-pinning test, and never accepts what the authority rejects.
+- The lints in [`Cargo.toml`](Cargo.toml) and [`clippy.toml`](clippy.toml) stay, including the bans on
+  `dbg!`, `todo!` and `unimplemented!`; an allowance is a site `#[expect(…, reason)]`, never module-
+  or crate-wide (tests lift the concurrency bans, per [Concurrency](#concurrency)).
+
 **The PR reviewer** reads the assembled change for what only the whole shows: one definition per
 fact across lanes, seams matching on both sides, deletions complete, docs describing only the new
 behaviour, `Changelog:` commit lines present (`Fixed` only for bugs in released code), work that grows with
 a stream, wire parsers that refuse the unknown. It does not re-run the per-lane rubric.
+
+**Not a finding.** Proposals to add checks, gates, approvals or re-verification are not findings.
+Neither is what [Tables](#tables) or [Proportionate remedies](#proportionate-remedies) keeps, a size
+or line count on its own, or a file that necessarily changes with an allowed one (a lockfile entry
+for an allowed dependency, a regenerated artifact).

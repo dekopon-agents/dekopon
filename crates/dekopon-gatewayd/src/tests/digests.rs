@@ -1,5 +1,19 @@
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await
+}
+
 use super::*;
-use crate::config::ResolvedWakes;
 use crate::wake::{Anchor, Probe, Resolved, Verdict, WakeStore, store::Schedule};
 use dekopon_agent::wake::{WakeId, WakeRefusal};
 use std::time::SystemTime;
@@ -7,13 +21,10 @@ use std::time::SystemTime;
 const DAY: Duration = Duration::from_secs(86_400);
 
 fn space_anchor() -> Anchor {
-    Anchor::from_inbound(
-        &owned_slack_message("digest", false),
-        &route(model_config()).agent,
-    )
-    .unwrap()
-    .as_space()
-    .unwrap()
+    Anchor::from_inbound(&owned_slack_message("digest", false), &journal_route())
+        .unwrap()
+        .as_space()
+        .unwrap()
 }
 
 fn store(directory: &Path) -> Arc<WakeStore> {
@@ -48,19 +59,21 @@ fn a_second_digest_is_typed_and_refused_across_threads_agents_and_transport_alia
     let mut message = owned_slack_message("another digest", false);
     message.transport = "another-slack".into();
     message.conversation.thread = Some("1700000000.999999".into());
-    let other = Anchor::from_inbound(&message, &"another-agent".parse().unwrap())
-        .unwrap()
-        .as_space()
-        .unwrap();
+    let other = Anchor::from_inbound(
+        &message,
+        &journal_route_for(&"another-agent".parse().unwrap()),
+    )
+    .unwrap()
+    .as_space()
+    .unwrap();
     assert_eq!(
         digest(&store, other, now, DAY),
         Err(WakeRefusal::DigestExists)
     );
-    let rows = fs::read_to_string(directory.path().join("wakes/wakes.jsonl")).unwrap();
-    assert_eq!(rows.lines().count(), 1);
-    let row: Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
-    assert_eq!(row["id"], first.id.0);
-    assert_eq!(row["run_as"], "space");
+    let rows = wakes::stored_wakes(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], first.id.0);
+    assert_eq!(rows[0]["kind"]["type"], "digest");
 }
 
 #[test]
@@ -94,30 +107,40 @@ fn only_digests_have_the_daily_interval_and_quiet_recurring_lifecycle() {
         .pop()
         .unwrap();
     assert_eq!(tick.id(), ordinary);
-    assert!(matches!(
-        tick.resolve(
+    let Resolved::Fired(delivery) = tick
+        .resolve(
             &store,
             Verdict::Fire {
-                output: "ordinary".into()
+                output: "ordinary".into(),
             },
-            now + Duration::from_secs(600)
+            now + Duration::from_secs(600),
         )
-        .unwrap(),
-        Resolved::Fired(_)
-    ));
+        .unwrap()
+    else {
+        panic!("a terminal check fires");
+    };
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .unwrap();
     let tick = store.take_due(now + DAY).unwrap().ticks.pop().unwrap();
     assert_eq!(tick.id(), id);
-    assert!(matches!(
-        tick.resolve(
+    let Resolved::Fired(delivery) = tick
+        .resolve(
             &store,
             Verdict::Fire {
-                output: "changed".into()
+                output: "changed".into(),
             },
-            now + DAY
+            now + DAY,
         )
-        .unwrap(),
-        Resolved::Fired(_)
-    ));
+        .unwrap()
+    else {
+        panic!("a changed digest fires");
+    };
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .unwrap();
     assert!(
         store
             .take_due(now + DAY + DAY / 2)
@@ -174,15 +197,11 @@ fn cancelling_a_leased_digest_prevents_a_late_probe_from_resurrecting_it() {
 }
 
 #[test]
-fn legacy_personal_and_s5_subscription_rows_load_beside_distinct_space_watch_and_digest_rows() {
+fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
     let directory = temporary();
     let store = store(directory.path());
     let now = SystemTime::now();
-    let person = Anchor::from_inbound(
-        &wakes::slack_message("legacy"),
-        &route(model_config()).agent,
-    )
-    .unwrap();
+    let person = Anchor::from_inbound(&wakes::slack_message("legacy"), &journal_route()).unwrap();
     let personal = store
         .register(
             person.clone(),
@@ -205,13 +224,7 @@ fn legacy_personal_and_s5_subscription_rows_load_beside_distinct_space_watch_and
         )
         .unwrap();
     let space = space_anchor();
-    let target = crate::pull_request_links::PullRequestLinkContext::parse(
-        "https://github.com/acme/widget/pull/17",
-    )
-    .unwrap()
-    .unwrap()
-    .targets
-    .remove(0);
+    let target = subscriptions::subscription_target("acme/widget", 17);
     store.subscribe(space.clone(), target, now).unwrap();
     store
         .register(
@@ -226,27 +239,9 @@ fn legacy_personal_and_s5_subscription_rows_load_beside_distinct_space_watch_and
         )
         .unwrap();
     digest(&store, space.clone(), now, DAY).unwrap();
-    let path = directory.path().join("wakes/wakes.jsonl");
-    let mut rows = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|row| serde_json::from_str::<Value>(row).unwrap())
-        .collect::<Vec<_>>();
-    rows[2].as_object_mut().unwrap().remove("run_as");
-    fs::write(
-        &path,
-        rows.iter()
-            .map(|row| format!("{row}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
     let bounds = store.bounds();
     drop(store);
-    let restored = WakeStore::open(&ResolvedWakes {
-        path: path.clone(),
-        bounds,
-    })
-    .unwrap();
+    let restored = wakes::restored_wakes(directory.path(), bounds);
     assert_eq!(restored.list(person.subject(), now).len(), 2);
     assert_eq!(restored.list_subscriptions(&space, now).unwrap().len(), 1);
     assert_eq!(restored.list_for(&space, Some(&space), now).len(), 2);
@@ -274,29 +269,12 @@ fn legacy_personal_and_s5_subscription_rows_load_beside_distinct_space_watch_and
         ));
     }
     assert_eq!(restored.list_for(&space, Some(&space), now).len(), 1);
-    let mut malformed = rows[4].clone();
-    malformed["unexpected"] = json!(true);
-    fs::write(&path, format!("{malformed}\n")).unwrap();
-    assert!(matches!(
-        WakeStore::open(&ResolvedWakes {
-            path: path.clone(),
-            bounds
-        }),
-        Err(crate::wake::WakeStoreError::Corrupt { line: 1 })
-    ));
-    malformed.as_object_mut().unwrap().remove("unexpected");
-    malformed["subject"] = rows[0]["subject"].clone();
-    fs::write(&path, format!("{malformed}\n")).unwrap();
-    assert!(matches!(
-        WakeStore::open(&ResolvedWakes { path, bounds }),
-        Err(crate::wake::WakeStoreError::Corrupt { line: 1 })
-    ));
 }
 
 #[tokio::test]
 async fn a_digest_decline_sends_no_slack_http_requests() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -323,7 +301,6 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
     assert!(http.calls().is_empty());
@@ -332,7 +309,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
 #[tokio::test]
 async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -364,7 +341,6 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     let calls = http.calls();
     assert_eq!(calls.len(), 1);
@@ -375,4 +351,69 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     assert!(!text.contains("<@") && !text.contains("<!"));
     assert!(text.len() <= 1900);
     assert!(text.contains("octocat"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (broker, _observed) = stub_with_host_actions(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("kitty")),
+            asset_response(b"\x89PNG\r\n\x1a\nkitty pixels", "image/png"),
+            plain_response(upper_proposal("send")),
+            queued_response(1),
+        ],
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("probe upper --text kitty"),
+        script_call("probe upper --text send"),
+        answer("Nothing changed today."),
+    ]);
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Classic,
+        LivenessConfig::default(),
+    );
+    let mut message = subscriptions::subscription_wake();
+    message.message_id = MessageId::Wake {
+        id: WakeId(1),
+        notice: "digest".into(),
+        origin: crate::wake::WakeOrigin::Digest,
+    };
+    let mut bound = route(model_config());
+    bound.transport = message.transport.clone();
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        bound,
+        message,
+        transport.driver(),
+    )
+    .await;
+
+    let tool = tool_message(&models, 2);
+    assert!(
+        tool.lines().any(|line| line
+            == "[gateway: chat-asset:1 was not queued: this reply already carries its limit of 0 attachments]"),
+        "{tool}"
+    );
+    assert!(
+        http.calls()
+            .iter()
+            .all(|(path, _)| path == "/api/chat.postMessage"),
+        "a digest posts text only"
+    );
+    assert!(
+        capture
+            .events_where(
+                "dekopon_agent::audit",
+                &[("audit.event", "agent.asset.send"), ("dispatched", "true")]
+            )
+            .is_empty()
+    );
 }

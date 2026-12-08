@@ -1,44 +1,36 @@
-use super::*;
-use crate::{pull_request_links::PullRequestLinkContext, wake::Anchor};
-
-fn subscription_anchor() -> Anchor {
-    Anchor::from_inbound(
-        &owned_slack_message("review", false),
-        &route(model_config()).agent,
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
     )
-    .unwrap()
-    .as_space()
-    .unwrap()
+    .await
 }
 
-#[test]
-fn a_dotted_repository_is_refused_at_pr_link_parse_and_persists_nothing() {
-    let directory = temporary();
-    let store = wakes::wake_store(directory.path());
-    let before = dekopon_test_support::snapshot_tree(directory.path());
-    let refusal =
-        PullRequestLinkContext::parse("https://github.com/other/repo.name/pull/18").unwrap_err();
-    assert_eq!(
-        refusal,
-        ExternalSubject::github("other", "repo.name").unwrap_err()
-    );
-    assert!(matches!(
-        refusal,
-        dekopon_core::SubjectError::InvalidSegment {
-            segment: "subject",
-            ..
-        }
-    ));
-    assert_eq!(
-        dekopon_test_support::snapshot_tree(directory.path()),
-        before
-    );
-    assert!(
-        store
-            .list_subscriptions(&subscription_anchor(), std::time::SystemTime::now())
-            .unwrap()
-            .is_empty()
-    );
+use super::*;
+use crate::wake::Anchor;
+
+pub(super) fn subscription_anchor() -> Anchor {
+    Anchor::from_inbound(&owned_slack_message("review", false), &journal_route())
+        .unwrap()
+        .as_space()
+        .unwrap()
+}
+
+pub(super) fn subscription_target(
+    repo: &str,
+    number: u64,
+) -> crate::pr_subscription::PullRequestLinkTarget {
+    crate::pr_subscription::PullRequestLinkTarget {
+        repository: dekopon_core::github::RepoFullName::new(repo).unwrap(),
+        number: number.try_into().unwrap(),
+    }
 }
 
 #[test]
@@ -48,40 +40,25 @@ fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
     let anchor = subscription_anchor();
     let now = std::time::SystemTime::now();
     for number in 1..=64 {
-        let target =
-            PullRequestLinkContext::parse(&format!("https://github.com/acme/widget/pull/{number}"))
-                .unwrap()
-                .unwrap()
-                .targets
-                .remove(0);
+        let target = subscription_target("acme/widget", number);
         let mut message = owned_slack_message("review", false);
         message.conversation.id = if number % 2 == 0 { "cfirst" } else { "csecond" }.into();
         message.reply = ReplyTarget::Slack {
             channel: message.conversation.id.clone(),
             thread_ts: message.conversation.thread.clone(),
         };
-        let channel = Anchor::from_inbound(&message, anchor.agent())
+        let channel = Anchor::from_inbound(&message, &journal_route_for(anchor.agent()))
             .unwrap()
             .as_space()
             .unwrap();
         store.subscribe(channel, target, now).unwrap();
     }
-    let target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/65")
-        .unwrap()
-        .unwrap()
-        .targets
-        .remove(0);
+    let target = subscription_target("acme/widget", 65);
     assert_eq!(
         store.subscribe(anchor.clone(), target, now),
         Err(dekopon_agent::wake::WakeRefusal::SubscriptionsFull { maximum: 64 })
     );
-    assert_eq!(
-        fs::read_to_string(directory.path().join("wakes/wakes.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        64
-    );
+    assert_eq!(wakes::stored_wakes(&store).len(), 64);
 }
 
 #[test]
@@ -90,11 +67,7 @@ fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
     let store = wakes::wake_store(directory.path());
     let anchor = subscription_anchor();
     let created = std::time::SystemTime::now();
-    let target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-        .unwrap()
-        .unwrap()
-        .targets
-        .remove(0);
+    let target = subscription_target("acme/widget", 17);
     let summary = store
         .subscribe(anchor.clone(), target.clone(), created)
         .unwrap();
@@ -116,65 +89,10 @@ fn a_subscription_expires_at_its_fourteen_day_deadline_without_firing() {
     );
 }
 
-#[test]
-fn only_a_confirmed_review_of_a_link_target_creates_a_space_subscription() {
-    use dekopon_shell::CapabilityCallResult;
-    let directory = temporary();
-    let store = wakes::wake_store(directory.path());
-    let observer = crate::wake::ReviewSubscriptions::Subscribe {
-        anchor: Box::new(subscription_anchor()),
-        store: Arc::clone(&store),
-        links: PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-            .unwrap()
-            .unwrap(),
-    };
-    let input = json!({"owner":"acme","repo":"widget","number":17});
-    observer.reviewed(
-        "gh.pull-request.comment",
-        &input,
-        CapabilityCallResult::Denied {
-            reason: "policy".into(),
-        },
-    );
-    observer.reviewed(
-        "gh.pull-request.comment",
-        &json!({"owner":"acme","repo":"other","number":17}),
-        CapabilityCallResult::Succeeded,
-    );
-    assert!(
-        store
-            .list_subscriptions(&subscription_anchor(), std::time::SystemTime::now())
-            .unwrap()
-            .is_empty()
-    );
-    assert!(matches!(
-        observer.reviewed(
-            "gh.pull-request.comment",
-            &input,
-            CapabilityCallResult::Succeeded
-        ),
-        CapabilityCallResult::Succeeded
-    ));
-    let rows = fs::read_to_string(directory.path().join("wakes/wakes.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(rows.trim()).unwrap();
-    assert_eq!(row["subject"], subscription_anchor().subject().canonical());
-    assert_eq!(
-        row["subscription"],
-        json!({"repository":"acme/widget","number":17})
-    );
-    assert_eq!(
-        store
-            .list_subscriptions(&subscription_anchor(), std::time::SystemTime::now())
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let (broker, _observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -196,7 +114,6 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
     let message = subscription_wake();
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
-    bound.wakes = true;
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
     assert!(http.calls().is_empty());
@@ -204,17 +121,12 @@ async fn a_subscription_wake_decline_makes_no_slack_http_calls() {
 
 pub(super) fn subscription_wake() -> InboundMessage {
     let mut message = owned_slack_message("Refresh this PR and decline if unchanged.", false);
-    message.subject = subscription_anchor().subject().clone();
+    message.subject = dekopon_core::AttestedSubject::one(subscription_anchor().subject().clone())
+        .expect("one-form subject");
     message.message_id = MessageId::Wake {
         id: dekopon_agent::wake::WakeId(1),
         notice: "review".into(),
-        origin: crate::wake::WakeOrigin::Subscription(
-            PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-                .unwrap()
-                .unwrap()
-                .targets
-                .remove(0),
-        ),
+        origin: crate::wake::WakeOrigin::Subscription(subscription_target("acme/widget", 17)),
     };
     message.thread_continuation = None;
     message
@@ -227,7 +139,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let refusal = dekopon_broker_protocol::SessionRefusal::AgentDenied {
         principal: "channel-space".parse().unwrap(),
     };
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::session_refused(&refusal)],
     )
@@ -242,7 +154,6 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     );
     let mut bound = route(model_config());
     bound.transport = "scientist-slack".into();
-    bound.wakes = true;
     run_session(running, bound, subscription_wake(), transport.driver()).await;
     assert_eq!(models.requests(), 0);
     assert!(http.calls().is_empty());
@@ -253,7 +164,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     else {
         panic!("space leg")
     };
-    assert_eq!(claim.subject, *subscription_anchor().subject());
+    assert_eq!(claim.subjects.name(), subscription_anchor().subject());
     let scope = claim.scope.unwrap();
     assert_eq!(scope.trigger, dekopon_broker_protocol::Trigger::Wake);
     assert!(scope.participant.is_none());
@@ -293,7 +204,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 Some("channel-space".parse().unwrap()),
             )),
             "gateway_session_rejected",
-            Some("unauthorized"),
+            Some("wake-delivery-not-authorized"),
         ),
         (None, "gateway_session_failed", None),
     ] {
@@ -318,7 +229,6 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), 0);
         assert!(http.calls().is_empty());
@@ -344,14 +254,13 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         let message = subscription_wake();
         let held = if sealed {
             let key = crate::conversation::ConversationKey::of(
                 &bound.agent,
                 &bound.transport,
                 &message.conversation,
-                Some(&message.subject),
+                Some(message.subject.name()),
             );
             assert!(crate::session::seal_conversation(&running, &bound, &message, &key).await);
             None
@@ -386,7 +295,7 @@ async fn busy_and_sealed_subscription_wakes_remain_audited_without_slack_http_ca
 async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability_work() {
     for max_steps in [2, 3] {
         let directory = temporary();
-        let (broker, mut observed) = stub_broker(
+        let (broker, mut observed) = host_stub_broker(
             directory.path(),
             vec![
                 probe_listing(),
@@ -409,7 +318,6 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        bound.wakes = true;
         bound.limits.max_steps = max_steps;
         run_session(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), max_steps as usize);
@@ -443,11 +351,7 @@ async fn a_quiet_review_that_refreshed_no_review_cannot_decline_after_capability
 fn only_a_successful_review_of_the_subscribed_target_confirms_a_refresh() {
     use dekopon_agent::prompt::ReviewProgress;
     use dekopon_shell::CapabilityCallResult;
-    let review_target = PullRequestLinkContext::parse("https://github.com/acme/widget/pull/17")
-        .unwrap()
-        .unwrap()
-        .targets
-        .remove(0);
+    let review_target = subscription_target("acme/widget", 17);
     let target = json!({"owner":"acme","repo":"widget","number":17});
     for (capability, input, outcome) in [
         (
@@ -550,12 +454,7 @@ fn a_subscription_close_is_recorded_separately_from_deadline_expiry() {
         (17, now),
         (18, now - Duration::from_secs(14 * 24 * 60 * 60)),
     ] {
-        let target =
-            PullRequestLinkContext::parse(&format!("https://github.com/acme/widget/pull/{number}"))
-                .unwrap()
-                .unwrap()
-                .targets
-                .remove(0);
+        let target = subscription_target("acme/widget", number);
         store
             .subscribe(subscription_anchor(), target, created)
             .unwrap();
@@ -585,4 +484,16 @@ fn a_subscription_close_is_recorded_separately_from_deadline_expiry() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].field("github.number"), Some(number));
     }
+}
+
+pub(super) fn synchronize_event(
+    repository: &str,
+    number: u64,
+) -> dekopon_core::github::GithubEvent {
+    serde_json::from_value(json!({
+        "delivery":"synchronize", "event":"pull_request", "action":"synchronize", "number":number,
+        "repository":{"id":10,"fullName":repository}, "actor":{"id":1},
+        "kind":"none", "authorSet":{"actorLogin":"alice"},
+    }))
+    .unwrap()
 }

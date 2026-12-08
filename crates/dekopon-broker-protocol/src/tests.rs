@@ -74,8 +74,8 @@ fn conversation(
     }
 }
 
-fn subject() -> dekopon_core::ExternalSubject {
-    "slack.t0123abc.u9xyz"
+fn subject() -> dekopon_core::Subject {
+    "drn:slack:user:t0123abc:u9xyz"
         .parse()
         .expect("valid subject fixture")
 }
@@ -605,16 +605,11 @@ fn wire_invocation_contains_no_identity_or_authority_fields() {
 fn public_drn_is_typed_optional_proposal_data_and_never_provider_input() {
     let mut request = invocation();
     request.secret_use = Some(SecretUseProposal::HttpBasic {
-        secret: "drn:com.xrl:secret:test:api/password"
-            .parse()
-            .expect("canonical DRN"),
+        secret: "drn:secret:api/password".parse().expect("canonical DRN"),
         username: "userA".to_owned(),
     });
     let value = serde_json::to_value(&request).expect("request serializes");
-    assert_eq!(
-        value["secretUse"]["secret"],
-        "drn:com.xrl:secret:test:api/password"
-    );
+    assert_eq!(value["secretUse"]["secret"], "drn:secret:api/password");
     assert_eq!(value["secretUse"]["kind"], "httpBasic");
     assert_eq!(value["input"], json!({"text": "hello"}));
     assert!(!value["input"].to_string().contains("drn:"));
@@ -870,7 +865,10 @@ fn protocol_version_constant_wire_form_and_display_agree() {
 fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
     let scope = scope();
     let session = Attestation::for_chat(
-        "slack.t0123abc.u9xyz".parse().expect("subject"),
+        dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+        )
+        .expect("subject"),
         "reviewer".parse().expect("agent"),
         scope.clone(),
     );
@@ -924,13 +922,12 @@ fn chat_scope_turn_and_attestation_debug_are_fully_redacted_and_bounded() {
 #[test]
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]
 fn one_canonical_conversation_form_decides_every_transport() {
-    let sender =
-        |value: &str| -> dekopon_core::ExternalSubject { value.parse().expect("subject fixture") };
-    let fauxlack_user = sender("fauxlack.acme.ualice");
-    let slack_user = sender("slack.t0123abc.u9xyz");
-    let discord_user = sender("discord.578258790881951745");
-    let telegram_user = sender("telegram.5551234");
-    let whatsapp_user = sender("whatsapp.16034700182");
+    let sender = |value: &str| -> dekopon_core::Subject { value.parse().expect("subject fixture") };
+    let fauxlack_user = sender("drn:fauxlack:user:acme:ualice");
+    let slack_user = sender("drn:slack:user:t0123abc:u9xyz");
+    let discord_user = sender("drn:discord:user::578258790881951745");
+    let telegram_user = sender("drn:telegram:user::5551234");
+    let whatsapp_user = sender("drn:whatsapp:number::16034700182");
 
     for (transport, subject, conversation, key) in [
         (
@@ -2000,8 +1997,15 @@ fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
         user: "hello".to_owned(),
         assistant: DeliveredAnswer("hi".to_owned()),
     };
-    let unattested = Attestation::for_subject(subject(), agent());
-    let chat = Attestation::for_chat(subject(), agent(), scope());
+    let unattested = Attestation::for_subject(
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+        agent(),
+    );
+    let chat = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+        agent(),
+        scope(),
+    );
     for (expected, envelope) in [
         ("capabilities", RequestEnvelope::capabilities(None)),
         (
@@ -2100,7 +2104,7 @@ fn the_previous_protocol_version_and_its_retired_operation_tags_both_fail_to_dec
     );
 
     for retired in [
-        json!({"operation": "capabilitiesFor", "subject": "slack.t0123abc.u9xyz", "agent": "reviewer"}),
+        json!({"operation": "capabilitiesFor", "subject": "drn:slack:user:t0123abc:u9xyz", "agent": "reviewer"}),
         json!({"operation": "capabilitiesForChat", "claim": {}}),
         json!({"operation": "resolveCommand", "word": "memory", "argv": []}),
         json!({"operation": "resolveCommandForChat", "claim": {}, "word": "memory", "argv": []}),
@@ -2122,21 +2126,31 @@ fn the_previous_protocol_version_and_its_retired_operation_tags_both_fail_to_dec
 #[test]
 fn a_claim_binds_to_its_proposal_and_holds_no_identifier_without_one() {
     let identifier = invocation().id;
-    let unbound = Attestation::for_chat(subject(), agent(), scope());
+    let unbound = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+        agent(),
+        scope(),
+    );
     assert!(unbound.invocation.is_none());
     assert!(!unbound.binds(&identifier));
 
     let bound = unbound.bound_to(identifier.clone());
     assert!(bound.binds(&identifier));
     assert!(!bound.binds(&"invoke-other".parse().expect("valid invocation fixture")));
-    assert_eq!(bound.subject, unbound.subject);
+    assert_eq!(bound.subjects.name(), unbound.subjects.name());
     assert_eq!(bound.scope, unbound.scope);
 
-    assert!(Attestation::for_subject(subject(), agent()).is_well_formed());
+    assert!(
+        Attestation::for_subject(
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+            agent()
+        )
+        .is_well_formed()
+    );
     assert!(unbound.is_well_formed());
     assert!(
         !Attestation::for_chat(
-            subject(),
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent(),
             ChatScopeClaim {
                 participant: None,
@@ -2202,9 +2216,7 @@ fn a_command_run_response_round_trips_each_outcome() {
                     .expect("valid capability fixture"),
                 input: json!({"text": "hello"}),
                 secret_use: Some(SecretUseProposal::HttpBasic {
-                    secret: "drn:com.xrl:secret:test:api/password"
-                        .parse()
-                        .expect("canonical DRN"),
+                    secret: "drn:secret:api/password".parse().expect("canonical DRN"),
                     username: "userA".to_owned(),
                 }),
             },
@@ -2248,7 +2260,7 @@ fn a_command_run_response_round_trips_each_outcome() {
                 encoded["response"]["result"]["secretUse"],
                 json!({
                     "kind": "httpBasic",
-                    "secret": "drn:com.xrl:secret:test:api/password",
+                    "secret": "drn:secret:api/password",
                     "username": "userA",
                 }),
                 "{encoded}"
@@ -2309,7 +2321,11 @@ async fn a_refused_attested_surface_is_a_stable_failure_rather_than_an_empty_ans
 
     let client = BrokerClient::new(&socket, uid, limits).expect("valid client limits");
     let refused = client
-        .session_surface(Some(Attestation::for_chat(subject(), agent(), scope())))
+        .session_surface(Some(Attestation::for_chat(
+            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+            agent(),
+            scope(),
+        )))
         .await
         .expect_err("a refused attestation is not an answer");
     server.await.expect("server fixture exits");
@@ -2728,6 +2744,43 @@ const RETRY_LIMITS: FrameLimits = FrameLimits {
 };
 
 #[cfg(unix)]
+#[test]
+fn connect_retries_keep_their_schedule_cap_and_remaining_window_with_jitter() {
+    for jitter in [Duration::ZERO, Duration::from_millis(49)] {
+        let mut backoff = super::connect_backoff();
+        for millis in [50, 100, 200, 400, 800, 1000, 1000] {
+            assert_eq!(
+                super::connect_retry_delay(&mut backoff, jitter, Duration::from_secs(10)),
+                (Duration::from_millis(millis) + jitter).min(Duration::from_secs(1))
+            );
+        }
+        assert_eq!(
+            super::connect_retry_delay(&mut backoff, jitter, Duration::from_millis(23)),
+            Duration::from_millis(23)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_jitter_uses_complete_draws_and_falls_back_when_unavailable() {
+    for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::Other] {
+        assert_eq!(
+            super::connect_jitter_with(|_| Err(std::io::Error::from(kind))),
+            Duration::ZERO
+        );
+    }
+    assert_eq!(super::connect_jitter_with(|_| Ok(3)), Duration::ZERO);
+    assert_eq!(
+        super::connect_jitter_with(|bytes| {
+            *bytes = 49_u64.to_le_bytes();
+            Ok(bytes.len())
+        }),
+        Duration::from_millis(49)
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn open_waits_through_an_absent_then_refusing_broker_until_one_accepts() {
     use tokio::net::UnixListener;
@@ -2953,7 +3006,7 @@ fn a_known_refusal_with_an_invalid_principal_is_malformed() {
 
 #[test]
 fn a_github_thread_is_a_number_or_the_repository() {
-    let subject = dekopon_core::ExternalSubject::github("owner", "repo").unwrap();
+    let subject = dekopon_core::Subject::github_repo("owner", "repo").unwrap();
     for (thread, allowed) in [
         ("72d3162e-cc78-11e3-81ab-4c9367dc0958", false),
         ("07", false),
@@ -3251,7 +3304,7 @@ fn canonical_conversation_text_refuses_what_is_not_canonical() {
 
 #[test]
 fn a_telegram_thread_conversation_requires_a_thread_part() {
-    let subject: dekopon_core::ExternalSubject = "telegram.5551234".parse().expect("subject");
+    let subject: dekopon_core::Subject = "drn:telegram:user::5551234".parse().expect("subject");
     let without = conversation(ConversationKind::Thread, None, "-1001234", None);
     let with = conversation(ConversationKind::Thread, None, "-1001234", Some("7"));
     assert!(!without.is_canonical_for(ChatTransportKind::Telegram, &subject));
@@ -3533,6 +3586,7 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         bytes: Some(0),
         origin: "chat".into(),
         sent: false,
+        derived: None,
     };
     let run = BrokerRequest::Run {
         attestation: None,

@@ -1,3 +1,4 @@
+# WhatsApp does not support follow. For separately granted stay/leave on Slack, see ../slack/follow.md.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: /etc/dekopon/dekopon.yaml
 broker:
@@ -27,4 +28,5 @@ routes:
   - transport: support-whatsapp
     conversation: { kind: [directMessage] }
     agent: image-editor
+    # To size route and model limits, see https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
     # A handle-aware image provider attaches; a separately granted asset.send delivers PNG/JPEG.

@@ -21,29 +21,62 @@ where
         .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "existing dispatch fixtures share one test setup"
-)]
-pub(crate) fn dispatch(
-    runner: &Arc<SessionRunner>,
-    routes: &Arc<RoutingTable>,
-    identities: &BTreeMap<String, TransportIdentity>,
-    drivers: &BTreeMap<String, Arc<dyn ChatDriver>>,
-    stop_words: &[String],
-    sessions: &mut tokio::task::JoinSet<()>,
-    collector: &mut crate::collection::Collector,
-    follow_pending: &mut crate::follow::Debounce,
-    message: InboundMessage,
-) {
-    crate::gateway::Gateway::new(
-        Arc::clone(runner),
-        Arc::clone(routes),
-        Arc::new(identities.clone()),
-        Arc::new(drivers.clone()),
-        Arc::new(stop_words.to_vec()),
-    )
-    .dispatch(sessions, collector, follow_pending, message);
+pub(crate) struct Dispatcher<'a> {
+    runner: &'a Arc<SessionRunner>,
+    routes: &'a Arc<RoutingTable>,
+    pub(crate) identities: BTreeMap<String, TransportIdentity>,
+    pub(crate) drivers: BTreeMap<String, Arc<dyn ChatDriver>>,
+    pub(crate) sessions: tokio::task::JoinSet<()>,
+    pub(crate) collector: crate::collection::Collector,
+    pub(crate) pending: crate::follow::Debounce,
+}
+
+impl<'a> Dispatcher<'a> {
+    pub(crate) fn new(runner: &'a Arc<SessionRunner>, routes: &'a Arc<RoutingTable>) -> Self {
+        Self {
+            runner,
+            routes,
+            identities: BTreeMap::new(),
+            drivers: BTreeMap::new(),
+            sessions: tokio::task::JoinSet::new(),
+            collector: crate::collection::Collector::new(&[], 4),
+            pending: crate::follow::Debounce::default(),
+        }
+    }
+
+    pub(crate) fn with_identities(
+        mut self,
+        identities: BTreeMap<String, TransportIdentity>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    pub(crate) fn with_drivers(mut self, drivers: BTreeMap<String, Arc<dyn ChatDriver>>) -> Self {
+        self.drivers = drivers;
+        self
+    }
+
+    pub(crate) fn with_collector(mut self, collector: crate::collection::Collector) -> Self {
+        self.collector = collector;
+        self
+    }
+
+    pub(crate) fn dispatch(&mut self, stop_words: &[String], message: InboundMessage) {
+        crate::gateway::Gateway::new(
+            Arc::clone(self.runner),
+            Arc::clone(self.routes),
+            Arc::new(self.identities.clone()),
+            Arc::new(self.drivers.clone()),
+            Arc::new(stop_words.to_vec()),
+        )
+        .dispatch(
+            &mut self.sessions,
+            &mut self.collector,
+            &mut self.pending,
+            message,
+        );
+    }
 }
 
 use parking_lot::Mutex;
@@ -77,7 +110,7 @@ use dekopon_broker_protocol::{
     FrameLimits, InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
 };
 use dekopon_config::LocalCatalog;
-use dekopon_core::{AgentId, ExternalSubject};
+use dekopon_core::{AgentId, Subject};
 use dekopon_model::error::InferenceError;
 use dekopon_model::{
     TurnEvent,
@@ -124,9 +157,9 @@ use crate::{
     },
 };
 
-const SUBJECT: &str = "tel.16034700182";
+const SUBJECT: &str = "drn:tel:number::16034700182";
 
-fn subject() -> ExternalSubject {
+fn subject() -> Subject {
     SUBJECT.parse().expect("canonical subject fixture")
 }
 
@@ -230,14 +263,47 @@ pub(crate) fn temporary() -> tempfile::TempDir {
     directory
 }
 
-#[tokio::test]
-async fn resident_gateway_edits_refuse_the_whole_reload_and_preserve_the_old_snapshot() {
+pub(crate) fn catalog_root() -> tempfile::TempDir {
     let root = temporary();
     fs::write(
         root.path().join("dekopon.yaml"),
         catalog_text(true, Some("reasoning")),
     )
     .unwrap();
+    root
+}
+
+pub(crate) async fn reconcile_to_prepare(
+    gateway: &mut crate::gateway::Gateway,
+    broker: &mut dekopon_test_support::BrokerFixture,
+) {
+    gateway.reconcile().await;
+    assert!(matches!(
+        broker.request().await.request,
+        BrokerRequest::PrepareGeneration { .. }
+    ));
+}
+
+pub(crate) fn reloading_gateway(
+    runner: Arc<SessionRunner>,
+    path: PathBuf,
+    candidate: crate::Candidate,
+    drivers: BTreeMap<String, Arc<dyn ChatDriver>>,
+) -> crate::gateway::Gateway {
+    crate::gateway::Gateway::new(
+        runner,
+        Arc::new(candidate.routes.clone()),
+        Arc::new(BTreeMap::new()),
+        Arc::new(drivers),
+        Arc::new(Vec::new()),
+    )
+    .with_reload(path, candidate, "b".repeat(64))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn resident_gateway_edits_refuse_the_whole_reload_and_preserve_the_old_snapshot() {
+    let root = catalog_root();
     let path = write_config(root.path(), &document(root.path()));
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -284,12 +350,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
     const MODEL_KEY: &str = "DEKOPON_GATEWAYD_TEST_UNSET_RELOAD_MODEL_E82C";
     assert!(std::env::var_os(BOT_TOKEN).is_none());
     assert!(std::env::var_os(MODEL_KEY).is_none());
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut config = document(root.path());
     config["transports"] = json!([{
         "name": "dev", "kind": "telegramLongPoll", "botTokenEnv": BOT_TOKEN,
@@ -743,6 +804,54 @@ fn a_projected_skill_directory_snapshots_the_listing_of_its_data_generation() {
 }
 
 #[tokio::test]
+async fn a_whole_configmap_skill_root_snapshots_its_data_generation_and_sees_the_next() {
+    let root = temporary();
+    let skill = root.path().join("pull-request-review");
+    let publish = |generation: &str, names: &[&str]| {
+        let directory = skill.join(generation);
+        fs::create_dir_all(&directory).unwrap();
+        for name in names {
+            fs::write(directory.join(name), name.as_bytes()).unwrap();
+        }
+        std::os::unix::fs::symlink(generation, skill.join("..next")).unwrap();
+        fs::rename(skill.join("..next"), skill.join("..data")).unwrap();
+    };
+    let listing = |names: &[&str]| {
+        let mut bytes = Vec::new();
+        for name in names {
+            bytes.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes
+    };
+    publish("..2026_10_16", &["SKILL.md"]);
+    std::os::unix::fs::symlink("..data/SKILL.md", skill.join("SKILL.md")).unwrap();
+    let verify = || dekopon_config::Projection::verify_root(&skill, crate::current_uid(), true);
+
+    let first = verify().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            config::read_projected_listing(&skill, &first).unwrap(),
+            listing(&["SKILL.md"])
+        );
+    }
+
+    publish("..2026_10_17", &["SKILL.md", "notes.md"]);
+    assert!(matches!(
+        config::read_projected_listing(&skill, &first),
+        Err(ConfigError::ChangedDuringLoad)
+    ));
+    assert_eq!(
+        config::read_projected_listing(&skill, &verify().unwrap()).unwrap(),
+        listing(&["SKILL.md", "notes.md"])
+    );
+    assert!(matches!(
+        config::read_source_entry(skill.clone(), crate::current_uid()).await,
+        Err(ConfigError::InsecureProjection { path }) if path == skill
+    ));
+}
+
+#[tokio::test]
 async fn a_writable_projection_is_refused_even_when_its_target_is_valid() {
     let root = temporary();
     let generation = root.path().join("..2026_10_15");
@@ -798,8 +907,6 @@ async fn a_complete_configuration_resolves_with_documented_defaults() {
     assert_eq!(resolved.routes.len(), 1);
     assert_eq!(resolved.sessions.max_concurrent, 4);
     assert!(resolved.sessions.reply_on_busy);
-    assert_eq!(resolved.routes[0].limits.max_steps, 8);
-    assert_eq!(resolved.routes[0].limits.max_capability_calls, 16);
     assert_eq!(resolved.shutdown_grace, Duration::from_secs(120));
     assert_eq!(resolved.broker.server_uid, 501);
     assert!(resolved.telemetry.is_none());
@@ -808,6 +915,42 @@ async fn a_complete_configuration_resolves_with_documented_defaults() {
         resolved.routes[0].memory,
         MemoryPolicy::Persistent(_)
     ));
+}
+
+async fn route_without_limits() -> crate::routes::BoundRoute {
+    let directory = temporary();
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    table.routes()[0].clone()
+}
+
+#[tokio::test]
+async fn a_route_without_limits_allows_one_hundred_steps() {
+    assert_eq!(route_without_limits().await.limits.max_steps, 100);
+}
+
+#[tokio::test]
+async fn a_route_without_limits_allows_two_hundred_fifty_six_capability_calls() {
+    assert_eq!(
+        route_without_limits().await.limits.max_capability_calls,
+        256
+    );
+}
+
+#[tokio::test]
+async fn a_route_without_limits_allows_five_and_a_half_minutes_per_script() {
+    assert_eq!(
+        route_without_limits().await.script_timeout,
+        Duration::from_secs(330)
+    );
+}
+
+#[tokio::test]
+async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
+    assert_eq!(
+        route_without_limits().await.max_duration,
+        Some(Duration::from_secs(1800))
+    );
 }
 
 #[tokio::test]
@@ -843,45 +986,12 @@ async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
 }
 
 #[tokio::test]
-async fn progress_notes_default_off_and_bind_only_when_enabled() {
+async fn obsolete_progress_notes_points_to_cedar() {
     let directory = temporary();
-    for enabled in [false, true] {
-        let mut document = document(directory.path());
-        if enabled {
-            document["routes"][0]["progressNotes"] = json!(true);
-        }
-        let resolved = load(directory.path(), &document).await.unwrap();
-        assert_eq!(resolved.routes[0].progress_notes, enabled);
-        let routes = RoutingTable::bind(&resolved, &catalog(true, Some("reasoning"))).unwrap();
-        assert_eq!(
-            routes.route(&message("hello")).unwrap().progress_notes,
-            enabled
-        );
-    }
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!("yes");
-    assert!(matches!(
-        load(directory.path(), &document).await,
-        Err(ConfigError::Decode { .. })
-    ));
-}
-
-#[tokio::test]
-async fn progress_notes_without_detail_reports_every_conflicting_route() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!(true);
-    document["routes"][0]["progressDetail"] = json!("off");
-    let route = document["routes"][0].clone();
-    document["routes"].as_array_mut().unwrap().push(route);
-    let Err(ConfigError::Invalid { problems, .. }) = load(directory.path(), &document).await else {
-        panic!("both note/detail conflicts must be refused");
-    };
-    for index in 0..2 {
-        assert!(problems.iter().any(|problem| matches!(
-            problem, crate::config::ConfigProblem::ProgressNotesWithoutDetail { route } if *route == index
-        )));
-    }
+    let mut doc = document(directory.path());
+    doc["routes"][0]["progressNotes"] = json!(true);
+    let error = load(directory.path(), &doc).await.unwrap_err();
+    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
 }
 
 #[tokio::test]
@@ -908,6 +1018,7 @@ async fn persistent_memory_defaults_and_explicit_scopes_survive_route_binding() 
             .expect("persistent route");
         let expected = MemoryPolicy::Persistent(MemoryWindow {
             scope: expected_scope,
+            level: config::MemoryLevel::Thread,
             idle_timeout: Duration::from_secs(900),
             limits: HistoryLimits {
                 max_turns: 12,
@@ -1305,6 +1416,7 @@ fn a_model_api_key_variable_is_absent_or_usable_and_never_silently_empty() {
         api_key_env: api_key_env.map(ToOwned::to_owned),
         timeout_ms: 60_000,
         stream: true,
+        generation: None,
         classes: vec!["fast".to_owned()],
         modalities: Vec::new(),
     };
@@ -1642,12 +1754,7 @@ async fn distinct_whatsapp_paths_on_one_bind_refuse_duplicate_github_mount() {
     reason = "one config fixture checks structure and boot credential outcomes"
 )]
 async fn github_config_checks_structure_before_boot_secret_and_mount() {
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let directory = catalog_root();
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "CC07_S2_ABSENT_SECRET"});
     doc["routes"][0]["transport"] = json!("github");
@@ -1797,7 +1904,7 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         |p| matches!(p, ConfigProblem::GithubRequiresOneShot { .. })
     ));
     let mut bad = doc.clone();
-    bad["routes"][0]["conversation"]["ids"] = json!(["owner.dotted.repo"]);
+    bad["routes"][0]["conversation"]["ids"] = json!(["owner"]);
     assert!(reports(
         &load(directory.path(), &bad).await.unwrap_err(),
         |p| matches!(p, ConfigProblem::InvalidRouteConversation { .. })
@@ -1808,12 +1915,7 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
 async fn github_first_selector_wins_before_event_filter() {
     use crate::config::GithubEvent;
     use dekopon_broker_protocol::{Conversation, ConversationKind};
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let directory = catalog_root();
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "CC07_S2_ABSENT_SECRET"});
     let mut first = doc["routes"][0].clone();
@@ -1835,7 +1937,7 @@ async fn github_first_selector_wins_before_event_filter() {
         id: "owner.repo".into(),
         thread: Some("guid".into()),
     };
-    let subject = dekopon_core::ExternalSubject::github("owner", "repo").unwrap();
+    let subject = dekopon_core::Subject::github_repo("owner", "repo").unwrap();
     assert!(
         routes
             .github_route("github", &conversation, &subject, GithubEvent::WorkflowRun)
@@ -1861,6 +1963,56 @@ async fn github_first_selector_wins_before_event_filter() {
             )
             .is_none()
     );
+}
+
+fn signature_hex(secret: &[u8], body: &[u8]) -> String {
+    crate::transport::webhook::hmac_sha256(secret, body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+async fn post_signed(
+    client: &reqwest::Client,
+    url: String,
+    secret: &[u8],
+    body: Vec<u8>,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut request = client
+        .post(url)
+        .header(
+            "x-hub-signature-256",
+            format!("sha256={}", signature_hex(secret, &body)),
+        )
+        .body(body);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().await.expect("signed POST")
+}
+
+fn whatsapp_transport(
+    name: &str,
+    address: std::net::SocketAddr,
+    api_base: &str,
+    app_secret: &str,
+    liveness: LivenessSettings,
+) -> crate::transport::whatsapp::WhatsappTransport {
+    crate::transport::whatsapp::WhatsappTransport::new(
+        name.into(),
+        address,
+        "/wa".into(),
+        "123".into(),
+        "456".into(),
+        "v23.0".into(),
+        api_base.into(),
+        app_secret.into(),
+        "verify".into(),
+        "access".into(),
+        liveness,
+    )
+    .expect("WhatsApp transport builds")
 }
 
 async fn signed_github_request(
@@ -1889,25 +2041,19 @@ async fn signed_reload_delivery(
     event: &str,
     repo: &str,
 ) -> reqwest::StatusCode {
-    use crate::transport::webhook::hmac_sha256;
     let mut claim = crate::transport::github::tests::sample(event);
     claim["repository"]["owner"]["login"] = json!("OWNER");
     claim["repository"]["name"] = json!(repo);
     let body = serde_json::to_vec(&claim).unwrap();
-    let signature: String = hmac_sha256(b"secret", &body)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    client
-        .post(format!("http://{address}/webhooks/github"))
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .header("x-github-delivery", guid)
-        .header("x-github-event", event)
-        .body(body)
-        .send()
-        .await
-        .expect("signed webhook delivery")
-        .status()
+    post_signed(
+        client,
+        format!("http://{address}/webhooks/github"),
+        b"secret",
+        body,
+        &[("x-github-delivery", guid), ("x-github-event", event)],
+    )
+    .await
+    .status()
 }
 
 async fn take_github_delivery(
@@ -1933,12 +2079,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
         BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
     };
     use dekopon_test_support::BrokerFixture;
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
@@ -1997,17 +2138,19 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
         send("control-before", "pull_request", "CONTROL"),
     )
     .await;
-    assert_eq!(control_before.subject.canonical(), "github.owner.control");
+    assert_eq!(
+        control_before.subject.name().canonical(),
+        "drn:github:repo:owner:control"
+    );
     config["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
     write_config(root.path(), &config);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     let added =
         take_github_delivery(&mut transport, send("run-added", "workflow_run", "REPO")).await;
-    assert_eq!(added.subject.canonical(), "github.owner.repo");
+    assert_eq!(
+        added.subject.name().canonical(),
+        "drn:github:repo:owner:repo"
+    );
     assert_eq!(added.message_id.to_string(), "run-added");
     let before_remove = take_github_delivery(
         &mut transport,
@@ -2017,11 +2160,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     assert_eq!(before_remove.message_id.to_string(), "pr-before-remove");
     config["routes"][0]["githubEvents"] = json!(["workflow_run"]);
     write_config(root.path(), &config);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     assert_eq!(
         send("pr-removed", "pull_request", "REPO").await,
         reqwest::StatusCode::OK
@@ -2037,7 +2176,10 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
         send("control-after", "pull_request", "CONTROL"),
     )
     .await;
-    assert_eq!(control_after.subject.canonical(), "github.owner.control");
+    assert_eq!(
+        control_after.subject.name().canonical(),
+        "drn:github:repo:owner:control"
+    );
     assert_eq!(control_after.message_id.to_string(), "control-after");
 }
 
@@ -2050,9 +2192,11 @@ async fn authorize_github_fixture(
     use dekopon_broker_protocol::{
         Attestation, BrokerClient, ChatScopeClaim, FrameLimits, RequestEnvelope,
     };
-    let crate::session::Admit::Admitted(admission, inbound, _) =
-        gate.admit(route, *inbound, crate::collection::Dispositions(vec![]))
-    else {
+    let crate::session::Admit::Admitted(admission, inbound, _) = gate.admit(
+        route,
+        *inbound,
+        crate::collection::Dispositions::new(vec![]),
+    ) else {
         panic!("the delivery must start a new authorized session, not steer or queue");
     };
     let claim = Attestation::for_chat(
@@ -2096,13 +2240,8 @@ async fn authorize_github_fixture(
     reason = "one mounted socket exercises signed dedupe, eviction and restart in order"
 )]
 async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_eviction() {
-    use crate::transport::{ChatTransport, github::GithubTransport, webhook::hmac_sha256};
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    use crate::transport::{ChatTransport, github::GithubTransport};
+    let directory = catalog_root();
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
@@ -2123,10 +2262,7 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
         std::sync::Arc::new(crate::routes::RoutingTable::bind(&resolved, &catalog).unwrap());
     let body =
         serde_json::to_vec(&crate::transport::github::tests::sample("pull_request")).unwrap();
-    let signature: String = hmac_sha256(b"secret", &body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let signature = signature_hex(b"secret", &body);
     let client = reqwest::Client::new();
     let mut transport = GithubTransport::new(
         "github".into(),
@@ -2145,7 +2281,10 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
         signed_github_request(&client, address, &body, &signature, "first").await,
         reqwest::StatusCode::OK
     );
-    assert_eq!(message.subject.canonical(), "github.owner.repo");
+    assert_eq!(
+        message.subject.name().canonical(),
+        "drn:github:repo:owner:repo"
+    );
     assert_eq!(message.conversation.key(), "owner.repo:7");
     let mut broker = dekopon_test_support::BrokerFixture::answering(
         directory.path(),
@@ -2180,10 +2319,7 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     other["repository"]["id"] = json!(20);
     other["repository"]["owner"]["login"] = json!("OTHER");
     let other_body = serde_json::to_vec(&other).unwrap();
-    let other_signature: String = hmac_sha256(b"secret", &other_body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let other_signature = signature_hex(b"secret", &other_body);
     assert_eq!(
         signed_github_request(
             &client,
@@ -2203,37 +2339,33 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     );
     let run_body =
         serde_json::to_vec(&crate::transport::github::tests::sample("workflow_run")).unwrap();
-    let run_signature: String = hmac_sha256(b"secret", &run_body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let run_status = client
-        .post(format!("http://{address}/webhooks/github"))
-        .header("x-hub-signature-256", format!("sha256={run_signature}"))
-        .header("x-github-delivery", "run-guid")
-        .header("x-github-event", "workflow_run")
-        .body(run_body)
-        .send()
-        .await
-        .unwrap();
+    let run_status = post_signed(
+        &client,
+        format!("http://{address}/webhooks/github"),
+        b"secret",
+        run_body,
+        &[
+            ("x-github-delivery", "run-guid"),
+            ("x-github-event", "workflow_run"),
+        ],
+    )
+    .await;
     assert_eq!(run_status.status(), reqwest::StatusCode::OK);
     let mut pending = crate::transport::github::tests::sample("workflow_run");
     pending["action"] = json!("requested");
     pending["workflow_run"]["conclusion"] = Value::Null;
     let pending_run = serde_json::to_vec(&pending).unwrap();
-    let pending_signature: String = hmac_sha256(b"secret", &pending_run)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let pending_status = client
-        .post(format!("http://{address}/webhooks/github"))
-        .header("x-hub-signature-256", format!("sha256={pending_signature}"))
-        .header("x-github-delivery", "pending-run-guid")
-        .header("x-github-event", "workflow_run")
-        .body(pending_run)
-        .send()
-        .await
-        .unwrap();
+    let pending_status = post_signed(
+        &client,
+        format!("http://{address}/webhooks/github"),
+        b"secret",
+        pending_run,
+        &[
+            ("x-github-delivery", "pending-run-guid"),
+            ("x-github-event", "workflow_run"),
+        ],
+    )
+    .await;
     assert_eq!(
         pending_status.status(),
         reqwest::StatusCode::OK,
@@ -2281,27 +2413,17 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
 
 #[tokio::test]
 async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
-    use crate::transport::{
-        ChatTransport, TransportEvent, github::GithubTransport, webhook::hmac_sha256,
-        whatsapp::WhatsappTransport,
-    };
+    use crate::transport::{ChatTransport, TransportEvent, github::GithubTransport};
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let wa = WhatsappTransport::new(
-        "wa".into(),
+    let wa = whatsapp_transport(
+        "wa",
         address,
-        "/wa".into(),
-        "123".into(),
-        "456".into(),
-        "v23.0".into(),
-        "http://127.0.0.1:9".into(),
-        "wa-secret".into(),
-        "verify".into(),
-        "access".into(),
-        crate::LivenessSettings::default(),
-    )
-    .unwrap();
+        "http://127.0.0.1:9",
+        "wa-secret",
+        LivenessSettings::default(),
+    );
     let combined = GithubTransport::new(
         "github".into(),
         address,
@@ -2317,20 +2439,13 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     assert!(drivers.contains_key("github") && drivers.contains_key("wa"));
     assert!(fetchers.contains_key("wa"));
     assert!(!fetchers.contains_key("github"));
-    let lone = WhatsappTransport::new(
-        "wa-alone".into(),
+    let lone = whatsapp_transport(
+        "wa-alone",
         address,
-        "/wa".into(),
-        "123".into(),
-        "456".into(),
-        "v23.0".into(),
-        "http://127.0.0.1:9".into(),
-        "wa-secret".into(),
-        "verify".into(),
-        "access".into(),
-        crate::LivenessSettings::default(),
-    )
-    .unwrap();
+        "http://127.0.0.1:9",
+        "wa-secret",
+        LivenessSettings::default(),
+    );
     let _lone = crate::register_transport(Box::new(lone), &mut drivers, &mut fetchers, &mut owners);
     assert!(drivers.contains_key("wa-alone") && fetchers.contains_key("wa-alone"));
     combined.connect().await.unwrap();
@@ -2350,17 +2465,14 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
         "messages":[{"id":"wamid.1","from":"1603","type":"text","text":{"body":"hello"}}]}}]}]}),
     )
     .unwrap();
-    let signature: String = hmac_sha256(b"wa-secret", &body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let response = client
-        .post(format!("http://{address}/wa"))
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .body(body)
-        .send()
-        .await
-        .unwrap();
+    let response = post_signed(
+        &client,
+        format!("http://{address}/wa"),
+        b"wa-secret",
+        body,
+        &[],
+    )
+    .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     assert!(
         matches!(combined.next().await.unwrap(), TransportEvent::Connected { name, .. } if name == "wa")
@@ -2368,31 +2480,47 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     let TransportEvent::Message(message) = combined.next().await.unwrap() else {
         panic!("WhatsApp still queues")
     };
-    assert_eq!(message.subject.canonical(), "whatsapp.1603");
+    assert_eq!(
+        message.subject.name().canonical(),
+        "drn:whatsapp:number::1603"
+    );
 }
 
 #[tokio::test]
-async fn a_wake_store_interval_must_exceed_the_routed_script_timeout() {
+async fn foreground_script_and_job_deadlines_do_not_set_the_watch_probe_deadline() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["routes"][0]["limits"]["scriptTimeoutMs"] = json!(300_000);
-    config["sessions"]["wakes"] = json!({"path": "wakes.jsonl", "minIntervalMs": 300_000});
-    let error = load(directory.path(), &config)
-        .await
-        .expect_err("equal intervals overlap");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::WakeIntervalWithinScriptTimeout {
-            route: 0,
-            min_interval_ms: 300_000,
-            script_timeout_ms: 300_000
-        }
-    )));
-    config["sessions"]["wakes"]["minIntervalMs"] = json!(360_000);
-    load(directory.path(), &config)
-        .await
-        .expect("longer interval loads");
+    config["routes"][0]["limits"] = json!({
+        "scriptTimeoutMs": 330_000,
+        "backgroundJobMaxRuntimeMs": 600_000
+    });
+    config["sessions"]["wakes"] = json!({
+        "minWatchIntervalMs": 1000,
+        "watchProbeMaxRuntimeMs": 800
+    });
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(800)
+    );
+
+    config["sessions"]["wakes"]["watchProbeMaxRuntimeMs"] = json!(2000);
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(1000)
+    );
+}
+
+#[tokio::test]
+async fn the_retired_wake_flag_points_operators_to_cedar() {
+    let directory = temporary();
+    let mut config = document(directory.path());
+    config["routes"][0]["wakes"] = json!(false);
+    let error = load(directory.path(), &config).await.unwrap_err();
+    assert!(
+        dekopon_core::error_chain(&error).contains("gateway-actions wake capabilities in Cedar")
+    );
 }
 
 #[tokio::test]
@@ -2532,8 +2660,13 @@ async fn invalid_configurations_fail_closed_at_startup() {
         }),
         (
             json!({"/routes/0/conversation": {"kind": ["channel"]},
-            "/routes/0/subjects": ["tel.16034700182"]}),
+            "/routes/0/subjects": ["drn:tel:number::16034700182"]}),
             |problem| matches!(problem, ConfigProblem::SubjectsOnNonDmRoute { .. }),
+        ),
+        (
+            json!({"/routes/0/conversation": {"kind": ["directMessage"]},
+            "/routes/0/subjects": ["drn:github:user-id::583231"]}),
+            |problem| matches!(problem, ConfigProblem::IdFormRouteSubject { .. }),
         ),
         (
             json!({"/routes/0/memory": {"mode": "persistent", "scope": "sharedConversation"}}),
@@ -2556,26 +2689,13 @@ async fn invalid_configurations_fail_closed_at_startup() {
             "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
-        (json!({"/routes/0/wakes": true}), |problem| {
-            matches!(problem, ConfigProblem::WakesWithoutStore { .. })
-        }),
         (
-            json!({"/sessions": {"wakes": {"path": "wakes.jsonl", "maxPerSubject": 0}}}),
+            json!({"/sessions": {"wakes": {"maxPerSubject": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
         ),
         (
-            json!({"/sessions": {"wakes": {"path": "wakes.jsonl", "maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
+            json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
-        ),
-        (
-            json!({"/sessions": {"wakes": {"path": "wakes.jsonl", "minIntervalMs": 1000}},
-            "/routes/0/wakes": true}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::WakeIntervalWithinScriptTimeout { .. }
-                )
-            },
         ),
         (
             json!({"/routes/0/memory": {"mode": "persistent", "idleTimeoutMs": 0}}),
@@ -2679,8 +2799,8 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     let mut document = document(directory.path());
     let mut second = document["routes"][0].clone();
     second["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 0});
-    second["limits"] = json!({"jobTimeoutMs": u64::MAX});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 0});
+    second["limits"] = json!({"backgroundJobMaxRuntimeMs": u64::MAX});
     document["routes"]
         .as_array_mut()
         .expect("routes")
@@ -2709,15 +2829,18 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     assert!(
         error
             .to_string()
-            .contains("limits.jobTimeoutMs to 18446744073709551615")
+            .contains("limits.backgroundJobMaxRuntimeMs to 18446744073709551615")
     );
 
     let mut document = self::document(directory.path());
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 21_600_000});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 21_600_000});
     let config = load(directory.path(), &document)
         .await
         .expect("a six-hour job deadline loads");
-    assert_eq!(config.routes[0].limits.job_timeout_ms, Some(21_600_000));
+    assert_eq!(
+        config.routes[0].limits.background_job_max_runtime_ms,
+        Some(21_600_000)
+    );
     assert_eq!(config.sessions.max_jobs, crate::config::DEFAULT_MAX_JOBS);
 }
 
@@ -3217,6 +3340,7 @@ async fn telegram_call_failures_never_render_bot_tokens() {
                     .reply(
                         &answering,
                         OutboundReply {
+                            footer: None,
                             text: "a caption".to_owned(),
                             images: generated_images(1),
                         },
@@ -3370,6 +3494,24 @@ async fn resolved(directory: &Path, document: &Value) -> crate::ResolvedConfig {
     load(directory, document)
         .await
         .expect("configuration resolves")
+}
+
+#[tokio::test]
+async fn gateway_instructions_precede_agent_instructions() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    for (shared, expected) in [
+        (Value::Null, "Answer briefly and never claim authority."),
+        (
+            json!("Batch commands."),
+            "Batch commands.\n\nAnswer briefly and never claim authority.",
+        ),
+    ] {
+        doc["systemInstructions"] = shared;
+        let config = resolved(directory.path(), &doc).await;
+        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        assert_eq!(routes.routes()[0].instructions.as_deref(), Some(expected));
+    }
 }
 
 #[tokio::test]
@@ -3780,7 +3922,7 @@ impl ModelScript {
         let messages = prompts
             .get(index)
             .unwrap_or_else(|| panic!("the model received at least {} requests", index + 1));
-        messages.iter().map(message_text).collect()
+        messages.iter().map(task_time::payload_message).collect()
     }
 }
 
@@ -4015,11 +4157,26 @@ fn injected(kind: FailureKind) -> TransportError {
 
 #[async_trait]
 impl ChatDriver for RecordingDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         _target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        match _target {
+            ReplyTarget::GithubTrace | ReplyTarget::Local { .. } => assert!(reply.footer.is_none()),
+            ReplyTarget::Slack { .. }
+            | ReplyTarget::Fauxlack { .. }
+            | ReplyTarget::Discord { .. }
+            | ReplyTarget::Telegram { .. }
+            | ReplyTarget::WhatsApp { .. } => {}
+        }
         if let Some(kind) = self.charge_reply() {
             return Err(injected(kind));
         }
@@ -4238,6 +4395,7 @@ impl CancelButton for RecordingCancelButton {
 struct RecordingThreadOwnership {
     claimed: Mutex<Vec<ThreadClaim>>,
     revoked: Mutex<Vec<ThreadClaim>>,
+    released: Mutex<Vec<ThreadClaim>>,
 }
 
 impl ThreadOwnership for RecordingThreadOwnership {
@@ -4247,6 +4405,10 @@ impl ThreadOwnership for RecordingThreadOwnership {
 
     fn revoke(&self, claim: &ThreadClaim) {
         self.revoked.lock().push(claim.clone());
+    }
+
+    fn release_thread(&self, claim: &ThreadClaim) {
+        self.released.lock().push(claim.clone());
     }
 }
 
@@ -4270,6 +4432,13 @@ impl DelayedStatusDriver {
 
 #[async_trait]
 impl ChatDriver for DelayedStatusDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         _target: &ReplyTarget,
@@ -4307,12 +4476,21 @@ struct PartialDeliveryDriver;
 
 #[async_trait]
 impl ChatDriver for PartialDeliveryDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         _target: &ReplyTarget,
         _reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        Err(TransportError::PartialDelivery)
+        Err(TransportError::PartialDelivery {
+            failed_attachments: Vec::new(),
+        })
     }
 }
 
@@ -4384,8 +4562,6 @@ fn upper_proposal(text: &str) -> ResponseEnvelope {
     )
 }
 
-/// A real Unix socket, not an in-memory duplex, is used because the client authenticates the server
-/// by socket ownership and peer UID before a byte is written.
 #[allow(
     clippy::let_underscore_must_use,
     reason = "the stub's observation channel is unbounded and its reply goes to a socket the test \
@@ -4413,13 +4589,61 @@ async fn stub_broker_assets(
     directory: &Path,
     responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
 ) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(directory, responses, &[]).await
+}
+
+pub(super) const FIXTURE_JOB_ACTIONS: &[&str] = &[
+    "gateway-actions.start-job",
+    "gateway-actions.start-read-only-probe-job",
+    "gateway-actions.list-jobs",
+    "gateway-actions.wait-jobs",
+    "gateway-actions.cancel-job",
+];
+pub(super) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
+    "gateway-actions.schedule-wake",
+    "gateway-actions.watch",
+    "gateway-actions.schedule-digest",
+    "gateway-actions.list-wakes",
+    "gateway-actions.cancel-wake",
+    "gateway-actions.list-subscriptions",
+    "gateway-actions.cancel-subscription",
+    "gateway-actions.check-watch",
+    "gateway-actions.deliver-wake",
+];
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "closed test sockets signal failure to the caller"
+)]
+pub(super) async fn host_action_responses(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        actions,
+    )
+    .await
+}
+
+pub(super) async fn stub_with_host_actions(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
     let (observed, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut responses = responses.into_iter().collect();
-        while !VecDeque::is_empty(&responses) {
+        while !VecDeque::is_empty(&responses) || !actions.is_empty() {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
@@ -4430,14 +4654,33 @@ async fn stub_broker_assets(
             else {
                 return;
             };
-            let (response, descriptors) =
-                dekopon_test_support::next_broker_reply(&request, &mut responses).unwrap();
-            let _ = observed.send(request);
+            let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
+                if actions.iter().any(|action| action == invocation.capability.as_str()));
+            let (mut response, descriptors) = if authorization {
+                (
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                    vec![],
+                )
+            } else {
+                let reply = dekopon_test_support::next_broker_reply(&request, &mut responses);
+                drop(observed.send(request));
+                let Some(reply) = reply else {
+                    return;
+                };
+                reply
+            };
+            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
+                &mut response.response
+            {
+                capabilities.extend(actions.iter().map(|action| capability(action)));
+            }
             use std::os::fd::AsFd;
             let passed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
-            let _ = stream
-                .write_frame(&response, &passed, FrameLimits::default())
-                .await;
+            drop(
+                stream
+                    .write_frame(&response, &passed, FrameLimits::default())
+                    .await,
+            );
         }
     });
     (
@@ -4448,6 +4691,59 @@ async fn stub_broker_assets(
         },
         receiver,
     )
+}
+
+pub(crate) fn durable_store(directory: &Path) -> Arc<crate::store::DurableStore> {
+    crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.join("state").join("state.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .expect("the durable store opens")
+    .store
+}
+
+fn follow_home(message: &InboundMessage) -> crate::follow::FollowHome {
+    crate::follow::FollowHome::Conversation(crate::store::ConversationKey::of(
+        &message.transport.parse().unwrap(),
+        &message.conversation,
+    ))
+}
+
+fn slack_follow_conversation() -> crate::store::ConversationKey {
+    crate::store::ConversationKey::of(
+        &"scientist-slack".parse().unwrap(),
+        &dekopon_broker_protocol::Conversation {
+            kind: ConversationKind::Thread,
+            container: None,
+            id: "c0123abc".to_owned(),
+            thread: Some("1700000000.000001".to_owned()),
+        },
+    )
+}
+
+pub(crate) fn journal_route() -> crate::routes::BoundRoute {
+    let mut route = route(model_config());
+    route.memory = MemoryPolicy::Persistent(MemoryWindow {
+        scope: MemoryScope::PrivateConversation,
+        level: config::MemoryLevel::Thread,
+        idle_timeout: Duration::from_secs(900),
+        limits: HistoryLimits {
+            max_turns: 12,
+            max_bytes: 64 * 1024,
+        },
+        recall: RecallSource::Journal,
+        forget_after: crate::config::DEFAULT_FORGET_AFTER,
+    });
+    route
+}
+
+pub(crate) fn journal_route_for(agent: &dekopon_core::AgentId) -> crate::routes::BoundRoute {
+    let mut route = journal_route();
+    route.agent = agent.clone();
+    route
 }
 
 fn route(model: ModelConfig) -> crate::routes::BoundRoute {
@@ -4465,25 +4761,23 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         description: "Reviews things".to_owned(),
         model_class: Some("reasoning".to_owned()),
         instructions: Some("Answer briefly.".to_owned()),
+        private_prompt_overrides: false,
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
-        inspect_agent_config: true,
         limits: PromptLimits {
             max_steps: 4,
             max_capability_calls: 8,
         },
         max_duration: None,
         script_timeout: Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS),
-        job_timeout: None,
+        background_job_max_runtime: Duration::from_secs(300),
         progress_detail: ProgressDetail::Plain,
         steering: crate::config::Steering::Abort,
-        progress_notes: false,
         memory: MemoryPolicy::OneShot,
         memory_knobs: None,
         indicators: fixture_liveness(),
-        wakes: false,
         follow: false,
-        ambient: crate::config::AmbientConfig::default(),
+        trigger: None,
     }
 }
 
@@ -4504,6 +4798,7 @@ fn persistent_route(model: ModelConfig, window: MemoryWindow) -> crate::routes::
 
 pub(crate) fn knobs(window: MemoryWindow) -> crate::config::MemoryKnobs {
     crate::config::MemoryKnobs {
+        journal_projection: crate::config::memory::JournalProjection::Ladder,
         hot_turns: std::num::NonZeroUsize::new(window.limits.max_turns.clamp(1, 10))
             .expect("positive hot window"),
         summaries: None,
@@ -4529,7 +4824,6 @@ pub(crate) fn text_of(text: &dekopon_model::text::Text) -> String {
     }
 }
 
-/// A request message as role and text, with journal slices read from their file.
 pub(crate) fn message_text(message: &ModelMessage) -> (String, String) {
     use dekopon_model::replay::ReplayMessage;
     match message {
@@ -4595,7 +4889,6 @@ pub(crate) fn append_captured(
         .id
 }
 
-/// Splits a v3 journal file into its tagged lines, parsing each as JSON.
 pub(crate) fn journal_lines(path: &Path) -> Vec<Value> {
     fs::read_to_string(path)
         .expect("journal file")
@@ -4616,6 +4909,7 @@ pub(crate) fn journal_records(path: &Path) -> Vec<(Value, Value)> {
 fn window() -> MemoryWindow {
     MemoryWindow {
         scope: MemoryScope::PrivateConversation,
+        level: config::MemoryLevel::Thread,
         idle_timeout: Duration::from_secs(900),
         limits: HistoryLimits {
             max_turns: 12,
@@ -4642,6 +4936,7 @@ fn model_config() -> ModelConfig {
         api_key_env: None,
         timeout_ms: 1_000,
         stream: true,
+        generation: None,
         classes: vec!["reasoning".to_owned()],
         modalities: Vec::new(),
     }
@@ -4649,10 +4944,13 @@ fn model_config() -> ModelConfig {
 
 fn message(text: &str) -> InboundMessage {
     InboundMessage {
-        pull_request_links: None,
+        control_text: None,
+        slack_private_follow: false,
+        slack_room_text: None,
+        trigger_instructions: None,
         transport: "dev".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Local,
-        subject: subject(),
+        subject: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
         conversation: Conversation {
             kind: ConversationKind::DirectMessage,
             container: None,
@@ -4672,6 +4970,7 @@ fn message(text: &str) -> InboundMessage {
         constituents: Vec::new(),
         folded: Vec::new(),
         asset_overflow: false,
+        input_refusal: None,
     }
 }
 
@@ -4680,7 +4979,10 @@ fn whatsapp_delivery_identity_is_typed_and_bound_to_its_attested_scope() {
     let mut inbound = message("hello");
     inbound.transport = "support-whatsapp".to_owned();
     inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;
-    inbound.subject = ExternalSubject::whatsapp("16034700182").expect("subject");
+    inbound.subject = dekopon_core::AttestedSubject::one(
+        Subject::whatsapp_number("16034700182").expect("subject"),
+    )
+    .expect("one-form subject");
     inbound.conversation = Conversation {
         kind: ConversationKind::DirectMessage,
         container: Some("123:456".to_owned()),
@@ -4731,12 +5033,18 @@ fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 
 fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
-        pull_request_links: None,
+        control_text: None,
+        slack_private_follow: false,
+        slack_room_text: None,
+        trigger_instructions: None,
         transport: "scientist-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
-        subject: "slack.t0123abc.u9xyz"
-            .parse()
-            .expect("Slack subject fixture"),
+        subject: dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:u9xyz"
+                .parse()
+                .expect("Slack subject fixture"),
+        )
+        .expect("one-form subject"),
         conversation: Conversation {
             kind: ConversationKind::Thread,
             container: Some("t0123abc".to_owned()),
@@ -4759,6 +5067,7 @@ fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
         constituents: Vec::new(),
         folded: Vec::new(),
         asset_overflow: false,
+        input_refusal: None,
     }
 }
 
@@ -4880,6 +5189,7 @@ fn runner_tracking(
         asset_fetchers: HashMap::new(),
         thread_ownership: HashMap::new(),
         wakes: None,
+        durable: None,
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),
@@ -4891,6 +5201,7 @@ fn runner_tracking(
 }
 
 struct InterruptibleModel {
+    interruptible_request: usize,
     turns: Mutex<VecDeque<AssistantTurn>>,
     prompts: Mutex<Vec<Vec<ModelMessage>>>,
     tools: Mutex<Vec<Vec<String>>>,
@@ -4902,8 +5213,16 @@ struct InterruptibleModel {
 
 impl InterruptibleModel {
     fn new(turns: impl IntoIterator<Item = AssistantTurn>) -> Arc<Self> {
+        Self::at_request(turns, 1)
+    }
+
+    fn at_request(
+        turns: impl IntoIterator<Item = AssistantTurn>,
+        interruptible_request: usize,
+    ) -> Arc<Self> {
         let (release, release_signal) = tokio::sync::oneshot::channel();
         Arc::new(Self {
+            interruptible_request,
             turns: Mutex::new(turns.into_iter().collect()),
             prompts: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
@@ -4932,7 +5251,7 @@ impl InterruptibleModel {
     fn prompt(&self, index: usize) -> Vec<(String, String)> {
         self.prompts.lock()[index]
             .iter()
-            .map(message_text)
+            .map(task_time::payload_message)
             .collect()
     }
 
@@ -4974,13 +5293,22 @@ impl ChatModel for InterruptibleHandle {
         _options: &CompletionOptions,
         _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
-        self.model.prompts.lock().push(messages.to_vec());
+        let request = {
+            let mut prompts = self.model.prompts.lock();
+            prompts.push(messages.to_vec());
+            prompts.len()
+        };
         self.model
             .tools
             .lock()
             .push(tools.iter().map(|tool| tool.name.clone()).collect());
-        let release = self.model.release_signal.lock().take();
-        if let Some(release) = release {
+        if request == self.model.interruptible_request {
+            let release = self
+                .model
+                .release_signal
+                .lock()
+                .take()
+                .expect("one interruptible request");
             let mut cancel = self.cancel.clone();
             self.model.entered.notify_one();
             let interrupted = self.runtime.block_on(async {
@@ -5093,15 +5421,8 @@ impl ChatModel for BlockedHandle {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_authorized_message_reaches_its_agent_and_answers_in_chat() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Everything looks fine.")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -5123,7 +5444,7 @@ async fn an_authorized_message_reaches_its_agent_and_answers_in_chat() {
     else {
         panic!("a session must open a chat-scoped attested leg: {request:?}");
     };
-    assert_eq!(claim.subject.canonical(), SUBJECT);
+    assert_eq!(claim.subjects.name().canonical(), SUBJECT);
     assert_eq!(claim.agent.as_str(), "reviewer");
     assert_eq!(claim.scope.expect("chat scope").transport.as_str(), "dev");
 }
@@ -5136,6 +5457,7 @@ fn asset_response(bytes: &[u8], label: &str) -> (ResponseEnvelope, Vec<std::os::
         encoding: dekopon_broker_protocol::AssetEncoding::Identity,
         bytes: bytes.len() as u64,
         sha256: "0".repeat(64),
+        derivation: None,
     };
     (
         ResponseEnvelope::invocation(record_success(), vec![metadata], Vec::new(), Vec::new()),
@@ -5290,15 +5612,7 @@ async fn no_model_message_in_a_session_carries_an_attachment_blob() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_call_to_generate_image_is_now_an_unknown_tool() {
     let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([generate_image("a cheerful watercolor kitten")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -5428,7 +5742,7 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
         &route.agent,
         &route.transport,
         &message.conversation,
-        Some(&message.subject),
+        Some(message.subject.name()),
     );
 
     let session = tokio::spawn(run_session(
@@ -5480,11 +5794,10 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
             .iter()
             .any(|(role, text)| role == "system" && text.contains("decline_chat_reply"))
     );
-    let remembered = runner.conversations.begin(
+    let remembered = begin_owned(
+        &runner.conversations,
         &key,
         &granted(&["memory.chat.recent", "memory.chat.search"]),
-        window(),
-        crate::conversation::Seed::Owned(None),
         Instant::now(),
     );
     assert_eq!(remembered.history().turns().len(), 1);
@@ -5867,15 +6180,8 @@ async fn model_failure_and_partial_delivery_never_record_the_gateways_failure_te
 #[tokio::test(flavor = "multi_thread")]
 async fn authorized_work_publishes_status_until_after_the_durable_reply() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = BlockedModel::new("All good.");
     let driver = Arc::new(RecordingDriver::default().with_status());
     let runner = runner_with(
@@ -5914,15 +6220,8 @@ async fn authorized_work_publishes_status_until_after_the_durable_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_cosmetic_call_cannot_hold_the_answer_and_cleanup_follows_it() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = BlockedModel::new("not delayed");
     let driver = Arc::new(DelayedStatusDriver::default());
     let runner = runner_with(
@@ -5989,15 +6288,7 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
         (WorkingReaction::Auto, true, true, true, false, false),
     ] {
         let directory = temporary();
-        let (broker, _) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let mut driver = RecordingDriver::default().with_reaction();
         if status {
             driver = driver.with_status();
@@ -6132,15 +6423,7 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
 
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let driver = Arc::new(
         RecordingDriver::default()
             .with_reaction()
@@ -6221,15 +6504,7 @@ async fn steer_seen_targets_only_the_second_authenticated_inbound_on_supported_d
 
     for transport in ["slack", "discord", "whatsapp"] {
         let directory = temporary();
-        let (broker, _) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let model = BlockedModel::new("final answer");
         let runner = runner_with(
             broker,
@@ -6448,7 +6723,7 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
     assert_eq!(
         runner
             .gate
-            .cancel(&cancel("tel.999", CancelVia::Button))
+            .cancel(&cancel("drn:tel:number::999", CancelVia::Button))
             .running,
         CancelOutcome::OtherSubject,
         "another chat user cannot stop the initiator's work"
@@ -6633,11 +6908,7 @@ async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
     let skill = mounted_skill(directory.path(), "counting");
     let (broker, _observed) = stub_broker(
         directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
+        inspection_responses(InvocationOutcome::Succeeded),
     )
     .await;
     let models = ModelScript::new([
@@ -6697,15 +6968,8 @@ async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_suggestion_tool_is_offered_on_every_route() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([suggest_improvement(), answer("Noted.")]);
     let driver = Arc::new(RecordingDriver::default());
     let route = route(model_config());
@@ -6754,15 +7018,8 @@ async fn a_leftover_improvement_suggestions_key_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses_the_call() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
         AssistantTurn::new(
             None,
@@ -6812,16 +7069,125 @@ async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses
     assert_eq!(driver.replies(), ["There is nothing to look at."]);
 }
 
+fn inspection_responses(outcome: InvocationOutcome) -> Vec<ResponseEnvelope> {
+    let mut responses = listings(
+        1,
+        &[
+            "cli-probe.upper",
+            dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY,
+        ],
+    );
+    responses.push(ResponseEnvelope::invocation(
+        record_result(outcome, None),
+        vec![],
+        vec![],
+        vec![],
+    ));
+    responses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_config_inspection_shows_the_instructions_the_turn_received() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    for (enabled, expected) in [(true, PRIVATE), (false, AUTHORED)] {
+        let directory = temporary();
+        let store = crate::store::DurableStore::acquire(
+            &crate::store::DurableSettings {
+                path: directory.path().join("settings.sqlite"),
+                sync: crate::store::SyncMode::Normal,
+            },
+            &crate::store::LegacyInputs::default(),
+        )
+        .unwrap()
+        .store;
+        store
+            .patch_settings(
+                &"alice".parse().unwrap(),
+                &"reviewer".parse().unwrap(),
+                serde_json::from_value(json!({"set": {"promptInstructions": PRIVATE}})).unwrap(),
+            )
+            .unwrap();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            vec![
+                ResponseEnvelope::chat_capabilities(
+                    vec![
+                        capability("cli-probe.upper"),
+                        capability(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY),
+                    ],
+                    Vec::new(),
+                    BTreeMap::new(),
+                    None,
+                    Some("alice".parse().unwrap()),
+                ),
+                ResponseEnvelope::invocation(
+                    record_result(InvocationOutcome::Succeeded, None),
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([inspect_agent_config(), answer("Done.")]);
+        let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+        runner.durable = Some(store);
+        let mut route = route(model_config());
+        route.instructions = Some(AUTHORED.to_owned());
+        route.private_prompt_overrides = enabled;
+        let mut message = owned_slack_message("inspect", false);
+        message.conversation.kind = ConversationKind::DirectMessage;
+        message.conversation.id = "d0123abc".to_owned();
+        message.conversation.thread = None;
+        message.reply = ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        };
+        message.thread_continuation = None;
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let result: Value = serde_json::from_str(&tool_message(&models, 1)).unwrap();
+        assert_eq!(
+            result["prompt"]["instructions"], expected,
+            "enabled {enabled}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_refusal_prevents_config_disclosure_even_after_a_positive_listing() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Denied),
+    )
+    .await;
+    let models = ModelScript::new([inspect_agent_config(), answer("Unavailable.")]);
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route(model_config()),
+        message("inspect"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        "Configuration inspection is not authorized."
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_authorized_agent_can_inspect_its_credential_free_effective_configuration() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
+        inspection_responses(InvocationOutcome::Succeeded),
     )
     .await;
     let models = ModelScript::new([
@@ -6898,10 +7264,12 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
             attestation: Some(Attestation { scope: Some(_), .. })
         }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "meta inspection makes no broker call"
-    );
+    let request = observed
+        .recv()
+        .await
+        .expect("fresh broker invocation for inspection");
+    assert!(matches!(request.request, BrokerRequest::Invoke { .. }));
+    assert!(observed.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6909,11 +7277,7 @@ async fn shared_scope_is_visible_in_effective_configuration_without_identity() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(
         directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
+        inspection_responses(InvocationOutcome::Succeeded),
     )
     .await;
     let models = ModelScript::new([inspect_agent_config(), answer("Configured.")]);
@@ -6950,15 +7314,8 @@ async fn shared_scope_is_visible_in_effective_configuration_without_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_delivers_the_model_answer() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Done.")]);
     let driver = Arc::new(RecordingDriver::default());
     run_session(
@@ -6973,7 +7330,7 @@ async fn a_session_delivers_the_model_answer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn every_unmapped_refusal_notifies_the_owner_even_when_replies_are_limited() {
+async fn every_unmapped_refusal_is_logged_even_when_replies_are_limited() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
@@ -6994,12 +7351,15 @@ async fn every_unmapped_refusal_notifies_the_owner_even_when_replies_are_limited
     let models = ModelScript::forbidden();
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
-    let other_subject: ExternalSubject = "tel.16034700183".parse().expect("valid other subject");
+    let other_subject: Subject = "drn:tel:number::16034700183"
+        .parse()
+        .expect("valid other subject");
     for attempt in 0..3 {
         let mut inbound = message("private stranger message");
         if attempt == 2 {
             tokio::time::advance(Duration::from_millis(500)).await;
-            inbound.subject = other_subject.clone();
+            inbound.subject = dekopon_core::AttestedSubject::one(other_subject.clone())
+                .expect("one-form subject");
         }
         run_session(
             Arc::clone(&runner),
@@ -7019,7 +7379,7 @@ async fn every_unmapped_refusal_notifies_the_owner_even_when_replies_are_limited
     assert!(observed.try_recv().is_err());
     assert_eq!(
         driver.replies(),
-        ["I only talk to the Lange family. I've let my owner know you stopped by."]
+        ["I only answer people my operator has let in. You're not on the list, so I'll pass."]
     );
     assert_eq!(models.requests(), 0);
     let notices = capture.events_where(
@@ -7047,6 +7407,132 @@ async fn every_unmapped_refusal_notifies_the_owner_even_when_replies_are_limited
         assert_eq!(notice.field("subject"), Some(expected.as_str()));
         assert!(!format!("{notice:?}").contains("private stranger message"));
     }
+}
+
+fn stranger_route(
+    transport: serde_json::Value,
+    conversation: serde_json::Value,
+) -> crate::routes::BoundRoute {
+    let mut document = document(Path::new("/tmp"));
+    document["transports"][0]["indicators"] = serde_json::json!({
+        "strangers": transport,
+        "conversations": { "directMessage": { "strangers": conversation } },
+    });
+    let config =
+        serde_json::from_value::<crate::GatewaydConfig>(document).expect("fixture decodes");
+    let resolved = config::resolve(
+        config,
+        PathBuf::from("/tmp/dekopon-gatewayd.json"),
+        &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/1000")), None),
+        501,
+        crate::config::LoadMode::Boot,
+    )
+    .expect("stranger settings resolve");
+    let mut bound = route(model_config());
+    bound.indicators.clone_from(&resolved.routes[0].indicators);
+    bound
+}
+
+async fn stranger_replies(routes: Vec<crate::routes::BoundRoute>) -> (Vec<String>, usize) {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let refusals = routes
+        .iter()
+        .map(|_| {
+            ResponseEnvelope::session_refused(
+                &dekopon_broker_protocol::SessionRefusal::UnmappedSubject,
+            )
+        })
+        .collect();
+    let (broker, _observed) = stub_broker(directory.path(), refusals).await;
+    let driver = Arc::new(RecordingDriver::default());
+    let runner = runner(broker, ModelScript::forbidden(), 4);
+    for route in routes {
+        run_session(
+            Arc::clone(&runner),
+            route,
+            message("hello"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        tokio::time::advance(Duration::from_millis(600)).await;
+    }
+    let rejections = capture
+        .events_where(
+            "dekopon_gatewayd",
+            &[("audit.event", "gateway.session.rejected")],
+        )
+        .len();
+    (driver.replies(), rejections)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_stranger_setting_sends_nothing_but_still_logs_the_rejection() {
+    let silent = stranger_route(serde_json::json!("silent"), serde_json::Value::Null);
+
+    let (replies, rejections) = stranger_replies(vec![silent]).await;
+
+    assert!(replies.is_empty(), "{replies:?}");
+    assert_eq!(rejections, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stranger_reply_override_is_sent_instead_of_the_default() {
+    let members = stranger_route(
+        serde_json::json!({ "reply": "Members only." }),
+        serde_json::Value::Null,
+    );
+
+    let (replies, _) = stranger_replies(vec![members]).await;
+
+    assert_eq!(replies, ["Members only."]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_omitted_stranger_setting_sends_the_default_refusal() {
+    let omitted = stranger_route(serde_json::Value::Null, serde_json::Value::Null);
+
+    let (replies, _) = stranger_replies(vec![omitted]).await;
+
+    assert_eq!(replies, [crate::session::DEFAULT_STRANGER_REPLY]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_per_conversation_stranger_setting_wins_over_the_transport_setting() {
+    let silenced = stranger_route(
+        serde_json::json!({ "reply": "Members only." }),
+        serde_json::json!("silent"),
+    );
+    let answered = stranger_route(
+        serde_json::json!("silent"),
+        serde_json::json!({ "reply": "Direct messages get this." }),
+    );
+
+    let (replies, _) = stranger_replies(vec![silenced]).await;
+    assert!(replies.is_empty(), "{replies:?}");
+    let (replies, _) = stranger_replies(vec![answered]).await;
+    assert_eq!(replies, ["Direct messages get this."]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_rejection_spends_the_stranger_reply_slot_like_a_replying_one() {
+    let silent = stranger_route(serde_json::json!("silent"), serde_json::Value::Null);
+    let replying = |text: &str| {
+        stranger_route(
+            serde_json::json!({ "reply": text }),
+            serde_json::Value::Null,
+        )
+    };
+
+    let (replies, rejections) =
+        stranger_replies(vec![silent, replying("Held."), replying("Sent.")]).await;
+
+    assert_eq!(rejections, 3);
+    assert_eq!(
+        replies,
+        ["Sent."],
+        "the reply 0.6 s after the silent rejection is held; the one 1.2 s after it is sent"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -7084,14 +7570,15 @@ async fn a_stranger_notice_never_caches_the_subjects_mapping() {
     }
     assert_eq!(
         driver.replies(),
-        [crate::session::UNMAPPED_REPLY, "Welcome."]
+        [crate::session::DEFAULT_STRANGER_REPLY, "Welcome."]
     );
     assert_eq!(models.requests(), 1);
     assert!(observed.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn a_mapped_agent_denial_names_the_principal_without_an_owner_notice() {
+async fn a_mapped_agent_denial_gets_the_anonymous_refusal_and_names_the_principal_only_in_the_log()
+{
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
@@ -7114,7 +7601,7 @@ async fn a_mapped_agent_denial_names_the_principal_without_an_owner_notice() {
     .await;
     assert_eq!(
         driver.replies(),
-        ["Sorry simon, you don't have permission for this agent."]
+        ["You don't have access to this agent. Rules are rules, and I don't write them."]
     );
     assert_eq!(models.requests(), 0);
     assert!(matches!(
@@ -7151,7 +7638,7 @@ async fn a_mapped_agent_denial_names_the_principal_without_an_owner_notice() {
 }
 
 #[tokio::test]
-async fn a_mapped_empty_grant_gets_a_named_reply_without_an_owner_notice() {
+async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
@@ -7176,7 +7663,7 @@ async fn a_mapped_empty_grant_gets_a_named_reply_without_an_owner_notice() {
     .await;
     assert_eq!(
         driver.replies(),
-        ["Sorry simon, you don't have permission for this agent."]
+        ["You don't have access to this agent. Rules are rules, and I don't write them."]
     );
     assert_eq!(models.requests(), 0);
     assert!(matches!(
@@ -7288,7 +7775,7 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let models = ModelScript::forbidden();
     let runner = runner(broker, Arc::clone(&models), 1);
-    let _held = runner
+    let held = runner
         .gate
         .admit_probe(("other".to_owned(), "other".to_owned()))
         .expect("the first session is admitted");
@@ -7304,6 +7791,13 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
 
     assert_eq!(driver.replies(), vec![BUSY_REPLY.to_owned()]);
     assert_eq!(models.requests(), 0);
+    drop(held);
+    assert!(
+        runner
+            .gate
+            .admit_probe(("third".to_owned(), "third".to_owned()))
+            .is_some()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7318,7 +7812,7 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
         .expect("the first session is admitted");
     let driver = Arc::new(RecordingDriver::default());
     let mut followed = message("ambient");
-    followed.message_id = MessageId::Follow("native-id".into());
+    followed.message_id = MessageId::Follow("native-id".into(), 0);
 
     run_session(
         Arc::clone(&runner),
@@ -7335,6 +7829,210 @@ async fn a_saturated_follow_does_not_post_the_busy_reply() {
     assert_eq!(models.requests(), 0);
 }
 
+fn group_turn(user: &str, ts: &str) -> InboundMessage {
+    let mut msg = message(ts);
+    msg.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
+    msg.conversation.kind = ConversationKind::GroupDirectMessage;
+    msg.conversation.container = Some(TEAM.to_ascii_lowercase());
+    msg.conversation.thread = Some(format!("root-{ts}"));
+    msg.reply = ReplyTarget::Slack {
+        channel: msg.conversation.id.to_uppercase(),
+        thread_ts: msg.conversation.thread.clone(),
+    };
+    msg.assets = vec![pending(ts, "text/plain", 8)];
+    msg.subject =
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+    msg.message_id = MessageId::Native(ts.into());
+    msg
+}
+
+#[test]
+fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(first, _, _) = admit(group_turn("u1", "b")) else {
+        panic!("running group turn");
+    };
+    let mut job = group_turn("u1", "a");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    let original = job.conversation.clone();
+    assert!(matches!(admit(job), crate::session::Admit::Queued));
+    assert_eq!(
+        first.next_or_release().unwrap().1.message.conversation,
+        original
+    );
+}
+
+#[test]
+fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
+    let gate = SessionGate::new(1);
+    let owner = route(model_config());
+    let mut other = owner.clone();
+    other.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(holder, _, _) = admit(&other, group_turn("u1", "same"))
+    else {
+        panic!("replacement is running");
+    };
+    let mut job = group_turn("u1", "same");
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: owner.agent.clone(),
+    };
+    assert!(matches!(admit(&owner, job), crate::session::Admit::Queued));
+    assert!(
+        holder
+            .next_or_release_resolving(|_, _| Some(owner.clone()))
+            .is_some()
+    );
+}
+
+#[test]
+fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
+    let original = route(model_config());
+    let mut changed = original.clone();
+    changed.agent = "replacement".parse().unwrap();
+    for resolved in [Some(changed), None] {
+        let gate = SessionGate::new(1);
+        let admit = |message| {
+            gate.admit(
+                &original,
+                message,
+                crate::collection::Dispositions::new(Vec::new()),
+            )
+        };
+        let crate::session::Admit::Admitted(holder, _, _) = admit(group_turn("u1", "first")) else {
+            panic!("first turn admitted");
+        };
+        let mut job = group_turn("u2", "later");
+        job.message_id = MessageId::Job {
+            id: dekopon_process::JobId::new(1),
+            agent: original.agent.clone(),
+        };
+        assert!(matches!(admit(job), crate::session::Admit::Queued));
+        let mut wake = group_turn("u2", "another");
+        wake.message_id = MessageId::Wake {
+            id: dekopon_agent::wake::WakeId(1),
+            notice: String::new(),
+            origin: crate::wake::WakeOrigin::Scheduled,
+        };
+        assert!(matches!(admit(wake), crate::session::Admit::Queued));
+        assert!(
+            holder
+                .next_or_release_resolving(|_, _| resolved.clone())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() {
+    let gate = SessionGate::new(2);
+    let old = route(model_config());
+    let mut new = route(model_config());
+    new.agent = "replacement".parse().unwrap();
+    let admit =
+        |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+    let crate::session::Admit::Admitted(first, _, _) = admit(&old, group_turn("u1", "a")) else {
+        panic!("old agent running");
+    };
+    assert!(matches!(
+        admit(&new, group_turn("u2", "b")),
+        crate::session::Admit::Queued
+    ));
+    let target = group_turn("u1", "a");
+    let stop = crate::transport::CancelRequest {
+        transport: target.transport.clone(),
+        conversation_id: target.conversation.key(),
+        subject: target.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(&new, target), crate::session::Admit::Queued));
+    let outcome = gate.cancel(&stop);
+    assert_eq!(outcome.running, crate::session::CancelOutcome::Cancelled);
+    assert!(outcome.dropped);
+    let (second, queued) = first.next_or_release().unwrap();
+    assert_eq!(queued.route.agent, new.agent);
+    assert_eq!(
+        queued.message.conversation,
+        group_turn("u2", "b").conversation
+    );
+    assert!(second.next_or_release().is_none());
+}
+
+#[test]
+fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
+    let gate = SessionGate::new(2);
+    let route = route(model_config());
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let crate::session::Admit::Admitted(mut admission, _, _) = admit(group_turn("u1", "1")) else {
+        panic!("first turn admitted");
+    };
+    let arrivals = [("u1", "2"), ("u2", "3"), ("u2", "4"), ("u1", "5")];
+    for (user, ts) in arrivals {
+        assert!(matches!(
+            admit(group_turn(user, ts)),
+            crate::session::Admit::Queued
+        ));
+    }
+    let mut other_room = group_turn("u1", "1");
+    other_room.conversation.id = "other-room".into();
+    assert!(matches!(
+        admit(other_room),
+        crate::session::Admit::Admitted(..)
+    ));
+    let stopped = group_turn("u1", "cancelled");
+    let request = crate::transport::CancelRequest {
+        transport: stopped.transport.clone(),
+        conversation_id: stopped.conversation.key(),
+        subject: stopped.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(admit(stopped), crate::session::Admit::Queued));
+    assert!(gate.cancel(&request).dropped);
+    let mut late = group_turn("u2", "3");
+    late.assets = vec![pending("late", "image/png", 16)];
+    late.text = "late attachment".into();
+    gate.enrich(Box::new(late)).unwrap();
+    for (user, ts) in arrivals {
+        let (next, queued) = admission.next_or_release().unwrap();
+        let expected = group_turn(user, ts);
+        assert_eq!(queued.message.subject, expected.subject);
+        assert_eq!(queued.message.message_id, expected.message_id);
+        if ts == "3" {
+            assert_eq!(queued.message.text, "3\nlate attachment");
+            assert_eq!(
+                queued.message.assets,
+                [expected.assets[0].clone(), pending("late", "image/png", 16)]
+            );
+        } else {
+            assert_eq!(queued.message.text, expected.text);
+            assert_eq!(queued.message.assets, expected.assets);
+        }
+        assert_eq!(queued.message.reply, expected.reply);
+        assert_eq!(queued.message.conversation, expected.conversation);
+        admission = next;
+    }
+    assert!(admission.next_or_release().is_none());
+}
+
 #[test]
 fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let gate = SessionGate::new(2);
@@ -7342,15 +8040,15 @@ fn a_fired_follow_from_the_running_speaker_queues_without_interruption() {
     let first = gate.admit(
         &route,
         message("addressed"),
-        crate::collection::Dispositions(vec![]),
+        crate::collection::Dispositions::new(vec![]),
     );
     let crate::session::Admit::Admitted(admission, _, _) = first else {
         panic!("first turn admitted")
     };
     let mut follow = message("ambient");
-    follow.message_id = MessageId::Follow("next".into());
+    follow.message_id = MessageId::Follow("next".into(), 0);
     assert!(matches!(
-        gate.admit(&route, follow, crate::collection::Dispositions(vec![])),
+        gate.admit(&route, follow, crate::collection::Dispositions::new(vec![])),
         crate::session::Admit::Queued
     ));
     assert!(
@@ -7365,10 +8063,17 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
     let mut pending = crate::follow::Debounce::default();
     let first = tokio::time::Instant::now();
     let mut earlier = message("first");
-    earlier.subject = ExternalSubject::discord("123456789012345678").unwrap();
+    earlier.subject =
+        dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
+            .expect("one-form subject");
     let later = message("newest");
-    assert!(pending.offer("key".into(), earlier, first));
-    assert!(pending.offer("key".into(), later.clone(), first + Duration::from_secs(20)));
+    assert!(pending.offer("key".into(), 0, earlier, first));
+    assert!(pending.offer(
+        "key".into(),
+        0,
+        later.clone(),
+        first + Duration::from_secs(20)
+    ));
     assert!(pending.due(first + Duration::from_secs(49)).is_empty());
     let [fired] = pending
         .due(first + Duration::from_secs(50))
@@ -7379,23 +8084,24 @@ fn a_follow_batch_keeps_every_speakers_text_and_runs_as_the_newest_with_both_tim
         fired.text,
         "[follow speaker 1]\nfirst\n\n[follow speaker 2]\nnewest"
     );
-    assert!(pending.offer("key".into(), later.clone(), first));
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
     for second in [29, 58, 87, 116] {
         assert!(pending.offer(
             "key".into(),
+            0,
             later.clone(),
             first + Duration::from_secs(second)
         ));
     }
     assert_eq!(pending.due(first + Duration::from_secs(119)).len(), 0);
     assert_eq!(pending.due(first + Duration::from_secs(120)).len(), 1);
-    assert!(pending.offer("key".into(), later.clone(), first));
-    pending.cancel("key", &later.subject);
+    assert!(pending.offer("key".into(), 0, later.clone(), first));
+    pending.cancel("key", later.subject.name());
     assert!(pending.deadline().is_none());
     for index in 0..1024 {
-        assert!(pending.offer(index.to_string(), later.clone(), first));
+        assert!(pending.offer(index.to_string(), 0, later.clone(), first));
     }
-    assert!(!pending.offer("overflow".into(), later, first));
+    assert!(!pending.offer("overflow".into(), 0, later, first));
 }
 
 #[tokio::test]
@@ -7417,22 +8123,6 @@ async fn one_conversation_runs_one_session_at_a_time() {
         gate.admit_probe(key).is_some(),
         "a finished session releases its conversation"
     );
-}
-
-#[tokio::test]
-async fn concurrency_is_bounded_across_every_conversation() {
-    let gate = SessionGate::new(2);
-    let first = gate
-        .admit_probe(("a".to_owned(), "a".to_owned()))
-        .expect("first");
-    let second = gate
-        .admit_probe(("b".to_owned(), "b".to_owned()))
-        .expect("second");
-    assert!(gate.admit_probe(("c".to_owned(), "c".to_owned())).is_none());
-
-    drop(first);
-    assert!(gate.admit_probe(("c".to_owned(), "c".to_owned())).is_some());
-    drop(second);
 }
 
 #[tokio::test]
@@ -7458,15 +8148,8 @@ async fn a_failed_session_answers_one_fixed_line_and_never_raw_error_text() {
     // A prompt error can carry model text, a provider message, or a transport diagnostic; none of
     // those may ever reach chat as the reply.
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -7507,15 +8190,8 @@ async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_failure_template_is_bounded_before_delivery() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, models, 4);
@@ -7554,15 +8230,8 @@ async fn an_oversized_failure_template_is_bounded_before_delivery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_answer_longer_than_chat_accepts_is_bounded_on_the_way_out() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let long = format!("BEGIN{}END", "y".repeat(MAX_OUTBOUND_TEXT_BYTES * 2));
     let models = ModelScript::new([answer(&long)]);
     let driver = Arc::new(RecordingDriver::default());
@@ -7588,7 +8257,8 @@ async fn a_model_answer_longer_than_chat_accepts_is_bounded_on_the_way_out() {
 
 fn message_from(subject: &str, text: &str) -> InboundMessage {
     InboundMessage {
-        subject: subject.parse().expect("canonical subject fixture"),
+        subject: dekopon_core::AttestedSubject::one(subject.parse().expect("subject"))
+            .expect("canonical subject fixture"),
         ..message(text)
     }
 }
@@ -7688,6 +8358,39 @@ fn commit(
         &cache_key,
         now,
     );
+}
+
+fn begin_owned<'a>(
+    store: &'a ConversationStore,
+    key: &ConversationKey,
+    allowed: &[String],
+    now: Instant,
+) -> ConversationSeed<'a> {
+    store.begin(
+        key,
+        allowed,
+        window(),
+        crate::conversation::Seed::Owned(None),
+        now,
+    )
+}
+
+fn commit_owned(
+    lease: crate::conversation::ConversationLease<'_>,
+    turn: ConversationTurn,
+    cache_key: &str,
+    now: Instant,
+) -> bool {
+    lease.commit(
+        window(),
+        crate::conversation::Commit::Owned {
+            recalled: None,
+            turn,
+        },
+        TakenIn::default(),
+        cache_key,
+        now,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7943,7 +8646,7 @@ async fn two_configured_models_never_share_one_client() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_senders_in_one_conversation_never_see_each_others_history() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
@@ -7997,7 +8700,7 @@ async fn two_senders_in_one_conversation_never_see_each_others_history() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_scope_replays_attributed_turns_across_authenticated_participants() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
     let (broker, mut observed) =
         stub_broker(directory.path(), principal_listings(&["xavier", "simon"])).await;
@@ -8052,7 +8755,7 @@ async fn shared_scope_replays_attributed_turns_across_authenticated_participants
 
 #[tokio::test(flavor = "multi_thread")]
 async fn user_authored_attribution_lookalikes_remain_below_the_gateway_line() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), principal_listings(&["simon", "xavier"])).await;
@@ -8127,7 +8830,7 @@ async fn a_shared_turn_from_a_subject_no_principal_names_is_labelled_unmapped_wi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_history_keeps_the_participant_label_and_drops_the_inventory_note() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), principal_listings(&["simon", "xavier"])).await;
@@ -8309,6 +9012,10 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
         "[gateway: unmapped participant]\nand now?\n\n[gateway: files in this conversation"
     ));
     assert!(second[4].1.contains("shot.png"), "{second:?}");
+    assert!(
+        !second[4].1.contains("attached to this message"),
+        "{second:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8473,26 +9180,14 @@ fn an_idle_conversation_is_dropped_and_the_next_message_starts_fresh() {
         start,
     );
 
-    let warm = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        start + Duration::from_secs(899),
-    );
+    let warm = begin_owned(&store, &key, &allowed, start + Duration::from_secs(899));
     assert_eq!(
         warm.history().len(),
         1,
         "inside the timeout the exchange is replayed"
     );
 
-    let cold = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        start + Duration::from_secs(900),
-    );
+    let cold = begin_owned(&store, &key, &allowed, start + Duration::from_secs(900));
     assert!(
         cold.history().is_empty(),
         "past the timeout the next message starts fresh"
@@ -8542,125 +9237,20 @@ fn the_conversation_ceiling_evicts_the_least_recently_used_rather_than_refusing(
     let now = start + Duration::from_secs(4);
     assert_eq!(store.tracked(), 2, "the ceiling holds");
     assert!(
-        store
-            .begin(
-                &keys[1],
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now
-            )
+        begin_owned(&store, &keys[1], &allowed, now)
             .history()
             .is_empty(),
         "the least recently used conversation is the one that goes"
     );
     assert_eq!(
-        store
-            .begin(
-                &keys[0],
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now
-            )
-            .history()
-            .len(),
+        begin_owned(&store, &keys[0], &allowed, now).history().len(),
         2,
         "the conversation somebody is still having survives"
     );
     assert_eq!(
-        store
-            .begin(
-                &keys[2],
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now
-            )
-            .history()
-            .len(),
+        begin_owned(&store, &keys[2], &allowed, now).history().len(),
         1
     );
-}
-
-#[test]
-fn each_window_bound_drops_the_oldest_exchange_on_its_own() {
-    let allowed = granted(&["cli-probe.upper"]);
-    let now = Instant::now();
-    let by_turns = MemoryWindow {
-        scope: MemoryScope::PrivateConversation,
-        idle_timeout: Duration::from_secs(900),
-        limits: HistoryLimits {
-            max_turns: 2,
-            max_bytes: 64 * 1024,
-        },
-        recall: RecallSource::None,
-        forget_after: DEFAULT_FORGET_AFTER,
-    };
-    let by_bytes = MemoryWindow {
-        scope: MemoryScope::PrivateConversation,
-        idle_timeout: Duration::from_secs(900),
-        limits: HistoryLimits {
-            max_turns: 12,
-            max_bytes: 40,
-        },
-        recall: RecallSource::None,
-        forget_after: DEFAULT_FORGET_AFTER,
-    };
-
-    for (window, name) in [(by_turns, "turn bound"), (by_bytes, "byte bound")] {
-        let store = ConversationStore::new(8);
-        let key = private_conversation_key("dev", "dev", SUBJECT);
-        for text in ["question a", "question b", "question c"] {
-            commit(
-                &store,
-                &key,
-                &allowed,
-                window,
-                ConversationTurn::completed(text, "an answer"),
-                now,
-            );
-        }
-        let history = store
-            .begin(
-                &key,
-                &allowed,
-                window,
-                crate::conversation::Seed::Owned(None),
-                now,
-            )
-            .history()
-            .clone();
-        assert_eq!(history.len(), 2, "{name} keeps two exchanges");
-        assert_eq!(
-            history.turns()[0].user(),
-            "question b",
-            "{name} drops the oldest exchange first"
-        );
-    }
-}
-
-#[test]
-fn a_history_and_a_revoked_entry_are_two_different_removals() {
-    let store = ConversationStore::new(8);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let allowed = granted(&["cli-probe.upper"]);
-    let now = Instant::now();
-
-    assert!(
-        !store.remove(&key, EvictionReason::GrantChanged),
-        "removing a conversation nobody started is not an eviction"
-    );
-    commit(
-        &store,
-        &key,
-        &allowed,
-        window(),
-        ConversationTurn::completed("what broke?", "two things"),
-        now,
-    );
-    assert!(store.remove(&key, EvictionReason::GrantChanged));
-    assert_eq!(store.tracked(), 0);
 }
 
 #[test]
@@ -8670,20 +9260,8 @@ fn two_sessions_sharing_one_conversation_both_land_their_exchange() {
     let allowed = granted(&["cli-probe.upper"]);
     let now = Instant::now();
 
-    let first = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
-    let second = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&store, &key, &allowed, now);
+    let second = begin_owned(&store, &key, &allowed, now);
     assert!(first.history().is_empty() && second.history().is_empty());
     let ConversationSeed {
         cache_key: first_cache_key,
@@ -8696,34 +9274,20 @@ fn two_sessions_sharing_one_conversation_both_land_their_exchange() {
         ..
     } = second;
 
-    first_lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("what broke?", "two things"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        first_lease,
+        ConversationTurn::completed("what broke?", "two things"),
         &first_cache_key,
         now,
     );
-    second_lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("still there?", "yes"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        second_lease,
+        ConversationTurn::completed("still there?", "yes"),
         &second_cache_key,
         now,
     );
 
-    let resumed = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let resumed = begin_owned(&store, &key, &allowed, now);
     assert_eq!(resumed.history().len(), 2);
     assert_eq!(resumed.history().turns()[0].user(), "what broke?");
     assert_eq!(resumed.history().turns()[1].user(), "still there?");
@@ -8735,8 +9299,8 @@ fn two_sessions_sharing_one_conversation_both_land_their_exchange() {
 fn state_keys_cover_agent_transport_conversation_and_private_subject_boundaries() {
     let reviewer = "reviewer".parse().expect("valid agent fixture");
     let auditor = "auditor".parse().expect("valid agent fixture");
-    let first_subject: ExternalSubject = SUBJECT.parse().expect("canonical subject fixture");
-    let second_subject: ExternalSubject = "tel.16035550100"
+    let first_subject: Subject = SUBJECT.parse().expect("canonical subject fixture");
+    let second_subject: Subject = "drn:tel:number::16035550100"
         .parse()
         .expect("canonical subject fixture");
     let private = ConversationKey::private(&reviewer, "slack", "channel:thread", &first_subject);
@@ -8803,30 +9367,14 @@ fn shared_history_cannot_cross_agent_transport_or_conversation_boundaries() {
         ConversationKey::shared(&reviewer, "slack", "other"),
     ] {
         assert!(
-            store
-                .begin(
-                    &isolated,
-                    &allowed,
-                    window(),
-                    crate::conversation::Seed::Owned(None),
-                    now
-                )
+            begin_owned(&store, &isolated, &allowed, now)
                 .history()
                 .is_empty(),
             "one changed boundary component must start a clean shared conversation"
         );
     }
     assert_eq!(
-        store
-            .begin(
-                &origin,
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now
-            )
-            .history()
-            .len(),
+        begin_owned(&store, &origin, &allowed, now).history().len(),
         1,
         "the exact shared key still reaches its own turn"
     );
@@ -8848,50 +9396,24 @@ fn a_stale_wider_grant_commit_cannot_overwrite_its_replacement_generation() {
         now,
     );
 
-    let stale = store.begin(
-        &key,
-        &wide,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(1),
-    );
-    let fresh = store.begin(
-        &key,
-        &narrow,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(2),
-    );
+    let stale = begin_owned(&store, &key, &wide, now + Duration::from_secs(1));
+    let fresh = begin_owned(&store, &key, &narrow, now + Duration::from_secs(2));
     assert!(fresh.history().is_empty(), "the changed grant starts clean");
     let fresh_cache_key = fresh.cache_key.clone();
-    fresh.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("fresh question", "fresh answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        fresh.lease,
+        ConversationTurn::completed("fresh question", "fresh answer"),
         &fresh_cache_key,
         now + Duration::from_secs(3),
     );
-    stale.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("stale question", "stale privileged answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        stale.lease,
+        ConversationTurn::completed("stale question", "stale privileged answer"),
         &stale.cache_key,
         now + Duration::from_secs(4),
     );
 
-    let resumed = store.begin(
-        &key,
-        &narrow,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(5),
-    );
+    let resumed = begin_owned(&store, &key, &narrow, now + Duration::from_secs(5));
     assert_eq!(resumed.history().len(), 1);
     assert_eq!(resumed.history().turns()[0].user(), "fresh question");
     assert_eq!(resumed.cache_key, fresh_cache_key);
@@ -8911,35 +9433,19 @@ fn a_stale_commit_cannot_recreate_history_after_an_empty_grant_removes_it() {
         ConversationTurn::completed("old question", "old answer"),
         now,
     );
-    let stale = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(1),
-    );
+    let stale = begin_owned(&store, &key, &allowed, now + Duration::from_secs(1));
     let stale_cache_key = stale.cache_key.clone();
 
     assert!(store.remove(&key, EvictionReason::GrantChanged));
-    stale.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("late question", "late answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        stale.lease,
+        ConversationTurn::completed("late question", "late answer"),
         &stale_cache_key,
         now + Duration::from_secs(2),
     );
 
     assert_eq!(store.tracked(), 0);
-    let cold = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(3),
-    );
+    let cold = begin_owned(&store, &key, &allowed, now + Duration::from_secs(3));
     assert!(cold.history().is_empty());
     assert_eq!(cold.cache_key, stale_cache_key);
 }
@@ -8959,13 +9465,7 @@ fn a_capacity_evicted_generation_cannot_be_resurrected_by_late_work() {
         ConversationTurn::completed("first", "answer one"),
         now,
     );
-    let stale = store.begin(
-        &first_key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(1),
-    );
+    let stale = begin_owned(&store, &first_key, &allowed, now + Duration::from_secs(1));
     let stale_cache_key = stale.cache_key.clone();
     commit(
         &store,
@@ -8976,40 +9476,22 @@ fn a_capacity_evicted_generation_cannot_be_resurrected_by_late_work() {
         now + Duration::from_secs(2),
     );
 
-    stale.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("late first", "late answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        stale.lease,
+        ConversationTurn::completed("late first", "late answer"),
         &stale_cache_key,
         now + Duration::from_secs(3),
     );
 
     assert_eq!(store.tracked(), 1);
     assert!(
-        store
-            .begin(
-                &first_key,
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now + Duration::from_secs(4)
-            )
+        begin_owned(&store, &first_key, &allowed, now + Duration::from_secs(4))
             .history()
             .is_empty(),
         "the evicted generation stays forgotten"
     );
     assert_eq!(
-        store
-            .begin(
-                &second_key,
-                &allowed,
-                window(),
-                crate::conversation::Seed::Owned(None),
-                now + Duration::from_secs(4)
-            )
+        begin_owned(&store, &second_key, &allowed, now + Duration::from_secs(4))
             .history()
             .turns()[0]
             .user(),
@@ -9031,52 +9513,27 @@ fn an_idle_replacement_is_not_overwritten_by_an_older_lease() {
         ConversationTurn::completed("old", "old answer"),
         now,
     );
-    let stale = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(899),
-    );
-    let fresh = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(900),
-    );
+    let stale = begin_owned(&store, &key, &allowed, now + Duration::from_secs(899));
+    let fresh = begin_owned(&store, &key, &allowed, now + Duration::from_secs(900));
     let fresh_cache_key = fresh.cache_key.clone();
-    fresh.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("new", "new answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        fresh.lease,
+        ConversationTurn::completed("new", "new answer"),
         &fresh_cache_key,
         now + Duration::from_secs(900),
     );
-    stale.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("late old", "late old answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        stale.lease,
+        ConversationTurn::completed("late old", "late old answer"),
         &stale.cache_key,
         now + Duration::from_secs(901),
     );
 
-    let resumed = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(901),
-    );
+    let resumed = begin_owned(&store, &key, &allowed, now + Duration::from_secs(901));
     assert_eq!(resumed.history().len(), 1);
     assert_eq!(resumed.history().turns()[0].user(), "new");
     assert_eq!(resumed.cache_key, fresh_cache_key);
+    assert_eq!(resumed.cache_key, stale.cache_key);
 }
 
 #[test]
@@ -9130,33 +9587,10 @@ fn secret(byte: u8) -> CacheKeySecret {
 }
 
 #[test]
-fn a_cache_key_is_the_same_for_the_same_secret_and_conversation() {
-    let key = private_conversation_key("dev", "c0123abc", SUBJECT);
-    let first = secret(7).for_conversation(&key);
-    assert!(first.starts_with("gatewayd-conversation-"));
-    assert_eq!(first.len(), "gatewayd-conversation-".len() + 32);
-    assert!(
-        first["gatewayd-conversation-".len()..]
-            .chars()
-            .all(|digit| digit.is_ascii_hexdigit() && !digit.is_ascii_uppercase())
-    );
-    assert_eq!(
-        secret(7).for_conversation(&private_conversation_key("dev", "c0123abc", SUBJECT)),
-        first
-    );
-
-    let agent: AgentId = "reviewer".parse().expect("valid agent fixture");
-    let route = secret(7).for_route(&agent, "dev", 0);
-    assert!(route.starts_with("gatewayd-route-"));
-    assert_eq!(route.len(), "gatewayd-route-".len() + 32);
-    assert_eq!(secret(7).for_route(&agent, "dev", 0), route);
-}
-
-#[test]
 fn a_different_secret_conversation_agent_transport_or_audience_names_a_different_cache_key() {
     let agent: AgentId = "reviewer".parse().expect("valid agent fixture");
     let other_agent: AgentId = "helper".parse().expect("valid agent fixture");
-    let subject: ExternalSubject = SUBJECT.parse().expect("canonical subject fixture");
+    let subject: Subject = SUBJECT.parse().expect("canonical subject fixture");
     let base = ConversationKey::private(&agent, "dev", "c0123abc", &subject);
     let mut keys = [
         ConversationKey::private(&agent, "dev", "c0123abd", &subject),
@@ -9166,7 +9600,7 @@ fn a_different_secret_conversation_agent_transport_or_audience_names_a_different
             &agent,
             "dev",
             "c0123abc",
-            &"tel.16035550100"
+            &"drn:tel:number::16035550100"
                 .parse()
                 .expect("canonical subject fixture"),
         ),
@@ -9194,16 +9628,10 @@ fn a_different_secret_conversation_agent_transport_or_audience_names_a_different
 
 #[test]
 fn a_cache_key_never_contains_the_raw_subject_or_conversation_id() {
-    const DISTINCTIVE: &str = "tel.15558675309";
+    const DISTINCTIVE: &str = "drn:tel:number::15558675309";
     let store = ConversationStore::new(8);
     let key = private_conversation_key("dev", "c0123abc", DISTINCTIVE);
-    let seed = store.begin(
-        &key,
-        &granted(&["cli-probe.upper"]),
-        window(),
-        crate::conversation::Seed::Owned(None),
-        Instant::now(),
-    );
+    let seed = begin_owned(&store, &key, &granted(&["cli-probe.upper"]), Instant::now());
 
     for fragment in [DISTINCTIVE, "15558675309", "tel", "c0123abc", "reviewer"] {
         assert!(
@@ -9275,61 +9703,6 @@ fn a_short_or_loose_cache_key_secret_is_rewritten_and_a_good_one_is_reused() {
 }
 
 #[test]
-fn an_evicted_conversation_comes_back_with_the_same_cache_key() {
-    let store = ConversationStore::new(8);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let allowed = granted(&["cli-probe.upper"]);
-    let start = Instant::now();
-
-    let first = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        start,
-    );
-    let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("what broke?", "two things"),
-        },
-        TakenIn::default(),
-        &first_cache_key,
-        start,
-    );
-
-    let warm = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        start + Duration::from_secs(60),
-    );
-    assert_eq!(
-        warm.cache_key, first_cache_key,
-        "a live conversation stays in the lane its own turns warmed"
-    );
-
-    let cold = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        start + Duration::from_secs(900),
-    );
-    assert!(
-        cold.history().is_empty(),
-        "the idle timeout dropped the entry"
-    );
-    assert_eq!(
-        cold.cache_key, first_cache_key,
-        "the same conversation identity keeps the lane its leading prefix already warmed"
-    );
-}
-
-#[test]
 fn grant_empty_and_capacity_invalidation_each_keep_the_cache_lane() {
     let allowed = granted(&["cli-probe.upper"]);
     let wider = granted(&["cli-probe.upper", "gh.pr_view"]);
@@ -9345,24 +9718,10 @@ fn grant_empty_and_capacity_invalidation_each_keep_the_cache_lane() {
         ConversationTurn::completed("old", "old answer"),
         now,
     );
-    let before_grant_change = grant_store
-        .begin(
-            &grant_key,
-            &wider,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        )
+    let before_grant_change = begin_owned(&grant_store, &grant_key, &wider, now)
         .cache_key
         .clone();
-    let after_grant_change = grant_store
-        .begin(
-            &grant_key,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        )
+    let after_grant_change = begin_owned(&grant_store, &grant_key, &allowed, now)
         .cache_key
         .clone();
     assert_eq!(after_grant_change, before_grant_change);
@@ -9377,25 +9736,11 @@ fn grant_empty_and_capacity_invalidation_each_keep_the_cache_lane() {
         ConversationTurn::completed("old", "old answer"),
         now,
     );
-    let before_removal = removed_store
-        .begin(
-            &removed_key,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        )
+    let before_removal = begin_owned(&removed_store, &removed_key, &allowed, now)
         .cache_key
         .clone();
     assert!(removed_store.remove(&removed_key, EvictionReason::GrantChanged));
-    let after_removal = removed_store
-        .begin(
-            &removed_key,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        )
+    let after_removal = begin_owned(&removed_store, &removed_key, &allowed, now)
         .cache_key
         .clone();
     assert_eq!(after_removal, before_removal);
@@ -9411,14 +9756,7 @@ fn grant_empty_and_capacity_invalidation_each_keep_the_cache_lane() {
         ConversationTurn::completed("old", "old answer"),
         now,
     );
-    let before_capacity = capacity_store
-        .begin(
-            &displaced,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        )
+    let before_capacity = begin_owned(&capacity_store, &displaced, &allowed, now)
         .cache_key
         .clone();
     commit(
@@ -9429,16 +9767,14 @@ fn grant_empty_and_capacity_invalidation_each_keep_the_cache_lane() {
         ConversationTurn::completed("new", "new answer"),
         now + Duration::from_secs(1),
     );
-    let after_capacity = capacity_store
-        .begin(
-            &displaced,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now + Duration::from_secs(2),
-        )
-        .cache_key
-        .clone();
+    let after_capacity = begin_owned(
+        &capacity_store,
+        &displaced,
+        &allowed,
+        now + Duration::from_secs(2),
+    )
+    .cache_key
+    .clone();
     assert_eq!(after_capacity, before_capacity);
 }
 
@@ -9480,11 +9816,20 @@ async fn one_conversation_keeps_one_cache_key_and_two_conversations_never_share_
         models.cache_key(2),
         "two conversations share no prefix, so pointing them at one lane only wastes lookups"
     );
+    assert!(
+        models
+            .cache_key(0)
+            .strip_prefix("gatewayd-conversation-")
+            .is_some_and(|hex| hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_shot_route_sends_every_sender_to_the_route_s_own_lane() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
@@ -9509,6 +9854,10 @@ async fn a_one_shot_route_sends_every_sender_to_the_route_s_own_lane() {
 
     let lane = runner.conversations.route_cache_key(&route);
     assert_eq!(models.cache_key(0), lane);
+    assert!(
+        lane.strip_prefix("gatewayd-route-")
+            .is_some_and(|hex| hex.len() == 32)
+    );
     assert_eq!(
         models.cache_key(1),
         lane,
@@ -9569,7 +9918,11 @@ async fn a_model_that_never_heard_of_a_cache_key_still_answers() {
     .await;
 
     assert_eq!(
-        driver.replies(),
+        driver
+            .replies()
+            .iter()
+            .map(|reply| task_time::payload_message(&ModelMessage::user(reply)).1)
+            .collect::<Vec<_>>(),
         vec!["[gateway: unmapped participant]\nwhat broke?".to_owned()]
     );
     assert_eq!(
@@ -9671,7 +10024,21 @@ async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport(
 const NO_STOP_WORDS: &[String] = &[];
 
 async fn idle_routing_loop(directory: &Path) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
-    let document = document(directory);
+    idle_routing_loop_from(directory, document(directory)).await
+}
+
+const HALTED: &str = "Halted. Anything I already did was not undone.";
+
+async fn halting_routing_loop(directory: &Path) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
+    let mut document = document(directory);
+    document["transports"][0]["indicators"] = json!({ "templates": { "stopped": HALTED } });
+    idle_routing_loop_from(directory, document).await
+}
+
+async fn idle_routing_loop_from(
+    directory: &Path,
+    document: serde_json::Value,
+) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
     let config = resolved(directory, &document).await;
     let routes = Arc::new(
         RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
@@ -9700,7 +10067,7 @@ async fn losing_every_transport_ends_the_daemon_as_a_failure() {
     )
     .await;
 
-    assert_eq!(outcome, crate::ServeOutcome::TransportsLost);
+    assert!(matches!(outcome, crate::ServeOutcome::TransportsLost));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9722,21 +10089,16 @@ async fn a_requested_shutdown_ends_the_daemon_successfully() {
     )
     .await;
 
-    assert_eq!(outcome, crate::ServeOutcome::Shutdown);
+    assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the one dispatch fixture exercises ticket admission, cancellation and banishment across the same route"
-)]
 async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket() {
     let directory = temporary();
     let mut document = document(directory.path());
     document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     document["routes"][0]["transport"] = json!("discord");
     document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["follow"] = json!(true);
     document["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -9747,22 +10109,16 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         &route.conversation,
         "c0123abc",
     );
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            &directory.path().join("journal"),
-            Duration::from_secs(604800),
-            Duration::from_secs(604800),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(Arc::clone(&journal)).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     runner.follow = Some(Arc::clone(&table));
     let runner = Arc::new(runner);
-    let mut pending = crate::follow::Debounce::default();
-    let mut sessions = tokio::task::JoinSet::new();
-    let mut collector = crate::collection::Collector::new(&[], 4);
+    let mut dispatcher = Dispatcher::new(&runner, &routes);
     let mut incoming = message("first");
     incoming.transport = "discord".into();
     incoming.conversation.kind = ConversationKind::Channel;
@@ -9773,103 +10129,50 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         channel_id: "c0123abc".into(),
         reply_to: None,
     };
-    let identities = BTreeMap::new();
-    let drivers = BTreeMap::new();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut collector,
-        &mut pending,
-        incoming.clone(),
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, incoming.clone());
     assert!(
-        pending.deadline().is_none(),
+        dispatcher.pending.deadline().is_none(),
         "without a ticket the not-addressed filter drops it"
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
-    std::fs::remove_file(
-        directory
-            .path()
-            .join("journal")
-            .join(format!("{key}.followed")),
-    )
-    .unwrap();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut collector,
-        &mut pending,
-        incoming.clone(),
-    );
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    dispatcher.dispatch(NO_STOP_WORDS, incoming.clone());
     assert!(
-        pending.deadline().is_some(),
+        dispatcher.pending.deadline().is_some(),
         "dispatch consults resident memory, not disk"
     );
-    let fired = pending.due(tokio::time::Instant::now() + Duration::from_secs(30));
-    assert!(matches!(fired[0].message_id, MessageId::Follow(_)));
+    let fired = dispatcher
+        .pending
+        .due(tokio::time::Instant::now() + Duration::from_secs(30));
+    assert!(matches!(fired[0].message_id, MessageId::Follow(..)));
     assert!(
-        sessions.is_empty(),
+        dispatcher.sessions.is_empty(),
         "follow waits for the debounce deadline"
     );
     let mut other = incoming.clone();
-    other.subject = ExternalSubject::discord("123456789012345678").unwrap();
+    other.subject =
+        dekopon_core::AttestedSubject::one(Subject::discord_user("123456789012345678").unwrap())
+            .expect("one-form subject");
     other.text = "newest".into();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut collector,
-        &mut pending,
-        other.clone(),
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, other.clone());
     let mut addressed = other.clone();
     addressed.addressed = Some(true);
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut collector,
-        &mut pending,
-        addressed,
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, addressed);
     assert!(
-        pending.deadline().is_none(),
+        dispatcher.pending.deadline().is_none(),
         "an addressed message cancels only that speaker's pending follow"
     );
     let active = runner.gate.admit(
         routes.route(&incoming).unwrap(),
         incoming.clone(),
-        crate::collection::Dispositions(vec![]),
+        crate::collection::Dispositions::new(vec![]),
     );
     let crate::session::Admit::Admitted(admission, _, _) = active else {
         panic!("active session admitted")
     };
     other.text = "stop".into();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        &["stop".into()],
-        &mut sessions,
-        &mut collector,
-        &mut pending,
-        other,
-    );
+    dispatcher.dispatch(&["stop".into()], other);
     assert!(matches!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
@@ -9877,7 +10180,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let own_stop = crate::transport::CancelRequest {
         transport: "discord".into(),
         conversation_id: incoming.conversation.key(),
-        subject: incoming.subject.canonical(),
+        subject: incoming.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     };
     assert!(matches!(
@@ -9885,7 +10188,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
         crate::session::CancelOutcome::Cancelled
     ));
     drop(admission);
-    while sessions.join_next().await.is_some() {}
+    while dispatcher.sessions.join_next().await.is_some() {}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9895,19 +10198,15 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     config["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     config["routes"][0]["transport"] = json!("discord");
     config["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    config["routes"][0]["follow"] = json!(true);
     config["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &config).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            &directory.path().join("journal"),
-            Duration::from_secs(604800),
-            Duration::from_secs(604800),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(Arc::clone(&journal)).unwrap());
+    let store = durable_store(directory.path());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        Some(Arc::clone(&store)),
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let (broker, _) = stub_broker(directory.path(), Vec::new()).await;
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     runner.follow = Some(Arc::clone(&table));
@@ -9929,17 +10228,16 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
         &route.conversation,
         &stop.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
-    let path = directory
-        .path()
-        .join("journal")
-        .join(format!("{key}.followed"));
+    let stop_home = follow_home(&stop);
+    table
+        .stay_and_write(&key, stop_home.clone(), SystemTime::now())
+        .unwrap();
 
     let (locked, ready) = tokio::sync::oneshot::channel();
     let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-    let held_journal = Arc::clone(&journal);
+    let held_store = Arc::clone(&store);
     let blocker = tokio::task::spawn_blocking(move || {
-        let _held = held_journal.hold_io_for_test();
+        let _held = held_store.hold_for_test();
         locked.send(()).unwrap();
         unblock
             .recv_timeout(Duration::from_secs(8))
@@ -9952,7 +10250,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let writing = Arc::clone(&table);
     let writing_key = key.clone();
     let refresh =
-        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now()));
+        tokio::task::spawn_blocking(move || writing.refresh(&writing_key, SystemTime::now(), None));
     tokio::time::timeout(Duration::from_secs(2), async {
         while !table.writing_for_test() {
             tokio::task::yield_now().await;
@@ -9966,25 +10264,13 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let dispatch_table = Arc::clone(&table);
     let dispatch_key = key.clone();
     let mut dispatch = tokio::task::spawn_blocking(move || {
-        let mut sessions = tokio::task::JoinSet::new();
-        let mut collector = crate::collection::Collector::new(&[], 4);
-        let mut pending = crate::follow::Debounce::default();
-        crate::dispatch(
-            &dispatch_runner,
-            &dispatch_routes,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &["stop".into()],
-            &mut sessions,
-            &mut collector,
-            &mut pending,
-            stop,
-        );
+        let mut dispatcher = Dispatcher::new(&dispatch_runner, &dispatch_routes);
+        dispatcher.dispatch(&["stop".into()], stop);
         let absent = matches!(
             dispatch_table.ticket(&dispatch_key, SystemTime::now()),
             crate::follow::FollowTicket::Absent
         );
-        (sessions, absent)
+        (dispatcher.sessions, absent)
     });
     let dispatched = tokio::time::timeout(Duration::from_secs(2), &mut dispatch).await;
     let returned_without_disk = dispatched.is_ok();
@@ -10010,12 +10296,10 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     );
     assert!(absent, "banish hides the resident ticket immediately");
     // The disk lock is taken one statement before the writer check, so the banish can land on
-    // either side of it: NotFound before, PermissionDenied after the marker write.
+    // either side of it: absent before, leaving after the marker write.
     assert!(matches!(
         result,
-        Err(crate::journal::JournalError::Io {
-            kind: std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-        })
+        Err(crate::follow::FollowError::Absent | crate::follow::FollowError::Leaving)
     ));
     while let Some(done) = tokio::time::timeout(Duration::from_secs(3), sessions.join_next())
         .await
@@ -10027,9 +10311,154 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
     ));
+    let crate::follow::FollowHome::Conversation(home) = stop_home else {
+        unreachable!("a parsed transport has a conversation home")
+    };
     assert!(
-        !path.exists(),
+        store
+            .snapshot_for_test(&home)
+            .is_none_or(|snapshot| snapshot.follows.is_empty()),
         "the spawned leave removes the marker after the stalled write"
+    );
+}
+
+async fn dispatch_notice(inbound: InboundMessage) -> (dekopon_test_support::CaptureLayer, usize) {
+    let directory = temporary();
+    let mut document = document(directory.path());
+    document["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["c0123abc"]});
+    let config = resolved(directory.path(), &document).await;
+    let routes = Arc::new(
+        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
+    );
+    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+    let runner = runner(broker, ModelScript::forbidden(), 4);
+    let identities = BTreeMap::from([(
+        "dev".to_owned(),
+        TransportIdentity {
+            user_id: Some("U0BOTBOT".to_owned()),
+            handle: None,
+        },
+    )]);
+    let drivers = BTreeMap::from([(
+        "dev".to_owned(),
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    )]);
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(drivers);
+    let capture = {
+        let (capture, _guard) = capture_spans();
+        dispatcher.dispatch(NO_STOP_WORDS, inbound);
+        capture
+    };
+    let session_count = dispatcher.sessions.len();
+    dispatcher.sessions.abort_all();
+    while dispatcher.sessions.join_next().await.is_some() {}
+    (capture, session_count)
+}
+
+fn unrouted_channel(text: &str) -> InboundMessage {
+    InboundMessage {
+        conversation: Conversation {
+            kind: ConversationKind::Channel,
+            container: Some("T0123ABC".to_owned()),
+            id: "c9999zzz".to_owned(),
+            thread: None,
+        },
+        ..message(text)
+    }
+}
+
+fn unrouted_info(capture: &dekopon_test_support::CaptureLayer) -> dekopon_test_support::Record {
+    let mut records =
+        capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+    assert_eq!(records.len(), 1, "one ignored-message record");
+    let record = records.pop().expect("ignored-message record");
+    assert!(matches!(
+        record,
+        dekopon_test_support::Record::Event { level: "INFO", .. }
+    ));
+    for (name, value) in [
+        ("reason", "unrouted"),
+        ("transport", "dev"),
+        ("message", "gateway.message.ignored"),
+    ] {
+        assert_eq!(record.field(name), Some(value), "{name}");
+    }
+    for name in [
+        "text",
+        "sender.display_name",
+        "subject",
+        "mention",
+        "direct_message",
+    ] {
+        assert_eq!(record.field(name), None, "{name}");
+    }
+    record
+}
+
+#[tokio::test]
+async fn an_unrouted_mention_emits_one_info_record_without_text() {
+    for (text, addressed) in [
+        ("<@U0BOTBOT> private message text", None),
+        ("private message text", Some(true)),
+    ] {
+        let mut inbound = unrouted_channel(text);
+        inbound.addressed = addressed;
+        let (capture, sessions) = dispatch_notice(inbound).await;
+        assert_eq!(sessions, 0);
+        let record = unrouted_info(&capture);
+        assert_eq!(record.field("conversation.kind"), Some("channel"));
+        assert_eq!(record.field("conversation.container"), Some("T0123ABC"));
+        assert_eq!(record.field("addressing_cause"), Some("mention"));
+    }
+}
+
+#[tokio::test]
+async fn an_unrouted_direct_message_emits_one_info_record_without_text() {
+    for addressed in [None, Some(true)] {
+        let mut inbound = message("private message text");
+        inbound.addressed = addressed;
+        let (capture, sessions) = dispatch_notice(inbound).await;
+        assert_eq!(sessions, 0);
+        let record = unrouted_info(&capture);
+        assert_eq!(record.field("conversation.kind"), Some("directMessage"));
+        assert_eq!(record.field("conversation.container"), Some(""));
+        assert_eq!(record.field("addressing_cause"), Some("direct_message"));
+    }
+}
+
+#[tokio::test]
+async fn an_unaddressed_unrouted_channel_message_stays_at_debug() {
+    for (text, addressed) in [
+        ("private message text", None),
+        ("<@U0BOTBOT> private message text", Some(false)),
+    ] {
+        let mut inbound = unrouted_channel(text);
+        inbound.addressed = addressed;
+        let (capture, sessions) = dispatch_notice(inbound).await;
+        assert_eq!(sessions, 0);
+        let records =
+            capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+        assert_eq!(records.len(), 1);
+        assert!(matches!(
+            records[0],
+            dekopon_test_support::Record::Event { level: "DEBUG", .. }
+        ));
+        assert_eq!(records[0].field("reason"), Some("unrouted"));
+    }
+}
+
+#[tokio::test]
+async fn a_routed_mention_still_starts_a_session_without_an_ignored_record() {
+    let mut inbound = unrouted_channel("<@U0BOTBOT> private message text");
+    inbound.conversation.id = "c0123abc".to_owned();
+    let (capture, sessions) = dispatch_notice(inbound).await;
+    assert_eq!(sessions, 1);
+    assert!(
+        capture
+            .events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")])
+            .is_empty()
     );
 }
 
@@ -10057,7 +10486,9 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
     );
     let mut repliers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     repliers.insert("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>);
-    let mut sessions = tokio::task::JoinSet::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(repliers);
 
     let mut ambient = message("just chatting with my colleagues");
     ambient.conversation = Conversation {
@@ -10066,19 +10497,9 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
         id: "c0123abc".to_owned(),
         thread: None,
     };
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        ambient,
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, ambient);
     assert_eq!(
-        sessions.len(),
+        dispatcher.sessions.len(),
         0,
         "ambient traffic must not start a session"
     );
@@ -10091,18 +10512,12 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
         thread: None,
     };
     structurally_unaddressed.addressed = Some(false);
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        structurally_unaddressed,
+    dispatcher.dispatch(NO_STOP_WORDS, structurally_unaddressed);
+    assert_eq!(
+        dispatcher.sessions.len(),
+        0,
+        "structured addressing must win"
     );
-    assert_eq!(sessions.len(), 0, "structured addressing must win");
 
     let mut elsewhere = message("<@U0BOTBOT> hello");
     elsewhere.conversation = Conversation {
@@ -10111,19 +10526,9 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
         id: "c9999zzz".to_owned(),
         thread: None,
     };
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        elsewhere,
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, elsewhere);
     assert_eq!(
-        sessions.len(),
+        dispatcher.sessions.len(),
         0,
         "an unrouted channel must not start a session"
     );
@@ -10135,20 +10540,14 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
         id: "c0123abc".to_owned(),
         thread: None,
     };
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        addressed,
+    dispatcher.dispatch(NO_STOP_WORDS, addressed);
+    assert_eq!(
+        dispatcher.sessions.len(),
+        1,
+        "an addressed message starts one session"
     );
-    assert_eq!(sessions.len(), 1, "an addressed message starts one session");
-    sessions.abort_all();
-    while sessions.join_next().await.is_some() {}
+    dispatcher.sessions.abort_all();
+    while dispatcher.sessions.join_next().await.is_some() {}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10173,7 +10572,9 @@ async fn a_transport_owned_thread_continuation_bypasses_only_the_repeat_mention(
         },
     )]);
     let repliers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut sessions = tokio::task::JoinSet::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(repliers);
     let mut continuation = message("and then?");
     continuation.conversation = Conversation {
         kind: ConversationKind::Channel,
@@ -10184,23 +10585,13 @@ async fn a_transport_owned_thread_continuation_bypasses_only_the_repeat_mention(
     continuation.addressed = Some(false);
     continuation.thread_continuation = Some(slack_thread_continuation(true));
 
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        continuation,
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, continuation);
     assert_eq!(
-        sessions.len(),
+        dispatcher.sessions.len(),
         1,
         "the owned continuation starts one session"
     );
-    while let Some(result) = sessions.join_next().await {
+    while let Some(result) = dispatcher.sessions.join_next().await {
         result.expect("continuation session completes");
     }
 
@@ -10229,7 +10620,9 @@ async fn a_catch_all_channel_route_still_waits_to_be_summoned() {
         },
     )]);
     let repliers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut sessions = tokio::task::JoinSet::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(repliers);
 
     let mut ambient = message("just chatting with my colleagues");
     ambient.conversation = Conversation {
@@ -10238,19 +10631,9 @@ async fn a_catch_all_channel_route_still_waits_to_be_summoned() {
         id: "c9999zzz".to_owned(),
         thread: None,
     };
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        ambient,
-    );
+    dispatcher.dispatch(NO_STOP_WORDS, ambient);
     assert_eq!(
-        sessions.len(),
+        dispatcher.sessions.len(),
         0,
         "a matched channel is not a wakeup on its own"
     );
@@ -10263,20 +10646,10 @@ async fn a_catch_all_channel_route_still_waits_to_be_summoned() {
         thread: None,
     };
     addressed.addressed = Some(true);
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        addressed,
-    );
-    assert_eq!(sessions.len(), 1, "and being summoned in one is");
-    sessions.abort_all();
-    while sessions.join_next().await.is_some() {}
+    dispatcher.dispatch(NO_STOP_WORDS, addressed);
+    assert_eq!(dispatcher.sessions.len(), 1, "and being summoned in one is");
+    dispatcher.sessions.abort_all();
+    while dispatcher.sessions.join_next().await.is_some() {}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10331,26 +10704,18 @@ async fn a_local_channel_line_reaches_its_route_without_a_mention() {
         },
     )]);
     let repliers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut sessions = tokio::task::JoinSet::new();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &repliers,
-        NO_STOP_WORDS,
-        &mut sessions,
-        &mut crate::collection::Collector::new(&[], 4),
-        &mut crate::follow::Debounce::default(),
-        message,
-    );
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(repliers);
+    dispatcher.dispatch(NO_STOP_WORDS, message);
 
     assert_eq!(
-        sessions.len(),
+        dispatcher.sessions.len(),
         1,
         "the private socket is the authentication a mention stands in for elsewhere"
     );
-    sessions.abort_all();
-    while sessions.join_next().await.is_some() {}
+    dispatcher.sessions.abort_all();
+    while dispatcher.sessions.join_next().await.is_some() {}
 }
 
 fn expect_message(event: TransportEvent) -> InboundMessage {
@@ -10389,9 +10754,9 @@ impl HttpMock {
     reason = "a mock that cannot finish writing its canned response leaves the transport under \
               test without one, which is what the calling test already asserts on"
 )]
-fn spawn_http_mock<H>(handler: H) -> HttpMock
+fn serve_http<R>(respond: R) -> String
 where
-    H: Fn(&str, &str) -> Value + Send + Sync + 'static,
+    R: Fn(&str, &str, &str) -> Vec<u8> + Send + Sync + 'static,
 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
     let address = listener.local_addr().expect("mock endpoint address");
@@ -10399,42 +10764,50 @@ where
         .set_nonblocking(true)
         .expect("mock endpoint is pollable");
     let listener = tokio::net::TcpListener::from_std(listener).expect("mock endpoint adopts");
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&calls);
-    let headers = Arc::new(Mutex::new(Vec::new()));
-    let recorded_headers = Arc::clone(&headers);
     tokio::spawn(async move {
-        let handler = Arc::new(handler);
+        let respond = Arc::new(respond);
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
-            let handler = Arc::clone(&handler);
-            let recorded = Arc::clone(&recorded);
-            let recorded_headers = Arc::clone(&recorded_headers);
+            let respond = Arc::clone(&respond);
             tokio::spawn(async move {
                 let mut stream = stream;
                 let Some((path, headers, body)) = read_http_request_parts(&mut stream).await else {
                     return;
                 };
-                recorded.lock().push((path.clone(), body.clone()));
-                recorded_headers.lock().push(headers);
-                let response = handler(&path, &body);
-                let encoded = serde_json::to_vec(&response).expect("mock response serializes");
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    encoded.len()
-                );
+                let response = respond(&path, &headers, &body);
                 use tokio::io::AsyncWriteExt as _;
-                let _ = stream.write_all(headers.as_bytes()).await;
-                let _ = stream.write_all(&encoded).await;
+                let _ = stream.write_all(&response).await;
                 let _ = stream.flush().await;
             });
         }
     });
+    format!("http://{address}")
+}
 
+fn spawn_http_mock<H>(handler: H) -> HttpMock
+where
+    H: Fn(&str, &str) -> Value + Send + Sync + 'static,
+{
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let recorded_headers = Arc::clone(&headers);
+    let base = serve_http(move |path, request_headers, body| {
+        recorded.lock().push((path.to_owned(), body.to_owned()));
+        recorded_headers.lock().push(request_headers.to_owned());
+        let encoded = serde_json::to_vec(&handler(path, body)).expect("mock response serializes");
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            encoded.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&encoded);
+        response
+    });
     HttpMock {
-        base: format!("http://{address}"),
+        base,
         calls,
         headers,
     }
@@ -10451,114 +10824,54 @@ impl RawHttpMock {
     }
 }
 
-#[allow(
-    clippy::let_underscore_must_use,
-    reason = "a mock that cannot finish writing its canned response leaves the transport under \
-              test without one, which is what the calling test already asserts on"
-)]
 fn spawn_raw_http_mock<H>(handler: H) -> RawHttpMock
 where
     H: Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("raw mock endpoint binds");
-    let address = listener.local_addr().expect("raw mock endpoint address");
-    listener
-        .set_nonblocking(true)
-        .expect("raw mock endpoint is pollable");
-    let listener = tokio::net::TcpListener::from_std(listener).expect("raw mock endpoint adopts");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
-    tokio::spawn(async move {
-        let handler = Arc::new(handler);
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let handler = Arc::clone(&handler);
-            let recorded = Arc::clone(&recorded);
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let Some((path, headers, _body)) = read_http_request_parts(&mut stream).await
-                else {
-                    return;
-                };
-                recorded.lock().push((path.clone(), headers));
-                let (status, content_type, response) = handler(&path);
-                let reason = if status == 200 { "OK" } else { "Not Found" };
-                let headers = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response.len()
-                );
-                use tokio::io::AsyncWriteExt as _;
-                let _ = stream.write_all(headers.as_bytes()).await;
-                let _ = stream.write_all(&response).await;
-                let _ = stream.flush().await;
-            });
-        }
+    let base = serve_http(move |path, headers, _body| {
+        recorded.lock().push((path.to_owned(), headers.to_owned()));
+        let (status, content_type, body) = handler(path);
+        let reason = if status == 200 { "OK" } else { "Not Found" };
+        let mut response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        response
     });
-    RawHttpMock {
-        base: format!("http://{address}"),
-        calls,
-    }
+    RawHttpMock { base, calls }
 }
 
-#[allow(
-    clippy::let_underscore_must_use,
-    reason = "a mock that cannot finish writing its canned response leaves the transport under \
-              test without one, which is what the calling test already asserts on"
-)]
 fn spawn_redirecting_http_mock<H>(handler: H) -> RawHttpMock
 where
     H: Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("redirecting mock binds");
-    let address = listener.local_addr().expect("redirecting mock address");
-    listener
-        .set_nonblocking(true)
-        .expect("redirecting mock is pollable");
-    let listener = tokio::net::TcpListener::from_std(listener).expect("redirecting mock adopts");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
-    tokio::spawn(async move {
-        let handler = Arc::new(handler);
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let handler = Arc::clone(&handler);
-            let recorded = Arc::clone(&recorded);
-            tokio::spawn(async move {
-                let mut stream = stream;
-                let Some((path, headers, _body)) = read_http_request_parts(&mut stream).await
-                else {
-                    return;
-                };
-                recorded.lock().push((path.clone(), headers));
-                let (status, extra, response) = handler(&path);
-                let reason = match status {
-                    200 => "OK",
-                    302 => "Found",
-                    _ => "Not Found",
-                };
-                let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
-                for (name, value) in extra {
-                    head.push_str(&format!("{name}: {value}\r\n"));
-                }
-                head.push_str(&format!(
-                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    response.len()
-                ));
-                use tokio::io::AsyncWriteExt as _;
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&response).await;
-                let _ = stream.flush().await;
-            });
+    let base = serve_http(move |path, headers, _body| {
+        recorded.lock().push((path.to_owned(), headers.to_owned()));
+        let (status, extra, body) = handler(path);
+        let reason = match status {
+            200 => "OK",
+            302 => "Found",
+            _ => "Not Found",
+        };
+        let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+        for (name, value) in extra {
+            head.push_str(&format!("{name}: {value}\r\n"));
         }
+        head.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut response = head.into_bytes();
+        response.extend_from_slice(&body);
+        response
     });
-    RawHttpMock {
-        base: format!("http://{address}"),
-        calls,
-    }
+    RawHttpMock { base, calls }
 }
 
 pub(crate) async fn read_http_request_parts(
@@ -10676,8 +10989,6 @@ fn direct_message(user: &str, ts: &str, text: &str) -> Value {
     })
 }
 
-/// Slack sends thread_ts only on replies inside a thread; the message that starts one arrives
-/// without it.
 fn channel_message(user: &str, ts: &str, thread_ts: Option<&str>, text: &str) -> Value {
     let mut event = json!({
         "type": "message",
@@ -10778,8 +11089,188 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
     }
 }
 
+#[tokio::test]
+async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("slack-ingress-test")))
+        .set_default();
+    let ts = "1700000000.000001";
+    let mut event = channel_message("u9xyz", ts, None, "<@u0botbot> hello");
+    event["channel_type"] = json!("mpim");
+    let socket = spawn_socket_mock(vec![
+        events_envelope("envelope-1", event),
+        events_envelope(
+            "envelope-2",
+            app_mention("u9xyz", ts, None, "<@u0botbot> hello"),
+        ),
+        events_envelope(
+            "envelope-3",
+            direct_message("u9xyz", "1700000000.000002", "next"),
+        ),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base);
+    transport.connect().await.expect("slack transport connects");
+    let first = next_message(&mut transport).await;
+    assert_eq!(
+        first.conversation.kind,
+        ConversationKind::GroupDirectMessage
+    );
+    let subject = first.subject.name().canonical();
+    drop(first);
+    let next = next_message(&mut transport).await;
+    assert_eq!(next.text, "next");
+    drop(next);
+    provider.force_flush().unwrap();
+    {
+        let spans = exported.0.lock();
+        let receipts: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "transport.receive")
+            .collect();
+        assert_eq!(receipts.len(), 3);
+        assert_eq!(
+            receipts[0].span_context.trace_id(),
+            receipts[1].span_context.trace_id()
+        );
+        assert_ne!(
+            receipts[0].span_context.trace_id(),
+            receipts[2].span_context.trace_id()
+        );
+        for receipt in receipts {
+            assert!(receipt.attributes.iter().any(|attr| attr.key.as_str() == "subject" && attr.value.to_string() == subject));
+        }
+    }
+    provider.shutdown().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_envelope_is_acknowledged_before_the_session_that_answers_it() {
+async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lacks_scope() {
+    use dekopon_test_support::Record;
+
+    const FIRST: &str = "1700000000.000001";
+    const SECOND: &str = "1700000000.000002";
+    const LOOKUP: &str = "/api/conversations.info?channel=";
+    let mut unaddressed = channel_message("u9xyz", "1700000000.000003", None, "just chatting");
+    unaddressed["channel"] = json!("c0456def");
+    unaddressed.as_object_mut().unwrap().remove("channel_type");
+    let socket = spawn_socket_mock(vec![
+        events_envelope(
+            "first",
+            app_mention("u9xyz", FIRST, None, "<@u0botbot> first question"),
+        ),
+        events_envelope(
+            "second",
+            app_mention("u9xyz", SECOND, None, "<@u0botbot> second question"),
+        ),
+        events_envelope("unaddressed", unaddressed),
+        events_envelope(
+            "dm",
+            direct_message("u9xyz", "1700000000.000004", "direct question"),
+        ),
+    ]);
+    let handler = slack_handler(vec![socket.url.clone()]);
+    let http = spawn_http_mock(move |path, body| {
+        if path.starts_with(LOOKUP) {
+            json!({"ok": false, "error": "missing_scope"})
+        } else {
+            handler(path, body)
+        }
+    });
+    let mut transport = slack(&http.base);
+    let identity = transport.connect().await.expect("Slack connects");
+
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["transport"] = json!("scientist-slack");
+    doc["routes"][0]["conversation"] = json!({"kind": ["channel", "directMessage"]});
+    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["transports"][0] = json!({
+        "name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT",
+    });
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Direct answer.")]);
+    let runner = runner(broker, models, 1);
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(BTreeMap::from([("scientist-slack".to_owned(), identity)]))
+        .with_drivers(BTreeMap::from([(
+            "scientist-slack".to_owned(),
+            transport.driver(),
+        )]));
+    let (capture, _guard) = capture_spans();
+
+    let lookups = || {
+        http.calls()
+            .into_iter()
+            .filter_map(|(path, _)| path.starts_with(LOOKUP).then_some(path))
+            .collect::<Vec<_>>()
+    };
+
+    let dm = next_message(&mut transport).await;
+    assert_eq!(dm.conversation.kind, ConversationKind::DirectMessage);
+    dispatcher.dispatch(NO_STOP_WORDS, dm);
+    dispatcher
+        .sessions
+        .join_next()
+        .await
+        .expect("the DM starts a gateway session")
+        .expect("the session completes");
+    assert_eq!(
+        lookups(),
+        [
+            "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0456def"
+        ],
+    );
+
+    let unresolved = capture.events_where(
+        "dekopon_gatewayd::transport::slack",
+        &[("event", "gateway_conversation_unresolved")],
+    );
+    assert_eq!(unresolved.len(), 3);
+    assert!(
+        unresolved
+            .iter()
+            .all(|entry| entry.field("cause") == Some("response"))
+    );
+    assert_eq!(
+        capture
+            .records()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record,
+                    Record::Span {
+                        name: "transport.receive",
+                        ..
+                    }
+                ) && record.field("drop.reason") == Some("conversation-unresolved")
+            })
+            .count(),
+        3,
+    );
+
+    let replies = http
+        .calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["channel"], "d0123abc");
+    assert_eq!(replies[0]["text"], "Direct answer.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_answer() {
     // Slack redelivers an unacknowledged event in about three seconds, far sooner than a session
     // can finish, so acknowledging after the work would guarantee duplicate replies.
     let directory = temporary();
@@ -10791,16 +11282,10 @@ async fn a_slack_envelope_is_acknowledged_before_the_session_that_answers_it() {
     let mut transport = slack(&http.base);
     transport.connect().await.expect("slack transport connects");
 
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
-    let model = BlockedModel::new("All good.");
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let answer_text = "**Puñeta** is *vulgar*.\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+    let model = BlockedModel::new(answer_text);
     let driver = transport.driver();
     let message = expect_message(
         transport
@@ -10838,61 +11323,432 @@ async fn a_slack_envelope_is_acknowledged_before_the_session_that_answers_it() {
         .find(|(path, _)| path == "/api/chat.postMessage")
         .expect("the answer was posted to chat");
     let body = serde_json::from_str::<Value>(&posted.1).expect("post body is JSON");
-    assert_eq!(body["text"], "All good.");
+    assert_eq!(body["blocks"][0]["type"], "markdown");
+    assert_eq!(body["blocks"][0]["text"], answer_text);
+    assert_eq!(body["text"], answer_text);
     assert_eq!(body["channel"], "d0123abc");
     assert!(body.get("thread_ts").is_none(), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_redelivered_slack_envelope_is_routed_once() {
-    let event = direct_message("u9xyz", "1700000000.000001", "hello");
-    let socket = spawn_socket_mock(vec![
-        events_envelope("envelope-1", event.clone()),
-        events_envelope("envelope-2", event),
-    ]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
+async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset() {
+    let directory = temporary();
+    let store = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let answer = "Here is the answer.";
+    for (patch, shows_progress) in [
+        (json!({"set": {"progressDetail": "off"}}), false),
+        (json!({"reset": ["progressDetail"]}), true),
+    ] {
+        let patch = serde_json::from_value(patch).unwrap();
+        store.patch_settings(&owner, &agent, patch).unwrap();
 
-    let first = expect_message(transport.next().await.expect("the first delivery routes"));
-    assert_eq!(first.text, "hello");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), transport.next())
+        let socket = spawn_socket_mock(vec![events_envelope(
+            "envelope-1",
+            direct_message("u9xyz", "1700000000.000001", "handle this"),
+        )]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig {
+                mode: Some(LivenessMode::Native),
+                ..LivenessConfig::default()
+            },
+        );
+        transport.connect().await.unwrap();
+        let message = next_message(&mut transport).await;
+        let driver = transport.driver();
+        let broker_directory = temporary();
+        let (broker, _observed) =
+            stub_broker(broker_directory.path(), principal_listings(&["alice"])).await;
+        let model = BlockedModel::new(answer);
+        let mut runner = Arc::into_inner(runner_with(
+            broker,
+            Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
+            4,
+        ))
+        .expect("one fixture runner owner");
+        runner.durable = Some(Arc::clone(&store));
+        let mut route = route(model_config());
+        let liveness = ResolvedLiveness {
+            settings: LivenessSettings {
+                stream: false,
+                ..route.indicators[&ConversationKind::DirectMessage].settings
+            },
+            keep_alive: KeepAlive {
+                at: vec![Duration::from_millis(10)],
+                every: Duration::from_secs(60),
+                max: 1,
+            },
+            ..ResolvedLiveness::default()
+        };
+        route
+            .indicators
+            .insert(ConversationKind::DirectMessage, Arc::new(liveness));
+        let session = tokio::spawn(run_session(Arc::new(runner), route, message, driver));
+        model.wait_until_entered().await;
+
+        if shows_progress {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while http
+                    .calls()
+                    .iter()
+                    .all(|(path, _)| path != "/api/chat.postMessage")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
             .await
-            .is_err(),
-        "a redelivery of the same message must not route a second session"
-    );
+            .expect("authored progress reaches Slack");
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                http.calls()
+                    .iter()
+                    .all(|(path, _)| path != "/api/chat.postMessage")
+            );
+        }
+
+        model.release();
+        session.await.unwrap();
+        let posts = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .collect::<Vec<_>>();
+        if shows_progress {
+            assert!(posts.iter().any(|body| body["text"] != answer));
+        } else {
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["text"], answer);
+        }
+    }
+}
+
+fn as_wake(message: &mut InboundMessage) {
+    message.message_id = MessageId::Wake {
+        id: dekopon_agent::wake::WakeId(1),
+        notice: "scheduled".into(),
+        origin: crate::wake::WakeOrigin::Scheduled,
+    };
+}
+
+fn as_job(message: &mut InboundMessage) {
+    message.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: "reviewer".parse().unwrap(),
+    };
+}
+
+fn as_local(message: &mut InboundMessage) {
+    message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Local;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_disconnect_reconnects_on_a_fresh_socket() {
-    let second = spawn_socket_mock(vec![events_envelope(
-        "envelope-2",
-        direct_message("u9xyz", "1700000000.000002", "after reconnect"),
-    )]);
-    let first = spawn_socket_mock(vec![
-        json!({"type": "disconnect", "reason": "refresh_requested"}),
-    ]);
-    let http = spawn_http_mock(slack_handler(vec![first.url.clone(), second.url.clone()]));
-    let transport = slack(&http.base);
-    let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
-    transport.connect().await.expect("slack transport connects");
+async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const UPDATED: &str = "Use the current authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let open_store = || {
+        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+            .unwrap()
+            .store
+    };
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let patch = |store: &crate::store::DurableStore, value| {
+        store
+            .patch_settings(&owner, &agent, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    {
+        let store = open_store();
+        patch(&store, json!({"set": {"promptInstructions": PRIVATE}}));
+    }
+    let store = open_store();
 
-    let message = expect_message(
-        tokio::time::timeout(Duration::from_secs(10), transport.next())
-            .await
-            .expect("the transport reconnects on its own")
-            .expect("a message arrives on the second socket"),
+    let (broker, _) = host_action_responses(
+        directory.path(),
+        principal_listings(&[
+            "alice", "alice", "alice", "alice", "bob", "alice", "alice", "alice", "alice", "alice",
+            "alice", "alice",
+        ]),
+        &[crate::wake::DELIVER_WAKE_CAPABILITY],
+    )
+    .await;
+    let models = ModelScript::new((0..12).map(|_| answer("Done.")));
+    let driver = Arc::new(RecordingDriver::default());
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let mut route = route(model_config());
+    route.instructions = Some(AUTHORED.to_owned());
+    route.private_prompt_overrides = true;
+    let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
+        [|_| {}, as_wake, as_job, as_local];
+
+    let (dm, group, thread) = (
+        Some(ConversationKind::DirectMessage),
+        Some(ConversationKind::GroupDirectMessage),
+        None,
     );
-    assert_eq!(message.text, "after reconnect");
-    assert_eq!(
-        http.calls()
-            .iter()
-            .filter(|(path, _)| path == "/api/apps.connections.open")
-            .count(),
-        2,
-        "a disconnect must open a second socket"
+    let cases = [
+        ("u9xyz", dm, "reviewer", native, Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", wake, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", job, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", local, Some(AUTHORED), PRIVATE),
+        ("u7abc", dm, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", thread, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", group, "reviewer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "writer", native, Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", native, Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", native, None, AUTHORED),
+        ("u9xyz", dm, "reviewer", native, Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", native, Some(UPDATED), PRIVATE),
+    ];
+    for (index, (user, kind, bound, shape, expected, excluded)) in cases.into_iter().enumerate() {
+        match index {
+            8 => {
+                let value = json!({"set":{"promptInstructions":false,"progressDetail":"off"}});
+                assert!(serde_json::from_value::<crate::settings::Patch>(value).is_err());
+                assert!(
+                    store
+                        .settings(&owner, &agent)
+                        .unwrap()
+                        .progress_detail()
+                        .is_none()
+                );
+            }
+            9 => {
+                patch(&store, json!({"set": {"promptInstructions":""}}));
+            }
+            10 => {
+                route.instructions = Some(UPDATED.to_owned());
+                patch(&store, json!({"reset": ["promptInstructions"]}));
+            }
+            11 => {
+                store
+                    .hold_for_test()
+                    .execute(
+                        "INSERT INTO personal_settings VALUES ('alice','reviewer',?1)",
+                        [r#"{"promptInstructions":true}"#],
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut message = owned_slack_message("Handle this.", false);
+        message.subject = dekopon_core::AttestedSubject::one(
+            format!("drn:slack:user:t0123abc:{user}").parse().unwrap(),
+        )
+        .unwrap();
+        if let Some(kind) = kind {
+            message.conversation.kind = kind;
+            message.conversation.id = format!(
+                "{}0123abc",
+                if kind == ConversationKind::DirectMessage {
+                    "d"
+                } else {
+                    "g"
+                }
+            );
+            message.reply = ReplyTarget::Slack {
+                channel: message.conversation.id.clone(),
+                thread_ts: message.conversation.thread.clone(),
+            };
+            message.thread_continuation = None;
+        }
+        shape(&mut message);
+        let mut bound_route = route.clone();
+        bound_route.agent = bound.parse().unwrap();
+        run_session(
+            Arc::clone(&runner),
+            bound_route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = models.prompt(index);
+        let (role, content) = &prompt[0];
+        assert_eq!(role, "system");
+        if let Some(expected) = expected {
+            assert!(content.contains(expected), "request {index}: {content}");
+        }
+        assert!(!content.contains(excluded), "request {index}: {content}");
+        assert!(
+            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
+            "runtime guidance missing from {content}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_turn() {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_test_support::BrokerFixture;
+    const AUTHORED: &str = "Answer briefly and never claim authority.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["routes"][0]["memory"] = json!({"mode": "persistent"});
+    let path = write_config(root.path(), &document);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let _broker = BrokerFixture::scripted(root.path(), |request, _| {
+        let response = if matches!(request.request, BrokerRequest::PrepareGeneration { .. }) {
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: BrokerResponse::Generation {
+                    digest: "b".repeat(64),
+                    outcome: GenerationOutcome::Active,
+                },
+            }
+        } else {
+            principal_listings(&["alice"]).remove(0)
+        };
+        Some((response, Vec::new()))
+    });
+    let store = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: root.path().join("settings.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .unwrap()
+    .store;
+    store
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &"reviewer".parse().unwrap(),
+            serde_json::from_value(json!({"set": {"promptInstructions": PRIVATE}})).unwrap(),
+        )
+        .unwrap();
+    let saved_row = || -> String {
+        store
+            .hold_for_test()
+            .query_row("SELECT overrides FROM personal_settings", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let saved = saved_row();
+    let models = ModelScript::new((0..4).map(|_| answer("Done.")));
+    let mut runner = Arc::into_inner(runner(
+        candidate.config.broker.clone(),
+        Arc::clone(&models),
+        4,
+    ))
+    .unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
+    drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
+    let mut gateway = reloading_gateway(Arc::new(runner), path.clone(), candidate, drivers);
+    let dm = |ts: &str, text: &str| {
+        let mut message = owned_slack_message(text, false);
+        message.transport = "dev".to_owned();
+        message.message_id = MessageId::Native(ts.to_owned());
+        message.conversation.kind = ConversationKind::DirectMessage;
+        message.conversation.id = "d0123abc".to_owned();
+        message.conversation.thread = None;
+        message.reply = ReplyTarget::Slack {
+            channel: "d0123abc".to_owned(),
+            thread_ts: None,
+        };
+        message.thread_continuation = None;
+        message
+    };
+    let mut sessions = tokio::task::JoinSet::new();
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000010", "first question"),
     );
+    while sessions.join_next().await.is_some() {}
+
+    let (locked, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _guard = store.hold_for_test();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        })
+    };
+    held.recv().unwrap();
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000020", "second question"),
+    );
+    document["privatePromptOverrides"] = json!(true);
+    write_config(root.path(), &document);
+    gateway.reconcile().await;
+    assert_eq!(models.requests(), 1);
+    assert!(
+        gateway
+            .route_for_test(&dm("1700000000.000020", "probe"))
+            .unwrap()
+            .private_prompt_overrides
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    while sessions.join_next().await.is_some() {}
+
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000030", "third question"),
+    );
+    while sessions.join_next().await.is_some() {}
+    document["privatePromptOverrides"] = json!(false);
+    write_config(root.path(), &document);
+    gateway.reconcile().await;
+    gateway.start_with_generation_for_test(
+        &mut sessions,
+        &gateway.generation_for_test(),
+        dm("1700000000.000040", "fourth question"),
+    );
+    while sessions.join_next().await.is_some() {}
+
+    for (index, expected, excluded) in [
+        (0, AUTHORED, PRIVATE),
+        (1, AUTHORED, PRIVATE),
+        (2, PRIVATE, AUTHORED),
+        (3, AUTHORED, PRIVATE),
+    ] {
+        let prompt = models.prompt(index);
+        let (role, system) = &prompt[0];
+        assert_eq!(role, "system");
+        assert!(system.contains(expected), "request {index}: {system}");
+        assert!(!system.contains(excluded), "request {index}: {system}");
+        if index > 0 {
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(role, content)| role == "user" && content.contains("first question")),
+                "request {index} lost the history: {prompt:?}"
+            );
+        }
+    }
+    assert_eq!(saved_row(), saved);
 }
 
 fn spawn_mute_socket_mock() -> String {
@@ -10915,32 +11771,45 @@ fn spawn_mute_socket_mock() -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_slack_socket_is_abandoned_rather_than_waited_on_forever() {
-    let second = spawn_socket_mock(vec![events_envelope(
-        "envelope-2",
-        direct_message("u9xyz", "1700000000.000002", "after the wedge"),
-    )]);
-    let wedged = spawn_socket_mock(Vec::new());
-    let http = spawn_http_mock(slack_handler(vec![wedged.url.clone(), second.url.clone()]));
-    let transport = slack(&http.base).with_deadline(Duration::from_millis(100));
-    let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
-    transport.connect().await.expect("slack transport connects");
+async fn a_disconnected_or_silent_slack_socket_is_replaced_by_a_fresh_one() {
+    for (case, first_frames, deadline) in [
+        (
+            "disconnect",
+            vec![json!({"type": "disconnect", "reason": "refresh_requested"})],
+            None,
+        ),
+        ("silent", Vec::new(), Some(Duration::from_millis(100))),
+    ] {
+        let second = spawn_socket_mock(vec![events_envelope(
+            "envelope-2",
+            direct_message("u9xyz", "1700000000.000002", "after reconnect"),
+        )]);
+        let first = spawn_socket_mock(first_frames);
+        let http = spawn_http_mock(slack_handler(vec![first.url.clone(), second.url.clone()]));
+        let mut transport = slack(&http.base);
+        if let Some(deadline) = deadline {
+            transport = transport.with_deadline(deadline);
+        }
+        let mut transport =
+            crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
+        transport.connect().await.expect("slack transport connects");
 
-    let message = expect_message(
-        tokio::time::timeout(Duration::from_secs(10), transport.next())
-            .await
-            .expect("the transport gives up on a socket that stopped speaking")
-            .expect("a message arrives on the socket that replaced it"),
-    );
-    assert_eq!(message.text, "after the wedge");
-    assert_eq!(
-        http.calls()
-            .iter()
-            .filter(|(path, _)| path == "/api/apps.connections.open")
-            .count(),
-        2,
-        "the wedged socket must be replaced rather than held"
-    );
+        let message = expect_message(
+            tokio::time::timeout(Duration::from_secs(10), transport.next())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the transport reconnects on its own"))
+                .expect("a message arrives on the second socket"),
+        );
+        assert_eq!(message.text, "after reconnect", "{case}");
+        assert_eq!(
+            http.calls()
+                .iter()
+                .filter(|(path, _)| path == "/api/apps.connections.open")
+                .count(),
+            2,
+            "{case}: the first socket must be replaced rather than held"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10961,72 +11830,89 @@ async fn a_slack_socket_that_never_greets_fails_inside_open() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn slack_messages_the_bot_itself_posted_are_never_routed() {
+async fn slack_events_that_are_not_a_persons_request_are_never_routed() {
+    let dm = |ts: &str, extra: Value| {
+        let mut event = direct_message("u9xyz", ts, "not a request");
+        event
+            .as_object_mut()
+            .expect("a message event is an object")
+            .extend(extra.as_object().expect("extra fields").clone());
+        event
+    };
     let socket = spawn_socket_mock(vec![
         events_envelope(
-            "envelope-1",
+            "own-answer",
             direct_message(BOT_USER, "1700000000.000001", "my own answer"),
         ),
         events_envelope(
-            "envelope-2",
-            json!({
-                "type": "message",
-                "channel": "d0123abc",
-                "channel_type": "im",
-                "bot_id": "B0OTHER",
-                "user": "u9xyz",
-                "ts": "1700000000.000002",
-                "text": "another app's post"
-            }),
+            "other-app",
+            dm("1700000000.000002", json!({"bot_id": "B0OTHER"})),
         ),
         events_envelope(
-            "envelope-3",
-            direct_message("u9xyz", "1700000000.000003", "a real question"),
+            "edit",
+            dm("1700000000.000003", json!({"subtype": "message_changed"})),
+        ),
+        events_envelope(
+            "deletion",
+            dm("1700000000.000004", json!({"subtype": "message_deleted"})),
+        ),
+        events_envelope(
+            "join",
+            dm("1700000000.000005", json!({"subtype": "channel_join"})),
+        ),
+        events_envelope("blank", dm("1700000000.000006", json!({"text": "   "}))),
+        events_envelope(
+            "question",
+            direct_message("u9xyz", "1700000000.000007", "a real question"),
         ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
     let mut transport = slack(&http.base);
     transport.connect().await.expect("slack transport connects");
 
-    let message = expect_message(
-        tokio::time::timeout(Duration::from_secs(5), transport.next())
-            .await
-            .expect("the third envelope routes")
-            .expect("a routable message"),
-    );
+    let message = next_message(&mut transport).await;
     assert_eq!(message.text, "a real question");
-    assert_eq!(message.subject.canonical(), "slack.t0123abc.u9xyz");
+    assert_eq!(
+        message.subject.name().canonical(),
+        "drn:slack:user:t0123abc:u9xyz"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_upload_is_routed_and_described_for_numbering() {
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        json!({
-            "type": "message",
-            "subtype": "file_share",
-            "channel": "d0123abc",
-            "channel_type": "im",
-            "user": "u9xyz",
-            "ts": "1700000000.000001",
-            "text": "Can you see my attached screenshot?",
-            "files": [{
-                "id": "F0123",
-                "name": "image.png",
-                "mimetype": "image/png",
-                "size": 2048,
-                "url_private_download": "https://files.slack.com/f/F0123/image.png"
-            }]
-        }),
-    )]);
+async fn slack_uploads_are_routed_and_described_for_numbering() {
+    let upload = |ts: &str, text: &str, file: Value| {
+        let mut event = direct_message("u9xyz", ts, text);
+        event["subtype"] = json!("file_share");
+        event["files"] = json!([file]);
+        events_envelope(ts, event)
+    };
+    let socket = spawn_socket_mock(vec![
+        upload(
+            "1700000000.000001",
+            "Can you see my attached screenshot?",
+            json!({"id": "F0123", "name": "image.png", "mimetype": "image/png", "size": 2048,
+                "url_private_download": "https://files.slack.com/f/F0123/image.png"}),
+        ),
+        upload(
+            "1700000000.000002",
+            "",
+            json!({"id": "F0124", "name": "one.png", "mimetype": "image/png", "size": 10,
+                "url_private_download": "https://files.slack.com/f/F0124/one.png"}),
+        ),
+        upload(
+            "1700000000.000003",
+            "have a look",
+            json!({"file_access": "check_file_info"}),
+        ),
+    ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
     let mut transport = slack(&http.base);
     transport.connect().await.expect("slack transport connects");
 
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.text, "Can you see my attached screenshot?");
+    let described = next_message(&mut transport).await;
+    assert_eq!(described.text, "Can you see my attached screenshot?");
     assert_eq!(
-        message.assets,
+        described.assets,
         vec![PendingAsset {
             name: "image.png".to_owned(),
             mime: "image/png".to_owned(),
@@ -11037,14 +11923,305 @@ async fn a_slack_upload_is_routed_and_described_for_numbering() {
             }),
         }]
     );
+    let uncommented = next_message(&mut transport).await;
+    assert!(
+        uncommented.text.is_empty(),
+        "an upload with no comment is still a request"
+    );
+    assert_eq!(uncommented.assets.len(), 1);
+    let unseen = next_message(&mut transport).await;
+    assert_eq!(unseen.text, "have a look");
+    assert_eq!(unseen.assets.len(), 1);
+    assert!(
+        unseen.assets[0].source.is_none(),
+        "a file the app cannot see has no source"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
+    live_forward_keeps_its_image_for_an_authorized_follow_up(json!({
+        "is_share": true, "is_msg_unfurl": true,
+        "author_id": "UORIGINAL", "channel_id": "CORIGINAL",
+        "ts": "1700000000.000100", "text": "the original question",
+        "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
+            "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_slack_message_unfurl_forward_without_is_share_keeps_its_image_for_an_authorized_follow_up()
+ {
+    live_forward_keeps_its_image_for_an_authorized_follow_up(json!({
+        "is_msg_unfurl": true, "is_reply_unfurl": false,
+        "from_url": "https://example.slack.com/archives/CORIGINAL/p1700000000000100",
+        "original_url": "https://example.slack.com/archives/CORIGINAL/p1700000000000100",
+        "author_id": "UORIGINAL", "author_subname": "Original Author", "channel_id": "CORIGINAL",
+        "channel_team": "T0123ABC", "ts": "1700000000.000100", "text": "the original question",
+        "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
+            "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
+    }))
+    .await;
+}
+
+fn unfurled_forward(permalink: &str) -> Value {
+    json!({
+        "type": "message", "subtype": "message_changed", "hidden": true,
+        "channel": "d0123abc", "channel_type": "im", "ts": "1700000000.000009",
+        "message": {
+            "type": "message", "user": "u9xyz", "ts": "1700000000.000001",
+            "thread_ts": "1700000000.000001", "text": permalink,
+            "attachments": [{
+                "id": 1, "fallback": "[forwarded]", "is_msg_unfurl": true,
+                "is_reply_unfurl": false,
+                "from_url": "https://example.slack.com/archives/d0123abc/p1700000000000100",
+                "original_url": "https://example.slack.com/archives/d0123abc/p1700000000000100",
+                "author_id": "UBOT123", "author_name": "dekopon", "author_subname": "dekopon",
+                "author_link": "https://example.slack.com/team/UBOT123",
+                "author_icon": "https://example.invalid/avatar.png",
+                "channel_id": "d0123abc", "channel_team": "T0123ABC",
+                "ts": "1700000000.000100", "footer": "Direct message",
+                "mrkdwn_in": ["text"], "text": "the original answer",
+                "blocks": [{"type": "rich_text", "elements": []}],
+                "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
+                    "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
+            }]
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving_gateway() {
+    let permalink = "<https://example.slack.com/archives/d0123abc/p1700000000000100?thread_ts=1700000000.000100&amp;cid=d0123abc> What is in this image?";
+    let unfurled = unfurled_forward(permalink);
+    let socket = spawn_socket_mock(vec![
+        events_envelope(
+            "forward",
+            json!({
+                "type": "message", "channel": "d0123abc", "channel_type": "im",
+                "user": "u9xyz", "ts": "1700000000.000001", "text": permalink,
+            }),
+        ),
+        events_envelope("unfurl", unfurled),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base);
+    transport
+        .connect()
+        .await
+        .expect("connected Slack transport");
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["transport"] = json!("scientist-slack");
+    doc["routes"][0]["conversation"] = json!({"kind": ["directMessage"]});
+    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = InterruptibleModel::new([answer("The forward is a picture.")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
+    drivers.insert(
+        "scientist-slack".into(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    );
+    let (sender, receiver) = mpsc::channel(4);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(serve(
+        runner,
+        routes,
+        Arc::default(),
+        Arc::new(drivers),
+        Arc::default(),
+        receiver,
+        async move {
+            stopped.await.expect("shutdown sender stays alive");
+        },
+        Duration::from_secs(2),
+        crate::collection::Collector::new(&[], 4),
+    ));
+
+    let original = transport.next().await.expect("the forward message");
+    assert!(matches!(original, TransportEvent::Message(_)));
+    sender.send(original).await.expect("gateway receives");
+    models.wait_until_entered().await;
+    let late = transport.next().await.expect("the unfurl");
+    assert!(matches!(late, TransportEvent::LateForward(_)));
+    sender.send(late).await.expect("gateway receives");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while driver.replies().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn answers");
+    stop.send(()).expect("gateway still serving");
+    serving.await.expect("gateway stops");
+
+    assert_eq!(driver.replies(), ["The forward is a picture."]);
+    assert_eq!(models.interrupted.load(Ordering::SeqCst), 1);
+    assert_eq!(models.requests(), 2);
+    let answered = models
+        .prompt(1)
+        .iter()
+        .filter(|(role, _)| role == "user")
+        .map(|(_, text)| text.clone())
+        .collect::<String>();
+    assert_eq!(
+        answered
+            .matches("[quoted Slack forward — author: \"UBOT123\"; channel: \"d0123abc\"; time: \"1700000000.000100\"]\nthe original answer")
+            .count(),
+        1,
+        "{answered}"
+    );
+    assert_eq!(answered.matches("chat-asset:1").count(), 1, "{answered}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_slack_forward_whose_unfurl_arrives_late_reaches_the_original_turn_once() {
+    struct ForwardImage(Arc<AtomicUsize>);
+    impl AssetFetcher for ForwardImage {
+        fn fetch(
+            &self,
+            source: &AssetSourceRef,
+            _max_bytes: u64,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            assert!(
+                matches!(source, AssetSourceRef::Slack { file_id, .. } if file_id == "F-FORWARD")
+            );
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(b"\x89PNG\r\n\x1a\nforwarded pixels".to_vec()) })
+        }
+    }
+
+    let permalink = "<https://example.slack.com/archives/d0123abc/p1700000000000100?thread_ts=1700000000.000100&amp;cid=d0123abc> What is in this image?";
+    let unfurled = unfurled_forward(permalink);
+    let socket = spawn_socket_mock(vec![
+        events_envelope(
+            "forward",
+            json!({
+                "type": "message", "channel": "d0123abc", "channel_type": "im",
+                "user": "u9xyz", "ts": "1700000000.000001", "text": permalink,
+            }),
+        ),
+        events_envelope("unfurl", unfurled.clone()),
+        events_envelope("unfurl-again", unfurled),
+        events_envelope(
+            "next",
+            direct_message("u9xyz", "1700000000.000002", "thanks"),
+        ),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base);
+    transport
+        .connect()
+        .await
+        .expect("connected Slack transport");
+    let original = next_message(&mut transport).await;
+    let TransportEvent::LateForward(late) =
+        tokio::time::timeout(Duration::from_secs(5), transport.next())
+            .await
+            .expect("the unfurl arrives")
+            .expect("a routable event")
+    else {
+        panic!("expected a late forward");
+    };
+    let after = next_message(&mut transport).await;
+    assert_eq!(
+        after.message_id,
+        MessageId::Native("1700000000.000002".into()),
+        "the repeated unfurl produced nothing"
+    );
+    assert!(original.assets.is_empty());
+    assert_eq!(late.message_id, original.message_id);
+
+    let mut route = persistent_route(
+        {
+            let mut model = model_config();
+            if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+                *modalities = vec![crate::config::Modality::Image];
+            }
+            model
+        },
+        window(),
+    );
+    route.transport = original.transport.clone();
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        AssistantTurn::new(
+            None,
+            vec![ModelToolCall {
+                id: "forward-fetch".into(),
+                kind: "function".into(),
+                function: ModelFunctionCall {
+                    name: "fetch_chat_asset".into(),
+                    arguments: "{\"id\":1}".into(),
+                },
+            }],
+            None,
+        ),
+        answer("The image was inspected."),
+    ]);
+    models.capture_images.store(true, Ordering::SeqCst);
+    let mut runner = runner(broker, Arc::clone(&models), 4);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    Arc::get_mut(&mut runner)
+        .expect("unique runner")
+        .asset_fetchers
+        .insert(
+            original.transport.clone(),
+            Arc::new(ForwardImage(Arc::clone(&fetches))) as Arc<dyn AssetFetcher>,
+        );
+    let driver = Arc::new(RecordingDriver::default());
+    let session = run_session(
+        Arc::clone(&runner),
+        route,
+        original,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    );
+    runner
+        .gate
+        .enrich(late)
+        .expect("the admitted turn holds the forwarded message");
+    tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .expect("turn completed");
+
+    assert_eq!(driver.replies(), ["The image was inspected."]);
+    let first = models
+        .prompt(0)
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<String>();
+    assert!(
+        first.contains("[quoted Slack forward — author: \"UBOT123\"; channel: \"d0123abc\"; time: \"1700000000.000100\"]\nthe original answer"),
+        "{first}"
+    );
+    assert!(first.contains("chat-asset:1"), "{first}");
+    let last = models
+        .prompt(1)
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<String>();
+    assert_eq!(last.matches("[quoted Slack forward").count(), 1, "{last}");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        models.image_bytes.lock().as_slice(),
+        [b"\x89PNG\r\n\x1a\nforwarded pixels"]
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one live forward scenario across private, shared and inaccessible fetches"
 )]
-async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
+async fn live_forward_keeps_its_image_for_an_authorized_follow_up(forward: Value) {
     struct ForwardImage(Arc<AtomicUsize>, bool);
     impl AssetFetcher for ForwardImage {
         fn fetch(
@@ -11069,13 +12246,7 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         json!({
             "type": "message", "channel": "d0123abc", "channel_type": "im",
             "user": "u9xyz", "ts": "1700000000.000001", "text": "What is in this image?",
-            "attachments": [{
-                "is_share": true, "is_msg_unfurl": true,
-                "author_id": "UORIGINAL", "channel_id": "CORIGINAL",
-                "ts": "1700000000.000100", "text": "the original question",
-                "files": [{"id": "F-FORWARD", "name": "scene.png", "mimetype": "image/png",
-                    "size": 24, "url_private_download": "https://files.slack.com/f/F-FORWARD/scene.png"}]
-            }]
+            "attachments": [forward]
         }),
     )]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
@@ -11086,10 +12257,29 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         .expect("connected Slack transport");
     let inbound = next_message(&mut transport).await;
     let transport_name = inbound.transport.clone();
-    let slack_route = move |model, memory| {
+    let slack_route = |model, memory| {
         let mut route = persistent_route(model, memory);
         route.transport = transport_name.clone();
         route
+    };
+    let image_model = || {
+        let mut model = model_config();
+        if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+            *modalities = vec![crate::config::Modality::Image];
+        }
+        model
+    };
+    let fetching_runner = |broker, models: &Arc<ModelScript>, fails| {
+        let mut runner = self::runner(broker, Arc::clone(models), 4);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        Arc::get_mut(&mut runner)
+            .expect("unique runner")
+            .asset_fetchers
+            .insert(
+                transport_name.clone(),
+                Arc::new(ForwardImage(Arc::clone(&fetches), fails)) as Arc<dyn AssetFetcher>,
+            );
+        (runner, fetches)
     };
     let directory = temporary();
     let (broker, _observed) =
@@ -11116,20 +12306,8 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         answer("That image is not in your conversation."),
     ]);
     models.capture_images.store(true, Ordering::SeqCst);
-    let mut runner = runner(broker, Arc::clone(&models), 4);
-    let fetches = Arc::new(AtomicUsize::new(0));
-    Arc::get_mut(&mut runner)
-        .expect("unique runner")
-        .asset_fetchers
-        .insert(
-            inbound.transport.clone(),
-            Arc::new(ForwardImage(Arc::clone(&fetches), false)) as Arc<dyn AssetFetcher>,
-        );
-    let mut model = model_config();
-    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
-        *modalities = vec![crate::config::Modality::Image];
-    }
-    let route = slack_route(model, window());
+    let (runner, fetches) = fetching_runner(broker, &models, false);
+    let route = slack_route(image_model(), window());
     let driver = Arc::new(RecordingDriver::default());
     let inaccessible = inbound.clone();
     let shared_first = inbound.clone();
@@ -11138,7 +12316,10 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
     follow_up.text = "Please inspect the earlier image".into();
     follow_up.assets.clear();
     let mut other_speaker = follow_up.clone();
-    other_speaker.subject = "slack.t0123abc.u8xyz".parse().expect("other Slack user");
+    other_speaker.subject = dekopon_core::AttestedSubject::one(
+        "drn:slack:user:t0123abc:u8xyz".parse().expect("subject"),
+    )
+    .expect("other Slack user");
     other_speaker.message_id = MessageId::Native("1700000000.000003".into());
     let shared_second = other_speaker.clone();
     for (inbound, label) in [
@@ -11216,20 +12397,8 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         answer("Shared image inspected."),
     ]);
     models.capture_images.store(true, Ordering::SeqCst);
-    let mut shared_runner = self::runner(broker, Arc::clone(&models), 4);
-    let shared_fetches = Arc::new(AtomicUsize::new(0));
-    Arc::get_mut(&mut shared_runner)
-        .expect("unique runner")
-        .asset_fetchers
-        .insert(
-            shared_first.transport.clone(),
-            Arc::new(ForwardImage(Arc::clone(&shared_fetches), false)) as Arc<dyn AssetFetcher>,
-        );
-    let mut shared_model = model_config();
-    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut shared_model {
-        *modalities = vec![crate::config::Modality::Image];
-    }
-    let shared_route = slack_route(shared_model, shared_window());
+    let (shared_runner, shared_fetches) = fetching_runner(broker, &models, false);
+    let shared_route = slack_route(image_model(), shared_window());
     let shared_driver = Arc::new(RecordingDriver::default());
     for inbound in [shared_first, shared_second] {
         tokio::time::timeout(
@@ -11260,24 +12429,12 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([fetch_call(), answer("Image unavailable.")]);
-    let mut failed_runner = self::runner(broker, Arc::clone(&models), 4);
-    let failed_fetches = Arc::new(AtomicUsize::new(0));
-    Arc::get_mut(&mut failed_runner)
-        .expect("unique runner")
-        .asset_fetchers
-        .insert(
-            inaccessible.transport.clone(),
-            Arc::new(ForwardImage(Arc::clone(&failed_fetches), true)) as Arc<dyn AssetFetcher>,
-        );
+    let (failed_runner, failed_fetches) = fetching_runner(broker, &models, true);
     let gated_forward = inaccessible.clone();
     let driver = Arc::new(RecordingDriver::default());
-    let mut failed_model = model_config();
-    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut failed_model {
-        *modalities = vec![crate::config::Modality::Image];
-    }
     run_session(
         failed_runner,
-        slack_route(failed_model, window()),
+        slack_route(image_model(), window()),
         inaccessible,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
@@ -11349,7 +12506,7 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
         &route.agent,
         &route.transport,
         &sealed_forward.conversation,
-        Some(&sealed_forward.subject),
+        Some(sealed_forward.subject.name()),
     );
     let directory = temporary();
     let broker = ResolvedBroker {
@@ -11373,141 +12530,7 @@ async fn a_live_slack_forward_keeps_its_image_for_an_authorized_follow_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_upload_with_no_comment_is_still_a_request() {
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        json!({
-            "type": "message",
-            "subtype": "file_share",
-            "channel": "d0123abc",
-            "channel_type": "im",
-            "user": "u9xyz",
-            "ts": "1700000000.000001",
-            "text": "",
-            "files": [{
-                "id": "F0123",
-                "name": "one.png",
-                "mimetype": "image/png",
-                "size": 10,
-                "url_private_download": "https://files.slack.com/f/F0123/one.png"
-            }]
-        }),
-    )]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let message = next_message(&mut transport).await;
-    assert!(message.text.is_empty());
-    assert_eq!(message.assets.len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_file_the_app_cannot_see_is_described_without_a_source() {
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        json!({
-            "type": "message",
-            "subtype": "file_share",
-            "channel": "d0123abc",
-            "channel_type": "im",
-            "user": "u9xyz",
-            "ts": "1700000000.000001",
-            "text": "have a look",
-            "files": [{ "file_access": "check_file_info" }]
-        }),
-    )]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.text, "have a look");
-    assert_eq!(message.assets.len(), 1);
-    assert!(message.assets[0].source.is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn slack_subtypes_that_are_events_about_a_message_are_still_dropped() {
-    let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "envelope-1",
-            json!({
-                "type": "message",
-                "subtype": "message_changed",
-                "channel": "d0123abc",
-                "channel_type": "im",
-                "user": "u9xyz",
-                "ts": "1700000000.000001",
-                "text": "an edit"
-            }),
-        ),
-        events_envelope(
-            "envelope-2",
-            json!({
-                "type": "message",
-                "subtype": "message_deleted",
-                "channel": "d0123abc",
-                "channel_type": "im",
-                "user": "u9xyz",
-                "ts": "1700000000.000002",
-                "text": "a deletion"
-            }),
-        ),
-        events_envelope(
-            "envelope-3",
-            json!({
-                "type": "message",
-                "subtype": "channel_join",
-                "channel": "d0123abc",
-                "channel_type": "im",
-                "user": "u9xyz",
-                "ts": "1700000000.000003",
-                "text": "u9xyz has joined the channel"
-            }),
-        ),
-        events_envelope(
-            "envelope-4",
-            direct_message("u9xyz", "1700000000.000004", "a real question"),
-        ),
-    ]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.text, "a real question");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_message_with_neither_text_nor_a_file_is_not_a_request() {
-    let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "envelope-1",
-            json!({
-                "type": "message",
-                "channel": "d0123abc",
-                "channel_type": "im",
-                "user": "u9xyz",
-                "ts": "1700000000.000001",
-                "text": "   "
-            }),
-        ),
-        events_envelope(
-            "envelope-2",
-            direct_message("u9xyz", "1700000000.000002", "a real question"),
-        ),
-    ]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.text, "a real question");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_thread_and_the_message_that_opened_it_are_one_conversation() {
+async fn a_slack_thread_or_direct_message_is_one_conversation_across_its_messages() {
     let socket = spawn_socket_mock(vec![
         events_envelope(
             "envelope-1",
@@ -11536,6 +12559,14 @@ async fn a_slack_thread_and_the_message_that_opened_it_are_one_conversation() {
                 "<@u0botbot> different subject entirely",
             ),
         ),
+        events_envelope(
+            "envelope-4",
+            direct_message("u9xyz", "1700000000.000004", "how are things?"),
+        ),
+        events_envelope(
+            "envelope-5",
+            direct_message("u9xyz", "1700000000.000005", "and one more thing"),
+        ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
     let mut transport = slack(&http.base);
@@ -11544,10 +12575,11 @@ async fn a_slack_thread_and_the_message_that_opened_it_are_one_conversation() {
     let opening = next_message(&mut transport).await;
     let reply = next_message(&mut transport).await;
     let elsewhere = next_message(&mut transport).await;
+    let first = next_message(&mut transport).await;
+    let second = next_message(&mut transport).await;
 
     assert_eq!(opening.conversation.kind, ConversationKind::Channel);
     assert_eq!(reply.conversation.kind, ConversationKind::Thread);
-
     assert_eq!(
         opening.conversation.key(),
         reply.conversation.key(),
@@ -11566,26 +12598,6 @@ async fn a_slack_thread_and_the_message_that_opened_it_are_one_conversation() {
             thread_ts: Some("1700000000.000001".to_owned()),
         }
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_direct_message_is_one_conversation_across_its_messages() {
-    let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "envelope-1",
-            direct_message("u9xyz", "1700000000.000001", "how are things?"),
-        ),
-        events_envelope(
-            "envelope-2",
-            direct_message("u9xyz", "1700000000.000002", "and one more thing"),
-        ),
-    ]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let first = next_message(&mut transport).await;
-    let second = next_message(&mut transport).await;
 
     assert_eq!(first.conversation.key(), "d0123abc");
     assert_eq!(
@@ -11702,14 +12714,7 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
     let mut transport = slack_with(
         &http.base,
         SlackExperience::Agent,
-        LivenessConfig {
-            mode: Some(LivenessMode::Native),
-            reaction: Some(crate::config::ReactionConfig {
-                working: Some(WorkingReaction::Auto),
-                ..Default::default()
-            }),
-            ..LivenessConfig::default()
-        },
+        LivenessConfig::default(),
     );
     transport.connect().await.expect("Slack Agent connects");
     let message = next_message(&mut transport).await;
@@ -11812,7 +12817,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             liveness,
             cancellation: crate::session::SessionCancellation::new(),
             max_duration: None,
-            silent_until_success: false,
+            visibility: crate::progress::Visibility::Normal,
         });
         sink.emit(ProgressEvent::Started {
             agent: "tester".to_owned(),
@@ -11849,6 +12854,7 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             policy
                 .terminal(Terminal::Answered(OutboundReply::text("complete answer")))
                 .await
+                .accepted()
         );
         let cleaned = if refused {
             "/api/reactions.remove"
@@ -11922,14 +12928,7 @@ async fn slack_permanently_degrades_agent_status_to_owned_tangerine_reactions() 
     let mut transport = slack_with(
         &http.base,
         SlackExperience::Agent,
-        LivenessConfig {
-            mode: Some(LivenessMode::Native),
-            reaction: Some(crate::config::ReactionConfig {
-                working: Some(WorkingReaction::Auto),
-                ..Default::default()
-            }),
-            ..LivenessConfig::default()
-        },
+        LivenessConfig::default(),
     );
     transport.connect().await.expect("Slack connects");
     let driver = transport.driver();
@@ -12003,113 +13002,57 @@ async fn slack_permanently_degrades_agent_status_to_owned_tangerine_reactions() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn slack_does_not_remove_a_reaction_this_generation_did_not_add() {
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        direct_message("u9xyz", "1700000000.000001", "already marked"),
-    )]);
-    let socket_url = socket.url.clone();
-    let http = spawn_http_mock(move |path, _body| match path {
-        "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
-        "/api/apps.connections.open" => json!({"ok": true, "url": socket_url.clone()}),
-        "/api/reactions.add" => json!({"ok": false, "error": "already_reacted"}),
-        "/api/reactions.remove" => json!({"ok": true}),
-        _ => json!({"ok": false, "error": "unknown_method"}),
-    });
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig {
-            mode: Some(LivenessMode::Native),
-            reaction: Some(crate::config::ReactionConfig {
-                working: Some(WorkingReaction::Auto),
-                ..Default::default()
-            }),
-            ..LivenessConfig::default()
-        },
-    );
-    transport.connect().await.expect("classic Slack connects");
-    let target = next_message(&mut transport)
-        .await
-        .liveness
-        .expect("reaction target");
-    let driver = transport.driver();
-    let reaction = driver.reaction().expect("the classic fallback reacts");
-    reaction
-        .set(&target, true)
-        .await
-        .expect("a pre-existing bot reaction is already visible");
-    reaction
-        .set(&target, false)
-        .await
-        .expect("cleanup is a no-op");
-
-    assert_eq!(
-        http.calls()
-            .iter()
-            .filter(|(path, _)| path == "/api/reactions.remove")
-            .count(),
-        0,
-        "cleanup ownership comes only from a successful add"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn slack_lost_reaction_response_never_grants_cleanup_ownership() {
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        direct_message("u9xyz", "1700000000.000001", "ambiguous add"),
-    )]);
-    let socket_url = socket.url.clone();
-    let http = spawn_raw_http_mock(move |path| match path {
-        "/api/auth.test" => (
-            200,
-            "application/json",
-            serde_json::to_vec(&json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}))
-                .expect("auth response serializes"),
+async fn slack_cleanup_removes_only_a_reaction_this_generation_confirmed_adding() {
+    for (case, add_response, added) in [
+        (
+            "already reacted",
+            &br#"{"ok":false,"error":"already_reacted"}"#[..],
+            true,
         ),
-        "/api/apps.connections.open" => (
-            200,
-            "application/json",
-            serde_json::to_vec(&json!({"ok": true, "url": socket_url.clone()}))
-                .expect("socket response serializes"),
-        ),
-        "/api/reactions.add" => (200, "application/json", b"not-json".to_vec()),
-        "/api/reactions.remove" => (200, "application/json", br#"{"ok":true}"#.to_vec()),
-        _ => (404, "application/json", br#"{"ok":false}"#.to_vec()),
-    });
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig {
-            mode: Some(LivenessMode::Native),
-            reaction: Some(crate::config::ReactionConfig {
-                working: Some(WorkingReaction::Auto),
-                ..Default::default()
-            }),
-            ..LivenessConfig::default()
-        },
-    );
-    transport.connect().await.expect("classic Slack connects");
-    let target = next_message(&mut transport)
-        .await
-        .liveness
-        .expect("reaction target");
-    let driver = transport.driver();
-    let reaction = driver.reaction().expect("the classic fallback reacts");
-    assert!(reaction.set(&target, true).await.is_err());
-    reaction
-        .set(&target, false)
-        .await
-        .expect("there is nothing owned to clear");
+        ("unreadable add response", &b"not-json"[..], false),
+    ] {
+        let socket = spawn_socket_mock(vec![events_envelope(
+            "envelope-1",
+            direct_message("u9xyz", "1700000000.000001", "already marked"),
+        )]);
+        let socket_url = socket.url.clone();
+        let http = spawn_raw_http_mock(move |path| {
+            let body = match path {
+                "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
+                "/api/apps.connections.open" => json!({"ok": true, "url": socket_url.clone()}),
+                "/api/reactions.add" => return (200, "application/json", add_response.to_vec()),
+                "/api/reactions.remove" => json!({"ok": true}),
+                _ => json!({"ok": false, "error": "unknown_method"}),
+            };
+            (
+                200,
+                "application/json",
+                serde_json::to_vec(&body).expect("mock response serializes"),
+            )
+        });
+        let mut transport = slack(&http.base);
+        transport.connect().await.expect("classic Slack connects");
+        let target = next_message(&mut transport)
+            .await
+            .liveness
+            .expect("reaction target");
+        let driver = transport.driver();
+        let reaction = driver.reaction().expect("the classic fallback reacts");
+        let set = reaction.set(&target, true).await;
+        assert_eq!(set.is_ok(), added, "{case}: {set:?}");
+        reaction
+            .set(&target, false)
+            .await
+            .expect("there is nothing owned to clear");
 
-    assert!(
-        !http
-            .calls()
-            .iter()
-            .any(|(path, _)| path == "/api/reactions.remove"),
-        "an ambiguous add response cannot authorize removal"
-    );
+        assert!(
+            !http
+                .calls()
+                .iter()
+                .any(|(path, _)| path == "/api/reactions.remove"),
+            "{case}: cleanup ownership comes only from a successful add"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12144,38 +13087,28 @@ async fn slack_agent_stop_events_are_acknowledged_and_decoded_as_control_not_pro
     );
     transport.connect().await.expect("Slack Agent connects");
 
-    let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
-        .await
-        .expect("control event arrives")
-        .expect("control event decodes");
-    let TransportEvent::CancelRequested(stopped) = event else {
-        panic!("a native Stop is a session-control event, not a routable message");
-    };
-    assert_eq!(
-        stopped,
-        crate::transport::CancelRequest {
-            transport: "scientist-slack".to_owned(),
-            conversation_id: "d0123abc:1700000000.000001".to_owned(),
-            subject: "slack.t0123abc.u9xyz".to_owned(),
-            via: CancelVia::NativeStop,
-        }
-    );
-    let alias = tokio::time::timeout(Duration::from_secs(5), transport.next())
-        .await
-        .expect("aliased control event arrives")
-        .expect("aliased control event decodes");
-    let TransportEvent::CancelRequested(aliased) = alias else {
-        panic!("an aliased native Stop is a session-control event too");
-    };
-    assert_eq!(
-        aliased,
-        crate::transport::CancelRequest {
-            transport: "scientist-slack".to_owned(),
-            conversation_id: "d0123abc:1700000000.000003".to_owned(),
-            subject: "slack.t0123abc.u9xyz".to_owned(),
-            via: CancelVia::NativeStop,
-        }
-    );
+    for (case, thread) in [
+        ("native", "1700000000.000001"),
+        ("aliased", "1700000000.000003"),
+    ] {
+        let event = tokio::time::timeout(Duration::from_secs(5), transport.next())
+            .await
+            .expect("control event arrives")
+            .expect("control event decodes");
+        let TransportEvent::CancelRequested(stopped) = event else {
+            panic!("a {case} native Stop is a session-control event, not a routable message");
+        };
+        assert_eq!(
+            stopped,
+            crate::transport::CancelRequest {
+                transport: "scientist-slack".to_owned(),
+                conversation_id: format!("d0123abc:{thread}"),
+                subject: "drn:slack:user:t0123abc:u9xyz".to_owned(),
+                via: CancelVia::NativeStop,
+            },
+            "{case}"
+        );
+    }
 
     let mut acknowledged = Vec::new();
     for _ in 0..2 {
@@ -12191,53 +13124,6 @@ async fn slack_agent_stop_events_are_acknowledged_and_decoded_as_control_not_pro
         );
     }
     assert_eq!(acknowledged, ["stop-envelope", "stop-envelope-alias"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_slack_answer_is_posted_as_a_markdown_block() {
-    // A model writes CommonMark, but Slack's text field uses mrkdwn, where bold is one asterisk, so
-    // posting through it alone renders double asterisks literally.
-    let directory = temporary();
-    let socket = spawn_socket_mock(vec![events_envelope(
-        "envelope-1",
-        direct_message("u9xyz", "1700000000.000001", "what is the slang?"),
-    )]);
-    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack(&http.base);
-    transport.connect().await.expect("slack transport connects");
-
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
-    let answer_text = "**Puñeta** is *vulgar*.\n\n| a | b |\n|---|---|\n| 1 | 2 |";
-    let models = ModelScript::new([answer(answer_text)]);
-    let driver = transport.driver();
-    let message = next_message(&mut transport).await;
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route(model_config()),
-        message,
-        driver,
-    )
-    .await;
-
-    let posted = http
-        .calls()
-        .into_iter()
-        .find(|(path, _)| path == "/api/chat.postMessage")
-        .expect("the answer was posted to chat");
-    let body = serde_json::from_str::<Value>(&posted.1).expect("post body is JSON");
-    assert_eq!(body["blocks"][0]["type"], "markdown");
-    assert_eq!(body["blocks"][0]["text"], answer_text);
-    assert_eq!(body["text"], answer_text);
-    assert_eq!(body["channel"], "d0123abc");
 }
 
 #[tokio::test]
@@ -12276,15 +13162,8 @@ async fn a_slack_429_delays_the_identical_answer_once_without_reply_failure() {
         }).await.expect("stand-in finishes within ten seconds")
     });
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("answer-payload-sentinel")]);
     let mut inbound = message("question-payload-sentinel");
     inbound.reply = ReplyTarget::Slack {
@@ -12321,7 +13200,8 @@ async fn a_slack_429_delays_the_identical_answer_once_without_reply_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn slack_uploads_one_generated_png_without_sending_the_token_to_the_upload_url() {
+async fn slack_uploads_each_attachment_then_shares_them_once_without_sending_the_token_to_the_upload_url()
+ {
     let base = Arc::new(Mutex::new(String::new()));
     let response_base = Arc::clone(&base);
     let api = spawn_http_mock(move |path, _body| match path {
@@ -12345,26 +13225,107 @@ async fn slack_uploads_one_generated_png_without_sending_the_token_to_the_upload
                 channel: "d0123abc".to_owned(),
                 thread_ts: Some("1712345678.000100".to_owned()),
             },
-            OutboundReply::with_images("Here is your kitty.", generated_images(1)),
+            OutboundReply::with_images(
+                "Here is your kitty.",
+                vec![generated_image(), generated_video()],
+            ),
         )
         .await
-        .expect("the complete file share is accepted");
+        .expect("the file share is accepted");
 
     let calls = api.calls();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 5, "two uploads, then one share");
     assert!(calls[0].1.contains("filename=asset-1.png"));
     assert!(calls[0].1.contains("length=20"));
     assert!(calls[1].1.contains("kitty pixels"));
-    let completed: Value = serde_json::from_str(&calls[2].1).expect("completion JSON");
-    assert_eq!(completed["channel_id"], "d0123abc");
-    assert_eq!(completed["thread_ts"], "1712345678.000100");
-    assert_eq!(completed["initial_comment"], "Here is your kitty.");
-    let headers = api.headers();
-    assert_eq!(headers.len(), 3);
-    assert!(
-        !headers[1].to_ascii_lowercase().contains("authorization:"),
-        "the service-selected upload URL must never receive the bot token"
+    assert!(calls[2].1.contains("filename=asset-2.mp4"));
+    assert_eq!(calls[3].1.as_bytes(), b"mp4\0frames");
+    assert_eq!(calls[4].0, "/api/files.completeUploadExternal");
+    let share: Value = serde_json::from_str(&calls[4].1).expect("completion JSON");
+    assert_eq!(share["channel_id"], "d0123abc");
+    assert_eq!(share["thread_ts"], "1712345678.000100");
+    assert_eq!(share["initial_comment"], "Here is your kitty.");
+    assert_eq!(
+        share["files"],
+        json!([
+            {"id": "f-generated", "title": "asset-1.png"},
+            {"id": "f-generated", "title": "asset-2.mp4"}
+        ])
     );
+    let headers = api.headers();
+    assert_eq!(headers.len(), 5);
+    for upload in [&headers[1], &headers[3]] {
+        assert!(
+            !upload.to_ascii_lowercase().contains("authorization:"),
+            "the service-selected upload URL must never receive the bot token"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_chat_driver_declares_its_attachments_per_reply() {
+    use crate::transport::HELD_REPLY;
+    use dekopon_agent::attachment::{AttachmentLimit, Holding};
+    let endpoint = "http://127.0.0.1:9";
+    let one_at_a_time = |count| AttachmentLimit::new(count, Holding::OneAtATime);
+    let cases: [(&str, Arc<dyn ChatDriver>, AttachmentLimit); 5] = [
+        ("slack", slack(endpoint).driver(), one_at_a_time(10)),
+        (
+            "discord",
+            discord(endpoint).driver(),
+            AttachmentLimit::new(10, HELD_REPLY),
+        ),
+        ("telegram", telegram(endpoint).driver(), one_at_a_time(4)),
+        (
+            "whatsapp",
+            whatsapp_transport(
+                "wa",
+                "127.0.0.1:0".parse().unwrap(),
+                endpoint,
+                "secret",
+                LivenessSettings::default(),
+            )
+            .driver(),
+            one_at_a_time(4),
+        ),
+        (
+            "local",
+            crate::transport::local::LocalTransport::new(
+                "dev".to_owned(),
+                temporary().path().join("dev.sock"),
+                LivenessSettings::default(),
+            )
+            .driver(),
+            AttachmentLimit::new(10, HELD_REPLY),
+        ),
+    ];
+    for (name, driver, limit) in cases {
+        assert_eq!(driver.attachments_per_reply(), limit, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_reply_whose_every_upload_fails_is_not_delivered_and_shares_nothing() {
+    let api = spawn_http_mock(|path, _body| match path {
+        "/api/files.getUploadURLExternal" => json!({"ok": false, "error": "internal_error"}),
+        other => panic!("nothing is shared or posted after every upload failed: {other}"),
+    });
+    let error = slack(&api.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "d0123abc".to_owned(),
+                thread_ts: None,
+            },
+            OutboundReply::with_images("two kittens", generated_images(2)),
+        )
+        .await
+        .expect_err("no upload succeeded");
+    assert!(
+        matches!(error, TransportError::Service { .. }),
+        "the first upload's own failure is reported: {error:?}"
+    );
+    assert_eq!(api.calls().len(), 2, "each upload was attempted once");
 }
 
 #[test]
@@ -12391,51 +13352,6 @@ fn slack_generated_upload_urls_are_origin_bounded() {
         "http://127.0.0.1:9001/upload",
         "http://127.0.0.1:9000"
     ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn slack_uploads_each_attachment_and_comments_only_on_the_first() {
-    let base = Arc::new(Mutex::new(String::new()));
-    let response_base = Arc::clone(&base);
-    let api = spawn_http_mock(move |path, _body| match path {
-        "/api/files.getUploadURLExternal" => json!({
-            "ok": true,
-            "upload_url": format!("{}/upload", response_base.lock()),
-            "file_id": "f-generated"
-        }),
-        "/upload" => json!({"uploaded": true}),
-        "/api/files.completeUploadExternal" => {
-            json!({"ok": true, "files": [{"id": "f-generated"}]})
-        }
-        other => panic!("unexpected Slack image call: {other}"),
-    });
-    *base.lock() = api.base.clone();
-    let driver = slack(&api.base).driver();
-
-    driver
-        .reply(
-            &ReplyTarget::Slack {
-                channel: "d0123abc".to_owned(),
-                thread_ts: None,
-            },
-            OutboundReply::with_images("Two kittens.", vec![generated_image(), generated_video()]),
-        )
-        .await
-        .expect("both file shares are accepted");
-
-    let calls = api.calls();
-    assert_eq!(calls.len(), 6, "three calls per attachment");
-    assert!(calls[0].1.contains("filename=asset-1.png"));
-    assert!(calls[3].1.contains("filename=asset-2.mp4"));
-    assert_eq!(calls[4].1.as_bytes(), b"mp4\0frames");
-    let first: Value = serde_json::from_str(&calls[2].1).expect("first completion JSON");
-    let second: Value = serde_json::from_str(&calls[5].1).expect("second completion JSON");
-    assert_eq!(second["channel_id"], "d0123abc");
-    assert_eq!(first["initial_comment"], "Two kittens.");
-    assert!(
-        second.get("initial_comment").is_none(),
-        "the answer is posted once, not once per attachment: {second}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -12540,7 +13456,7 @@ fn one_shot_asset_ids_are_monotonic_and_still_resolve_only_in_their_scope() {
 
 #[test]
 fn attachment_inventory_obeys_the_same_private_and_shared_audience_keys_as_history() {
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let store = asset_store();
     let now = Instant::now();
     let first_private = private_conversation_key("dev", "c1", SUBJECT);
@@ -12577,13 +13493,7 @@ fn a_stale_shared_session_cannot_publish_or_fetch_across_a_grant_generation_race
     let narrow = granted(&["cli-probe.upper"]);
     let now = Instant::now();
 
-    let first = conversations.begin(
-        &key,
-        &wide,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&conversations, &key, &wide, now);
     let old_access = first.assets.clone();
     let registered = store.assets_for_access(
         &old_access,
@@ -12592,24 +13502,14 @@ fn a_stale_shared_session_cannot_publish_or_fetch_across_a_grant_generation_race
     );
     assert_eq!(registered.arrived, vec![1]);
     let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("old", "old answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        first.lease,
+        ConversationTurn::completed("old", "old answer"),
         &first_cache_key,
         now,
     );
 
-    let stale = conversations.begin(
-        &key,
-        &wide,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(1),
-    );
+    let stale = begin_owned(&conversations, &key, &wide, now + Duration::from_secs(1));
     assert_eq!(
         stale.cache_key, first_cache_key,
         "another participant with the same grant stays on the shared cache lane"
@@ -12636,13 +13536,7 @@ fn a_stale_shared_session_cannot_publish_or_fetch_across_a_grant_generation_race
         )
     });
     barrier.wait();
-    let fresh = conversations.begin(
-        &key,
-        &narrow,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(2),
-    );
+    let fresh = begin_owned(&conversations, &key, &narrow, now + Duration::from_secs(2));
     let _racing_result = racing_publication.join().expect("asset race completes");
 
     assert!(
@@ -12687,56 +13581,6 @@ fn a_stale_shared_session_cannot_publish_or_fetch_across_a_grant_generation_race
 }
 
 #[test]
-fn idle_replacement_retires_attachment_metadata_and_numbering() {
-    let conversations = ConversationStore::new(8);
-    let store = AssetStore::new(4, Duration::from_secs(3_600));
-    let key = private_conversation_key("dev", "idle-assets", SUBJECT);
-    let allowed = granted(&["cli-probe.upper"]);
-    let now = Instant::now();
-    let first = conversations.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
-    let old_access = first.assets.clone();
-    store.assets_for_access(&old_access, vec![pending("old.png", "image/png", 10)], now);
-    let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("old", "old answer"),
-        },
-        TakenIn::default(),
-        &first_cache_key,
-        now,
-    );
-
-    let fresh = conversations.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(900),
-    );
-    assert!(fresh.history().is_empty());
-    assert!(
-        store
-            .get_access(&old_access, 1, now + Duration::from_secs(900))
-            .is_none()
-    );
-    let registered = store.assets_for_access(
-        &fresh.assets,
-        vec![pending("fresh.png", "image/png", 10)],
-        now + Duration::from_secs(900),
-    );
-    assert_eq!(registered.arrived, vec![1]);
-    assert_eq!(registered.inventory[0].name, "fresh.png");
-}
-
-#[test]
 fn capacity_eviction_retires_attachment_access_for_in_flight_sessions() {
     let conversations = ConversationStore::new(1);
     let store = asset_store();
@@ -12745,13 +13589,7 @@ fn capacity_eviction_retires_attachment_access_for_in_flight_sessions() {
     let second_key = private_conversation_key("dev", "second-assets", SUBJECT);
     let now = Instant::now();
 
-    let first = conversations.begin(
-        &first_key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&conversations, &first_key, &allowed, now);
     let old_access = first.assets.clone();
     store.assets_for_access(
         &old_access,
@@ -12759,21 +13597,16 @@ fn capacity_eviction_retires_attachment_access_for_in_flight_sessions() {
         now,
     );
     let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("first", "first answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        first.lease,
+        ConversationTurn::completed("first", "first answer"),
         &first_cache_key,
         now,
     );
-    let in_flight = conversations.begin(
+    let in_flight = begin_owned(
+        &conversations,
         &first_key,
         &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
         now + Duration::from_secs(1),
     );
     let in_flight_access = in_flight.assets.clone();
@@ -12804,11 +13637,10 @@ fn capacity_eviction_retires_attachment_access_for_in_flight_sessions() {
         "an in-flight session cannot republish after its generation was displaced"
     );
 
-    let replacement = conversations.begin(
+    let replacement = begin_owned(
+        &conversations,
         &first_key,
         &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
         now + Duration::from_secs(4),
     );
     let registered = store.assets_for_access(
@@ -12829,13 +13661,7 @@ fn another_conversation_never_removes_or_aliases_a_live_asset_number() {
     let second_key = private_conversation_key("dev", "second-live-assets", SUBJECT);
     let now = Instant::now();
 
-    let first = conversations.begin(
-        &first_key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&conversations, &first_key, &allowed, now);
     assert_eq!(
         store
             .assets_for_access(
@@ -12847,22 +13673,17 @@ fn another_conversation_never_removes_or_aliases_a_live_asset_number() {
         vec![1]
     );
     let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("first", "first answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        first.lease,
+        ConversationTurn::completed("first", "first answer"),
         &first_cache_key,
         now,
     );
 
-    let second = conversations.begin(
+    let second = begin_owned(
+        &conversations,
         &second_key,
         &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
         now + Duration::from_secs(1),
     );
     store.assets_for_access(
@@ -12870,11 +13691,10 @@ fn another_conversation_never_removes_or_aliases_a_live_asset_number() {
         vec![pending("displacing.png", "image/png", 20)],
         now + Duration::from_secs(1),
     );
-    let resumed = conversations.begin(
+    let resumed = begin_owned(
+        &conversations,
         &first_key,
         &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
         now + Duration::from_secs(2),
     );
     let replacement = store.assets_for_access(
@@ -12917,13 +13737,7 @@ async fn empty_grant_removal_blocks_stale_metadata_and_byte_fetches() {
     let key = private_conversation_key("dev", "removed-assets", SUBJECT);
     let allowed = granted(&["cli-probe.upper"]);
     let now = Instant::now();
-    let first = conversations.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&conversations, &key, &allowed, now);
     let old_access = first.assets.clone();
     let registered = store.assets_for_access(
         &old_access,
@@ -12932,13 +13746,9 @@ async fn empty_grant_removal_blocks_stale_metadata_and_byte_fetches() {
     );
     assert!(fetchable(&registered, true));
     let first_cache_key = first.cache_key.clone();
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("old", "old answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        first.lease,
+        ConversationTurn::completed("old", "old answer"),
         &first_cache_key,
         now,
     );
@@ -12978,13 +13788,7 @@ async fn empty_grant_removal_blocks_stale_metadata_and_byte_fetches() {
             .is_none()
     );
 
-    let fresh = conversations.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now + Duration::from_secs(1),
-    );
+    let fresh = begin_owned(&conversations, &key, &allowed, now + Duration::from_secs(1));
     let replacement = store.assets_for_access(
         &fresh.assets,
         vec![pending("new.png", "image/png", 10)],
@@ -13032,23 +13836,13 @@ async fn bytes_finishing_after_generation_retirement_are_discarded() {
     let key = private_conversation_key("dev", "racing-byte-fetch", SUBJECT);
     let allowed = granted(&["cli-probe.upper"]);
     let now = Instant::now();
-    let seed = conversations.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let seed = begin_owned(&conversations, &key, &allowed, now);
     let access = seed.assets.clone();
     store.assets_for_access(&access, vec![pending("retired.png", "image/png", 10)], now);
     let cache_key = seed.cache_key.clone();
-    seed.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("old", "old answer"),
-        },
-        TakenIn::default(),
+    commit_owned(
+        seed.lease,
+        ConversationTurn::completed("old", "old answer"),
         &cache_key,
         now,
     );
@@ -13079,7 +13873,7 @@ async fn bytes_finishing_after_generation_retirement_are_discarded() {
 
 #[test]
 fn the_asset_store_debug_view_exposes_only_counts() {
-    const DISTINCTIVE: &str = "tel.15558675309";
+    const DISTINCTIVE: &str = "drn:tel:number::15558675309";
     let store = asset_store();
     store.assets_for(
         &private_conversation_key("dev", "private-channel-8675309", DISTINCTIVE),
@@ -13098,238 +13892,11 @@ fn the_asset_store_debug_view_exposes_only_counts() {
     }
 }
 
-#[test]
-fn every_reachable_line_names_its_number() {
-    let store = asset_store();
-    let now = Instant::now();
-    let registered = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![
-            pending("shot.png", "image/png", 2048),
-            pending("clip.mov", "video/quicktime", 700 * 1024 * 1024),
-            PendingAsset {
-                name: "hidden".to_owned(),
-                mime: String::new(),
-                size: Some(0),
-                source: None,
-            },
-        ],
-        now,
-    );
-    let note = asset::reference_note(
-        &registered,
-        true,
-        crate::asset::TextReader::AssetCat,
-        crate::transport::MAX_INBOUND_TEXT_BYTES,
-    )
-    .text;
-
-    assert!(
-        note.contains("chat-asset:1 — shot.png (image/png, 2 KB)"),
-        "{note}"
-    );
-    assert!(note.contains("clip.mov"), "{note}");
-    assert!(note.contains("chat-asset:2"), "{note}");
-    assert!(
-        note.contains("the gateway cannot see this file at all"),
-        "{note}"
-    );
-    assert!(note.contains("fetch_chat_asset"), "{note}");
-    assert!(fetchable(&registered, true));
-}
-
-#[test]
-fn a_model_that_cannot_be_shown_images_still_gets_its_number() {
-    let store = asset_store();
-    let registered = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("shot.png", "image/png", 2048)],
-        Instant::now(),
-    );
-    let note = asset::reference_note(
-        &registered,
-        false,
-        crate::asset::TextReader::AssetCat,
-        crate::transport::MAX_INBOUND_TEXT_BYTES,
-    )
-    .text;
-
-    assert!(!fetchable(&registered, false));
-    assert!(note.contains("chat-asset:"), "{note}");
-    assert!(note.contains("cannot be shown images"), "{note}");
-    assert!(!note.contains("fetch_chat_asset"), "{note}");
-}
-
 fn fetchable(registered: &asset::Registered, images_supported: bool) -> bool {
     registered
         .inventory
         .iter()
         .any(|asset| asset.is_fetchable(images_supported))
-}
-
-#[test]
-fn an_attachment_stays_fetchable_on_later_messages_that_carry_none() {
-    let store = asset_store();
-    let now = Instant::now();
-    let first = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("shot.png", "image/png", 2048)],
-        now,
-    );
-    assert!(fetchable(&first, true));
-
-    let second = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        Vec::new(),
-        now,
-    );
-    assert!(
-        second.arrived.is_empty(),
-        "a message that carried nothing brought nothing"
-    );
-    assert!(
-        fetchable(&second, true),
-        "but the conversation's screenshot is still there to be looked at"
-    );
-    assert_eq!(
-        store
-            .get(&private_conversation_key("dev", "c1", SUBJECT), 1, now)
-            .map(|asset| asset.name),
-        Some("shot.png".to_owned())
-    );
-
-    let elsewhere = store.assets_for(
-        &private_conversation_key("dev", "c2", SUBJECT),
-        Vec::new(),
-        now,
-    );
-    assert!(!fetchable(&elsewhere, true));
-}
-
-#[test]
-fn every_prompt_names_the_whole_inventory_not_just_what_just_arrived() {
-    let store = asset_store();
-    let now = Instant::now();
-    store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![PendingAsset {
-            name: "recipe.pdf".to_owned(),
-            mime: "application/pdf".to_owned(),
-            size: Some(1024),
-            source: Some(AssetSourceRef::Slack {
-                file_id: "F-pdf".to_owned(),
-                url: "https://files.slack.com/f/recipe".to_owned(),
-            }),
-        }],
-        now,
-    );
-
-    for _ in 0..9 {
-        store.assets_for(
-            &private_conversation_key("dev", "c1", SUBJECT),
-            Vec::new(),
-            now,
-        );
-    }
-
-    let registered = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("shot.png", "image/png", 2048)],
-        now,
-    );
-    let note = asset::reference_note(
-        &registered,
-        true,
-        crate::asset::TextReader::AssetCat,
-        crate::transport::MAX_INBOUND_TEXT_BYTES,
-    )
-    .text;
-
-    assert!(note.contains("chat-asset:1 — recipe.pdf"), "{note}");
-    assert!(note.contains("chat-asset:2 — shot.png"), "{note}");
-    assert!(
-        note.contains("shot.png (image/png, 2 KB) — attached to this message"),
-        "{note}"
-    );
-    assert!(
-        !note.contains("recipe.pdf (application/pdf, 1 KB) — attached to this message"),
-        "the older file must not claim to be new: {note}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_asset_number_is_refused_in_words_rather_than_by_failing() {
-    let store = Arc::new(asset_store());
-    store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("shot.png", "image/png", 10)],
-        Instant::now(),
-    );
-    let assets = SessionAssets::new(
-        Arc::clone(&store),
-        AssetAccess::one_shot(private_conversation_key("dev", "c1", SUBJECT)),
-        None,
-        tokio::runtime::Handle::current(),
-        true,
-    );
-
-    let refusal = tokio::task::spawn_blocking(move || assets.fetch(99).expect_err("no such asset"))
-        .await
-        .expect("the blocking task completes");
-    assert!(refusal.contains("no chat-asset:99"), "{refusal}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_chat_asset_marker_resolves_without_expansion_or_a_capability_allowlist() {
-    struct FixedFetcher(Vec<u8>);
-
-    impl AssetFetcher for FixedFetcher {
-        fn fetch(
-            &self,
-            _source: &AssetSourceRef,
-            _max_bytes: u64,
-        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
-            let bytes = self.0.clone();
-            Box::pin(async move { Ok(bytes) })
-        }
-    }
-
-    let store = Arc::new(asset_store());
-    store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("shot.png", "image/png", 10)],
-        Instant::now(),
-    );
-    let assets = Arc::new(SessionAssets::new(
-        Arc::clone(&store),
-        AssetAccess::one_shot(private_conversation_key("dev", "c1", SUBJECT)),
-        Some(Arc::new(FixedFetcher(b"\x89PNG\r\n\x1a\nshot".to_vec())) as Arc<dyn AssetFetcher>),
-        tokio::runtime::Handle::current(),
-        true,
-    ));
-    let inputs = dekopon_agent::attachment::ChatAssetInputs::new(
-        Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
-    );
-
-    let prepared = tokio::task::spawn_blocking(move || {
-        let input = json!({"images": ["chat-asset:1"]});
-        let dekopon_agent::attachment::PreparedRun { assets, pins, .. } =
-            tokio::runtime::Handle::current()
-                .block_on(inputs.prepare_run(
-                    &[dekopon_shell::Arg::Asset(
-                        dekopon_core::AssetNumber::parse("chat-asset:1").unwrap(),
-                    )],
-                    4,
-                ))
-                .expect("one reference");
-        assert_eq!(assets.descriptors.len(), 1);
-        assert_eq!(assets.rows[0].origin, "chat");
-        assert_eq!(pins[0].read().unwrap(), b"\x89PNG\r\n\x1a\nshot");
-        input
-    })
-    .await
-    .unwrap();
-    assert_eq!(prepared["images"][0], "chat-asset:1");
 }
 
 #[test]
@@ -13633,12 +14200,24 @@ fn discord_handler(gateway_url: String) -> impl Fn(&str, &str) -> Value + Send +
 }
 
 fn discord(endpoint: &str) -> crate::transport::discord::DiscordTransport {
+    discord_with(
+        endpoint,
+        MessageContent::Withheld,
+        LivenessSettings::default(),
+    )
+}
+
+fn discord_with(
+    endpoint: &str,
+    content: MessageContent,
+    liveness: LivenessSettings,
+) -> crate::transport::discord::DiscordTransport {
     crate::transport::discord::DiscordTransport::new(
         "community-discord".to_owned(),
         endpoint.to_owned(),
         "discord-test-bot-token".to_owned(),
-        MessageContent::Withheld,
-        LivenessSettings::default(),
+        content,
+        liveness,
     )
     .expect("Discord transport builds")
 }
@@ -13700,8 +14279,8 @@ async fn discord_routes_photos_and_files_and_posts_a_no_ping_reply() {
 
     let message = next_message(&mut transport).await;
     assert_eq!(
-        message.subject.canonical(),
-        format!("discord.{DISCORD_USER}")
+        message.subject.name().canonical(),
+        format!("drn:discord:user::{DISCORD_USER}")
     );
     assert_eq!(
         message.addressed,
@@ -13759,29 +14338,7 @@ async fn discord_routes_photos_and_files_and_posts_a_no_ping_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn message_content_adds_the_privileged_intent_to_identify() {
-    let mut socket = spawn_discord_socket_mock(Vec::new(), None);
-    let http = spawn_http_mock(discord_handler(socket.url.clone()));
-    let mut transport = crate::transport::discord::DiscordTransport::new(
-        "community-discord".to_owned(),
-        http.base.clone(),
-        "discord-test-bot-token".to_owned(),
-        MessageContent::Requested,
-        LivenessSettings::default(),
-    )
-    .expect("Discord transport builds");
-    transport.connect().await.expect("Discord connects");
-
-    let identify = tokio::time::timeout(Duration::from_secs(5), socket.sent.recv())
-        .await
-        .expect("Identify arrives")
-        .expect("Gateway recorded Identify");
-    assert_eq!(identify["op"], 2);
-    assert_eq!(identify["d"]["intents"], 4_608 | (1 << 15));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn only_the_bots_own_managed_role_addresses_it() {
+async fn requested_message_content_identifies_privileged_and_only_the_bots_role_addresses_it() {
     const MANAGED_ROLE: &str = "555555555555555555";
     const BOTS_ROLE: &str = "666666666666666666";
     let managed = {
@@ -13808,7 +14365,7 @@ async fn only_the_bots_own_managed_role_addresses_it() {
         event["mention_roles"] = json!([BOTS_ROLE]);
         event
     };
-    let socket = spawn_discord_socket_mock(
+    let mut socket = spawn_discord_socket_mock(
         vec![
             discord_dispatch(2, "MESSAGE_CREATE", managed),
             discord_dispatch(3, "MESSAGE_CREATE", bots),
@@ -13839,15 +14396,22 @@ async fn only_the_bots_own_managed_role_addresses_it() {
             channels(path, body)
         }
     });
-    let mut transport = crate::transport::discord::DiscordTransport::new(
-        "community-discord".to_owned(),
-        http.base.clone(),
-        "discord-test-bot-token".to_owned(),
+    let mut transport = discord_with(
+        &http.base,
         MessageContent::Requested,
         LivenessSettings::default(),
-    )
-    .expect("Discord transport builds");
+    );
     transport.connect().await.expect("Discord connects");
+    let identify = tokio::time::timeout(Duration::from_secs(5), socket.sent.recv())
+        .await
+        .expect("Identify arrives")
+        .expect("Gateway recorded Identify");
+    assert_eq!(identify["op"], 2);
+    assert_eq!(
+        identify["d"]["intents"],
+        4_608 | (1 << 15),
+        "requested message content adds the privileged intent"
+    );
 
     let managed = next_message(&mut transport).await;
     assert_eq!(managed.addressed, Some(true));
@@ -13865,7 +14429,7 @@ async fn only_the_bots_own_managed_role_addresses_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_generated_png_as_a_bounded_multipart_attachment() {
+async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&attempts);
     let http = spawn_http_mock(move |path, _body| {
@@ -13874,10 +14438,10 @@ async fn discord_posts_generated_png_as_a_bounded_multipart_attachment() {
             json!({
                 "id": "444444444444444444",
                 "channel_id": DISCORD_CHANNEL,
-                "attachments": [{
-                    "id": "555555555555555555",
-                    "filename": "asset-1.png"
-                }]
+                "attachments": [
+                    {"id": "555555555555555555", "filename": "asset-1.png"},
+                    {"id": "555555555555555556", "filename": "asset-2.mp4"}
+                ]
             })
         } else {
             json!({})
@@ -13892,27 +14456,33 @@ async fn discord_posts_generated_png_as_a_bounded_multipart_attachment() {
                 channel_id: DISCORD_CHANNEL.to_owned(),
                 reply_to: Some(DISCORD_MESSAGE.to_owned()),
             },
-            OutboundReply::with_images("x".repeat(3_000), generated_images(1)),
+            OutboundReply::with_images(
+                "x".repeat(3_000),
+                vec![generated_image(), generated_video()],
+            ),
         )
         .await
-        .expect_err("the second chunk fails after the image was accepted");
-    assert!(matches!(error, TransportError::PartialDelivery));
+        .expect_err("the second chunk fails after the attachments were accepted");
+    assert!(matches!(error, TransportError::PartialDelivery { .. }));
 
     let calls = http.calls();
     assert_eq!(calls.len(), 2);
     let multipart = &calls[0].1;
     assert!(multipart.contains("name=\"payload_json\""));
-    assert!(multipart.contains("name=\"files[0]\""));
+    assert!(multipart.contains("name=\"files[0]\""), "{multipart}");
+    assert!(multipart.contains("name=\"files[1]\""), "{multipart}");
     assert!(multipart.contains("filename=\"asset-1.png\""));
+    assert!(multipart.contains("filename=\"asset-2.mp4\""));
     assert!(multipart.contains("kitty pixels"));
+    assert!(multipart.contains("mp4\0frames"));
     assert!(multipart.contains("\"attachments\""));
     assert!(multipart.contains(DISCORD_MESSAGE));
-}
+    assert!(
+        !calls[1].1.contains("name=\"files["),
+        "two attachments are still one message"
+    );
 
-#[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_every_attachment_on_the_first_message() {
-    let http = spawn_http_mock(|path, _body| {
-        assert_eq!(path, "/api/v10/channels/222222222222222222/messages");
+    let single = spawn_http_mock(|_path, _body| {
         json!({
             "id": "444444444444444444",
             "channel_id": DISCORD_CHANNEL,
@@ -13922,9 +14492,7 @@ async fn discord_posts_every_attachment_on_the_first_message() {
             ]
         })
     });
-    let transport = discord(&http.base);
-
-    transport
+    discord(&single.base)
         .driver()
         .reply(
             &ReplyTarget::Discord {
@@ -13935,15 +14503,11 @@ async fn discord_posts_every_attachment_on_the_first_message() {
         )
         .await
         .expect("one multipart post carries both attachments");
-
-    let calls = http.calls();
-    assert_eq!(calls.len(), 1, "two attachments are still one message");
-    let multipart = &calls[0].1;
-    assert!(multipart.contains("name=\"files[0]\""), "{multipart}");
-    assert!(multipart.contains("name=\"files[1]\""), "{multipart}");
-    assert!(multipart.contains("filename=\"asset-1.png\""));
-    assert!(multipart.contains("filename=\"asset-2.mp4\""));
-    assert!(multipart.contains("mp4\0frames"));
+    assert_eq!(
+        single.calls().len(),
+        1,
+        "two attachments are still one message"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13959,14 +14523,11 @@ async fn discord_native_liveness_triggers_typing_on_the_authenticated_channel() 
     let socket =
         spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
     let http = spawn_http_mock(discord_handler(socket.url.clone()));
-    let mut transport = crate::transport::discord::DiscordTransport::new(
-        "community-discord".to_owned(),
-        http.base.clone(),
-        "discord-test-bot-token".to_owned(),
+    let mut transport = discord_with(
+        &http.base,
         MessageContent::Withheld,
         liveness_settings(LivenessMode::Native),
-    )
-    .expect("Discord transport builds");
+    );
     transport.connect().await.expect("Discord connects");
     let message = next_message(&mut transport).await;
     assert_eq!(
@@ -13988,66 +14549,6 @@ async fn discord_native_liveness_triggers_typing_on_the_authenticated_channel() 
     assert!(http.calls().iter().any(|(path, body)| {
         path == "/api/v10/channels/200000000000000099/typing" && body.is_empty()
     }));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn discord_obeys_one_rest_retry_after_before_posting_the_reply() {
-    let socket = spawn_discord_socket_mock(Vec::new(), None);
-    let gateway_url = socket.url.clone();
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&attempts);
-    let http = spawn_raw_http_mock(move |path| match path {
-        "/api/v10/gateway/bot" => (
-            200,
-            "application/json",
-            serde_json::to_vec(&json!({
-                "url": gateway_url,
-                "shards": 1,
-                "session_start_limit": {
-                    "total": 1000,
-                    "remaining": 999,
-                    "reset_after": 60_000,
-                    "max_concurrency": 1
-                }
-            }))
-            .expect("Gateway response serializes"),
-        ),
-        "/api/v10/channels/222222222222222222/messages" => {
-            if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-                (
-                    429,
-                    "application/json",
-                    br#"{"retry_after":0.001,"global":false}"#.to_vec(),
-                )
-            } else {
-                (
-                    200,
-                    "application/json",
-                    serde_json::to_vec(&json!({
-                        "id": "444444444444444444",
-                        "channel_id": DISCORD_CHANNEL,
-                    }))
-                    .expect("Discord response serializes"),
-                )
-            }
-        }
-        _ => (404, "application/json", b"{}".to_vec()),
-    });
-    let mut transport = discord(&http.base);
-    transport.connect().await.expect("Discord connects");
-
-    transport
-        .driver()
-        .reply(
-            &ReplyTarget::Discord {
-                channel_id: DISCORD_CHANNEL.to_owned(),
-                reply_to: None,
-            },
-            OutboundReply::text("after a short rate limit"),
-        )
-        .await
-        .expect("the bounded retry succeeds");
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14076,7 +14577,7 @@ async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
     }]);
     let socket =
         spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
-    let gateway_url = socket.url.clone();
+    let gateway = discord_handler(socket.url.clone());
     let fresh_url = format!("{}/fresh/document", cdn.base);
     let posts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&posts);
@@ -14084,17 +14585,7 @@ async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
         "/api/v10/gateway/bot" => (
             200,
             "application/json",
-            serde_json::to_vec(&json!({
-                "url": gateway_url,
-                "shards": 1,
-                "session_start_limit": {
-                    "total": 1000,
-                    "remaining": 999,
-                    "reset_after": 60_000,
-                    "max_concurrency": 1
-                }
-            }))
-            .expect("Gateway response serializes"),
+            serde_json::to_vec(&gateway(path, "")).expect("Gateway response serializes"),
         ),
         "/api/v10/channels/200000000000000007/messages" => {
             if observed.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -14161,6 +14652,16 @@ async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
         .expect("the expired URL is refreshed while the reply is waiting out its rate limit");
     let refreshed = Instant::now();
     assert_eq!(bytes, b"fresh pdf bytes");
+    assert_eq!(
+        cdn.calls()
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/expired/document", "/fresh/document"]
+    );
+    assert!(http.calls().iter().any(|(path, _)| {
+        path == "/api/v10/channels/200000000000000007/messages/300000000000000007"
+    }));
     let replied = reply.await.expect("the reply task finishes");
     assert!(
         refreshed < replied,
@@ -14171,115 +14672,6 @@ async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
         2,
         "the reply was retried once"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn discord_failure_after_one_accepted_chunk_is_partial_delivery() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&attempts);
-    let http = spawn_raw_http_mock(move |path| {
-        if path == "/api/v10/channels/222222222222222222/messages" {
-            if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-                return (
-                    200,
-                    "application/json",
-                    serde_json::to_vec(&json!({
-                        "id": "444444444444444444",
-                        "channel_id": DISCORD_CHANNEL,
-                    }))
-                    .expect("response serializes"),
-                );
-            }
-            return (500, "application/json", br#"{"code":500}"#.to_vec());
-        }
-        (404, "application/json", br#"{"code":404}"#.to_vec())
-    });
-    let transport = discord(&http.base);
-    let error = transport
-        .driver()
-        .reply(
-            &ReplyTarget::Discord {
-                channel_id: DISCORD_CHANNEL.to_owned(),
-                reply_to: None,
-            },
-            OutboundReply::text("x".repeat(3_000)),
-        )
-        .await
-        .expect_err("the second chunk fails after the first was accepted");
-    assert!(matches!(error, TransportError::PartialDelivery));
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn discord_refreshes_an_expired_signed_attachment_url_before_fetching_the_file() {
-    let cdn = spawn_raw_http_mock(|path| match path {
-        "/fresh/document" => (200, "application/pdf", b"fresh pdf bytes".to_vec()),
-        _ => (404, "application/json", br#"{"code":404}"#.to_vec()),
-    });
-    let channel_id = "200000000000000006";
-    let message_id = "300000000000000006";
-    let attachment_id = "400000000000000006";
-    let mut event = discord_message(
-        message_id,
-        channel_id,
-        None,
-        DISCORD_USER,
-        false,
-        "read this later",
-    );
-    event["attachments"] = json!([{
-        "id": attachment_id,
-        "filename": "retained.pdf",
-        "content_type": "application/pdf",
-        "size": 15,
-        "url": format!("{}/expired/document", cdn.base)
-    }]);
-    let socket =
-        spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
-    let gateway_url = socket.url.clone();
-    let fresh_url = format!("{}/fresh/document", cdn.base);
-    let http = spawn_http_mock(move |path, _body| match path {
-        "/api/v10/gateway/bot" => json!({
-            "url": gateway_url,
-            "shards": 1,
-            "session_start_limit": {
-                "total": 1000,
-                "remaining": 999,
-                "reset_after": 60_000,
-                "max_concurrency": 1
-            }
-        }),
-        "/api/v10/channels/200000000000000006/messages/300000000000000006" => json!({
-            "id": message_id,
-            "attachments": [{"id": attachment_id, "url": fresh_url}]
-        }),
-        _ => json!({"code": 10008, "message": "Unknown Message"}),
-    });
-    let mut transport = discord(&http.base);
-    transport.connect().await.expect("Discord connects");
-    let message = next_message(&mut transport).await;
-    let source = message.assets[0]
-        .source
-        .as_ref()
-        .expect("attachment has a source");
-
-    let bytes = transport
-        .asset_fetcher()
-        .expect("Discord has an asset fetcher")
-        .fetch(source, 1024)
-        .await
-        .expect("an expired URL is refreshed from the source message");
-    assert_eq!(bytes, b"fresh pdf bytes");
-    assert_eq!(
-        cdn.calls()
-            .iter()
-            .map(|(path, _)| path.as_str())
-            .collect::<Vec<_>>(),
-        vec!["/expired/document", "/fresh/document"]
-    );
-    assert!(http.calls().iter().any(|(path, _)| {
-        path == "/api/v10/channels/200000000000000006/messages/300000000000000006"
-    }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -14350,85 +14742,63 @@ async fn discord_drops_bots_webhooks_and_system_messages_before_routing_a_dm() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_reconnects_when_a_heartbeat_is_not_acknowledged() {
-    let after_reconnect = discord_message(
-        "300000000000000008",
-        "200000000000000008",
-        None,
-        DISCORD_USER,
-        false,
-        "the heartbeat watchdog recovered",
-    );
-    let mut second = spawn_discord_socket_mock(
-        vec![discord_dispatch(3, "MESSAGE_CREATE", after_reconnect)],
-        None,
-    );
-    let mut first =
-        spawn_discord_socket_mock_with_heartbeat(Vec::new(), Some(second.url.clone()), 20, false);
-    let http = spawn_http_mock(discord_handler(first.url.clone()));
-    let transport = discord(&http.base);
-    let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
-    transport.connect().await.expect("Discord connects");
+async fn discord_resumes_after_a_reconnect_request_or_an_unacknowledged_heartbeat() {
+    for (case, frames, heartbeat_ms, acknowledged) in [
+        (
+            "reconnect request",
+            vec![json!({"op": 7, "d": null})],
+            60_000,
+            true,
+        ),
+        ("unacknowledged heartbeat", Vec::new(), 20, false),
+    ] {
+        let resumed = discord_message(
+            "300000000000000005",
+            "200000000000000005",
+            None,
+            DISCORD_USER,
+            false,
+            "after resume",
+        );
+        let mut second =
+            spawn_discord_socket_mock(vec![discord_dispatch(3, "MESSAGE_CREATE", resumed)], None);
+        let mut first = spawn_discord_socket_mock_with_heartbeat(
+            frames,
+            Some(second.url.clone()),
+            heartbeat_ms,
+            acknowledged,
+        );
+        let http = spawn_http_mock(discord_handler(first.url.clone()));
+        let mut transport =
+            crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
+        transport.connect().await.expect("Discord connects");
 
-    let message = expect_message(
-        tokio::time::timeout(Duration::from_secs(10), transport.next())
+        let message = expect_message(
+            tokio::time::timeout(Duration::from_secs(10), transport.next())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the transport resumes on its own"))
+                .expect("a message arrives after resume"),
+        );
+        assert_eq!(message.text, "after resume", "{case}");
+
+        if !acknowledged {
+            let mut first_ops = Vec::new();
+            while let Ok(payload) = first.sent.try_recv() {
+                first_ops.push(payload["op"].as_u64());
+            }
+            assert!(
+                first_ops.contains(&Some(1)),
+                "a heartbeat was sent: {first_ops:?}"
+            );
+        }
+        let resume = tokio::time::timeout(Duration::from_secs(5), second.sent.recv())
             .await
-            .expect("the heartbeat watchdog reconnects")
-            .expect("a message arrives on the resumed socket"),
-    );
-    assert_eq!(message.text, "the heartbeat watchdog recovered");
-
-    let mut first_ops = Vec::new();
-    while let Ok(payload) = first.sent.try_recv() {
-        first_ops.push(payload["op"].as_u64());
+            .expect("Resume arrives")
+            .expect("Gateway recorded Resume");
+        assert_eq!(resume["op"], 6, "{case}");
+        assert_eq!(resume["d"]["session_id"], "discord-session-1", "{case}");
+        assert_eq!(resume["d"]["seq"], 1, "{case}");
     }
-    assert!(
-        first_ops.contains(&Some(1)),
-        "a heartbeat was sent: {first_ops:?}"
-    );
-    let resume = tokio::time::timeout(Duration::from_secs(5), second.sent.recv())
-        .await
-        .expect("Resume arrives")
-        .expect("the second Gateway recorded Resume");
-    assert_eq!(resume["op"], 6);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn discord_reconnects_with_resume_before_delivering_more_messages() {
-    let resumed_message = discord_message(
-        "300000000000000005",
-        "200000000000000005",
-        None,
-        DISCORD_USER,
-        false,
-        "after resume",
-    );
-    let mut second = spawn_discord_socket_mock(
-        vec![discord_dispatch(3, "MESSAGE_CREATE", resumed_message)],
-        None,
-    );
-    let first =
-        spawn_discord_socket_mock(vec![json!({"op": 7, "d": null})], Some(second.url.clone()));
-    let http = spawn_http_mock(discord_handler(first.url.clone()));
-    let transport = discord(&http.base);
-    let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(transport));
-    transport.connect().await.expect("Discord connects");
-
-    let message = expect_message(
-        tokio::time::timeout(Duration::from_secs(10), transport.next())
-            .await
-            .expect("the transport resumes before the test gives up")
-            .expect("a message arrives after resume"),
-    );
-    assert_eq!(message.text, "after resume");
-
-    let resume = tokio::time::timeout(Duration::from_secs(5), second.sent.recv())
-        .await
-        .expect("Resume arrives")
-        .expect("Gateway recorded Resume");
-    assert_eq!(resume["op"], 6);
-    assert_eq!(resume["d"]["session_id"], "discord-session-1");
-    assert_eq!(resume["d"]["seq"], 1);
 }
 
 fn telegram_message(user: i64, is_bot: bool, message_id: i64, text: &str) -> Value {
@@ -14474,7 +14844,10 @@ async fn telegram_acknowledges_by_advancing_its_offset() {
             .expect("a routable message"),
     );
     assert_eq!(message.text, "a person asked this");
-    assert_eq!(message.subject.canonical(), "telegram.16034700182");
+    assert_eq!(
+        message.subject.name().canonical(),
+        "drn:telegram:user::16034700182"
+    );
 
     assert!(
         tokio::time::timeout(Duration::from_millis(400), transport.next())
@@ -14492,30 +14865,29 @@ async fn telegram_acknowledges_by_advancing_its_offset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_telegram_photo_is_routed_with_its_largest_size() {
-    let http = spawn_http_mock(telegram_handler(vec![json!({
-        "update_id": 300,
-        "message": {
-            "message_id": 9,
-            "from": {"id": 16034700182_i64, "is_bot": false},
+async fn telegram_photos_and_documents_are_routed_as_assets() {
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 300, "message": {
+            "message_id": 9, "from": {"id": 16034700182_i64, "is_bot": false},
             "chat": {"id": 4242, "type": "private"},
-            "caption": "what does this say?",
-            "media_group_id": "native-album-1",
-            "photo": [
-                {"file_id": "thumb", "file_size": 900},
-                {"file_id": "full", "file_size": 214_000}
-            ]
-        }
-    })]));
-
+            "caption": "what does this say?", "media_group_id": "native-album-1",
+            "photo": [{"file_id": "thumb", "file_size": 900}, {"file_id": "full", "file_size": 214_000}]
+        }}),
+        json!({"update_id": 301, "message": {
+            "message_id": 10, "from": {"id": 16034700182_i64, "is_bot": false},
+            "chat": {"id": 4242, "type": "private"},
+            "document": {"file_id": "doc-1", "file_name": "spec.pdf",
+                "mime_type": "application/pdf", "file_size": 5000}
+        }}),
+    ]));
     let mut transport = telegram(&http.base);
     transport.connect().await.expect("telegram connects");
 
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.text, "what does this say?");
-    assert_eq!(message.native_group.as_deref(), Some("native-album-1"));
+    let photo = next_message(&mut transport).await;
+    assert_eq!(photo.text, "what does this say?");
+    assert_eq!(photo.native_group.as_deref(), Some("native-album-1"));
     assert_eq!(
-        message.assets,
+        photo.assets,
         vec![PendingAsset {
             name: "photo.jpg".to_owned(),
             mime: "image/jpeg".to_owned(),
@@ -14523,126 +14895,175 @@ async fn a_telegram_photo_is_routed_with_its_largest_size() {
             source: Some(AssetSourceRef::Telegram {
                 file_id: "full".to_owned(),
             }),
-        }]
+        }],
+        "a photo is routed with its largest size"
     );
+    let document = next_message(&mut transport).await;
+    assert!(document.text.is_empty());
+    assert_eq!(document.assets[0].name, "spec.pdf");
+    assert_eq!(document.assets[0].mime, "application/pdf");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_telegram_document_keeps_its_own_name_and_media_type() {
-    let http = spawn_http_mock(telegram_handler(vec![json!({
-        "update_id": 301,
-        "message": {
-            "message_id": 10,
-            "from": {"id": 16034700182_i64, "is_bot": false},
-            "chat": {"id": 4242, "type": "private"},
-            "document": {
-                "file_id": "doc-1",
-                "file_name": "spec.pdf",
-                "mime_type": "application/pdf",
-                "file_size": 5000
+async fn telegram_voice_audio_video_and_animation_become_assets() {
+    let cases: [(&str, &str, &str, &[u8]); 4] = [
+        (
+            "voice",
+            "Audio/Ogg; codecs=opus",
+            "audio/ogg",
+            include_bytes!("../tests/fixtures/media/cat-meow-opus.ogg"),
+        ),
+        (
+            "audio",
+            "audio/mp4",
+            "audio/mp4",
+            include_bytes!("../tests/fixtures/media/cat-meow.m4a"),
+        ),
+        (
+            "video",
+            "video/mp4",
+            "video/mp4",
+            include_bytes!("../tests/fixtures/media/cat-gallop.mp4"),
+        ),
+        (
+            "animation",
+            "image/gif",
+            "image/gif",
+            include_bytes!("../tests/fixtures/media/cat-gallop-animated.gif"),
+        ),
+    ];
+    let updates = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (field, raw, _, bytes))| {
+            let mut message = json!({
+                "message_id": 20 + index, "from": {"id": 16034700182_i64, "is_bot": false},
+                "chat": {"id": 4242, "type": "private"}
+            });
+            message[*field] = json!({"file_id": field, "mime_type": raw, "file_size": bytes.len()});
+            if *field == "animation" {
+                message["document"] =
+                    json!({"file_id":"duplicate", "mime_type":"application/octet-stream"});
             }
+            json!({"update_id": 300 + index, "message": message})
+        })
+        .collect();
+    let handler = telegram_handler(updates);
+    let http = spawn_raw_http_mock(move |path| {
+        if path.starts_with("/file/") {
+            let field = path.rsplit('/').next().unwrap();
+            let (_, _, mime, bytes) = cases.iter().find(|(key, _, _, _)| *key == field).unwrap();
+            return (200, *mime, bytes.to_vec());
         }
-    })]));
-
+        let body = if let Some(file_id) = path.split("file_id=").nth(1) {
+            json!({"ok":true, "result":{"file_path":format!("media/{file_id}")}})
+        } else {
+            handler(path, "")
+        };
+        (200, "application/json", serde_json::to_vec(&body).unwrap())
+    });
     let mut transport = telegram(&http.base);
     transport.connect().await.expect("telegram connects");
+    let fetcher = transport.asset_fetcher().unwrap();
 
-    let message = next_message(&mut transport).await;
-    assert!(message.text.is_empty());
-    assert_eq!(message.assets[0].name, "spec.pdf");
-    assert_eq!(message.assets[0].mime, "application/pdf");
+    for (field, _, mime, bytes) in cases {
+        let message = next_message(&mut transport).await;
+        let [asset] = message.assets.as_slice() else {
+            panic!("one {field} asset");
+        };
+        assert_eq!(asset.mime, mime);
+        assert_eq!(asset.size, Some(bytes.len() as u64));
+        let source = AssetSourceRef::Telegram {
+            file_id: field.to_owned(),
+        };
+        assert_eq!(asset.source, Some(source.clone()));
+        let fetched = fetcher
+            .fetch(&source, dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
+            .await
+            .expect("getFile and download return the fixture");
+        assert_eq!(fetched, bytes);
+    }
 }
 
 #[test]
-fn a_document_does_not_need_the_image_modality() {
-    let store = asset_store();
-    let registered = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![
-            PendingAsset {
-                name: "spec.pdf".to_owned(),
-                mime: "application/pdf".to_owned(),
-                size: Some(5000),
-                source: Some(AssetSourceRef::Telegram {
-                    file_id: "doc-1".to_owned(),
-                }),
-            },
-            pending("shot.png", "image/png", 2048),
-        ],
-        Instant::now(),
-    );
-    let note = asset::reference_note(
-        &registered,
-        false,
-        crate::asset::TextReader::AssetCat,
-        crate::transport::MAX_INBOUND_TEXT_BYTES,
-    )
-    .text;
+fn an_asset_note_numbers_what_the_model_cannot_fetch() {
+    let pdf = PendingAsset {
+        name: "spec.pdf".to_owned(),
+        mime: "application/pdf".to_owned(),
+        size: Some(5000),
+        source: Some(AssetSourceRef::Telegram {
+            file_id: "doc-1".to_owned(),
+        }),
+    };
+    for (case, assets, images, any_fetchable, present, absent) in [
+        (
+            "a document without the image modality",
+            vec![pdf, pending("shot.png", "image/png", 2048)],
+            false,
+            true,
+            &[
+                "chat-asset:1 — spec.pdf",
+                "chat-asset:2",
+                "cannot be shown images",
+            ][..],
+            &[][..],
+        ),
+        (
+            "an unsupported media type",
+            vec![pending("clip.mp4", "video/mp4", 1024)],
+            true,
+            false,
+            &["video (video/mp4, 1 KB)", "chat-asset:"][..],
+            &["fetch_chat_asset"][..],
+        ),
+    ] {
+        let store = asset_store();
+        let registered = store.assets_for(
+            &private_conversation_key("dev", "c1", SUBJECT),
+            assets,
+            Instant::now(),
+        );
+        let note = asset::reference_note(
+            &registered,
+            images,
+            crate::asset::TextReader::AssetCat,
+            crate::transport::MAX_INBOUND_TEXT_BYTES,
+        )
+        .text;
 
-    assert!(
-        fetchable(&registered, false),
-        "the document is still fetchable"
-    );
-    assert!(note.contains("chat-asset:1 — spec.pdf"), "{note}");
-    assert!(note.contains("chat-asset:2"), "{note}");
-    assert!(note.contains("cannot be shown images"), "{note}");
-}
-
-#[test]
-fn an_unsupported_media_type_is_numbered_for_commands() {
-    let store = asset_store();
-    let registered = store.assets_for(
-        &private_conversation_key("dev", "c1", SUBJECT),
-        vec![pending("clip.mp4", "video/mp4", 1024)],
-        Instant::now(),
-    );
-    let note = asset::reference_note(
-        &registered,
-        true,
-        crate::asset::TextReader::AssetCat,
-        crate::transport::MAX_INBOUND_TEXT_BYTES,
-    )
-    .text;
-
-    assert!(!fetchable(&registered, true));
-    assert!(note.contains("clip.mp4"), "{note}");
-    assert!(note.contains("chat-asset:"), "{note}");
-    assert!(!note.contains("fetch_chat_asset"), "{note}");
+        assert_eq!(fetchable(&registered, images), any_fetchable, "{case}");
+        assert!(
+            !registered
+                .inventory
+                .last()
+                .expect("a registered asset")
+                .is_fetchable(images),
+            "{case}"
+        );
+        for text in present {
+            assert!(note.contains(text), "{case}: {note}");
+        }
+        for text in absent {
+            assert!(!note.contains(text), "{case}: {note}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
-    let http = spawn_http_mock(move |path, _body| {
-        if path.contains("getMe") {
-            return json!({"ok": true, "result": {"id": 1, "is_bot": true, "username": "dekopon_bot"}});
-        }
-        if path.contains("offset=0") {
-            return json!({"ok": true, "result": [{
-                "update_id": 350,
-                "message": {
-                    "message_id": 11,
-                    "message_thread_id": 99,
-                    "is_topic_message": true,
-                    "from": {"id": 16034700182_i64, "is_bot": false},
-                    "chat": {"id": -1001, "type": "supergroup"},
-                    "text": "topic work"
-                }
-            }]});
-        }
+    let polls = telegram_handler(vec![json!({"update_id": 350, "message": {
+        "message_id": 11, "message_thread_id": 99, "is_topic_message": true,
+        "from": {"id": 16034700182_i64, "is_bot": false},
+        "chat": {"id": -1001, "type": "supergroup"}, "text": "topic work"
+    }})]);
+    let http = spawn_http_mock(move |path, body| {
         if path.contains("sendChatAction") {
             return json!({"ok": true, "result": true});
         }
         if path.contains("sendMessage") {
-            return json!({
-                "ok": true,
-                "result": {
-                    "message_id": 12,
-                    "message_thread_id": 99,
-                    "chat": {"id": -1001}
-                }
-            });
+            return json!({"ok": true, "result": {"message_id": 12, "message_thread_id": 99, "chat": {"id": -1001}}});
         }
-        json!({"ok": true, "result": []})
+        polls(path, body)
     });
     let mut transport = telegram_with(&http.base, LivenessMode::Native);
     transport.connect().await.expect("Telegram connects");
@@ -14686,6 +15107,7 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
         .find(|(path, _)| path.contains("sendMessage"))
         .expect("reply was sent");
     let reply = serde_json::from_str::<Value>(&reply.1).expect("reply body is JSON");
+    assert_eq!(reply["chat_id"], -1001);
     assert_eq!(reply["message_thread_id"], 99);
     assert_eq!(reply["reply_to_message_id"], 11);
 }
@@ -14694,30 +15116,22 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
 async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
     // Telegram's send-message call refuses text over 4,096 UTF-16 units, which is half the
     // gateway's own outbound bound.
-    let http = spawn_http_mock(move |path, _body| {
-        if path.contains("getMe") {
-            return json!({"ok": true, "result": {"id": 1, "is_bot": true, "username": "dekopon_bot"}});
-        }
-        if path.contains("offset=0") {
-            return json!({"ok": true, "result": [
-                {"update_id": 400, "message": telegram_chat_message(-1001, "supergroup", 16034700182_i64, false, 21, "@dekopon_bot summarize")}
-            ]});
-        }
-        if path.contains("sendMessage") {
-            return json!({"ok": true, "result": {"message_id": 7, "chat": {"id": -1001}}});
-        }
-        json!({"ok": true, "result": []})
-    });
-    let mut transport = telegram(&http.base);
-    transport.connect().await.expect("Telegram connects");
-    let message = next_message(&mut transport).await;
+    let http = spawn_http_mock(
+        |_path, _body| json!({"ok": true, "result": {"message_id": 7, "chat": {"id": -1001}}}),
+    );
+    let transport = telegram(&http.base);
+    let reply = ReplyTarget::Telegram {
+        chat_id: -1001,
+        reply_to: Some(21),
+        message_thread_id: None,
+    };
 
     // Counting Unicode scalar values instead of UTF-16 code units undercounts astral characters
     // like emoji, which could produce a message Telegram still refuses as too long.
     let long = format!("{}\n{}", "a".repeat(2_000), "🦀".repeat(3_000));
     transport
         .driver()
-        .reply(&message.reply, OutboundReply::text(long.clone()))
+        .reply(&reply, OutboundReply::text(long.clone()))
         .await
         .expect("a long answer is delivered");
 
@@ -14813,148 +15227,192 @@ async fn a_telegram_chat_is_one_conversation_and_another_chat_is_another() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn telegram_topics_have_distinct_scopes_and_replies_stay_in_the_topic() {
-    let http = spawn_http_mock(move |path, _body| {
-        if path.contains("getMe") {
-            return json!({"ok": true, "result": {"id": 1, "is_bot": true, "username": "dekopon_bot"}});
-        }
-        if path.contains("getUpdates") && path.contains("offset=0") {
-            let mut message = telegram_chat_message(
-                -1001,
-                "supergroup",
-                16034700182_i64,
-                false,
-                3,
-                "topic question",
-            );
-            message["message_thread_id"] = json!(77);
-            message["is_topic_message"] = json!(true);
-            return json!({"ok": true, "result": [{"update_id": 500, "message": message}]});
-        }
-        if path.contains("sendMessage") {
-            return json!({
+async fn telegram_sends_a_png_or_declared_jpeg_as_a_photo_in_the_authenticated_topic() {
+    let jpeg = || {
+        dekopon_agent::attachment::GeneratedImage::new(
+            dekopon_model::asset::DiskBlob::from_bytes(b"jpeg pixels").unwrap(),
+            "image/jpeg".to_owned(),
+            dekopon_broker_protocol::AssetEncoding::Identity,
+        )
+    };
+    for (case, image, filename, content) in [
+        (
+            "png",
+            generated_image(),
+            "filename=\"asset-1.png\"",
+            &["kitty pixels"][..],
+        ),
+        (
+            "declared jpeg",
+            jpeg(),
+            "filename=\"asset-1.jpg\"",
+            &["jpeg pixels", "Content-Type: image/jpeg"][..],
+        ),
+    ] {
+        let http = spawn_http_mock(|path, _body| {
+            assert!(path.contains("sendPhoto"));
+            json!({
                 "ok": true,
                 "result": {
-                    "message_id": 4,
+                    "message_id": 12,
                     "message_thread_id": 77,
-                    "chat": {"id": -1001, "type": "supergroup"}
+                    "chat": {"id": -1001},
+                    "photo": [{"file_id": "photo-small"}, {"file_id": "photo-large"}]
                 }
-            });
+            })
+        });
+        let transport = telegram(&http.base);
+
+        transport
+            .driver()
+            .reply(
+                &ReplyTarget::Telegram {
+                    chat_id: -1001,
+                    reply_to: Some(3),
+                    message_thread_id: Some(77),
+                },
+                OutboundReply::with_images("Here is your kitty.", vec![image]),
+            )
+            .await
+            .expect("photo and caption are accepted together");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1, "{case}");
+        let multipart = &calls[0].1;
+        for expected in [
+            "name=\"photo\"",
+            filename,
+            "Here is your kitty.",
+            "name=\"reply_parameters\"",
+            "\"message_id\":3",
+            "-1001",
+            "77",
+            "3",
+        ]
+        .iter()
+        .chain(content)
+        {
+            assert!(multipart.contains(expected), "{case}: {expected}");
         }
-        json!({"ok": true, "result": []})
-    });
-    let mut transport = telegram(&http.base);
-    transport.connect().await.expect("telegram connects");
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.conversation.key(), "-1001:77");
-    assert_eq!(message.conversation.thread.as_deref(), Some("77"));
-    transport
-        .driver()
-        .reply(&message.reply, OutboundReply::text("inside topic"))
-        .await
-        .expect("topic reply is accepted");
-    let body = http
-        .calls()
-        .into_iter()
-        .find_map(|(path, body)| path.contains("sendMessage").then_some(body))
-        .expect("sendMessage request");
-    let body: Value = serde_json::from_str(&body).expect("request JSON");
-    assert_eq!(body["chat_id"], -1001);
-    assert_eq!(body["message_thread_id"], 77);
-    assert_eq!(body["reply_to_message_id"], 3);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn telegram_sends_a_generated_png_as_a_photo_in_the_authenticated_topic() {
-    let http = spawn_http_mock(|path, _body| {
-        assert!(path.contains("sendPhoto"));
-        json!({
-            "ok": true,
-            "result": {
-                "message_id": 12,
-                "message_thread_id": 77,
-                "chat": {"id": -1001},
-                "photo": [{"file_id": "photo-small"}, {"file_id": "photo-large"}]
-            }
-        })
-    });
-    let transport = telegram(&http.base);
-
-    transport
-        .driver()
-        .reply(
-            &ReplyTarget::Telegram {
-                chat_id: -1001,
-                reply_to: Some(3),
-                message_thread_id: Some(77),
-            },
-            OutboundReply::with_images("Here is your kitty.", generated_images(1)),
-        )
-        .await
-        .expect("photo and caption are accepted together");
-
-    let calls = http.calls();
-    assert_eq!(calls.len(), 1);
-    let multipart = &calls[0].1;
-    assert!(multipart.contains("name=\"photo\""));
-    assert!(multipart.contains("filename=\"asset-1.png\""));
-    assert!(multipart.contains("kitty pixels"));
-    assert!(multipart.contains("Here is your kitty."));
-    assert!(multipart.contains("name=\"reply_parameters\""));
-    assert!(multipart.contains("\"message_id\":3"));
-    assert!(multipart.contains("-1001"));
-    assert!(multipart.contains("77"));
-    assert!(multipart.contains("3"));
+async fn telegram_selects_the_bot_api_method_and_multipart_field_for_each_media_label() {
+    let cases: [(&str, &str, &str, &str, &[u8]); 4] = [
+        (
+            "image/gif",
+            "sendAnimation",
+            "animation",
+            "gif",
+            include_bytes!("../tests/fixtures/media/cat-gallop-animated.gif"),
+        ),
+        (
+            "audio/ogg",
+            "sendVoice",
+            "voice",
+            "ogg",
+            include_bytes!("../tests/fixtures/media/cat-meow-opus.ogg"),
+        ),
+        (
+            "audio/mp4",
+            "sendAudio",
+            "audio",
+            "m4a",
+            include_bytes!("../tests/fixtures/media/cat-meow.m4a"),
+        ),
+        (
+            "video/mp4",
+            "sendVideo",
+            "video",
+            "mp4",
+            include_bytes!("../tests/fixtures/media/cat-gallop.mp4"),
+        ),
+    ];
+    for (label, method, field, extension, bytes) in cases {
+        let http = spawn_http_mock(move |path, _| {
+            assert!(path.ends_with(&format!("/{method}")));
+            let mut result = json!({"message_id":12, "message_thread_id":77, "chat":{"id":-1001}});
+            result[field] = json!({"file_id":"media"});
+            json!({"ok":true, "result":result})
+        });
+        let image = GeneratedImage::new(
+            dekopon_model::asset::DiskBlob::from_bytes(bytes).unwrap(),
+            label.to_owned(),
+            dekopon_broker_protocol::AssetEncoding::Identity,
+        );
+        telegram(&http.base)
+            .driver()
+            .reply(
+                &ReplyTarget::Telegram {
+                    chat_id: -1001,
+                    reply_to: Some(3),
+                    message_thread_id: Some(77),
+                },
+                OutboundReply::with_images("Cat media", vec![image]),
+            )
+            .await
+            .expect("Bot API accepted the attachment");
+        let calls = http.calls();
+        let [(path, multipart)] = calls.as_slice() else {
+            panic!("expected one Bot API call for {label}");
+        };
+        assert!(path.ends_with(&format!("/{method}")));
+        for expected in [
+            format!("name=\"{field}\""),
+            format!("filename=\"asset-1.{extension}\""),
+            format!("Content-Type: {label}"),
+            "name=\"reply_parameters\"".to_owned(),
+            "name=\"message_thread_id\"".to_owned(),
+            "Cat media".to_owned(),
+            String::from_utf8_lossy(bytes).into_owned(),
+        ] {
+            assert!(
+                multipart.contains(&expected),
+                "expected multipart part for {label}"
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn telegram_sends_a_declared_jpeg_as_a_photo_in_the_authenticated_topic() {
-    let http = spawn_http_mock(|path, _body| {
-        assert!(path.contains("sendPhoto"));
-        json!({
-            "ok": true,
-            "result": {
-                "message_id": 12,
-                "message_thread_id": 77,
-                "chat": {"id": -1001},
-                "photo": [{"file_id": "photo-small"}, {"file_id": "photo-large"}]
-            }
-        })
-    });
-    let transport = telegram(&http.base);
-
-    transport
+async fn telegram_refuses_unsupported_media_with_the_supported_formats_before_calling_the_bot_api()
+{
+    use dekopon_agent::attachment::{AttachmentReference, MediaSendRefusal};
+    let http = spawn_http_mock(|_, _| panic!("no Bot API calls for refused media"));
+    let image = GeneratedImage::new(
+        dekopon_model::asset::DiskBlob::from_bytes(include_bytes!(
+            "../tests/fixtures/media/cat-gallop-animated.webp"
+        ))
+        .unwrap(),
+        "image/webp".into(),
+        dekopon_broker_protocol::AssetEncoding::Identity,
+    );
+    let error = telegram(&http.base)
         .driver()
         .reply(
             &ReplyTarget::Telegram {
-                chat_id: -1001,
-                reply_to: Some(3),
-                message_thread_id: Some(77),
+                chat_id: 42,
+                reply_to: None,
+                message_thread_id: None,
             },
-            OutboundReply::with_images(
-                "Here is your kitty.",
-                vec![dekopon_agent::attachment::GeneratedImage::new(
-                    dekopon_model::asset::DiskBlob::from_bytes(b"jpeg pixels").unwrap(),
-                    "image/jpeg".to_owned(),
-                    dekopon_broker_protocol::AssetEncoding::Identity,
-                )],
-            ),
+            OutboundReply::with_images("Cat media", vec![image]),
         )
         .await
-        .expect("photo and caption are accepted together");
-
-    let calls = http.calls();
-    assert_eq!(calls.len(), 1);
-    let multipart = &calls[0].1;
-    assert!(multipart.contains("name=\"photo\""));
-    assert!(multipart.contains("filename=\"asset-1.jpg\""));
-    assert!(multipart.contains("jpeg pixels") && multipart.contains("Content-Type: image/jpeg"));
-    assert!(multipart.contains("Here is your kitty."));
-    assert!(multipart.contains("name=\"reply_parameters\""));
-    assert!(multipart.contains("\"message_id\":3"));
-    assert!(multipart.contains("-1001"));
-    assert!(multipart.contains("77"));
-    assert!(multipart.contains("3"));
+        .expect_err("Telegram refuses WebP");
+    assert!(matches!(
+        error,
+        TransportError::MediaSend(MediaSendRefusal::UnsupportedType {
+            asset: AttachmentReference::ReplyAttachment(1),
+            platform: "Telegram",
+            ..
+        }),
+    ));
+    assert_eq!(
+        error.to_string(),
+        "Telegram cannot send attachment 1 with this MIME type. Ask the user for a copy in one of these formats (image/png, image/jpeg, image/gif, audio/ogg, audio/mpeg, audio/mp4, video/mp4)."
+    );
+    assert!(http.calls().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -15087,8 +15545,51 @@ async fn telegram_reports_partial_delivery_when_long_image_text_fails_after_the_
         )
         .await
         .expect_err("the photo succeeded before the text failed");
-    assert!(matches!(error, TransportError::PartialDelivery));
+    assert!(
+        matches!(&error, TransportError::PartialDelivery { failed_attachments } if failed_attachments.is_empty()),
+        "the photo was delivered: {error:?}"
+    );
     assert_eq!(http.calls().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo() {
+    let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let http = spawn_http_mock(move |path, _body| {
+        let photo = photos.fetch_add(
+            usize::from(path.contains("sendPhoto")),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if path.contains("sendPhoto") && photo == 0 {
+            json!({
+                "ok": true,
+                "result": {"message_id": 12, "chat": {"id": 42}, "photo": [{"file_id": "photo"}]}
+            })
+        } else {
+            json!({"ok": false, "description": "photo rejected"})
+        }
+    });
+    let error = telegram(&http.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Telegram {
+                chat_id: 42,
+                reply_to: None,
+                message_thread_id: None,
+            },
+            OutboundReply::with_images("three kittens", generated_images(3)),
+        )
+        .await
+        .expect_err("the second photo fails after the first was delivered");
+    assert!(
+        matches!(&error, TransportError::PartialDelivery { failed_attachments } if failed_attachments == &[1, 2]),
+        "{error:?}"
+    );
+    assert_eq!(
+        http.calls().len(),
+        2,
+        "no photo is attempted after the failure"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -15146,8 +15647,6 @@ async fn the_local_transport_takes_its_conversation_from_the_caller() {
     );
     assert_eq!(named.conversation.key(), "session-7");
 
-    // The reply resolves only after the transport writer completes both its write and its flush,
-    // proving the write actually reached the kernel.
     let reply = tokio::spawn({
         let driver = transport.driver();
         let target = first.reply.clone();
@@ -15244,6 +15743,27 @@ pub(crate) fn capture_spans() -> (
     (capture, guard)
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpanSink(pub(crate) Arc<Mutex<Vec<opentelemetry_sdk::trace::SpanData>>>);
+
+impl opentelemetry_sdk::trace::SpanExporter for SpanSink {
+    async fn export(
+        &self,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.lock().extend(batch);
+        Ok(())
+    }
+}
+
+pub(crate) fn exporting_provider() -> (opentelemetry_sdk::trace::SdkTracerProvider, SpanSink) {
+    let sink = SpanSink::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(sink.clone())
+        .build();
+    (provider, sink)
+}
+
 #[test]
 fn spool_spans_never_record_payload_or_paths() {
     use dekopon_model::asset::DiskBlob;
@@ -15275,26 +15795,9 @@ fn spool_spans_never_record_payload_or_paths() {
 fn retained_asset_does_not_hold_its_session_span_open() {
     use dekopon_model::asset::DiskBlob;
     use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
     use tracing_subscriber::prelude::*;
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("asset-retention-test")))
         .set_default();
@@ -15361,15 +15864,8 @@ async fn whatsapp_upload_and_send_spans_remain_children_of_the_message() {
 
 async fn answer_once(message: InboundMessage) {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     run_session(
         runner(broker, ModelScript::new([answer("answered")]), 4),
         route(model_config()),
@@ -15379,11 +15875,14 @@ async fn answer_once(message: InboundMessage) {
     .await;
 }
 
-fn assert_trace_opens_at_receipt(
+async fn assert_trace_opens_at_receipt(
     capture: &dekopon_test_support::CaptureLayer,
+    message: InboundMessage,
     kind: &str,
     message_id: &str,
 ) {
+    assert_eq!(message.message_id.to_string(), message_id);
+    answer_once(message).await;
     let received = capture
         .spans()
         .into_iter()
@@ -15414,27 +15913,10 @@ fn assert_trace_opens_at_receipt(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_message_links_the_message_that_held_it() {
     use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("queued-link-test")))
         .set_default();
@@ -15471,7 +15953,7 @@ async fn a_queued_message_links_the_message_that_held_it() {
     run_session(
         runner,
         route(model_config()),
-        message_from("tel.999", "second"),
+        message_from("drn:tel:number::999", "second"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
@@ -15552,44 +16034,20 @@ async fn a_stopped_turn_marks_its_stop_reply_delivered_as_cancelled() {
     assert_eq!(delivered[0].parent(), Some("gateway.session"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
     use opentelemetry::trace::{Status, TracerProvider as _};
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
     use tracing_subscriber::prelude::*;
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-status-test")))
         .set_default();
 
     answer_once(message("answer this")).await;
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         runner(broker, ModelScript::new([]), 4),
@@ -15628,26 +16086,9 @@ async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
 #[tokio::test]
 async fn gateway_session_exports_the_configured_agent_invocation_under_the_message() {
     use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
     use tracing_subscriber::prelude::*;
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("agent-invocation-test")))
         .set_default();
@@ -15700,10 +16141,7 @@ async fn a_slack_envelope_opens_its_trace_before_it_is_acknowledged() {
     transport.connect().await.expect("slack transport connects");
 
     let message = next_message(&mut transport).await;
-    assert_eq!(message.message_id.to_string(), "1700000000.000042");
-    answer_once(message).await;
-
-    assert_trace_opens_at_receipt(&capture, "slack", "1700000000.000042");
+    assert_trace_opens_at_receipt(&capture, message, "slack", "1700000000.000042").await;
 }
 
 #[tokio::test]
@@ -15720,10 +16158,7 @@ async fn a_telegram_poll_item_opens_its_trace_before_the_offset_advances() {
         .expect("telegram transport connects");
 
     let message = next_message(&mut transport).await;
-    assert_eq!(message.message_id.to_string(), "77");
-    answer_once(message).await;
-
-    assert_trace_opens_at_receipt(&capture, "telegram", "77");
+    assert_trace_opens_at_receipt(&capture, message, "telegram", "77").await;
 }
 
 #[tokio::test]
@@ -15748,10 +16183,7 @@ async fn a_discord_gateway_event_opens_its_trace_before_the_payload_is_read() {
         .expect("Discord transport connects");
 
     let message = next_message(&mut transport).await;
-    assert_eq!(message.message_id.to_string(), DISCORD_MESSAGE);
-    answer_once(message).await;
-
-    assert_trace_opens_at_receipt(&capture, "discord", DISCORD_MESSAGE);
+    assert_trace_opens_at_receipt(&capture, message, "discord", DISCORD_MESSAGE).await;
 }
 
 #[tokio::test]
@@ -15762,20 +16194,13 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe binds");
     let address = probe.local_addr().expect("probe address");
     drop(probe);
-    let mut transport = crate::transport::whatsapp::WhatsappTransport::new(
-        "support-whatsapp".to_owned(),
+    let mut transport = whatsapp_transport(
+        "support-whatsapp",
         address,
-        "/wa".to_owned(),
-        "123".to_owned(),
-        "456".to_owned(),
-        "v23.0".to_owned(),
-        "http://127.0.0.1:9".to_owned(),
-        "secret".to_owned(),
-        "verify".to_owned(),
-        "access".to_owned(),
+        "http://127.0.0.1:9",
+        "secret",
         LivenessSettings::default(),
-    )
-    .expect("WhatsApp transport builds");
+    );
     transport
         .connect()
         .await
@@ -15796,8 +16221,7 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
         }}]}]
     }))
     .expect("the delivery serializes");
-    let digest = crate::transport::webhook::hmac_sha256(b"secret", &body);
-    let signature: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let signature = signature_hex(b"secret", &body);
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("the callback accepts a connection");
@@ -15817,54 +16241,30 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
     stream.flush().await.expect("the delivery is flushed");
 
     let message = next_message(&mut transport).await;
-    assert_eq!(message.message_id.to_string(), "wamid.traced");
-    answer_once(message).await;
-
-    assert_trace_opens_at_receipt(&capture, "whatsapp", "wamid.traced");
+    assert_trace_opens_at_receipt(&capture, message, "whatsapp", "wamid.traced").await;
 }
 
 #[tokio::test]
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixed_dispositions() {
     use opentelemetry::trace::TracerProvider as _;
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
+    use opentelemetry_sdk::trace::SpanData;
     use tracing_subscriber::prelude::*;
 
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("whatsapp-ingress-test")))
         .set_default();
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let mut transport = crate::transport::whatsapp::WhatsappTransport::new(
-        "dev".into(),
+    let mut transport = whatsapp_transport(
+        "dev",
         address,
-        "/wa".into(),
-        "123".into(),
-        "456".into(),
-        "v23.0".into(),
-        "http://127.0.0.1:9".into(),
-        "secret".into(),
-        "verify".into(),
-        "access".into(),
+        "http://127.0.0.1:9",
+        "secret",
         liveness_settings(LivenessMode::Off),
-    )
-    .unwrap();
+    );
     transport.connect().await.unwrap();
     let body = serde_json::to_vec(&json!({
         "object": "whatsapp_business_account",
@@ -15877,56 +16277,42 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
             })).collect::<Vec<_>>()
         }}]}]
     })).unwrap();
-    let digest = crate::transport::webhook::hmac_sha256(b"secret", &body);
-    let signature: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/wa"))
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .body(body)
-        .send()
-        .await
-        .unwrap();
+    let response = post_signed(
+        &reqwest::Client::new(),
+        format!("http://{address}/wa"),
+        b"secret",
+        body,
+        &[],
+    )
+    .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     drop(response);
 
     let directory = temporary();
     let config = resolved(directory.path(), &document(directory.path())).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Collected answer.")]);
     let runner = runner(broker, Arc::clone(&models), 4);
     let driver = Arc::new(RecordingDriver::default());
     let drivers = BTreeMap::from([("dev".into(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut collector = burst_collector(None);
-    let mut sessions = tokio::task::JoinSet::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_drivers(drivers)
+        .with_collector(burst_collector(None));
     for _ in 0..9 {
         let input = next_message(&mut transport).await;
-        crate::dispatch(
-            &runner,
-            &routes,
-            &BTreeMap::new(),
-            &drivers,
-            &[],
-            &mut sessions,
-            &mut collector,
-            &mut crate::follow::Debounce::default(),
-            input,
-        );
+        dispatcher.dispatch(&[], input);
     }
-    while let Some(result) = sessions.join_next().await {
+    while let Some(result) = dispatcher.sessions.join_next().await {
         result.unwrap();
     }
     assert_eq!(models.requests(), 0);
     assert_eq!(driver.replies().len(), 1, "only the ninth input is refused");
-    let batch = collector.take_due(collector.deadline().unwrap()).remove(0);
+    let batch = dispatcher
+        .collector
+        .take_due(dispatcher.collector.deadline().unwrap())
+        .remove(0);
     assert_eq!(batch.assets.len(), 8);
     run_session(runner, route(model_config()), batch, driver).await;
     assert_eq!(models.requests(), 1);
@@ -16046,9 +16432,7 @@ async fn a_local_request_opens_its_trace_on_the_line_it_arrived_on() {
 
     let message = next_message(&mut transport).await;
     let message_id = message.message_id.to_string();
-    answer_once(message).await;
-
-    assert_trace_opens_at_receipt(&capture, "local", &message_id);
+    assert_trace_opens_at_receipt(&capture, message, "local", &message_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16058,7 +16442,25 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     let directory = temporary();
     let (broker, reached, release) = parked_broker(
         directory.path(),
-        vec![probe_listing(), upper_proposal("hi")],
+        vec![
+            ResponseEnvelope::capabilities(
+                vec![
+                    capability("gateway-actions.progress"),
+                    capability("probe.upper"),
+                ],
+                vec!["chat-progress".into(), "probe".into()],
+                BTreeMap::new(),
+            ),
+            ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed", "capability": "gateway-actions.progress",
+                    "input": {"text": "rendering the image", "eta": 40},
+                }))
+                .unwrap(),
+            ),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            upper_proposal("hi"),
+        ],
         ResponseEnvelope::invocation(
             record_result(InvocationOutcome::Succeeded, None),
             Vec::new(),
@@ -16068,16 +16470,17 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     )
     .await;
     let models = ModelScript::new([
-        script_call("progress \"rendering the image\" --eta 40; probe upper --text hi"),
+        script_call("chat-progress \"rendering the image\" --eta 40; probe upper --text hi"),
         answer("done"),
     ]);
     let runner = runner(broker, models, 4);
     let settings = LivenessSettings {
         mode: LivenessMode::Native,
-        progress: ProgressSurface::Message,
+        progress: ProgressSurface::Off,
         ..LivenessSettings::default()
     };
     let mut route = route(model_config());
+    route.progress_detail = ProgressDetail::Off;
     route.indicators.insert(
         ConversationKind::DirectMessage,
         Arc::new(ResolvedLiveness {
@@ -16085,7 +16488,6 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
             ..ResolvedLiveness::default()
         }),
     );
-    route.progress_notes = true;
     let socket_path = directory.path().join("notes.sock");
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
@@ -16245,6 +16647,13 @@ impl ParkedReplyDriver {
 
 #[async_trait]
 impl ChatDriver for ParkedReplyDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         _target: &ReplyTarget,
@@ -16257,8 +16666,6 @@ impl ChatDriver for ParkedReplyDriver {
     }
 }
 
-/// Real time, not a paused clock, is used because the test doubles park blocking threads joined in
-/// a way that panics under a paused clock on this runtime.
 const WALL_CLOCK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -16299,8 +16706,6 @@ impl CancelOrigin {
         }
     }
 
-    /// A shutdown's abort only schedules cancellation; the guard marking a session cancelled runs
-    /// later, when the runtime actually drops the task.
     async fn landed(self, session: &tokio::task::JoinHandle<()>) {
         if !matches!(self, Self::Operator) {
             return;
@@ -16489,15 +16894,8 @@ async fn a_session_parked_on_its_capability_listing_is_stoppable_before_its_gran
 async fn every_origin_stops_a_session_before_its_first_model_turn() {
     for origin in CancelOrigin::EVERY {
         let directory = temporary();
-        let (broker, _observed) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let models = ParkedBuild::new();
         let driver = Arc::new(RecordingDriver::default().with_status());
         let runner = runner_with(
@@ -16540,15 +16938,8 @@ async fn every_origin_stops_a_session_before_its_first_model_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let first_delta = dekopon_model::events_from_transcript(
         dekopon_test_support::OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
         dekopon_model::TranscriptDialect::ChatCompletions,
@@ -16568,19 +16959,15 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
         4,
     ))
     .expect("one runner owner");
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            &directory.path().join("journal"),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("ambient");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     inbound.liveness = Some(LivenessTarget::Discord {
         channel_id: "200000000000000001".into(),
         message_id: "300000000000000002".into(),
@@ -16592,7 +16979,9 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
         &route.conversation,
         &inbound.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
     runner.follow = Some(table);
     let driver = Arc::new(
         RecordingDriver::default()
@@ -16638,15 +17027,8 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
 async fn every_origin_stops_a_session_between_the_deltas_of_a_stream() {
     for origin in CancelOrigin::EVERY {
         let directory = temporary();
-        let (broker, _observed) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let model = Arc::new(
             dekopon_test_support::ScriptedStreamModel::from_transcript(
                 dekopon_test_support::OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
@@ -16803,15 +17185,8 @@ async fn wall_clock_stops_after(
 async fn a_steer_keeps_the_original_wall_clock_deadline() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = Arc::new(dekopon_test_support::ScriptedStreamModel::parked(
         answer("too late"),
         Duration::from_secs(30),
@@ -16909,7 +17284,7 @@ async fn a_follow_up_after_a_wall_clock_stop_gets_its_full_budget() {
     run_session(
         Arc::clone(&runner),
         timed_route(model_config(), budget),
-        message_from("tel.16035550100", "my turn next"),
+        message_from("drn:tel:number::16035550100", "my turn next"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
@@ -16939,15 +17314,8 @@ async fn a_follow_up_after_a_wall_clock_stop_gets_its_full_budget() {
 async fn no_origin_takes_back_an_answer_that_is_already_being_delivered() {
     for origin in CancelOrigin::EVERY {
         let directory = temporary();
-        let (broker, _observed) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let driver = Arc::new(ParkedReplyDriver::default());
         let runner = runner(broker, ModelScript::new([answer("the real answer")]), 4);
         let session = tokio::spawn(run_session(
@@ -16995,15 +17363,8 @@ async fn wait_for_delivery(driver: &ParkedReplyDriver) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_subjects_press_is_acknowledged_and_ignored() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = BlockedModel::new("the answer stands");
     let driver = Arc::new(RecordingDriver::default().with_cancel_button());
     let runner = runner_with(
@@ -17021,7 +17382,7 @@ async fn another_subjects_press_is_acknowledged_and_ignored() {
 
     let press = CancelPress {
         target: LivenessTarget::Local { connection: 1 },
-        subject: "tel.16035550100".to_owned(),
+        subject: "drn:tel:number::16035550100".to_owned(),
         ack: crate::transport::AckToken::Local,
     };
     driver
@@ -17033,7 +17394,7 @@ async fn another_subjects_press_is_acknowledged_and_ignored() {
     assert_eq!(
         runner
             .gate
-            .cancel(&cancel("tel.16035550100", CancelVia::Button))
+            .cancel(&cancel("drn:tel:number::16035550100", CancelVia::Button))
             .running,
         CancelOutcome::OtherSubject,
         "a bystander cannot stop this session"
@@ -17051,7 +17412,7 @@ async fn another_subjects_press_is_acknowledged_and_ignored() {
     assert!(
         driver
             .rendered()
-            .contains(&"cancel.ack:tel.16035550100".to_owned()),
+            .contains(&"cancel.ack:drn:tel:number::16035550100".to_owned()),
         "the press was acknowledged inside the service deadline: {:?}",
         driver.rendered()
     );
@@ -17060,15 +17421,8 @@ async fn another_subjects_press_is_acknowledged_and_ignored() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_with_no_liveness_surface_is_still_registered_and_stoppable() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = BlockedModel::new("stale answer");
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner_with(
@@ -17156,7 +17510,10 @@ async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaratio
             .is_some()
     );
     let stranger = InboundMessage {
-        subject: "tel.15558675309".parse().expect("subject"),
+        subject: dekopon_core::AttestedSubject::one(
+            "drn:tel:number::15558675309".parse().expect("subject"),
+        )
+        .expect("subject"),
         ..routed("dev", ConversationKind::DirectMessage, "dev")
     };
     assert!(
@@ -17168,19 +17525,11 @@ async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaratio
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_that_withholds_self_inspection_offers_no_such_tool() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Nothing to show.")]);
     let driver = Arc::new(RecordingDriver::default());
     let route = crate::routes::BoundRoute {
-        inspect_agent_config: false,
         ..route(model_config())
     };
 
@@ -17333,6 +17682,9 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                 panic!("attested run");
             };
             assert_eq!(word, "gpt-image");
+            if edit == 0 {
+                assert_eq!(assets[0].origin, "chat");
+            }
             assert_eq!(
                 assets.iter().map(|row| row.id).collect::<Vec<_>>(),
                 [u64::try_from(edit + 1).unwrap()]
@@ -17345,7 +17697,10 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                 observed.recv().await.expect("send run").request,
                 BrokerRequest::Run { .. }
             ));
-            assert_eq!(claim.subject.canonical(), "whatsapp.15550000001");
+            assert_eq!(
+                claim.subjects.name().canonical(),
+                "drn:whatsapp:number::15550000001"
+            );
             assert_eq!(claim.scope.expect("scope").transport.as_str(), "wa");
         }
         {
@@ -17375,7 +17730,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
             assert_eq!(
                 requests.len(),
                 8,
-                "one inbound fetch reused by model and provider, then three uploads/sends"
+                "one inbound fetch reused by model and provider, then three uploads and captioned image sends"
             );
             for edit in 0..3 {
                 assert!(
@@ -17386,22 +17741,284 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                 );
                 let sent: Value =
                     serde_json::from_slice(&requests[edit * 2 + 3].body).expect("image send");
-                assert_eq!(sent["image"], json!({"id":"987","caption":"Edited image."}));
+                let text = sent["image"]["caption"].as_str().unwrap();
+                let seconds = text
+                    .strip_prefix("Edited image.\n\n_portable · 4 steps · ")
+                    .unwrap()
+                    .strip_suffix(" s_")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert_eq!(
+                    sent["image"],
+                    json!({"id":"987","caption":format!("Edited image.\n\n_portable · 4 steps · {seconds} s_")})
+                );
             }
         }
         peer.finish().await;
     }
 }
 
+struct DerivedTurns {
+    route: crate::routes::BoundRoute,
+    second_listing: Vec<&'static str>,
+    second_output: Option<&'static [u8]>,
+    retention: Option<usize>,
+    prompt_check: Option<&'static str>,
+    declared: bool,
+}
+
+const DERIVATION_STDOUT: &str = "{\"format\":\"png\"}\n";
+
+async fn derived_two_turns(
+    turns: DerivedTurns,
+) -> (Vec<Vec<dekopon_broker_protocol::AssetRow>>, Arc<AssetStore>) {
+    use crate::transport::whatsapp::tests_media::{
+        JPEG, MediaPeer, PNG, admitted_photo, bytes_reply, metadata,
+    };
+    use dekopon_broker_protocol::{BrokerResponse, Derivation, Reuse};
+
+    let peer = MediaPeer::new(|origin, index| match index {
+        0 => metadata(origin, "image/jpeg", JPEG),
+        1 => bytes_reply(JPEG),
+        _ => panic!("the retained photo should only be downloaded once"),
+    })
+    .await;
+    let (transport, inbound) = admitted_photo(&peer.origin, "image/jpeg", None).await;
+    let listing = |ids: &[&str]| {
+        let capabilities = ids
+            .iter()
+            .map(|id| {
+                let mut available = capability(id);
+                if *id == "convert.image" && turns.declared {
+                    available.capability.reuse = Reuse::Derived;
+                }
+                available
+            })
+            .collect();
+        ResponseEnvelope::capabilities(capabilities, vec!["convert".to_owned()], BTreeMap::new())
+    };
+    let proposal = ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed",
+            "capability": "convert.image",
+            "input": {"format":"png", "source":"chat-asset:1"}
+        }))
+        .unwrap(),
+    );
+    let converted = |bytes: &[u8], derived: bool| {
+        let (success, descriptors) = asset_response(bytes, "image/png");
+        let BrokerResponse::Invocation {
+            result,
+            mut attached,
+            ..
+        } = success.response
+        else {
+            panic!("expected an attachment response");
+        };
+        attached[0].derivation = derived.then(|| Derivation {
+            source: 1,
+            key: "a".repeat(64),
+            stdout: DERIVATION_STDOUT.to_owned(),
+        });
+        (
+            ResponseEnvelope::invocation(result, attached, vec![], vec![]),
+            descriptors,
+        )
+    };
+    let second = match turns.second_output {
+        Some(bytes) => converted(bytes, false),
+        None => plain_response(ResponseEnvelope::invocation(
+            record_success(),
+            vec![],
+            vec![],
+            vec![],
+        )),
+    };
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(listing(&["convert.image", "extra.read"])),
+            plain_response(proposal.clone()),
+            converted(PNG, true),
+            plain_response(listing(&turns.second_listing)),
+            plain_response(proposal),
+            second,
+        ],
+    )
+    .await;
+    let models = ModelScript::new((0..2).flat_map(|_| {
+        [
+            script_call("convert --format png chat-asset:1"),
+            answer("Converted."),
+        ]
+    }));
+    let mut runner = runner(broker, Arc::clone(&models), 4);
+    let unique = Arc::get_mut(&mut runner).expect("unique runner");
+    unique
+        .asset_fetchers
+        .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+    if let Some(budget) = turns.retention {
+        unique.assets = Arc::new(AssetStore::with_retention(
+            4,
+            Duration::from_secs(60 * 60),
+            budget,
+        ));
+    }
+
+    let mut route = turns.route;
+    route.transport = "wa".to_owned();
+    let driver = Arc::new(RecordingDriver::default());
+    let mut followup = inbound.clone();
+    followup.assets.clear();
+    followup.message_id = MessageId::Native("convert-followup".to_owned());
+    for message in [inbound, followup] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    let mut requests = Vec::new();
+    while let Ok(request) = observed.try_recv() {
+        if let BrokerRequest::Run { assets, .. } = request.request {
+            requests.push(assets);
+        }
+    }
+    peer.finish().await;
+    if let Some(prompt) = turns.prompt_check {
+        assert!(
+            models
+                .prompt(2)
+                .iter()
+                .any(|(_, text)| text.contains(prompt))
+        );
+    }
+    (requests, Arc::clone(&runner.assets))
+}
+
+fn image_model() -> ModelConfig {
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    model
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_call_on_the_same_source_offers_the_derived_asset_to_the_broker() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [first, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(first[0].derived.as_deref(), Some([].as_slice()));
+    let [retained] = repeated[0].derived.as_deref().unwrap() else {
+        panic!("expected the derived attachment on the repeated call");
+    };
+    assert_eq!(retained.id, 2);
+    assert_eq!(retained.derivation.source, 1);
+    assert_eq!(retained.derivation.stdout, DERIVATION_STDOUT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offered_derived_asset_does_not_hold_the_room_a_new_output_needs() {
+    use crate::transport::whatsapp::tests_media::{JPEG, PNG};
+    let rebuilt: &[u8] = &[0x89; 22];
+    let (requests, store) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: Some(rebuilt),
+        retention: Some(JPEG.len() + PNG.len() + 1),
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(requests[1][0].derived.as_ref().map(Vec::len), Some(1));
+    assert_eq!(store.retained_bytes(), JPEG.len() + rebuilt.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_listing_no_derived_capability_offers_and_locks_nothing() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: persistent_route(image_model(), window()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: false,
+    })
+    .await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|rows| rows.iter().all(|row| row.derived.is_none()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_grant_change_offers_no_earlier_derived_asset() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image"],
+        second_output: None,
+        retention: None,
+        prompt_check: None,
+        declared: true,
+    })
+    .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the narrowed grant no longer sees chat-asset:1"
+    );
+    assert_eq!(requests[0][0].derived.as_deref(), Some([].as_slice()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_conversation_under_one_grant_keeps_its_inventory_and_reuses() {
+    let (requests, _) = derived_two_turns(DerivedTurns {
+        route: route(image_model()),
+        second_listing: vec!["convert.image", "extra.read"],
+        second_output: None,
+        retention: None,
+        prompt_check: Some("derived from chat-asset:1"),
+        declared: true,
+    })
+    .await;
+    let [_, repeated] = requests.as_slice() else {
+        panic!("expected two runs, saw {requests:?}");
+    };
+    assert_eq!(repeated[0].derived.as_ref().map(Vec::len), Some(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
     use crate::transport::whatsapp::tests_media::{MediaPeer, admitted_photo};
-    for routed in [true, false] {
+    for (routed, mime) in [
+        (true, "image/png"),
+        (false, "image/png"),
+        (true, "image/heic"),
+        (false, "image/heic"),
+    ] {
         let peer = MediaPeer::new(|_, _| {
             panic!("denied or unrouted photo must fetch no metadata or bytes")
         })
         .await;
-        let (transport, inbound) = admitted_photo(&peer.origin, "image/png", None).await;
+        let (transport, inbound) = admitted_photo(&peer.origin, mime, None).await;
+        assert_eq!(inbound.assets.len(), 1);
         let directory = temporary();
         let (broker, mut observed) = stub_broker(
             directory.path(),
@@ -17431,24 +18048,340 @@ async fn unauthorized_and_unrouted_whatsapp_photos_fetch_nothing() {
                 BrokerRequest::Capabilities { .. }
             ));
         } else {
-            let mut sessions = tokio::task::JoinSet::new();
-            crate::dispatch(
-                &runner,
-                &Arc::new(RoutingTable::default()),
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &[],
-                &mut sessions,
-                &mut crate::collection::Collector::new(&[], 4),
-                &mut crate::follow::Debounce::default(),
-                inbound,
-            );
-            assert!(sessions.is_empty());
+            let routes = Arc::new(RoutingTable::default());
+            let mut dispatcher = Dispatcher::new(&runner, &routes);
+            dispatcher.dispatch(&[], inbound);
+            assert!(dispatcher.sessions.is_empty());
             assert!(observed.try_recv().is_err());
         }
         assert_eq!(models.requests(), 0);
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_whatsapp_heic_or_heif_upload_resolves_to_an_original_chat_asset() {
+    use crate::transport::whatsapp::tests_media::{
+        HEIC, MediaPeer, admitted, bytes_reply, document_webhook, metadata, photo_webhook,
+    };
+    use dekopon_agent::attachment::ChatAssetSource as _;
+
+    for (mime, file) in [("image/heic", "photo.heic"), ("image/heif", "photo.heif")] {
+        for webhook in [
+            photo_webhook(mime, Some("Convert this")),
+            document_webhook(
+                json!({"id":"789", "mime_type":mime, "caption":"Convert this",
+                "filename":format!("../../{file}")}),
+            ),
+        ] {
+            let peer = MediaPeer::new(move |origin, index| match index {
+                0 => metadata(origin, mime, HEIC),
+                1 => bytes_reply(HEIC),
+                _ => panic!("one metadata and one download request"),
+            })
+            .await;
+            let (transport, inbound) = admitted(&peer.origin, &webhook).await;
+            assert_eq!(inbound.input_refusal, None);
+            assert_eq!(inbound.text, "Convert this");
+            assert_eq!(inbound.assets.len(), 1);
+            assert_eq!(inbound.assets[0].name, file);
+            assert!(peer.requests.lock().is_empty(), "admission must be lazy");
+
+            let store = Arc::new(asset_store());
+            let key = private_conversation_key("wa", "one", "drn:whatsapp:number::15550000001");
+            let access = AssetAccess::one_shot(key, String::new());
+            let registered = store.assets_for_access(&access, inbound.assets, Instant::now());
+            let [id] = registered.arrived[..] else {
+                panic!("one registered asset");
+            };
+            let assets = SessionAssets::new(
+                store,
+                access,
+                transport.asset_fetcher(),
+                tokio::runtime::Handle::current(),
+                false,
+            );
+            let input = assets
+                .resolve_input(id)
+                .await
+                .expect("provider reads original");
+            assert_eq!(input.row.id, id);
+            assert_eq!(input.row.origin, "chat");
+            assert_eq!(input.row.content_type, mime);
+            assert_eq!(input.row.bytes, Some(HEIC.len() as u64));
+            assert_eq!(input.blob.read().unwrap(), HEIC);
+            {
+                let requests = peer.requests.lock();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].path, "/v25.0/789?phone_number_id=456");
+                assert_eq!(
+                    requests[1].path,
+                    "/whatsapp_business/attachments/?mid=789&signed=URL_SENTINEL"
+                );
+                for request in requests.iter() {
+                    assert_eq!(request.headers["authorization"], "Bearer TOKEN_SENTINEL");
+                }
+            }
+            peer.finish().await;
+        }
+    }
+}
+
+fn fetch_asset_call(id: u64) -> AssistantTurn {
+    AssistantTurn::new(
+        Some(String::new()),
+        vec![ModelToolCall {
+            id: "asset-call".into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: "fetch_chat_asset".to_owned(),
+                arguments: json!({ "id": id }).to_string(),
+            },
+        }],
+        None,
+    )
+}
+
+fn model_files(models: &ModelScript, index: usize) -> Vec<(String, String, Vec<u8>)> {
+    models.prompts.lock()[index]
+        .iter()
+        .filter_map(ModelMessage::parts)
+        .flatten()
+        .filter_map(|part| match part {
+            dekopon_model::model::ContentPart::File { name, mime, data } => Some((
+                name.clone(),
+                mime.clone(),
+                data.read().expect("file lease reads"),
+            )),
+            dekopon_model::model::ContentPart::Text(_)
+            | dekopon_model::model::ContentPart::Image { .. } => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whatsapp_pdf_reaches_the_model_as_a_file_part_with_its_bytes_name_and_mime() {
+    use crate::transport::whatsapp::tests_media::{
+        MediaPeer, PDF, admitted, bytes_reply, document_webhook, metadata,
+    };
+    for captioned in [true, false] {
+        let peer = MediaPeer::new(|origin, index| match index {
+            0 => metadata(origin, "application/pdf", PDF),
+            1 => bytes_reply(PDF),
+            _ => panic!("one metadata and one download request"),
+        })
+        .await;
+        let mut document =
+            json!({"id":"789", "mime_type":"application/pdf", "filename":"invoice.pdf"});
+        if captioned {
+            document["caption"] = json!("What is the total?");
+        }
+        let (transport, upload) = admitted(&peer.origin, &document_webhook(document)).await;
+        let directory = temporary();
+        let capabilities = || {
+            ResponseEnvelope::capabilities(
+                vec![capability("cli-probe.upper")],
+                Vec::new(),
+                BTreeMap::new(),
+            )
+        };
+        let (broker, _observed) =
+            stub_broker(directory.path(), vec![capabilities(), capabilities()]).await;
+        let models = ModelScript::new(if captioned {
+            vec![fetch_asset_call(1), answer("The total is 4,217.50.")]
+        } else {
+            vec![
+                answer("Received invoice.pdf."),
+                fetch_asset_call(1),
+                answer("The total is 4,217.50."),
+            ]
+        });
+        let mut runner = runner(broker, Arc::clone(&models), 4);
+        Arc::get_mut(&mut runner)
+            .expect("unique runner")
+            .asset_fetchers
+            .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+        let mut route = persistent_route(model_config(), window());
+        route.transport = "wa".to_owned();
+        let driver = Arc::new(RecordingDriver::default());
+        let mut turns = vec![upload.clone()];
+        if !captioned {
+            let mut question = upload.clone();
+            question.assets.clear();
+            question.text = "What is the total?".to_owned();
+            question.message_id = MessageId::Native("wamid.question".to_owned());
+            turns.push(question);
+        }
+        for message in turns {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let read = models.requests() - 1;
+        assert_eq!(
+            model_files(&models, read),
+            [(
+                "invoice.pdf".to_owned(),
+                "application/pdf".to_owned(),
+                PDF.to_vec()
+            )]
+        );
+        assert!(tool_message(&models, read).contains("follows in the next message"));
+        assert_eq!(
+            driver.replies().last().map(String::as_str),
+            Some("The total is 4,217.50.")
+        );
+        assert_eq!(peer.requests.lock().len(), 2);
+        peer.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whatsapp_pdf_fetch_refusal_tells_the_model_its_cause_and_sends_no_file() {
+    use crate::transport::whatsapp::tests_media::{
+        MediaPeer, PDF, admitted, bytes_reply, document_webhook, json_reply, metadata,
+    };
+    use axum::{http::StatusCode, response::IntoResponse as _};
+    const LIMIT: usize = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
+    for (case, requests, expected) in [
+        (
+            "advertised",
+            1,
+            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+        ),
+        (
+            "streamed",
+            2,
+            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+        ),
+        (
+            "signature",
+            2,
+            "chat-asset:1 cannot be opened: the downloaded file is not the type it was sent as.",
+        ),
+        (
+            "not-found",
+            1,
+            "chat-asset:1 is unavailable: platform-gone: the platform no longer allows this attachment to be downloaded.",
+        ),
+        (
+            "download-refused",
+            2,
+            "chat-asset:1 could not be downloaded: WhatsApp answered HTTP 403.",
+        ),
+    ] {
+        let peer = MediaPeer::new(move |origin, index| match (case, index) {
+            ("advertised", 0) => json_reply(json!({"id":"789", "mime_type":"application/pdf",
+                "file_size": LIMIT + 1,
+                "url": format!("{origin}/whatsapp_business/attachments/?signed=URL_SENTINEL")})),
+            ("not-found", 0) => (StatusCode::NOT_FOUND, "raw body").into_response(),
+            (_, 0) => metadata(origin, "application/pdf", PDF),
+            ("streamed", 1) => bytes_reply(&vec![b'%'; LIMIT + 1]),
+            ("signature", 1) => bytes_reply(&vec![b'X'; PDF.len()]),
+            ("download-refused", 1) => (StatusCode::FORBIDDEN, "raw body").into_response(),
+            _ => panic!("no request after a refusal"),
+        })
+        .await;
+        let document = json!({"id":"789", "mime_type":"application/pdf", "caption":"Total?"});
+        let (transport, upload) = admitted(&peer.origin, &document_webhook(document)).await;
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([fetch_asset_call(1), answer("I could not read it.")]);
+        let mut runner = runner(broker, Arc::clone(&models), 4);
+        Arc::get_mut(&mut runner)
+            .expect("unique runner")
+            .asset_fetchers
+            .insert("wa".to_owned(), transport.asset_fetcher().expect("fetcher"));
+        let mut route = route(model_config());
+        route.transport = "wa".to_owned();
+        run_session(runner, route, upload, Arc::new(RecordingDriver::default())).await;
+        assert_eq!(tool_message(&models, 1), expected, "{case}");
+        assert!(model_files(&models, 1).is_empty(), "{case}");
+        assert_eq!(peer.requests.lock().len(), requests, "{case}");
+        peer.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
+    use crate::transport::whatsapp::tests_media::{MediaPeer, admitted, message_webhook};
+    let cases = [
+        (
+            "document",
+            json!({"id":"789", "mime_type":"application/msword", "caption":"read"}),
+        ),
+        (
+            "sticker",
+            json!({"id":"789", "mime_type":"image/webp", "animated":false}),
+        ),
+        (
+            "location",
+            json!({"latitude":1.5, "longitude":2.5, "name":"somewhere"}),
+        ),
+        (
+            "contacts",
+            json!([{"name":{"formatted_name":"A Person"}, "phones":[{"phone":"+15550000002"}]}]),
+        ),
+        (
+            "image",
+            json!({"id":"789", "mime_type":"image/webp", "caption":"edit"}),
+        ),
+        (
+            "image",
+            json!({"id":"789", "mime_type":"image/gif", "caption":"edit"}),
+        ),
+    ];
+    for (kind, body) in cases {
+        for routed in [true, false] {
+            let peer = MediaPeer::new(|_, _| panic!("a refused message is never fetched")).await;
+            let (_transport, message) =
+                admitted(&peer.origin, &message_webhook(kind, body.clone())).await;
+            let directory = temporary();
+            let mut doc = document(directory.path());
+            doc["transports"][0] = json!({
+                "name": "wa", "kind": "whatsappCloudApi", "appSecretEnv": "APP",
+                "verifyTokenEnv": "VERIFY", "accessTokenEnv": "ACCESS", "bind": "127.0.0.1:9080",
+                "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456",
+                "graphApiVersion": "v25.0"
+            });
+            doc["routes"][0]["transport"] = json!("wa");
+            let routes = if routed {
+                let config = resolved(directory.path(), &doc).await;
+                Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
+            } else {
+                Arc::new(RoutingTable::default())
+            };
+            let (broker, mut observed) = stub_broker(directory.path(), Vec::new()).await;
+            let models = ModelScript::forbidden();
+            let runner = runner(broker, Arc::clone(&models), 4);
+            let driver = Arc::new(RecordingDriver::default());
+            let drivers =
+                BTreeMap::from([("wa".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+            let mut dispatcher = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+            dispatcher.dispatch(&[], message);
+            while dispatcher.sessions.join_next().await.is_some() {}
+            assert_eq!(
+                driver.replies(),
+                if routed {
+                    vec![
+                        "I can accept text, PDFs, and PNG, JPEG, HEIC, or HEIF images. Please resend in one of those formats."
+                            .to_owned(),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                "{kind} {body} routed={routed}"
+            );
+            assert_eq!(models.requests(), 0);
+            assert!(observed.try_recv().is_err());
+            peer.finish().await;
+        }
     }
 }
 
@@ -17460,22 +18393,20 @@ async fn whatsapp_asset_numbers_cannot_cross_conversations_or_retired_generation
     let (transport, inbound) = admitted_photo(&peer.origin, "image/png", None).await;
     let store = Arc::new(asset_store());
     let conversations = ConversationStore::new(8);
-    let key = private_conversation_key("wa", "one", "whatsapp.15550000001");
-    let seed = conversations.begin(
+    let key = private_conversation_key("wa", "one", "drn:whatsapp:number::15550000001");
+    let seed = begin_owned(
+        &conversations,
         &key,
         &granted(&["gpt-image.edit"]),
-        window(),
-        crate::conversation::Seed::Owned(None),
         Instant::now(),
     );
     let registered = store.assets_for_access(&seed.assets, inbound.assets, Instant::now());
     assert_eq!(registered.arrived, vec![1]);
     let accesses = [
-        AssetAccess::one_shot(private_conversation_key(
-            "wa",
-            "other",
-            "whatsapp.15550000001",
-        )),
+        AssetAccess::one_shot(
+            private_conversation_key("wa", "other", "drn:whatsapp:number::15550000001"),
+            String::new(),
+        ),
         seed.assets.clone(),
     ];
     assert!(
@@ -17552,15 +18483,8 @@ fn whatsapp_debounce_is_unsigned_strict_and_defaults_to_five_seconds() {
 #[tokio::test(flavor = "multi_thread")]
 async fn photo_burst_three_references_and_edit_prompt_make_one_authorized_model_turn() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Edited together.")]);
     let driver = Arc::new(RecordingDriver::default());
     let mut collector = burst_collector(None);
@@ -17663,15 +18587,8 @@ async fn photo_burst_serve_flushes_after_quiet_interval_with_one_lead_reply() {
     doc["models"][0]["modalities"] = json!(["image"]);
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("One answer.")]);
     let driver = Arc::new(RecordingDriver::default());
     let drivers = Arc::new(BTreeMap::from([(
@@ -17727,7 +18644,10 @@ async fn photo_burst_serve_flushes_after_quiet_interval_with_one_lead_reply() {
         tokio::task::yield_now().await;
     }
     shutdown.send(()).unwrap();
-    assert_eq!(service.await.unwrap(), crate::ServeOutcome::Shutdown);
+    assert!(matches!(
+        service.await.unwrap(),
+        crate::ServeOutcome::Shutdown
+    ));
     assert_eq!(models.requests(), 1);
     assert_eq!(driver.replies(), ["One answer."]);
     let prompt = models
@@ -17743,46 +18663,27 @@ async fn photo_burst_serve_flushes_after_quiet_interval_with_one_lead_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn photo_burst_dispatch_stop_disposes_owned_pending_input_without_starting_a_session() {
     let directory = temporary();
-    let (runner, routes) = idle_routing_loop(directory.path()).await;
+    let (runner, routes) = halting_routing_loop(directory.path()).await;
     let driver = Arc::new(RecordingDriver::default());
     let drivers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut collector = burst_collector(None);
-    let mut sessions = tokio::task::JoinSet::new();
-    let identities = BTreeMap::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_drivers(drivers)
+        .with_collector(burst_collector(None));
     let stop_words = vec!["stop".to_owned()];
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        &stop_words,
-        &mut sessions,
-        &mut collector,
-        &mut crate::follow::Debounce::default(),
-        burst_photo(""),
-    );
-    assert!(collector.deadline().is_some());
-    assert!(sessions.is_empty());
+    dispatcher.dispatch(&stop_words, burst_photo(""));
+    assert!(dispatcher.collector.deadline().is_some());
+    assert!(dispatcher.sessions.is_empty());
     let mut stop = burst_photo("stop");
     stop.assets.clear();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        &stop_words,
-        &mut sessions,
-        &mut collector,
-        &mut crate::follow::Debounce::default(),
-        stop,
-    );
-    assert!(collector.deadline().is_none());
-    while let Some(result) = sessions.join_next().await {
+    dispatcher.dispatch(&stop_words, stop);
+    assert!(dispatcher.collector.deadline().is_none());
+    while let Some(result) = dispatcher.sessions.join_next().await {
         result.unwrap();
     }
-    assert_eq!(driver.replies(), [crate::session::STOPPED_REPLY]);
+    assert_eq!(driver.replies(), [HALTED]);
     assert!(
-        collector
+        dispatcher
+            .collector
             .take_due(tokio::time::Instant::now() + Duration::from_secs(60))
             .is_empty()
     );
@@ -17795,15 +18696,8 @@ async fn pending_batch_stop_acknowledges_normal_completion_but_not_an_owned_stop
         let config = resolved(directory.path(), &document(directory.path())).await;
         let routes =
             Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-        let (broker, _observed) = stub_broker(
-            directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )],
-        )
-        .await;
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
         let model = BlockedModel::new("the earlier answer");
         let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
         let earlier = Arc::new(ParkedReplyDriver::default());
@@ -17834,27 +18728,18 @@ async fn pending_batch_stop_acknowledges_normal_completion_but_not_an_owned_stop
             "dev".to_owned(),
             Arc::clone(&acknowledgments) as Arc<dyn ChatDriver>,
         )]);
-        let mut collector = burst_collector(None);
-        let mut sessions = tokio::task::JoinSet::new();
+        let mut dispatcher = Dispatcher::new(&runner, &routes)
+            .with_drivers(drivers)
+            .with_collector(burst_collector(None));
         for text in ["", "stop", "stop"] {
             let mut input = burst_photo(text);
             if !text.is_empty() {
                 input.assets.clear();
             }
-            crate::dispatch(
-                &runner,
-                &routes,
-                &BTreeMap::new(),
-                &drivers,
-                &["stop".into()],
-                &mut sessions,
-                &mut collector,
-                &mut crate::follow::Debounce::default(),
-                input,
-            );
+            dispatcher.dispatch(&["stop".into()], input);
         }
-        assert!(collector.deadline().is_none());
-        while let Some(result) = sessions.join_next().await {
+        assert!(dispatcher.collector.deadline().is_none());
+        while let Some(result) = dispatcher.sessions.join_next().await {
             result.unwrap();
         }
         assert_eq!(
@@ -17882,7 +18767,8 @@ async fn pending_batch_stop_acknowledges_normal_completion_but_not_an_owned_stop
             }]
         );
         assert!(
-            collector
+            dispatcher
+                .collector
                 .take_due(tokio::time::Instant::now() + Duration::from_secs(60))
                 .is_empty()
         );
@@ -17974,11 +18860,13 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
             handle: Some("test_bot".into()),
         },
     )]);
-    let mut collector = crate::collection::Collector::new(&[], 4);
-    let mut sessions = tokio::task::JoinSet::new();
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(identities)
+        .with_drivers(drivers);
     let mut member = burst_photo("");
     member.transport_kind = dekopon_broker_protocol::ChatTransportKind::Telegram;
-    member.subject = ExternalSubject::telegram("123456").unwrap();
+    member.subject = dekopon_core::AttestedSubject::one(Subject::telegram_user("123456").unwrap())
+        .expect("one-form subject");
     member.conversation = Conversation {
         kind: ConversationKind::Thread,
         container: None,
@@ -17991,39 +18879,23 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
         reply_to: Some(1),
         message_thread_id: Some(42),
     };
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        &[],
-        &mut sessions,
-        &mut collector,
-        &mut crate::follow::Debounce::default(),
-        member.clone(),
-    );
-    assert!(collector.deadline().is_none());
+    dispatcher.dispatch(&[], member.clone());
+    assert!(dispatcher.collector.deadline().is_none());
     let mut lead = member.clone();
     lead.text = "@test_bot edit these references".into();
-    crate::dispatch(
-        &runner,
-        &routes,
-        &identities,
-        &drivers,
-        &[],
-        &mut sessions,
-        &mut collector,
-        &mut crate::follow::Debounce::default(),
-        lead,
-    );
-    assert!(collector.deadline().is_some());
+    dispatcher.dispatch(&[], lead);
+    assert!(dispatcher.collector.deadline().is_some());
     let route = routes.route(&member).expect("bound topic route").clone();
     let identity = |message: &InboundMessage| crate::collection::RouteIdentity::of(&route, message);
-    assert!(collector.is_native_continuation(&identity(&member), &member));
+    assert!(
+        dispatcher
+            .collector
+            .is_native_continuation(&identity(&member), &member)
+    );
     let mut other = route.clone();
     other.agent = "other".parse().unwrap();
     assert!(
-        !collector.is_native_continuation(
+        !dispatcher.collector.is_native_continuation(
             &crate::collection::RouteIdentity::of(&other, &member),
             &member
         ),
@@ -18032,22 +18904,20 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
     for axis in 0..3 {
         let mut outsider = member.clone();
         match axis {
-            0 => outsider.subject = ExternalSubject::telegram("654321").unwrap(),
+            0 => {
+                outsider.subject =
+                    dekopon_core::AttestedSubject::one(Subject::telegram_user("654321").unwrap())
+                        .expect("one-form subject")
+            }
             1 => outsider.native_group = Some("other-group".into()),
             _ => outsider.conversation.thread = Some("43".into()),
         }
-        assert!(!collector.is_native_continuation(&identity(&outsider), &outsider));
-        crate::dispatch(
-            &runner,
-            &routes,
-            &identities,
-            &drivers,
-            &[],
-            &mut sessions,
-            &mut collector,
-            &mut crate::follow::Debounce::default(),
-            outsider,
+        assert!(
+            !dispatcher
+                .collector
+                .is_native_continuation(&identity(&outsider), &outsider)
         );
+        dispatcher.dispatch(&[], outsider);
     }
     for id in [2, 3] {
         member.message_id = MessageId::Native(id.to_string());
@@ -18056,20 +18926,15 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
             reply_to: Some(id),
             message_thread_id: Some(42),
         };
-        crate::dispatch(
-            &runner,
-            &routes,
-            &identities,
-            &drivers,
-            &[],
-            &mut sessions,
-            &mut collector,
-            &mut crate::follow::Debounce::default(),
-            member.clone(),
-        );
+        dispatcher.dispatch(&[], member.clone());
     }
-    assert!(sessions.is_empty(), "collection starts no effects");
-    let ready = collector.take_due(collector.deadline().unwrap());
+    assert!(
+        dispatcher.sessions.is_empty(),
+        "collection starts no effects"
+    );
+    let ready = dispatcher
+        .collector
+        .take_due(dispatcher.collector.deadline().unwrap());
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].assets.len(), 3);
     assert_eq!(ready[0].constituents.len(), 3);
@@ -18082,7 +18947,9 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
         }
     );
     assert!(
-        !collector.is_native_continuation(&identity(&member), &member),
+        !dispatcher
+            .collector
+            .is_native_continuation(&identity(&member), &member),
         "sealed group cannot lend addressing"
     );
 }
@@ -18223,7 +19090,7 @@ async fn fatal_transport_supervision_bounds_the_drain_of_a_parked_session() {
     )
     .await
     .expect("fatal exit cannot await a parked reply forever");
-    assert_eq!(outcome, crate::ServeOutcome::Shutdown);
+    assert!(matches!(outcome, crate::ServeOutcome::Shutdown));
     assert!(matches!(
         terminal,
         Err(crate::GatewaydError::TransportConnect { .. })
@@ -18293,9 +19160,84 @@ async fn queued_mp4_delivers_on_empty_text_but_not_when_the_model_fails_before_r
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply() {
+    use crate::transport::whatsapp::tests_media::{MediaPeer, accepted, admitted, message_webhook};
+    for (mime, bytes, refusal) in [
+        (
+            "image/gif",
+            &include_bytes!("../tests/fixtures/media/cat-gallop-animated.gif")[..],
+            "WhatsApp has no GIF type. Ask the user for an MP4 copy of chat-asset:1.",
+        ),
+        (
+            "image/webp",
+            &include_bytes!("../tests/fixtures/media/cat-gallop-animated.webp")[..],
+            "WhatsApp cannot send WebP replies. Ask the user for an MP4 copy of chat-asset:1.",
+        ),
+    ] {
+        let peer = MediaPeer::new(|_, index| {
+            assert_eq!(index, 0, "only the agent's text reply is posted");
+            accepted()
+        })
+        .await;
+        let (transport, message) = admitted(
+            &peer.origin,
+            &message_webhook("text", json!({"body":"Send the cat"})),
+        )
+        .await;
+        let directory = temporary();
+        let (broker, _observed) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(upper_proposal("create")),
+                asset_response(bytes, mime),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text create"),
+            script_call("probe upper --text send"),
+            answer("Please send an MP4 copy."),
+        ]);
+        let mut route = route(model_config());
+        route.transport = "wa".to_owned();
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            route,
+            message,
+            transport.driver(),
+        )
+        .await;
+        assert!(
+            tool_message(&models, 2)
+                .lines()
+                .any(|line| line == format!("[gateway: chat-asset:1 was not queued: {refusal}]"))
+        );
+        {
+            let requests = peer.requests.lock();
+            let [request] = requests.as_slice() else {
+                panic!("only the text reply should reach WhatsApp");
+            };
+            assert_eq!(request.path, "/v25.0/456/messages");
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["type"], "text");
+            assert_eq!(
+                body["text"]["body"]
+                    .as_str()
+                    .and_then(|text| text.lines().next()),
+                Some("Please send an MP4 copy.")
+            );
+        }
+        peer.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_once() {
     const NOTICE: &str = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
-    const OTHER_SUBJECT: &str = "tel.16035550100";
+    const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     for memory in [window(), shared_window()] {
         let directory = temporary();
         let (broker, _observed) = stub_broker_assets(
@@ -18401,6 +19343,8 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
 
 #[path = "tests/attribution.rs"]
 mod attribution;
+#[path = "tests/durable_store.rs"]
+mod durable_store;
 mod github_burst;
 #[path = "tests/github_http_invocation.rs"]
 mod github_http_invocation;
@@ -18410,6 +19354,8 @@ mod github_invocation;
 mod jobs_burn_in;
 #[path = "tests/jobs_e2e.rs"]
 mod jobs_e2e;
+#[path = "tests/late_forward.rs"]
+mod late_forward;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 #[path = "tests/memory_notice.rs"]
@@ -18418,13 +19364,23 @@ mod participants;
 mod pull_request_links;
 #[path = "tests/reload_evidence.rs"]
 mod reload_evidence;
+#[path = "tests/reload_watch.rs"]
+mod reload_watch;
+#[path = "tests/reply_attachments.rs"]
+mod reply_attachments;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;
+#[path = "tests/slack_room_journal.rs"]
+mod slack_room_journal;
+mod slack_room_stop;
+mod slack_sender;
 #[path = "tests/steering.rs"]
 mod steering;
 #[path = "tests/steering_e2e.rs"]
 mod steering_e2e;
 mod subscriptions;
+#[path = "tests/task_time.rs"]
+mod task_time;
 mod wake_reason;
 #[path = "tests/wakes.rs"]
 mod wakes;
@@ -18461,6 +19417,7 @@ fn journaled_runner(
         asset_fetchers: HashMap::new(),
         thread_ownership: HashMap::new(),
         wakes: None,
+        durable: None,
         jobs: Arc::new(crate::jobs::Jobs::new(
             crate::config::DEFAULT_MAX_JOBS,
             Arc::clone(&thread_owner),
@@ -18477,7 +19434,11 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
-        .stay_and_write(&fixture.key, SystemTime::now())
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
         .unwrap();
     fixture.table.leave(&fixture.key).unwrap();
     let directory = &fixture.directory;
@@ -18531,14 +19492,6 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     let leg = dekopon_agent::BrokerLeg::connect(client, Some(claim.clone()))
         .await
         .unwrap();
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            &fixture.directory.path().join("journal"),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
     let table = Arc::clone(&fixture.table);
     let key = crate::follow::follow_key(
         &route.transport,
@@ -18546,8 +19499,11 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
         &route.conversation,
         &message.conversation.key(),
     );
-    let invoker =
-        crate::follow::FollowInvoker::new(leg, Some((Arc::clone(&table), key.clone(), 0)));
+    let home = follow_home(&message);
+    let invoker = crate::follow::FollowInvoker::new(
+        leg,
+        Some((Arc::clone(&table), key.clone(), home.clone(), 0)),
+    );
     let pending = invoker.pending_follows();
     let result = tokio::task::spawn_blocking(move || {
         let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -18585,7 +19541,7 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
         panic!("broker did not receive an invocation")
     };
     let actual = attestation.expect("invocation carries its chat attestation");
-    assert_eq!(actual.subject, claim.subject);
+    assert_eq!(actual.subjects.name(), claim.subjects.name());
     assert_eq!(actual.agent, claim.agent);
     assert_eq!(actual.scope, claim.scope);
     assert!(actual.binds(&invocation.id));
@@ -18597,9 +19553,20 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     for follow in std::mem::take(&mut *pending.lock()) {
         follow.write();
     }
+    let crate::follow::FollowHome::Conversation(home) = home else {
+        unreachable!("a parsed transport has a conversation home")
+    };
+    let persisted = fixture
+        .store
+        .snapshot_for_test(&home)
+        .expect("the follow persisted");
+    let follows = persisted
+        .follows
+        .into_iter()
+        .map(|row| (crate::follow::FollowHome::Conversation(home.clone()), row))
+        .collect();
     assert!(matches!(
-        crate::follow::FollowTable::load(journal)
-            .unwrap()
+        crate::follow::FollowTable::restored(None, follows, SystemTime::now())
             .ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Active { .. }
     ));
@@ -18612,7 +19579,6 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
 )]
 async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let directory = temporary();
-    let journal_dir = temporary();
     let mut broker = dekopon_test_support::BrokerFixture::answering(
         directory.path(),
         [
@@ -18653,31 +19619,32 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
         4,
     ))
     .unwrap();
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let mut route = route(model_config());
     route.follow = true;
-    let mut inbound = message_from("tel.16034700183", "check hello");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    let mut inbound = message_from("drn:tel:number::16034700183", "check hello");
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
         &route.conversation,
         &inbound.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
     runner.follow = Some(table);
     let driver = Arc::new(RecordingDriver::default());
     let runner = Arc::new(runner);
-    let mut owner = message_from("tel.16034700182", "owner invites another speaker");
-    owner.message_id = MessageId::Follow("owner-id".into());
+    let mut owner = message_from(
+        "drn:tel:number::16034700182",
+        "owner invites another speaker",
+    );
+    owner.message_id = MessageId::Follow("owner-id".into(), 0);
     for speaker in [owner.clone(), inbound.clone()] {
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -18703,7 +19670,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     else {
         panic!("owner turn must open its own leg: {previous:?}");
     };
-    assert_eq!(owner_claim.subject, owner.subject);
+    assert_eq!(owner_claim.subjects, owner.subject);
     assert_eq!(
         owner_claim.scope.as_ref().unwrap().trigger,
         dekopon_broker_protocol::Trigger::Message
@@ -18715,7 +19682,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     else {
         panic!("first request must open the speaker's leg: {capabilities:?}");
     };
-    assert_eq!(claim.subject, inbound.subject);
+    assert_eq!(claim.subjects, inbound.subject);
     assert_eq!(
         claim.scope.as_ref().unwrap().trigger,
         dekopon_broker_protocol::Trigger::Message
@@ -18730,7 +19697,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     else {
         panic!("unlisted command is resolved without invocation: {unlisted:?}");
     };
-    assert_eq!(unlisted_claim.subject, inbound.subject);
+    assert_eq!(unlisted_claim.subjects, inbound.subject);
     assert_eq!(
         unlisted_claim.scope.as_ref().unwrap().trigger,
         dekopon_broker_protocol::Trigger::Message
@@ -18752,7 +19719,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     else {
         panic!("second request must resolve the named command: {command:?}");
     };
-    assert_eq!(claim.subject, inbound.subject);
+    assert_eq!(claim.subjects, inbound.subject);
     assert_eq!(
         claim.scope.as_ref().unwrap().trigger,
         dekopon_broker_protocol::Trigger::Message
@@ -18787,7 +19754,6 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         ),
     ] {
         let directory = temporary();
-        let journal_dir = temporary();
         let mut broker =
             dekopon_test_support::BrokerFixture::answering(directory.path(), [response]);
         let resolved = ResolvedBroker {
@@ -18797,26 +19763,24 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         };
         let models = ModelScript::forbidden();
         let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
-        let journal = Arc::new(
-            crate::journal::Journal::open(
-                journal_dir.path(),
-                Duration::from_secs(7 * 86400),
-                Duration::from_secs(7 * 86400),
-            )
-            .unwrap(),
-        );
-        let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
         let mut route = route(model_config());
         route.follow = true;
-        let mut inbound = message_from("tel.16034700183", "ambient sentinel");
-        inbound.message_id = MessageId::Follow("native-id".into());
+        let mut inbound = message_from("drn:tel:number::16034700183", "ambient sentinel");
+        inbound.message_id = MessageId::Follow("native-id".into(), 0);
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
             &route.conversation,
             &inbound.conversation.key(),
         );
-        table.stay_and_write(&key, SystemTime::now()).unwrap();
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+            .unwrap();
         runner.follow = Some(table);
         let driver = Arc::new(RecordingDriver::default());
         tokio::time::timeout(
@@ -18835,7 +19799,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         let request = broker.request().await;
         assert!(
             matches!(request.request, BrokerRequest::Capabilities { attestation: Some(ref claim) }
-                if claim.subject == inbound.subject
+                if claim.subjects == inbound.subject
                     && claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Message)),
             "{label}"
         );
@@ -18849,7 +19813,6 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
 #[tokio::test(flavor = "current_thread")]
 async fn an_inactive_follow_turn_records_only_category_metadata() {
     let directory = temporary();
-    let journal_dir = temporary();
     let (capture, _guard) = capture_spans();
     let mut broker = dekopon_test_support::BrokerFixture::answering(directory.path(), []);
     let resolved = ResolvedBroker {
@@ -18859,19 +19822,15 @@ async fn an_inactive_follow_turn_records_only_category_metadata() {
     };
     let models = ModelScript::forbidden();
     let mut runner = Arc::into_inner(runner(resolved, Arc::clone(&models), 4)).unwrap();
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
-    runner.follow = Some(Arc::new(crate::follow::FollowTable::load(journal).unwrap()));
+    runner.follow = Some(Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    )));
     let mut route = route(model_config());
     route.follow = true;
-    let mut inbound = message_from("tel.16034700183", "private payload sentinel");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    let mut inbound = message_from("drn:tel:number::16034700183", "private payload sentinel");
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(runner),
@@ -18936,31 +19895,40 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
         decline_reply(),
     ]);
     let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let store = durable_store(journal_dir.path());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        Some(Arc::clone(&store)),
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let mut route = route(model_config());
     route.follow = true;
     route.limits.max_steps = 2;
     let mut inbound = message("work and leave");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
         &route.conversation,
         &inbound.conversation.key(),
     );
+    let home = follow_home(&inbound);
     table
-        .stay_and_write(&key, SystemTime::now() - Duration::from_secs(3600))
+        .stay_and_write(
+            &key,
+            home.clone(),
+            SystemTime::now() - Duration::from_secs(3600),
+        )
         .unwrap();
-    let marker = journal_dir.path().join(format!("{key}.followed"));
-    let original = fs::read(&marker).unwrap();
+    let crate::follow::FollowHome::Conversation(home) = home else {
+        unreachable!("a parsed transport has a conversation home")
+    };
+    let persisted = |store: &crate::store::DurableStore| {
+        store
+            .snapshot_for_test(&home)
+            .map(|snapshot| serde_json::to_value(snapshot.follows).unwrap())
+    };
+    let original = persisted(&store);
     runner.follow = Some(Arc::clone(&table));
     let driver = Arc::new(FarewellOrderDriver {
         table: Arc::clone(&table),
@@ -18987,7 +19955,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
         );
     }
     assert_eq!(
-        fs::read(&marker).unwrap(),
+        persisted(&store),
         original,
         "a failed turn cannot refresh its ticket"
     );
@@ -19028,6 +19996,13 @@ struct FarewellOrderDriver {
 
 #[async_trait]
 impl ChatDriver for FarewellOrderDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         _target: &ReplyTarget,
@@ -19067,26 +20042,24 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     .await;
     let models = ModelScript::new([script_call("follow leave"), answer("Farewell.")]);
     let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
-    let journal = Arc::new(
-        crate::journal::Journal::open(
-            journal_dir.path(),
-            Duration::from_secs(7 * 86400),
-            Duration::from_secs(7 * 86400),
-        )
-        .unwrap(),
-    );
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     let mut route = route(model_config());
     route.follow = true;
     let mut inbound = message("leaving");
-    inbound.message_id = MessageId::Follow("native-id".into());
+    inbound.message_id = MessageId::Follow("native-id".into(), 0);
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
         &route.conversation,
         &inbound.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
     runner.follow = Some(Arc::clone(&table));
     let driver = Arc::new(FarewellOrderDriver {
         table: Arc::clone(&table),
@@ -19149,21 +20122,28 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
         Arc::new(ModelScript::new([answer("unused")])),
         journal_dir.path(),
     );
-    let journal = Arc::clone(runner.journal.as_ref().unwrap());
-    let table = Arc::new(crate::follow::FollowTable::load(journal).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
     Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&table));
     let mut route = route(model_config());
     route.follow = true;
     let first = message("hello");
     let mut second = message("hello from another speaker");
-    second.subject = "tel.16034700183".parse().unwrap();
+    second.subject =
+        dekopon_core::AttestedSubject::one("drn:tel:number::16034700183".parse().expect("subject"))
+            .unwrap();
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
         &route.conversation,
         &first.conversation.key(),
     );
-    table.stay_and_write(&key, SystemTime::now()).unwrap();
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
     assert!(matches!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Active { .. }
@@ -19172,7 +20152,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
         &route.agent,
         &route.transport,
         &second.conversation,
-        Some(&second.subject),
+        Some(second.subject.name()),
     );
     assert!(crate::session::seal_conversation(&runner, &route, &second, &private_key).await);
     assert_eq!(
@@ -19305,6 +20285,13 @@ impl HistoryDriver {
 
 #[async_trait]
 impl ChatDriver for HistoryDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        dekopon_agent::attachment::AttachmentLimit::new(
+            10,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
@@ -19362,7 +20349,7 @@ fn past(id: &str, author: &str, subject: &str, text: &str) -> crate::transport::
 fn bot_past(id: &str, text: &str) -> crate::transport::PastMessage {
     crate::transport::PastMessage {
         from_bot: true,
-        ..past(id, "B1", "tel.16035550000", text)
+        ..past(id, "B1", "drn:tel:number::16035550000", text)
     }
 }
 
@@ -19398,7 +20385,7 @@ async fn naming_broker(
             else {
                 continue;
             };
-            let subject = claim.subject.canonical();
+            let subject = claim.subjects.name().canonical();
             observed.lock().push(subject.clone());
             let response = match names.get(&subject) {
                 Some(principal) => ResponseEnvelope::chat_capabilities(
@@ -19433,10 +20420,20 @@ async fn a_fresh_thread_session_sees_the_thread_it_was_asked_in() {
     let directory = temporary();
     let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
     let models = ModelScript::new([answer("It is about the outage.")]);
-    let mut screenshot = past("0000000003", "U2", "tel.16035550102", "look at this");
+    let mut screenshot = past(
+        "0000000003",
+        "U2",
+        "drn:tel:number::16035550102",
+        "look at this",
+    );
     screenshot.assets = vec![pending("graph.png", "image/png", 12)];
     let driver = HistoryDriver::new(Ok(vec![
-        past("0000000001", "U1", "tel.16035550101", "the site is down"),
+        past(
+            "0000000001",
+            "U1",
+            "drn:tel:number::16035550101",
+            "the site is down",
+        ),
         bot_past("0000000002", "Checking."),
         screenshot,
     ]));
@@ -19542,7 +20539,7 @@ async fn an_unaddressed_message_between_mentions_reaches_the_next_turn_once() {
 
     run(mention("t1", "first question")).await;
     driver.post(bot_past("t2", "first answer"));
-    let mut photo = past("t3", "U2", "tel.16035550102", "a photo");
+    let mut photo = past("t3", "U2", "drn:tel:number::16035550102", "a photo");
     photo.assets = vec![pending("cat.png", "image/png", 12)];
     driver.post(photo);
     run(mention("t4", "what did they post?")).await;
@@ -19599,7 +20596,7 @@ async fn a_message_steered_into_a_turn_is_not_replayed_by_the_next_mention() {
     let models = ModelScript::new([answer("ok")]);
     let driver = HistoryDriver::new(Ok(vec![
         past("t2", "U1", SUBJECT, "steered in"),
-        past("t3", "U2", "tel.16035550102", "unaddressed"),
+        past("t3", "U2", "drn:tel:number::16035550102", "unaddressed"),
     ]));
     let runner = runner(broker, Arc::clone(&models), 4);
     let window = recall_window(RecallSource::Platform);
@@ -19648,14 +20645,17 @@ async fn recalled_labels(scope: MemoryScope) -> (String, Vec<String>) {
     let directory = temporary();
     let (broker, asked) = naming_broker(
         directory.path(),
-        &[(SUBJECT, "xavier"), ("tel.16035550100", "simon")],
+        &[
+            (SUBJECT, "xavier"),
+            ("drn:tel:number::16035550100", "simon"),
+        ],
     )
     .await;
     let models = ModelScript::new([answer("ok")]);
     let driver = HistoryDriver::new(Ok(vec![
-        past("t1", "U7", "tel.16035550100", "hi"),
-        past("t2", "U9", "tel.16035550199", "yo"),
-        past("t3", "U7", "tel.16035550100", "again"),
+        past("t1", "U7", "drn:tel:number::16035550100", "hi"),
+        past("t2", "U9", "drn:tel:number::16035550199", "yo"),
+        past("t3", "U7", "drn:tel:number::16035550100", "again"),
         past("t4", "U1", SUBJECT, "mine"),
     ]));
     let route = persistent_route(
@@ -19690,7 +20690,11 @@ async fn recalled_history_names_mapped_authors_and_keeps_unmapped_ids_on_a_priva
     );
     assert_eq!(
         asked,
-        [SUBJECT, "tel.16035550100", "tel.16035550199"],
+        [
+            SUBJECT,
+            "drn:tel:number::16035550100",
+            "drn:tel:number::16035550199"
+        ],
         "one exchange for the sender and one per distinct other author"
     );
 }
@@ -19759,13 +20763,7 @@ fn a_committed_turn_sets_the_watermark_and_a_steer_is_taken_in_without_moving_it
     let now = Instant::now();
     let turn = |text: &str| ConversationTurn::completed(text, "ok");
 
-    let first = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let first = begin_owned(&store, &key, &allowed, now);
     first.lease.commit(
         window(),
         crate::conversation::Commit::Owned {
@@ -19779,13 +20777,7 @@ fn a_committed_turn_sets_the_watermark_and_a_steer_is_taken_in_without_moving_it
         &first.cache_key,
         now,
     );
-    let woken = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let woken = begin_owned(&store, &key, &allowed, now);
     woken.lease.commit(
         window(),
         crate::conversation::Commit::Owned {
@@ -19816,13 +20808,7 @@ fn a_follow_up_commit_keeps_earlier_steers_and_never_moves_the_watermark_back() 
     let key = private_conversation_key("dev", "dev", SUBJECT);
     let now = Instant::now();
     let commit = |newest: &str, steers: &[&str]| {
-        let seed = store.begin(
-            &key,
-            &allowed,
-            window(),
-            crate::conversation::Seed::Owned(None),
-            now,
-        );
+        let seed = begin_owned(&store, &key, &allowed, now);
         seed.lease.commit(
             window(),
             crate::conversation::Commit::Owned {
@@ -19895,7 +20881,12 @@ async fn an_unaddressed_continuation_catches_up_on_what_others_posted() {
     };
 
     run(mention("t1", "first question")).await;
-    driver.post(past("t2", "U2", "tel.16035550102", "posted meanwhile"));
+    driver.post(past(
+        "t2",
+        "U2",
+        "drn:tel:number::16035550102",
+        "posted meanwhile",
+    ));
     run(InboundMessage {
         addressed: Some(false),
         ..mention("t3", "and another thing")
@@ -19923,7 +20914,7 @@ async fn a_folded_steer_is_not_replayed_by_the_next_mention() {
     let driver = HistoryDriver::new(Ok(vec![
         past("t2", "U1", SUBJECT, "lead"),
         past("t3", "U1", SUBJECT, "folded in"),
-        past("t4", "U2", "tel.16035550102", "unaddressed"),
+        past("t4", "U2", "drn:tel:number::16035550102", "unaddressed"),
     ]));
     let runner = runner(broker, Arc::clone(&models), 4);
     resident_since(&runner, "t1");
@@ -19959,7 +20950,10 @@ async fn a_late_mention_on_a_shared_route_keeps_others_history_out_of_the_sender
     let directory = temporary();
     let (broker, _asked) = naming_broker(
         directory.path(),
-        &[(SUBJECT, "xavier"), ("tel.16035550102", "simon")],
+        &[
+            (SUBJECT, "xavier"),
+            ("drn:tel:number::16035550102", "simon"),
+        ],
     )
     .await;
     let models = ModelScript::new([
@@ -19986,7 +20980,7 @@ async fn a_late_mention_on_a_shared_route_keeps_others_history_out_of_the_sender
     };
 
     run(mention("t1", "first question")).await;
-    driver.post(past("t2", "U2", "tel.16035550102", "hi all"));
+    driver.post(past("t2", "U2", "drn:tel:number::16035550102", "hi all"));
     run(mention("t3", "what did simon say?")).await;
     run(mention("t4", "thanks")).await;
 
@@ -20013,13 +21007,13 @@ async fn a_late_mention_reads_nothing_older_than_forget_after() {
     let directory = temporary();
     let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
     let models = ModelScript::new([answer("ok")]);
-    let mut stale = past("t2", "U2", "tel.16035550102", "long ago");
+    let mut stale = past("t2", "U2", "drn:tel:number::16035550102", "long ago");
     stale.at = std::time::SystemTime::now()
         .checked_sub(DEFAULT_FORGET_AFTER + Duration::from_secs(60))
         .expect("a time before the horizon");
     let driver = HistoryDriver::new(Ok(vec![
         stale,
-        past("t3", "U2", "tel.16035550102", "just now"),
+        past("t3", "U2", "drn:tel:number::16035550102", "just now"),
     ]));
     let runner = runner(broker, Arc::clone(&models), 4);
     resident_since(&runner, "t1");
@@ -20202,7 +21196,7 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
 }
 
 #[tokio::test]
-async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
+async fn obsolete_route_follow_refuses_check_and_boot() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("chat.yaml");
@@ -20217,11 +21211,7 @@ async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
     let [problem] = report.problems.as_slice() else {
         panic!("expected one config refusal: {:?}", report.problems);
     };
-    assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })
-        if problems.iter().any(|p| matches!(p, ConfigProblem::FollowWithoutJournal { route: 0 }))
-        && problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-    );
+    assert!(dekopon_core::error_chain(problem).contains("grant stay and leave in Cedar"));
     assert_eq!(
         dekopon_core::error_chain(&boot),
         dekopon_core::error_chain(problem)
@@ -20458,7 +21448,11 @@ fn assert_canary_request(request: &Value, expected_images: usize) {
                 .starts_with("data:image/png;base64,")
         );
     }
-    assert_eq!(request["max_tokens"], 16);
+    assert!(
+        request["max_tokens"]
+            .as_u64()
+            .is_some_and(|tokens| tokens > 0)
+    );
 }
 
 async fn probed(
@@ -20666,17 +21660,17 @@ async fn queued_new_speaker_reconnects_for_its_own_grant_after_route_publication
         old.clone(),
         message("first"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        (String::new(), None),
+        (String::new(), None, None),
         move |_, _queued| Some(((*selected.load_full()).clone(), String::new())),
     ));
     model.wait_until_entered().await;
-    let queued = message_from("tel.999", "next");
+    let queued = message_from("drn:tel:number::999", "next");
     let second = crate::session::run_session_resolving(
         runner,
         old.clone(),
         queued,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        (String::new(), None),
+        (String::new(), None, None),
         move |_, _queued| None,
     );
     second.await;
@@ -20770,12 +21764,7 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
             false,
         ),
     ] {
-        let root = temporary();
-        fs::write(
-            root.path().join("dekopon.yaml"),
-            catalog_text(true, Some("reasoning")),
-        )
-        .unwrap();
+        let root = catalog_root();
         let mut document = document(root.path());
         document["broker"]["serverUid"] = json!(crate::current_uid());
         let path = write_config(root.path(), &document);
@@ -20792,15 +21781,7 @@ async fn gateway_publishes_only_after_broker_confirms_the_prepared_generation() 
         let mut broker =
             BrokerFixture::answering(root.path(), [response(preparation), response(confirmation)]);
         let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
-        let mut gateway = crate::gateway::Gateway::new(
-            runner,
-            Arc::new(candidate.routes.clone()),
-            Arc::new(BTreeMap::new()),
-            Arc::new(BTreeMap::new()),
-            Arc::new(Vec::new()),
-        )
-        .with_reload(path.clone(), candidate, "b".repeat(64))
-        .unwrap();
+        let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
         if gateway_edit {
             document["routes"][0]["steering"] = json!("boundary");
             document["stopWords"] = json!(["halt"]);
@@ -20880,8 +21861,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let mut document = document(root.path());
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["sessions"]["wakes"] = json!({"path":"wakes.jsonl", "minIntervalMs":300_000});
-    document["routes"][0]["wakes"] = json!(true);
+    document["sessions"]["wakes"] = json!({"minWatchIntervalMs":300_000});
     let mut other_route = document["routes"][0].clone();
     other_route["agent"] = json!("other");
     other_route["conversation"]["ids"] = json!(["other"]);
@@ -20905,8 +21885,8 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
         Arc::clone(&configured) as Arc<dyn ModelFactory>,
         4,
     );
-    Arc::get_mut(&mut runner).unwrap().wakes = Some(Arc::new(
-        crate::wake::WakeStore::open(candidate.config.wakes.as_ref().unwrap()).unwrap(),
+    Arc::get_mut(&mut runner).unwrap().wakes = Some(crate::wake::WakeStore::in_memory(
+        candidate.config.wakes.as_ref().unwrap().bounds,
     ));
     let private = private_conversation_key("dev", "dev", SUBJECT);
     let shared = ConversationKey::shared(&"reviewer".parse().unwrap(), "dev", "dev");
@@ -20922,23 +21902,21 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             now,
         );
     }
-    let mut gateway = crate::gateway::Gateway::new(
+    let mut gateway = reloading_gateway(
         Arc::clone(&runner),
-        Arc::new(candidate.routes.clone()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(Vec::new()),
-    )
-    .with_reload(path.clone(), candidate, "b".repeat(64))
-    .unwrap();
+        path.clone(),
+        candidate,
+        BTreeMap::new(),
+    );
     let first = gateway.route_for_test(&message("first")).unwrap();
     let job_capacity = runner.jobs.free_permits();
-    let owner = crate::jobs::JobOwner::of(&message("job"));
-    let anchor = crate::wake::Anchor::for_job(&message("job"), &first.agent).unwrap();
+    let inbound_job = message("job");
+    let owner = crate::jobs::JobOwner::of(&inbound_job);
+    let anchor = crate::wake::Anchor::for_job(&inbound_job, &first).unwrap();
     let (running_job, _signal) = runner
         .jobs
         .admit(
-            owner.clone(),
+            (owner.clone(), inbound_job.received_at.into_std()),
             anchor,
             None,
             Arc::from("still running"),
@@ -20946,13 +21924,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
         )
         .map(|admitted| (admitted.run, admitted.signal))
         .unwrap();
-    let asset_seed = runner.conversations.begin(
-        &private,
-        &grant,
-        window(),
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    let asset_seed = begin_owned(&runner.conversations, &private, &grant, now);
     let access = asset_seed.assets.clone();
     let arriving =
         runner
@@ -20976,11 +21948,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
         document["models"][0]["model"] = json!(version);
         write_config(root.path(), &document);
-        gateway.reconcile().await;
-        assert!(matches!(
-            broker.request().await.request,
-            BrokerRequest::PrepareGeneration { .. }
-        ));
+        reconcile_to_prepare(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
         assert!(!Arc::ptr_eq(&selected.model, &old_model));
         runner
@@ -21020,15 +21988,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             "kept.png"
         );
         for (key, text) in [(&private, "private past"), (&shared, "shared past")] {
-            let history = runner
-                .conversations
-                .begin(
-                    key,
-                    &grant,
-                    window(),
-                    crate::conversation::Seed::Owned(None),
-                    now,
-                )
+            let history = begin_owned(&runner.conversations, key, &grant, now)
                 .history()
                 .clone();
             assert_eq!(history.turns()[0].user(), text);
@@ -21055,12 +22015,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
     };
     use dekopon_test_support::BrokerFixture;
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let first_path = root.path().join("first-auth.json");
     let next_path = root.path().join("next-auth.json");
     let fixture = serde_json::json!({"version":1,"access":"synthetic","refresh":"synthetic","expiresAt":u64::MAX,"accountId":"synthetic"});
@@ -21111,33 +22066,21 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     let old = Arc::downgrade(&first);
     document["models"][0]["model"] = json!("second");
     write_config(root.path(), &document);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &document);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
     document["models"][0]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();
     assert!(!Arc::ptr_eq(&first, &next));
     drop(first);
@@ -21191,15 +22134,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         let driver = Arc::new(RecordingDriver::default());
         let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
         drivers.insert("dev".into(), Arc::clone(&driver) as Arc<dyn ChatDriver>);
-        let gateway = crate::gateway::Gateway::new(
-            runner,
-            Arc::new(candidate.routes.clone()),
-            Arc::new(BTreeMap::new()),
-            Arc::new(drivers),
-            Arc::new(Vec::new()),
-        )
-        .with_reload(path.clone(), candidate, "b".repeat(64))
-        .unwrap();
+        let gateway = reloading_gateway(runner, path.clone(), candidate, drivers);
         let (capture, _guard) = capture_spans();
         let (tx, rx) = mpsc::channel(4);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -21214,7 +22149,9 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
         for (index, text) in ["first", "second"].into_iter().enumerate() {
             let mut inbound = message(text);
             inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Telegram;
-            inbound.subject = ExternalSubject::telegram("123").unwrap();
+            inbound.subject =
+                dekopon_core::AttestedSubject::one(Subject::telegram_user("123").unwrap())
+                    .expect("one-form subject");
             inbound.conversation.id = "123".into();
             inbound.message_id = MessageId::Native((index + 1).to_string());
             inbound.native_group = Some("group".into());
@@ -21298,12 +22235,7 @@ async fn collected_media_never_crosses_a_removed_or_replaced_route() {
 
 #[tokio::test(start_paused = true)]
 async fn inbound_starts_while_reconcile_waits_for_broker_prepare() {
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
@@ -21334,15 +22266,7 @@ async fn inbound_starts_while_reconcile_waits_for_broker_prepare() {
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
-    let gateway = crate::gateway::Gateway::new(
-        runner,
-        Arc::new(candidate.routes.clone()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(drivers),
-        Arc::new(Vec::new()),
-    )
-    .with_reload(path, candidate, "b".repeat(64))
-    .unwrap();
+    let gateway = reloading_gateway(runner, path, candidate, drivers);
     let (tx, rx) = mpsc::channel(2);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(gateway.serve(
@@ -21386,12 +22310,7 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
         BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
     };
     use dekopon_test_support::BrokerFixture;
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
@@ -21409,23 +22328,11 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
-    let mut gateway = crate::gateway::Gateway::new(
-        runner,
-        Arc::new(candidate.routes.clone()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(drivers),
-        Arc::new(Vec::new()),
-    )
-    .with_reload(path.clone(), candidate, "b".repeat(64))
-    .unwrap();
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, drivers);
     let dispatched = gateway.generation_for_test();
     document["routes"][0]["conversation"]["kind"] = json!(["channel"]);
     write_config(root.path(), &document);
-    gateway.reconcile().await;
-    assert!(matches!(
-        broker.request().await.request,
-        BrokerRequest::PrepareGeneration { .. }
-    ));
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
     assert!(gateway.route_for_test(&message("not routed now")).is_none());
     let mut sessions = tokio::task::JoinSet::new();
     gateway.start_with_generation_for_test(
@@ -21451,12 +22358,7 @@ async fn refused_broker_digest_is_adopted_for_next_prepare_and_publication() {
     };
     use dekopon_test_support::BrokerFixture;
 
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
@@ -21608,12 +22510,7 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
     };
     use dekopon_test_support::BrokerFixture;
 
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &document);
@@ -21648,15 +22545,7 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
         ))
     });
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
-    let mut gateway = crate::gateway::Gateway::new(
-        runner,
-        Arc::new(candidate.routes.clone()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(BTreeMap::new()),
-        Arc::new(Vec::new()),
-    )
-    .with_reload(path.clone(), candidate, "b".repeat(64))
-    .unwrap();
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
     document["routes"][0]["steering"] = json!("boundary");
     write_config(root.path(), &document);
     let (capture, _guard) = capture_spans();
@@ -21733,12 +22622,7 @@ async fn changed_model_is_compared_with_active_memory_not_the_overwritten_source
         openrouter_endpoint: Some(vendor.endpoint.clone()),
         environment: probe_environment,
     };
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["models"]
         .as_array_mut()
@@ -21772,12 +22656,7 @@ async fn model_ca_only_changes_reprobe_otherwise_unchanged_models() {
         openrouter_endpoint: Some(vendor.endpoint.clone()),
         environment: probe_environment,
     };
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let ca = root.path().join("roots.pem");
     let generate_ca = || {
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
@@ -21822,12 +22701,7 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
         openrouter_endpoint: Some(vendor.endpoint.clone()),
         environment: probe_environment,
     };
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let live_path = write_config(root.path(), &document(root.path()));
     let active = config::load(&live_path, crate::current_uid())
         .await
@@ -21981,15 +22855,7 @@ async fn only_a_model_absent_from_or_different_in_the_live_config_is_probed() {
 async fn an_agent_over_its_budget_replies_with_the_refusal_sentence() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("never asked")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -22011,7 +22877,7 @@ async fn an_agent_over_its_budget_replies_with_the_refusal_sentence() {
     assert!(
         replies[0].starts_with("This message needs about")
             && replies[0].ends_with(
-                "more than my whole 10-token budget (5-hour rolling window). It can't run as is."
+                "more than my whole 10-token budget (5-hour rolling window). Too big to run; try a smaller ask."
             ),
         "{replies:?}"
     );
@@ -22029,15 +22895,7 @@ async fn an_agent_over_its_budget_replies_with_the_refusal_sentence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_without_a_budget_is_never_refused() {
     let directory = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("hi there")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -22313,7 +23171,10 @@ async fn a_wall_clock_stop_seals_the_thread() {
     let directory = temporary();
     let (broker, _asked) = naming_broker(
         directory.path(),
-        &[(SUBJECT, "xavier"), ("tel.16035550100", "other")],
+        &[
+            (SUBJECT, "xavier"),
+            ("drn:tel:number::16035550100", "other"),
+        ],
     )
     .await;
     let mut runner = runner(broker, ModelScript::forbidden(), 4);
@@ -22336,7 +23197,9 @@ async fn a_wall_clock_stop_seals_the_thread() {
     )
     .await;
     let mut queued = inbound.clone();
-    queued.subject = "tel.16035550100".parse().unwrap();
+    queued.subject =
+        dekopon_core::AttestedSubject::one("drn:tel:number::16035550100".parse().expect("subject"))
+            .unwrap();
     queued.text = "queued question".to_owned();
     run_session(
         Arc::clone(&runner),
@@ -22663,11 +23526,10 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
     model.wait_until_entered().await;
-    let seed = runner.conversations.begin(
+    let seed = begin_owned(
+        &runner.conversations,
         &key,
         &granted(&["cli-probe.upper"]),
-        window(),
-        crate::conversation::Seed::Owned(None),
         Instant::now(),
     );
     assert!(!seed.created);
@@ -22715,7 +23577,9 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
             .unwrap()
             .recall(
                 &key.journal_stem(),
-                &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                &crate::memory::journal::records::Audience::Grant(
+                    crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+                ),
                 recall_window(RecallSource::Journal),
                 SystemTime::now()
             )
@@ -22739,7 +23603,7 @@ async fn append_failure_preserves_the_delivered_reply_without_a_journal_record()
         &route.agent,
         &route.transport,
         &inbound.conversation,
-        Some(&inbound.subject),
+        Some(inbound.subject.name()),
     )
     .journal_stem();
     fs::write(
@@ -22806,9 +23670,12 @@ async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
             .is_empty()
     );
     assert!(
-        capture
-            .events_text()
-            .contains("gateway.asset.reclaim.failed")
+        !capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("message", "gateway.asset.reclaim.failed")]
+            )
+            .is_empty()
     );
 }
 
@@ -22831,7 +23698,7 @@ async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_c
         &route.agent,
         &route.transport,
         &inbound.conversation,
-        Some(&inbound.subject),
+        Some(inbound.subject.name()),
     );
     let driver = HistoryDriver::new(Ok(Vec::new()));
     run_session(
@@ -22877,7 +23744,9 @@ async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_c
         runner.journal.as_ref().unwrap(),
         key.journal_stem(),
         crate::memory::journal::tools::Admission {
-            grant: crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            audience: crate::memory::journal::records::Audience::Grant(
+                crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
+            ),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -22993,12 +23862,7 @@ async fn a_well_formed_canary_tool_call_passes() {
 
 async fn canary_result(model: &str, passes: bool) {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!([openrouter_model("router", model, 5_000)]);
     document["routes"][0]["model"] = json!("router");
@@ -23042,17 +23906,182 @@ async fn canary_result(model: &str, passes: bool) {
     assert_eq!(vendor.asked.lock().as_slice(), [model]);
     assert_eq!(vendor.requests.lock().len(), 1);
     assert_canary_request(&vendor.requests.lock()[0], 1);
+    assert_eq!(vendor.requests.lock()[0]["max_tokens"], 1024);
+}
+
+#[tokio::test]
+async fn probe_budget_change_reprobes_on_check_and_reload_without_changing_serving_budget() {
+    let vendor = spawn_fake_vendor();
+    let environment = crate::probe::Vendor {
+        openrouter_endpoint: Some(vendor.endpoint.clone()),
+        environment: |variable| (variable == "PATH").then(|| PROBE_KEY.into()),
+    };
+    let root = catalog_root();
+    let mut document = document(root.path());
+    let mut model = openrouter_model("router", "vendor/accepted", 5_000);
+    model["generation"] = json!({"maxOutputTokens": 4096});
+    model["apiKeyEnv"] = json!("PATH");
+    document["models"] = json!([model]);
+    document["routes"][0]["model"] = json!("router");
+    let path = write_config(root.path(), &document);
+    let baseline = root.path().join("baseline.json");
+    fs::copy(&path, &baseline).unwrap();
+    let active = config::load(&path, crate::current_uid()).await.unwrap();
+    let routes = active_routes(&active);
+    let sources = gateway_sources(&active).await;
+
+    document["probe"] = json!({"maxOutputTokens": 2048});
+    write_config(root.path(), &document);
+    let (_, report) = crate::load_candidate(
+        &path,
+        None,
+        config::LoadMode::Check,
+        Some((&crate::ProbeScope::ChangedFrom(baseline), &environment)),
+    )
+    .await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(vendor.requests.lock()[0]["max_tokens"], 2048);
+
+    let (candidate, report) = crate::load_candidate_against(
+        &path,
+        None,
+        config::LoadMode::Boot,
+        Some((&crate::ProbeScope::Every, &environment)),
+        Some((&active, &sources, &routes)),
+    )
+    .await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let candidate = candidate.expect("reload prepares the changed budget");
+    assert_eq!(candidate.config.probe.max_output_tokens.get(), 2048);
+    assert_eq!(active.probe.max_output_tokens.get(), 1024);
+    assert_eq!(
+        vendor.asked.lock().as_slice(),
+        ["vendor/accepted", "vendor/accepted"]
+    );
+    assert_eq!(vendor.requests.lock()[1]["max_tokens"], 2048);
+    let crate::config::ModelConfig::Openrouter { generation, .. } = &candidate.config.models[0]
+    else {
+        panic!("expected OpenRouter model")
+    };
+    assert_eq!(
+        generation
+            .as_ref()
+            .unwrap()
+            .max_output_tokens
+            .unwrap()
+            .get(),
+        4096
+    );
+}
+
+#[tokio::test]
+async fn a_failed_probe_budget_change_does_not_prepare_a_reload() {
+    let vendor = spawn_fake_vendor();
+    let environment = crate::probe::Vendor {
+        openrouter_endpoint: Some(vendor.endpoint.clone()),
+        environment: |variable| (variable == "PATH").then(|| PROBE_KEY.into()),
+    };
+    let root = catalog_root();
+    let mut document = document(root.path());
+    let mut model = openrouter_model("router", "vendor/refused", 5_000);
+    model["apiKeyEnv"] = json!("PATH");
+    document["models"] = json!([model]);
+    document["routes"][0]["model"] = json!("router");
+    let path = write_config(root.path(), &document);
+    let active = config::load(&path, crate::current_uid()).await.unwrap();
+    let routes = active_routes(&active);
+    let sources = gateway_sources(&active).await;
+    document["probe"] = json!({"maxOutputTokens": 2048});
+    write_config(root.path(), &document);
+    let (candidate, report) = crate::load_candidate_against(
+        &path,
+        None,
+        config::LoadMode::Boot,
+        Some((&crate::ProbeScope::Every, &environment)),
+        Some((&active, &sources, &routes)),
+    )
+    .await;
+    assert!(candidate.is_none());
+    assert!(report.problems.iter().any(|problem| matches!(
+        problem,
+        crate::GatewaydError::Probe(problem) if problem.model == "router"
+    )));
+    assert_eq!(active.probe.max_output_tokens.get(), 1024);
+    assert_eq!(vendor.requests.lock()[0]["max_tokens"], 2048);
+}
+
+#[tokio::test]
+async fn a_probe_fragment_supplies_the_budget_to_directory_check() {
+    let vendor = spawn_fake_vendor();
+    let root = temporary();
+    let directory = check_fixture(
+        root.path(),
+        "reviewer",
+        &[
+            (
+                "vendor.yaml",
+                models_fragment(json!([openrouter_model(
+                    "router",
+                    "vendor/accepted",
+                    5_000
+                )])),
+            ),
+            ("probe.yaml", json!({"probe": {"maxOutputTokens": 1536}})),
+        ],
+    );
+    let report = probed(&directory, &crate::ProbeScope::Every, &vendor).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(vendor.requests.lock()[0]["max_tokens"], 1536);
+}
+
+#[tokio::test]
+async fn an_empty_probe_block_uses_the_default_budget() {
+    let vendor = spawn_fake_vendor();
+    let root = temporary();
+    let directory = check_fixture(
+        root.path(),
+        "reviewer",
+        &[
+            (
+                "vendor.yaml",
+                models_fragment(json!([openrouter_model(
+                    "router",
+                    "vendor/accepted",
+                    5_000
+                )])),
+            ),
+            ("probe.yaml", json!({"probe": {}})),
+        ],
+    );
+    let report = probed(&directory, &crate::ProbeScope::Every, &vendor).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(vendor.requests.lock()[0]["max_tokens"], 1024);
+}
+
+#[tokio::test]
+async fn zero_and_negative_probe_budgets_refuse_directory_check() {
+    for value in [json!(0), json!(-1)] {
+        let root = temporary();
+        let directory = check_fixture(
+            root.path(),
+            "reviewer",
+            &[("probe.yaml", json!({"probe": {"maxOutputTokens": value}}))],
+        );
+        let report = crate::check(&directory, None, None).await;
+        assert!(
+            report.problems.iter().any(|problem| matches!(
+                problem,
+                crate::GatewaydError::Config(ConfigError::Decode { .. })
+            )),
+            "{report:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not() {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!([
         openrouter_model("first", "vendor/first", 5_000),
@@ -23126,12 +24155,7 @@ async fn catalog_rebinding_uses_the_active_routes_and_refuses_the_reload() {
 #[tokio::test]
 async fn a_canary_deadline_names_the_model_and_routes() {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!([openrouter_model("router", "vendor/deadline", 100)]);
     document["routes"][0]["model"] = json!("router");
@@ -23161,12 +24185,7 @@ mod lost_task;
 #[tokio::test]
 async fn a_text_only_model_passes_the_tool_canary_without_an_image() {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     let mut model = openrouter_model("router", "vendor/text-only", 5_000);
     model.as_object_mut().unwrap().remove("modalities");
@@ -23187,12 +24206,7 @@ async fn a_text_only_model_passes_the_tool_canary_without_an_image() {
 #[tokio::test]
 async fn a_candidate_catalog_override_does_not_rebind_the_against_baseline() {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let candidate_catalog = root.path().join("candidate-agents.yaml");
     fs::write(&candidate_catalog, catalog_text(true, Some("vision"))).unwrap();
     let mut document = document(root.path());
@@ -23231,12 +24245,7 @@ async fn a_candidate_catalog_override_does_not_rebind_the_against_baseline() {
 #[tokio::test]
 async fn an_unloadable_baseline_catalog_probes_even_when_candidate_routes_fail() {
     let vendor = spawn_fake_vendor();
-    let root = temporary();
-    fs::write(
-        root.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!([openrouter_model("router", "vendor/refused", 5_000)]);
     document["routes"][0]["model"] = json!("router");
@@ -23325,7 +24334,10 @@ async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
         let (capture, _guard) = capture_spans();
         let first = owned_slack_message("first question", false);
         let mut second = owned_slack_message("second question", false);
-        second.subject = "slack.t0123abc.u8xyz".parse().expect("second speaker");
+        second.subject = dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:u8xyz".parse().expect("subject"),
+        )
+        .expect("second speaker");
         second.thread_continuation = None;
         for inbound in [first, second] {
             run_session(
@@ -23465,6 +24477,7 @@ struct SlackFollowFixture {
     routes: Arc<RoutingTable>,
     generation: crate::gateway::CurrentGeneration,
     table: Arc<crate::follow::FollowTable>,
+    store: Arc<crate::store::DurableStore>,
     key: String,
 }
 
@@ -23478,9 +24491,8 @@ impl SlackFollowFixture {
         let mut doc = document(directory.path());
         doc["routes"][0]["transport"] = json!("scientist-slack");
         doc["routes"][0]["conversation"] = json!({"kind": ["channel", "thread"]});
-        doc["routes"][0]["follow"] = json!(true);
         if enabled {
-            doc["routes"][0]["ambient"] = json!({"pullRequestLinks": true});
+            doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }
         doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
@@ -23491,12 +24503,17 @@ impl SlackFollowFixture {
         let journal = Arc::new(
             crate::journal::Journal::open(
                 &directory.path().join("journal"),
-                Duration::from_secs(604800),
-                Duration::from_secs(604800),
+                Duration::from_secs(7 * 86400),
+                Duration::from_secs(7 * 86400),
             )
             .unwrap(),
         );
-        let table = Arc::new(crate::follow::FollowTable::load(Arc::clone(&journal)).unwrap());
+        let store = durable_store(directory.path());
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            Some(Arc::clone(&store)),
+            Vec::new(),
+            SystemTime::now(),
+        ));
         let route = &config.routes[0];
         let key = crate::follow::follow_key(
             &route.transport,
@@ -23510,6 +24527,7 @@ impl SlackFollowFixture {
         Self {
             directory,
             journal,
+            store,
             routes,
             generation,
             table,
@@ -23524,7 +24542,11 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         let fixture = SlackFollowFixture::new().await;
         fixture
             .table
-            .stay_and_write(&fixture.key, SystemTime::now())
+            .stay_and_write(
+                &fixture.key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
             .unwrap();
         let socket = spawn_socket_mock(vec![
             events_envelope(
@@ -23562,7 +24584,8 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         let second = next_message(&mut transport).await;
         assert_eq!(
             second.subject,
-            ExternalSubject::slack(TEAM, "u8other").unwrap()
+            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
+                .expect("one-form subject")
         );
         let (broker, mut observed) = stub_broker(
             fixture.directory.path(),
@@ -23612,18 +24635,235 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         assert_eq!(models.requests(), 1);
         let request = observed.recv().await.unwrap();
         assert!(
-            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subject, .. }) } if subject == second.subject)
+            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }) } if subjects == second.subject)
         );
+    }
+}
+
+const FOLLOW_ROOT: &str = "1700000000.000001";
+
+fn owned_follow_claim() -> ThreadClaim {
+    ThreadClaim::Slack {
+        team_id: TEAM.to_owned(),
+        channel_id: "c0123abc".to_owned(),
+        thread_ts: FOLLOW_ROOT.to_owned(),
+        user_id: "u9xyz".to_owned(),
+    }
+}
+
+fn follow_gateway(
+    fixture: &SlackFollowFixture,
+    broker: ResolvedBroker,
+    models: &Arc<ModelScript>,
+    driver: &Arc<RecordingDriver>,
+) -> crate::gateway::Gateway {
+    let mut running = Arc::into_inner(runner(broker, Arc::clone(models), 4)).unwrap();
+    running.follow = Some(Arc::clone(&fixture.table));
+    crate::gateway::Gateway::new(
+        Arc::new(running),
+        Arc::clone(&fixture.routes),
+        Arc::default(),
+        Arc::new(BTreeMap::from([(
+            "scientist-slack".to_owned(),
+            Arc::clone(driver) as Arc<dyn ChatDriver>,
+        )])),
+        Arc::default(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a_ticket() {
+    for (experience, ticket, admitted) in [
+        (
+            SlackExperience::Agent,
+            false,
+            &["1700000000.000004", "1700000000.000005"][..],
+        ),
+        (
+            SlackExperience::Agent,
+            true,
+            &[
+                "1700000000.000002",
+                "1700000000.000004",
+                "1700000000.000005",
+            ][..],
+        ),
+        (SlackExperience::Classic, false, &["1700000000.000005"][..]),
+    ] {
+        let fixture = SlackFollowFixture::new().await;
+        if ticket {
+            fixture
+                .table
+                .stay_and_write(
+                    &fixture.key,
+                    crate::follow::FollowHome::Memory,
+                    SystemTime::now(),
+                )
+                .unwrap();
+        }
+        let socket = spawn_socket_mock(vec![
+            events_envelope(
+                "ambient",
+                channel_message("u9xyz", "1700000000.000010", None, "top-level chatter"),
+            ),
+            events_envelope(
+                "unowned",
+                channel_message("u8other", "1700000000.000002", Some(FOLLOW_ROOT), "me too"),
+            ),
+            events_envelope(
+                "unclaimed",
+                channel_message(
+                    "u9xyz",
+                    "1700000000.000003",
+                    Some("1700000000.000006"),
+                    "another thread",
+                ),
+            ),
+            events_envelope(
+                "owned",
+                channel_message(
+                    "u9xyz",
+                    "1700000000.000004",
+                    Some(FOLLOW_ROOT),
+                    "now edit it",
+                ),
+            ),
+            events_envelope(
+                "sentinel",
+                channel_message(
+                    "u7third",
+                    "1700000000.000005",
+                    Some("1700000000.000007"),
+                    "<@u0botbot> done",
+                ),
+            ),
+        ]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
+            .with_generation(fixture.generation.clone());
+        transport.connect().await.unwrap();
+        if let Some(ownership) = transport.thread_ownership() {
+            ownership.claim(owned_follow_claim());
+        }
+        let mut received = Vec::new();
+        for _ in admitted {
+            received.push(next_message(&mut transport).await);
+        }
+        assert_eq!(
+            received
+                .iter()
+                .map(|message| message.message_id.clone())
+                .collect::<Vec<_>>(),
+            admitted
+                .iter()
+                .map(|ts| MessageId::Native((*ts).to_owned()))
+                .collect::<Vec<_>>(),
+            "{experience:?}, ticket {ticket}"
+        );
+        if experience == SlackExperience::Classic {
+            continue;
+        }
+        let owned = received
+            .into_iter()
+            .find(|message| message.message_id == MessageId::Native("1700000000.000004".into()))
+            .expect("owned continuation admitted");
+        assert!(
+            owned
+                .thread_continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.inherited)
+        );
+        let (broker, _observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer("Edited.")]);
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = follow_gateway(&fixture, broker, &models, &driver);
+        let mut pending = crate::follow::Debounce::default();
+        let mut sessions = tokio::task::JoinSet::new();
+        let mut collector = crate::collection::Collector::new(&[], 4);
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, owned);
+        if ticket {
+            assert!(sessions.is_empty(), "an Active ticket still debounces");
+            assert!(pending.deadline().is_some());
+            continue;
+        }
+        assert_eq!(sessions.len(), 1);
+        assert!(pending.deadline().is_none());
+        while let Some(result) = sessions.join_next().await {
+            result.expect("owned continuation session completes");
+        }
+        assert_eq!(models.requests(), 1);
+        assert_eq!(driver.replies(), ["Edited."]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_follow_dispatch_without_a_ticket_starts_only_an_inherited_continuation() {
+    for inherited in [true, false] {
+        let fixture = SlackFollowFixture::new().await;
+        let socket = spawn_socket_mock(vec![events_envelope(
+            "mentioned",
+            channel_message(
+                "u9xyz",
+                "1700000000.000004",
+                Some(FOLLOW_ROOT),
+                "<@u0botbot> now edit it",
+            ),
+        )]);
+        let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+        let mut transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        )
+        .with_generation(fixture.generation.clone());
+        transport.connect().await.unwrap();
+        let mut message = next_message(&mut transport).await;
+        message.addressed = Some(false);
+        message.thread_continuation = Some(ThreadContinuation {
+            claim: owned_follow_claim(),
+            inherited,
+        });
+        let (broker, _observed) =
+            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = if inherited {
+            ModelScript::new([answer("Edited.")])
+        } else {
+            ModelScript::forbidden()
+        };
+        let driver = Arc::new(RecordingDriver::default());
+        let gateway = follow_gateway(&fixture, broker, &models, &driver);
+        let mut pending = crate::follow::Debounce::default();
+        let mut sessions = tokio::task::JoinSet::new();
+        let mut collector = crate::collection::Collector::new(&[], 4);
+        gateway.dispatch(&mut sessions, &mut collector, &mut pending, message);
+        assert_eq!(sessions.len(), usize::from(inherited));
+        assert!(pending.deadline().is_none());
+        while let Some(result) = sessions.join_next().await {
+            result.expect("inherited continuation session completes");
+        }
+        assert_eq!(models.requests(), usize::from(inherited));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
-    for (text, age, cause) in [("mute", 0, "mute"), ("later", 86400, "lapse")] {
+    let mentioned = format!("<@{BOT_USER}> mute");
+    let escaped = format!("&lt;@{BOT_USER}&gt; mute");
+    for (text, age, cause) in [
+        ("mute", 0, Some("mute")),
+        (mentioned.as_str(), 0, Some("mute")),
+        (escaped.as_str(), 0, None),
+        ("later", 86400, Some("lapse")),
+    ] {
         let fixture = SlackFollowFixture::new().await;
         fixture
             .table
-            .stay_and_write(&fixture.key, SystemTime::now() - Duration::from_secs(age))
+            .stay_and_write(
+                &fixture.key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now() - Duration::from_secs(age),
+            )
             .unwrap();
         let socket = spawn_socket_mock(vec![events_envelope(
             "signal",
@@ -23659,6 +24899,18 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
         while let Some(result) = sessions.join_next().await {
             result.unwrap();
         }
+        let Some(cause) = cause else {
+            assert!(matches!(
+                fixture.table.ticket(&fixture.key, SystemTime::now()),
+                crate::follow::FollowTicket::Active { .. }
+            ));
+            assert!(
+                capture
+                    .events_where("dekopon_gatewayd", &[("audit.event", "gateway.follow")])
+                    .is_empty()
+            );
+            continue;
+        };
         assert_eq!(
             fixture.table.ticket(&fixture.key, SystemTime::now()),
             crate::follow::FollowTicket::Absent
@@ -23684,7 +24936,11 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
-        .stay_and_write(&fixture.key, SystemTime::now())
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
         .unwrap();
     let reaction = |user: &str, author: &str, name: &str| {
         json!({
@@ -23783,7 +25039,163 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     assert_eq!(mention.addressed, Some(true));
     assert_eq!(
         mention.subject,
-        ExternalSubject::slack(TEAM, "u8other").unwrap()
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
+            .expect("one-form subject")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
+    let directory = temporary();
+    let leaving: AvailableCapability = serde_json::from_value(json!({
+        "provider": "dekopon-provider-follow",
+        "capability": {
+            "id": "dekopon-provider-follow.leave",
+            "description": "Leave the followed conversation",
+            "effect": "local-write", "risk": "Low",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+    }))
+    .expect("test-only provider declaration");
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            ResponseEnvelope::command_run(serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
+            })).unwrap()),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([script_call("follow leave"), answer("Bye.")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let mut route = route(model_config());
+    route.follow = true;
+    let message = owned_slack_message("<@u0botbot> leave", false);
+    let claim = message
+        .thread_continuation
+        .as_ref()
+        .expect("Agent claim")
+        .claim
+        .clone();
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        &route.conversation,
+        &message.conversation.key(),
+    );
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    runner.follow = Some(Arc::clone(&table));
+    let ownership = Arc::new(RecordingThreadOwnership::default());
+    runner.thread_ownership.insert(
+        "scientist-slack".to_owned(),
+        Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
+    );
+    let driver = Arc::new(RecordingDriver::default());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ),
+    )
+    .await
+    .expect("leave session completes");
+
+    assert_eq!(driver.replies(), ["Bye."]);
+    assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
+    assert_eq!(*ownership.released.lock(), [claim]);
+    assert_eq!(
+        table.ticket(&key, SystemTime::now()),
+        crate::follow::FollowTicket::Absent
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim() {
+    let directory = temporary();
+    let leaving: AvailableCapability = serde_json::from_value(json!({
+        "provider": "dekopon-provider-follow",
+        "capability": {
+            "id": "dekopon-provider-follow.leave",
+            "description": "Leave the followed conversation",
+            "effect": "local-write", "risk": "Low",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+    }))
+    .expect("test-only provider declaration");
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            ResponseEnvelope::command_run(serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
+            })).unwrap()),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([script_call("follow leave"), answer("Bye.")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut message = owned_slack_message("<@u0botbot> answer once and leave", false);
+    message.slack_private_follow = true;
+    let claim = message
+        .thread_continuation
+        .as_ref()
+        .expect("Agent claim")
+        .claim
+        .clone();
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        &route.conversation,
+        &message.conversation.key(),
+    );
+    runner.follow = Some(Arc::clone(&table));
+    let ownership = Arc::new(RecordingThreadOwnership::default());
+    runner.thread_ownership.insert(
+        "scientist-slack".to_owned(),
+        Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
+    );
+    let driver = Arc::new(RecordingDriver::default());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ),
+    )
+    .await
+    .expect("leave session completes");
+
+    assert_eq!(driver.replies(), ["Bye."]);
+    assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
+    assert_eq!(*ownership.revoked.lock(), [claim]);
+    assert!(ownership.released.lock().is_empty());
+    assert_eq!(
+        table.ticket(&key, SystemTime::now()),
+        crate::follow::FollowTicket::Absent
     );
 }
 
@@ -23792,7 +25204,11 @@ async fn dispatch_racing_an_expiry_sweep_records_exactly_one_follow_leave() {
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
-        .stay_and_write(&fixture.key, SystemTime::now() - Duration::from_secs(86400))
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Conversation(slack_follow_conversation()),
+            SystemTime::now() - Duration::from_secs(86400),
+        )
         .unwrap();
     let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
@@ -23807,9 +25223,9 @@ async fn dispatch_racing_an_expiry_sweep_records_exactly_one_follow_leave() {
     let (capture, _guard) = capture_spans();
     let (locked, ready) = tokio::sync::oneshot::channel();
     let (release, unblock) = std::sync::mpsc::sync_channel::<()>(1);
-    let held = Arc::clone(&fixture.journal);
+    let held = Arc::clone(&fixture.store);
     let blocker = tokio::task::spawn_blocking(move || {
-        let _lock = held.hold_io_for_test();
+        let _lock = held.hold_for_test();
         locked.send(()).unwrap();
         unblock
             .recv_timeout(Duration::from_secs(8))
@@ -23820,7 +25236,11 @@ async fn dispatch_racing_an_expiry_sweep_records_exactly_one_follow_leave() {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let sweep = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            sweeping.stay_and_write(&"f".repeat(64), SystemTime::now())
+            sweeping.stay_and_write(
+                &"f".repeat(64),
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
         })
     });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -23865,7 +25285,11 @@ async fn recall_then_dispatch_records_exactly_one_follow_leave() {
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
-        .stay_and_write(&fixture.key, SystemTime::now() - Duration::from_secs(86400))
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now() - Duration::from_secs(86400),
+        )
         .unwrap();
     let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
@@ -23881,7 +25305,6 @@ async fn recall_then_dispatch_records_exactly_one_follow_leave() {
     fixture
         .journal
         .maintain(&"e".repeat(64), SystemTime::now(), 1);
-    assert!(fixture.journal.load_follow(1024).unwrap().is_empty());
     assert_eq!(
         fixture.table.ticket(&fixture.key, SystemTime::now()),
         crate::follow::FollowTicket::Lapsed
@@ -23916,31 +25339,20 @@ async fn recall_then_dispatch_records_exactly_one_follow_leave() {
 #[tokio::test(start_paused = true)]
 async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() {
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
-    use opentelemetry_sdk::{
-        error::OTelSdkResult,
-        trace::{SdkTracerProvider, SpanData, SpanExporter},
-    };
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     use tracing_subscriber::prelude::*;
-    #[derive(Clone, Debug, Default)]
-    struct Exported(Arc<Mutex<Vec<SpanData>>>);
-    impl SpanExporter for Exported {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.0.lock().extend(batch);
-            Ok(())
-        }
-    }
-    let exported = Exported::default();
-    let provider = SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
+    let (provider, exported) = exporting_provider();
     let _subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("follow-expiry-test")))
         .set_default();
     let fixture = SlackFollowFixture::new().await;
     fixture
         .table
-        .stay_and_write(&fixture.key, SystemTime::now())
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
         .unwrap();
     let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
@@ -23963,7 +25375,11 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
         }
         fixture
             .table
-            .stay_and_write(&fixture.key, SystemTime::now() - Duration::from_secs(86400))
+            .stay_and_write(
+                &fixture.key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now() - Duration::from_secs(86400),
+            )
             .unwrap();
         tokio::time::sleep(Duration::from_secs(31)).await;
         assert_eq!(
@@ -24007,64 +25423,26 @@ async fn a_debounce_expiry_records_the_leave_on_the_originating_message_trace() 
     provider.shutdown().unwrap();
 }
 
-#[test]
-fn startup_expiry_records_a_follow_lapse_once() {
-    let directory = temporary();
-    let now = SystemTime::now();
-    let journal = crate::journal::Journal::open(
-        directory.path(),
-        Duration::from_secs(604800),
-        Duration::from_secs(604800),
-    )
-    .unwrap();
-    let key = "f".repeat(64);
-    journal
-        .write_follow(
-            &key,
-            crate::journal::FollowMarker {
-                at_ms: 1,
-                until_ms: 2,
-            },
-        )
-        .unwrap();
-    drop(journal);
-    let (capture, _guard) = capture_spans();
-    for _ in 0..2 {
-        let journal = crate::journal::Journal::open_at(
-            directory.path(),
-            Duration::from_secs(604800),
-            Duration::from_secs(604800),
-            now,
-        )
-        .unwrap();
-        assert!(journal.load_follow(1024).unwrap().is_empty());
-    }
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("audit.event", "gateway.follow"), ("cause", "lapse")]
-            )
-            .len(),
-        1
-    );
-}
-
 #[tokio::test]
 async fn a_journal_initializes_follow_state_before_the_first_route_is_enabled() {
     let fixture = SlackFollowFixture::new().await;
-    let table = crate::load_follow_table(&Some(Arc::clone(&fixture.journal)), false)
-        .await
-        .unwrap()
+    let table = crate::follow_table(false, true, None, Vec::new())
         .expect("journal-backed gateways retain follow state even when all routes start disabled");
     table
-        .stay_and_write(&fixture.key, SystemTime::now())
+        .stay_and_write(
+            &fixture.key,
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
         .unwrap();
     assert!(matches!(
         table.ticket(&fixture.key, SystemTime::now()),
         crate::follow::FollowTicket::Active { .. }
     ));
 }
+
+#[path = "tests/grant_holds.rs"]
+mod grant_holds;
 
 #[path = "tests/thread_budget.rs"]
 mod thread_budget;
@@ -24094,3 +25472,6 @@ pub(super) async fn native_join<F: std::future::Future>(join: F) -> F::Output {
 
 #[path = "tests/digests.rs"]
 mod digests;
+
+#[path = "tests/footer.rs"]
+mod footer;

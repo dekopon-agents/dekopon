@@ -11,33 +11,41 @@ use dekopon_agent::{
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, TraceParent, Trigger,
 };
-use dekopon_core::{AgentId, ExternalSubject, TransportId};
+use dekopon_core::{AgentId, AttestedSubject, Subject, SubjectKind, TransportId};
 use dekopon_process::ExitCode;
 use dekopon_process::Limits as ShellLimits;
 use dekopon_shell::{CapabilityInvoker, Interpreter, ScriptOutcome};
 
 use crate::{
     config::{ResolvedBroker, WakeBounds},
+    routes::BoundRoute,
+    store::Durability,
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
 
+mod delivery;
 pub(crate) mod store;
 
-pub use store::WakeStoreError;
+pub(crate) use delivery::{
+    Delivery, DeliveryDisposition, DeliveryTicket, JobNotice, Replay, TickEnd, TickResult,
+};
 pub(crate) use store::{Fired, Resolved, Tick, WakeStore};
 
+pub(crate) const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
+
+pub(crate) const DIGEST_HEADER: &str = "# dekopon: daily-digest\n";
 const MAX_NOTE_BYTES: usize = 2 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
 // Meta refuses free-form business-initiated text outside the 24-hour customer-service window.
 const WHATSAPP_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn space_wake(message: &InboundMessage) -> bool {
-    message.subject.kind() == dekopon_core::PrincipalKind::Space
+    message.subject.name().principal_kind() == dekopon_core::PrincipalKind::Space
         && match message.message_id {
             MessageId::Wake { .. } => true,
             MessageId::Native(_)
             | MessageId::Github(_)
-            | MessageId::Follow(_)
+            | MessageId::Follow(..)
             | MessageId::Job { .. } => false,
         }
 }
@@ -45,7 +53,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
-    Subscription(crate::pull_request_links::PullRequestLinkTarget),
+    Subscription(crate::pr_subscription::PullRequestLinkTarget),
     Digest,
 }
 
@@ -100,13 +108,8 @@ pub(crate) fn record_digest(id: WakeId, operation: WakeOperation, cause: Option<
 }
 
 pub(crate) enum ReviewSubscriptions {
-    Subscribe {
-        anchor: Box<Anchor>,
-        store: Arc<WakeStore>,
-        links: crate::pull_request_links::PullRequestLinkContext,
-    },
     Refresh {
-        target: crate::pull_request_links::PullRequestLinkTarget,
+        target: crate::pr_subscription::PullRequestLinkTarget,
         progress: Arc<ReviewProgress>,
     },
 }
@@ -119,76 +122,26 @@ impl ReviewSubscriptions {
         result: dekopon_shell::CapabilityCallResult,
     ) -> dekopon_shell::CapabilityCallResult {
         use dekopon_shell::CapabilityCallResult;
-        if capability != "gh.pull-request.comment"
-            || !match result {
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
-                    true
-                }
-                CapabilityCallResult::Failed { .. }
-                | CapabilityCallResult::Denied { .. }
-                | CapabilityCallResult::Exited { .. }
-                | CapabilityCallResult::NotFound => false,
-            }
-        {
-            if let Self::Refresh { progress, .. } = self {
-                progress.record_other_invocation();
-            }
-            return result;
-        }
-        let targets = match self {
-            Self::Subscribe { links, .. } => links.targets.as_slice(),
-            Self::Refresh { target, .. } => std::slice::from_ref(target),
-        };
-        for target in targets {
-            let (owner, repo) = target.coordinates();
-            if input
+        let Self::Refresh { target, progress } = self;
+        let (owner, repo) = target.coordinates();
+        if capability == "gh.pull-request.comment"
+            && matches!(
+                result,
+                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+            )
+            && input
                 .get("owner")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(owner))
-                && input
-                    .get("repo")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
-                && input.get("number").and_then(serde_json::Value::as_u64)
-                    == Some(u64::from(target.number))
-            {
-                let (anchor, store) = match self {
-                    Self::Refresh { progress, .. } => {
-                        progress.record_refresh();
-                        return result;
-                    }
-                    Self::Subscribe { anchor, store, .. } => (anchor, store),
-                };
-                let Err(error) =
-                    store.subscribe(anchor.as_ref().clone(), target.clone(), SystemTime::now())
-                else {
-                    continue;
-                };
-                tracing::info!(
-                    audit.event = "gateway.admission",
-                    admission.trigger = "pr-subscription",
-                    subscription.operation = "ignored",
-                    reason = error.telemetry_kind(),
-                    "gateway.admission"
-                );
-                let note = format!(
-                    "The GitHub review succeeded, but its PR subscription was not saved: {error}"
-                );
-                return match result {
-                    CapabilityCallResult::Succeeded => {
-                        CapabilityCallResult::SucceededWithStderr(note)
-                    }
-                    CapabilityCallResult::SucceededWithStderr(stderr) => {
-                        CapabilityCallResult::SucceededWithStderr(format!("{stderr}\n{note}"))
-                    }
-                    CapabilityCallResult::Failed { .. }
-                    | CapabilityCallResult::Denied { .. }
-                    | CapabilityCallResult::Exited { .. }
-                    | CapabilityCallResult::NotFound => result,
-                };
-            }
-        }
-        if let Self::Refresh { progress, .. } = self {
+            && input
+                .get("repo")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(repo))
+            && input.get("number").and_then(serde_json::Value::as_u64)
+                == Some(u64::from(target.number))
+        {
+            progress.record_refresh();
+        } else {
             progress.record_other_invocation();
         }
         result
@@ -199,11 +152,12 @@ impl ReviewSubscriptions {
 pub(crate) struct Anchor {
     transport: TransportId,
     kind: ChatTransportKind,
-    subject: ExternalSubject,
+    subject: AttestedSubject,
     conversation: Conversation,
     reply: ReplyTarget,
     agent: AgentId,
     scheduled_in: Option<TraceParent>,
+    durability: Durability,
 }
 
 impl Anchor {
@@ -213,24 +167,24 @@ impl Anchor {
             ConversationKind::Channel | ConversationKind::Thread => {}
             ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => return None,
         }
-        let service = match self.kind {
-            ChatTransportKind::Slack => "slack",
-            ChatTransportKind::Fauxlack => "fauxlack",
-            ChatTransportKind::Discord => "discord",
+        let kind = match self.kind {
+            ChatTransportKind::Slack => SubjectKind::SlackChannel,
+            ChatTransportKind::Fauxlack => SubjectKind::FauxlackChannel,
+            ChatTransportKind::Discord => SubjectKind::DiscordChannel,
             ChatTransportKind::Telegram
             | ChatTransportKind::Whatsapp
             | ChatTransportKind::Github
             | ChatTransportKind::Local => return None,
         };
-        let mut anchor = self.clone();
-        anchor.subject = format!(
-            "{service}.{}.{}",
+        let space = Subject::new(
+            kind,
             self.conversation.container.as_deref()?,
-            self.conversation.id
+            &self.conversation.id,
         )
-        .parse()
         .ok()?;
-        (anchor.subject.kind() == dekopon_core::PrincipalKind::Space).then_some(anchor)
+        let mut anchor = self.clone();
+        anchor.subject = AttestedSubject::one(space).ok()?;
+        Some(anchor)
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
@@ -241,33 +195,36 @@ impl Anchor {
             && self.conversation.id == other.conversation.id
     }
 
+    #[cfg(test)]
     pub(crate) fn same_thread(&self, other: &Self) -> bool {
         self.same_channel(other) && self.conversation.thread == other.conversation.thread
     }
-    /// A local reply target is a connection number that a restart hands to another client.
-    pub(crate) fn from_inbound(message: &InboundMessage, agent: &AgentId) -> Option<Self> {
+    pub(crate) fn from_inbound(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
         if matches!(message.reply, ReplyTarget::Local { .. }) {
             return None;
         }
-        Self::for_job(message, agent)
+        Self::for_job(message, route)
     }
 
-    /// A job ends inside the process that started it, so a local connection number is still the
-    /// client it names.
-    pub(crate) fn for_job(message: &InboundMessage, agent: &AgentId) -> Option<Self> {
+    pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
         Some(Self {
             transport: message.transport.parse().ok()?,
             kind: message.transport_kind,
             subject: message.subject.clone(),
             conversation: message.conversation.clone(),
             reply: message.reply.clone(),
-            agent: agent.clone(),
+            agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
+            durability: Durability::of(route.memory),
         })
     }
 
-    pub(crate) const fn subject(&self) -> &ExternalSubject {
-        &self.subject
+    pub(crate) const fn durability(&self) -> Durability {
+        self.durability
+    }
+
+    pub(crate) const fn subject(&self) -> &Subject {
+        self.subject.name()
     }
 
     pub(crate) const fn agent(&self) -> &AgentId {
@@ -346,7 +303,10 @@ impl Anchor {
             );
         }
         InboundMessage {
-            pull_request_links: None,
+            control_text: None,
+            slack_private_follow: false,
+            slack_room_text: None,
+            trigger_instructions: None,
             transport: self.transport.to_string(),
             transport_kind: self.kind,
             subject: self.subject.clone(),
@@ -355,6 +315,7 @@ impl Anchor {
             text,
             assets: Vec::new(),
             asset_overflow: false,
+            input_refusal: None,
             addressed: Some(true),
             thread_continuation: None,
             reply: self.reply.clone(),
@@ -409,7 +370,6 @@ enum WatchPurpose {
 }
 
 impl Probe {
-    const DIGEST_HEADER: &str = "# dekopon: daily-digest\n";
     const DIGEST_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
     pub(crate) fn into_digest(mut self) -> Self {
@@ -421,28 +381,6 @@ impl Probe {
         match self.purpose {
             WatchPurpose::Ordinary => configured,
             WatchPurpose::Digest => configured.max(Self::DIGEST_INTERVAL),
-        }
-    }
-
-    fn encoded_script(&self) -> String {
-        match self.purpose {
-            WatchPurpose::Ordinary => self.script.clone(),
-            WatchPurpose::Digest => format!("{}{}", Self::DIGEST_HEADER, self.script),
-        }
-    }
-
-    fn decode(script: String, prev: String, space: bool) -> Self {
-        if space && let Some(script) = script.strip_prefix(Self::DIGEST_HEADER) {
-            return Self {
-                script: script.to_owned(),
-                prev,
-                purpose: WatchPurpose::Digest,
-            };
-        }
-        Self {
-            script,
-            prev,
-            purpose: WatchPurpose::Ordinary,
         }
     }
 
@@ -460,7 +398,7 @@ impl Probe {
         leg: &dyn CapabilityInvoker,
         shell: &Interpreter,
     ) -> Result<Self, WakeRefusal> {
-        let script = if script.starts_with(Self::DIGEST_HEADER) {
+        let script = if script.starts_with(DIGEST_HEADER) {
             format!("\n{script}")
         } else {
             script
@@ -517,6 +455,7 @@ impl From<ScriptOutcome> for Verdict {
 
 pub(crate) struct SessionWakes {
     anchor: Anchor,
+    turn_received_at: std::time::Instant,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
     broker: ResolvedBroker,
@@ -525,11 +464,12 @@ pub(crate) struct SessionWakes {
     started: SystemTime,
     space_access: bool,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
+    invitation: Option<crate::follow::RunningInvitation>,
 }
 
 impl SessionWakes {
     pub(crate) fn new(
-        anchor: Anchor,
+        (anchor, turn_received_at): (Anchor, std::time::Instant),
         store: Arc<WakeStore>,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -538,6 +478,7 @@ impl SessionWakes {
     ) -> Self {
         Self {
             job_control,
+            turn_received_at,
             bounds: store.bounds(),
             anchor,
             store,
@@ -546,11 +487,20 @@ impl SessionWakes {
             shell,
             started: SystemTime::now(),
             space_access: false,
+            invitation: None,
         }
     }
 
     pub(crate) fn with_space_access(mut self, allowed: bool) -> Self {
         self.space_access = allowed;
+        self
+    }
+
+    pub(crate) fn with_invitation(
+        mut self,
+        invitation: Option<crate::follow::RunningInvitation>,
+    ) -> Self {
+        self.invitation = invitation;
         self
     }
 
@@ -595,7 +545,8 @@ impl WakeRegistrar for SessionWakes {
         self.store.cancel_subscription(&self.space_anchor()?, id)
     }
     fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal> {
-        if !self.space_access && self.anchor.subject().kind() == dekopon_core::PrincipalKind::Space
+        if !self.space_access
+            && self.anchor.subject().principal_kind() == dekopon_core::PrincipalKind::Space
         {
             return Err(WakeRefusal::MappedChannelRequired);
         }
@@ -643,14 +594,23 @@ impl WakeRegistrar for SessionWakes {
                     .anchor
                     .probe_leg(&self.broker, &self.runtime)
                     .ok_or(WakeRefusal::Unavailable)?;
+                if let Some(invitation) = &self.invitation {
+                    leg = leg
+                        .with_cancel_signal(invitation.signal.clone())
+                        .with_send_gate(invitation.gate.clone());
+                }
                 if let Some((jobs, limits)) = self.job_control.as_ref() {
-                    leg = leg.with_job_control(Arc::new(crate::jobs::JobContext::from_probe(
-                        Arc::clone(jobs),
-                        self.anchor.clone(),
-                        self.broker.clone(),
-                        self.runtime.clone(),
-                        *limits,
-                    )));
+                    leg = leg.with_job_control(Arc::new(
+                        crate::jobs::JobContext::from_probe(
+                            Arc::clone(jobs),
+                            self.anchor.clone(),
+                            self.broker.clone(),
+                            self.runtime.clone(),
+                            *limits,
+                            self.turn_received_at,
+                        )
+                        .with_invitation(self.invitation.clone()),
+                    ));
                 }
                 let probe = Probe::baseline(script, &leg, &self.shell)?;
                 let probe = if digest { probe.into_digest() } else { probe };
@@ -704,7 +664,6 @@ impl WakeRegistrar for SessionWakes {
     }
 }
 
-/// Runs on a blocking thread: the probe leg and the interpreter both block.
 pub(crate) fn run_tick(
     tick: Tick,
     store: &WakeStore,
@@ -712,11 +671,12 @@ pub(crate) fn run_tick(
     runtime: &tokio::runtime::Handle,
     shell: Option<Interpreter>,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
-) -> Option<Fired> {
+) -> TickEnd {
+    let wake = tick.id();
     let verdict = match shell {
         None => Verdict::Failed {
             exit: ExitCode::DENIED,
-            output: "[gateway: no route answers this chat as this agent with wakes on]".to_owned(),
+            output: "[gateway: no route answers this chat as its scheduled agent]".to_owned(),
         },
         Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
             Some(mut leg) => {
@@ -727,9 +687,18 @@ pub(crate) fn run_tick(
                         broker.clone(),
                         runtime.clone(),
                         job_limits,
+                        std::time::Instant::now(),
                     )));
                 }
-                tick.run(&leg, &shell)
+                let authorization = "gateway-actions.check-watch";
+                if shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
+                    tick.run(&leg, &shell)
+                } else {
+                    Verdict::Failed {
+                        exit: ExitCode::DENIED,
+                        output: "[gateway: this watch is no longer authorized]".to_owned(),
+                    }
+                }
             }
             None => Verdict::Failed {
                 exit: ExitCode::DENIED,
@@ -737,28 +706,25 @@ pub(crate) fn run_tick(
             },
         },
     };
-    let failed = matches!(verdict, Verdict::Failed { .. });
-    match tick.resolve(store, verdict, SystemTime::now()) {
-        Ok(Resolved::Rearmed | Resolved::Gone) => None,
-        Ok(Resolved::Fired(fired)) => {
+    let failed = match verdict {
+        Verdict::Failed { .. } => true,
+        Verdict::Fire { .. } | Verdict::Wait { .. } => false,
+    };
+    let result = match tick.resolve(store, verdict, SystemTime::now()) {
+        Ok(Resolved::Rearmed) => TickResult::Rearmed,
+        Ok(Resolved::Gone) | Err(crate::store::StoreFailed) => TickResult::Gone,
+        Ok(Resolved::Fired(delivery)) => {
             if failed {
                 tracing::warn!(
                     event = "gateway_wake_tick_failed",
-                    wake.id = %fired.id(),
+                    wake.id = %wake,
                     "gateway.wake.tick.failed"
                 );
             }
-            Some(*fired)
+            TickResult::Fired(delivery)
         }
-        Err(error) => {
-            tracing::error!(
-                event = "gateway_wake_store_failed",
-                error = %error,
-                "gateway.wake.store.failed"
-            );
-            None
-        }
-    }
+    };
+    TickEnd { wake, result }
 }
 
 pub(crate) fn digest_reply(text: &str) -> String {

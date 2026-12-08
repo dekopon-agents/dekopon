@@ -1,9 +1,3 @@
-//! Rendering tests over a `TestBackend`, which is a terminal only in the sense that it has a size.
-//!
-//! These assert on what reaches the buffer rather than on how it looks: that hostile text cannot
-//! carry a control sequence into a frame, that a secret is not drawn, and that each pane says the
-//! thing an operator would otherwise have to guess.
-
 #![allow(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -35,13 +29,12 @@ fn agent(name: &str, description: &str) -> Agent {
 fn console(agents: Vec<Agent>) -> App {
     App::new(
         agents,
-        "slack.t0123abc.u9xyz".to_owned(),
+        "drn:slack:user:t0123abc:u9xyz".to_owned(),
         "/run/dekopon/broker.sock".to_owned(),
         "/config/dekopon/chatgpt-auth.console.json".to_owned(),
     )
 }
 
-/// Renders one frame and returns everything drawn, as text.
 fn frame(app: &App) -> String {
     let mut terminal =
         Terminal::new(TestBackend::new(140, 34)).expect("a test backend always builds");
@@ -76,7 +69,7 @@ fn the_status_line_shows_the_subject_and_the_credential_file() {
     // spends. An operator must never have to guess either.
     let drawn = frame(&console(Vec::new()));
     assert!(
-        drawn.contains("slack.t0123abc.u9xyz"),
+        drawn.contains("drn:slack:user:t0123abc:u9xyz"),
         "the subject is missing"
     );
     assert!(

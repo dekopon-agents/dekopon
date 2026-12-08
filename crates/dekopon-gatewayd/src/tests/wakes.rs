@@ -1,3 +1,18 @@
+async fn host_stub_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        FIXTURE_WAKE_ACTIONS,
+    )
+    .await
+}
+
 use std::time::SystemTime;
 
 use dekopon_agent::wake::{WAKE_TOOL_NAME, WakeId, WakeRefusal};
@@ -7,7 +22,7 @@ use dekopon_shell::ScriptOutcome;
 
 use super::*;
 use crate::{
-    config::{ResolvedWakes, WakeBounds},
+    config::WakeBounds,
     wake::{Anchor, Probe, Resolved, Verdict, WakeStore, run_tick, store::Schedule},
 };
 
@@ -33,19 +48,61 @@ pub(super) fn wake_store(directory: &Path) -> Arc<WakeStore> {
 }
 
 pub(super) fn wake_store_with_horizon(directory: &Path, horizon: Duration) -> Arc<WakeStore> {
-    Arc::new(
-        WakeStore::open(&ResolvedWakes {
-            path: directory.join("wakes").join("wakes.jsonl"),
-            bounds: WakeBounds {
-                max_per_subject: 4,
-                max_subscriptions_per_agent: 64,
-                subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
-                min_interval: Duration::from_secs(1),
-                max_horizon: horizon,
-            },
-        })
-        .expect("the wake store opens"),
+    restored_wakes(
+        directory,
+        WakeBounds {
+            max_per_subject: 4,
+            max_subscriptions_per_agent: 64,
+            subscription_expiry: Duration::from_secs(14 * 24 * 60 * 60),
+            min_interval: Duration::from_secs(1),
+            watch_probe_max_runtime: Duration::from_secs(1),
+            max_horizon: horizon,
+        },
     )
+}
+
+pub(super) fn restored_wakes(directory: &Path, bounds: WakeBounds) -> Arc<WakeStore> {
+    let acquired = crate::store::DurableStore::acquire(
+        &crate::store::DurableSettings {
+            path: directory.join("wakes").join("state.sqlite"),
+            sync: crate::store::SyncMode::Normal,
+        },
+        &crate::store::LegacyInputs::default(),
+    )
+    .expect("the store opens");
+    let rows = acquired
+        .store
+        .restore(SystemTime::now())
+        .expect("the store restores");
+    let (store, replay) = WakeStore::restored(
+        Some(&acquired.store),
+        rows.wakes.into_iter().map(|(_, row)| row).collect(),
+        None,
+        rows.interrupted_jobs,
+        bounds,
+    );
+    drop(replay);
+    store
+}
+
+pub(super) fn delivered(end: crate::wake::TickEnd) -> Option<crate::wake::Delivery> {
+    match end.result {
+        crate::wake::TickResult::Fired(delivery) => Some(*delivery),
+        crate::wake::TickResult::Rearmed
+        | crate::wake::TickResult::Gone
+        | crate::wake::TickResult::Panicked => None,
+    }
+}
+
+pub(super) fn stored_wakes(store: &WakeStore) -> Vec<Value> {
+    let durable = store.durable_for_test().expect("durable");
+    durable
+        .records_for_test()
+        .iter()
+        .filter_map(|key| durable.snapshot_for_test(key))
+        .flat_map(|snapshot| snapshot.wakes)
+        .map(|row| serde_json::to_value(row).expect("encodes"))
+        .collect()
 }
 
 pub(super) fn slack_message(text: &str) -> InboundMessage {
@@ -59,14 +116,11 @@ pub(super) fn slack_message(text: &str) -> InboundMessage {
 }
 
 fn anchor() -> Anchor {
-    Anchor::from_inbound(&slack_message("anchor"), &route(model_config()).agent)
-        .expect("anchorable")
+    Anchor::from_inbound(&slack_message("anchor"), &journal_route()).expect("anchorable")
 }
 
 fn wake_route() -> crate::routes::BoundRoute {
-    let mut route = route(model_config());
-    route.wakes = true;
-    route
+    route(model_config())
 }
 
 fn runner_with_wakes(
@@ -309,7 +363,7 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
     let Resolved::Fired(fired) = tick.resolve(&store, verdict, due).expect("resolved") else {
         panic!("a failed check must retire the watch")
     };
-    let inbound = fired.into_inbound();
+    let inbound = fired.fired.into_inbound();
     assert!(inbound.text.contains("stopped because its probe exited 2"));
     assert!(matches!(&inbound.message_id, MessageId::Wake { notice, .. }
         if notice.starts_with("check the PR") && !notice.ends_with("\n\npass") && !notice.ends_with("\n\nfail")));
@@ -320,7 +374,7 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
 
 #[test]
 fn a_local_chat_cannot_anchor_a_wake() {
-    assert!(Anchor::from_inbound(&message("later"), &route(model_config()).agent).is_none());
+    assert!(Anchor::from_inbound(&message("later"), &journal_route()).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -329,7 +383,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let wakes = crate::wake::SessionWakes::new(
-        anchor(),
+        (anchor(), std::time::Instant::now()),
         Arc::clone(&store),
         ResolvedBroker {
             socket_path: directory.path().join("absent.sock"),
@@ -415,18 +469,20 @@ fn a_one_shot_fires_once_and_only_after_its_row_is_gone() {
 
     assert!(store.take_due(now).expect("readable").fired.is_empty());
     let due = now + Duration::from_secs(2);
-    let fired = store.take_due(due).expect("readable").fired;
+    let mut fired = store.take_due(due).expect("readable").fired;
     assert_eq!(fired.len(), 1);
     assert!(store.take_due(due).expect("readable").fired.is_empty());
     assert!(store.list(anchor().subject(), due).is_empty());
+    let delivery = fired.pop().expect("one delivery");
+    delivery
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .expect("settled");
+    drop(delivery.fired);
+    let bounds = store.bounds();
+    drop(store);
     assert!(
-        WakeStore::open(&ResolvedWakes {
-            path: directory.path().join("wakes").join("wakes.jsonl"),
-            bounds: store.bounds(),
-        })
-        .expect("reopens")
-        .next_at()
-        .is_none(),
+        restored_wakes(directory.path(), bounds).next_at().is_none(),
         "the retired row is gone from disk"
     );
 }
@@ -437,21 +493,17 @@ fn a_failed_write_fires_nothing_and_leaves_the_wake_pending() {
     let store = wake_store(directory.path());
     let now = SystemTime::now();
     once(&store, "call mom", now);
-    let folder = directory.path().join("wakes");
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).expect("read-only");
+    let durable = store.durable_for_test().expect("durable");
+    durable.deny_writes_for_test(true);
 
     let result = store.take_due(now + Duration::from_secs(2));
 
-    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("writable");
-    assert!(matches!(
-        result,
-        Err(crate::wake::WakeStoreError::Io { .. })
-    ));
+    assert!(matches!(result, Err(crate::store::StoreFailed)));
     assert_eq!(store.list(anchor().subject(), now).len(), 1);
 }
 
 #[test]
-fn pending_wakes_survive_a_restart_and_a_corrupt_store_refuses_to_start() {
+fn pending_wakes_survive_a_restart() {
     let directory = temporary();
     let now = SystemTime::now();
     {
@@ -469,18 +521,6 @@ fn pending_wakes_survive_a_restart_and_a_corrupt_store_refuses_to_start() {
         ["first", "second"]
     );
     assert_eq!(once(&store, "third", now), WakeId(3));
-
-    let path = directory.path().join("wakes").join("wakes.jsonl");
-    let mut text = fs::read_to_string(&path).expect("store text");
-    text.push_str("{\"id\":\n");
-    fs::write(&path, text).expect("corrupted");
-    assert!(matches!(
-        WakeStore::open(&ResolvedWakes {
-            path,
-            bounds: store.bounds(),
-        }),
-        Err(crate::wake::WakeStoreError::Corrupt { line: 4 })
-    ));
 }
 
 #[test]
@@ -535,9 +575,12 @@ fn a_pending_watch_restarts_with_its_probe_and_original_chat_anchor() {
     let Resolved::Fired(fired) = fired else {
         panic!("a terminal check must fire")
     };
-    let inbound = fired.into_inbound();
+    let inbound = fired.fired.into_inbound();
     assert_eq!(inbound.transport, anchor().transport().to_string());
-    assert_eq!(inbound.subject, anchor().subject().clone());
+    assert_eq!(
+        inbound.subject,
+        dekopon_core::AttestedSubject::one(anchor().subject().clone()).expect("one-form subject")
+    );
     assert_eq!(inbound.conversation, anchor().conversation().clone());
     assert_eq!(inbound.reply, slack_message("anchor").reply);
     assert!(inbound.text.contains("pass"));
@@ -553,7 +596,7 @@ async fn a_watch_carries_prev_between_read_only_ticks_and_fires_once() {
             BTreeMap::new(),
         )
     };
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![listing(), listing(), listing(), listing()],
     )
@@ -598,7 +641,7 @@ echo "after $PREV""#;
             .expect("the watch is due");
         let (store, broker) = (Arc::clone(&store), runner.broker.clone());
         let runtime = tokio::runtime::Handle::current();
-        fired.extend(
+        fired.extend(delivered(
             tokio::task::spawn_blocking(move || {
                 run_tick(
                     tick,
@@ -614,11 +657,11 @@ echo "after $PREV""#;
             })
             .await
             .expect("tick joined"),
-        );
+        ));
     }
 
     assert_eq!(fired.len(), 1, "the first tick waits and the second fires");
-    let text = fired.pop().expect("fired").into_inbound().text;
+    let text = fired.pop().expect("fired").fired.into_inbound().text;
     assert!(text.contains("tell them it is green"), "{text}");
     assert!(text.contains("after two"), "{text}");
     assert!(store.list(anchor().subject(), now).is_empty());
@@ -636,15 +679,8 @@ echo "after $PREV""#;
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
-        directory.path(),
-        vec![ResponseEnvelope::capabilities(
-            vec![capability("cli-probe.upper")],
-            Vec::new(),
-            BTreeMap::new(),
-        )],
-    )
-    .await;
+    let (broker, mut observed) =
+        host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let store = wake_store(directory.path());
     let now = SystemTime::now();
     once(&store, "check the PR", now);
@@ -660,7 +696,7 @@ async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
     run_session(
         runner_with_wakes(broker, Arc::clone(&models), &store),
         wake_route(),
-        fired.into_inbound(),
+        fired.fired.into_inbound(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
@@ -676,7 +712,53 @@ async fn a_fired_wake_answers_in_its_conversation_attested_as_a_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fired_wake_with_no_route_sends_only_the_orphan_notice() {
+async fn a_wake_refused_busy_posts_nothing_and_stays_pending() {
+    let directory = temporary();
+    let (broker, mut observed) =
+        host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    once(&store, "check the PR", now);
+    let models = ModelScript::new([answer("it merged")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 1)).expect("sole owner");
+    runner.wakes = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let held = runner
+        .gate
+        .admit_probe(("other".to_owned(), "other".to_owned()))
+        .expect("the first session is admitted");
+    let driver = Arc::new(RecordingDriver::default());
+    let deliver = |delivery: crate::wake::Delivery| {
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            wake_route(),
+            delivery.fired.into_inbound(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+    };
+    let due = |at: SystemTime| store.take_due(at).expect("readable").fired;
+
+    deliver(due(now + Duration::from_secs(2)).pop().expect("due")).await;
+
+    assert!(driver.replies().is_empty(), "{:?}", driver.replies());
+    assert_eq!(models.requests(), 0);
+    let deadline = store.next_at().expect("the refused wake is scheduled");
+    assert!(due(deadline - Duration::from_millis(1)).is_empty());
+    let mut reoffered = due(deadline);
+    assert_eq!(reoffered.len(), 1);
+    drop(held);
+
+    deliver(reoffered.pop().expect("re-offered")).await;
+
+    assert_eq!(driver.replies(), ["it merged"]);
+    assert_eq!(triggers(&mut observed), [Trigger::Wake]);
+    assert!(due(deadline + Duration::from_secs(120)).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fired_wake_with_no_route_is_settled_without_chat_delivery() {
     let directory = temporary();
     let store = wake_store(directory.path());
     once(
@@ -712,28 +794,25 @@ async fn a_fired_wake_with_no_route_sends_only_the_orphan_notice() {
         crate::collection::Collector::new(&[], 4),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if !driver.replies().is_empty() {
-                break;
-            }
+        while !store.list(anchor().subject(), SystemTime::now()).is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the due wake reaches its original chat");
+    .expect("the orphaned wake settles");
     shutdown_tx.send(()).expect("serving shutdown receiver");
-    assert_eq!(
+    assert!(matches!(
         serving.await.expect("serving joins"),
         crate::ServeOutcome::Shutdown
-    );
-    assert_eq!(driver.replies(), ["check the PR"]);
+    ));
+    assert!(driver.replies().is_empty());
     assert!(store.list(anchor().subject(), SystemTime::now()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wake_queues_until_the_running_conversation_finishes() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![
             ResponseEnvelope::capabilities(
@@ -758,6 +837,7 @@ async fn a_wake_queues_until_the_running_conversation_finishes() {
         .fired
         .pop()
         .expect("due")
+        .fired
         .into_inbound();
     let models = BlockedModel::new("finished");
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
@@ -786,4 +866,89 @@ async fn a_wake_queues_until_the_running_conversation_finishes() {
     held.await.expect("holder and follow-up finish");
     assert_eq!(driver.replies(), ["finished", "finished"]);
     assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Wake]);
+}
+
+fn github_message() -> InboundMessage {
+    InboundMessage {
+        transport: "github".to_owned(),
+        transport_kind: dekopon_broker_protocol::ChatTransportKind::Github,
+        subject: dekopon_core::AttestedSubject::github_repository("owner", "repo", 42)
+            .expect("webhook facts"),
+        conversation: Conversation {
+            kind: ConversationKind::Thread,
+            container: Some("owner".to_owned()),
+            id: "owner.repo".to_owned(),
+            thread: Some("7".to_owned()),
+        },
+        reply: ReplyTarget::GithubTrace,
+        ..message("review")
+    }
+}
+
+#[test]
+fn a_wake_or_job_from_a_github_turn_re_attests_the_stored_twin() {
+    let directory = temporary();
+    let now = SystemTime::now();
+    let twin = github_message().subject;
+    let anchor = Anchor::from_inbound(&github_message(), &journal_route()).expect("anchorable");
+    assert_eq!(anchor.claim(Trigger::Job).subjects, twin);
+    {
+        let store = wake_store(directory.path());
+        store
+            .register(
+                anchor,
+                "re-review".to_owned(),
+                now,
+                Schedule::Once {
+                    after: Duration::from_secs(1),
+                },
+            )
+            .expect("registered");
+    }
+    let store = wake_store(directory.path());
+    let fired = store
+        .take_due(now + Duration::from_secs(2))
+        .expect("readable")
+        .fired
+        .pop()
+        .expect("restored wake");
+    assert_eq!(fired.fired.into_inbound().subject, twin);
+}
+
+#[test]
+fn a_pre_drn_legacy_wake_line_refuses_conversion_naming_the_line() {
+    let directory = temporary();
+    let folder = directory.path().join("wakes");
+    fs::create_dir_all(&folder).expect("folder");
+    let path = folder.join("wakes.jsonl");
+    for legacy in ["slack.t0123abc.w9xyz", "github.owner.repo"] {
+        let line = json!({
+            "id": 1,
+            "transport": "dev",
+            "kind": "slack",
+            "subject": legacy,
+            "conversation": {"kind": "directMessage", "id": "d0123abc"},
+            "reply": {"slack": {"channel": "d0123abc"}},
+            "agent": "reviewer",
+            "note": "kept",
+            "nextAtMs": 1,
+        });
+        let text = format!("{line}\n");
+        fs::write(&path, &text).expect("pre-DRN store");
+
+        assert!(matches!(
+            crate::store::DurableStore::acquire(
+                &crate::store::DurableSettings {
+                    path: folder.join("state.sqlite"),
+                    sync: crate::store::SyncMode::Normal,
+                },
+                &crate::store::LegacyInputs {
+                    wakes: Some(path.clone()),
+                    journal: None,
+                },
+            ),
+            Err(crate::store::StoreError::LegacyWakes { line: 1, .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).expect("store text"), text);
+    }
 }

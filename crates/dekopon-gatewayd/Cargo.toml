@@ -17,23 +17,24 @@ include = ["src/**", "tests/**", "README.md", "Cargo.toml"]
 fauxlack = []
 
 [dependencies]
+regex = "1"
 parking_lot.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 clap.workspace = true
 dekopon-agent.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-config.workspace = true
-dekopon-core = { workspace = true, features = ["cli"] }
+dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
 dekopon-model.workspace = true
 dekopon-model-proxy.workspace = true
 dekopon-model-token-governor.workspace = true
 # The cancel handle a native Stop fires into the broker leg's in-flight command run.
 dekopon-process.workspace = true
 dekopon-shell.workspace = true
-dekopon-telemetry = { workspace = true, features = ["exporter"] }
+dekopon-telemetry = { workspace = true, features = ["cli", "exporter"] }
 form_urlencoded.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
@@ -44,22 +45,30 @@ hyper-util.workspace = true
 libc.workspace = true
 mime = "0.3.17"
 reqwest = { workspace = true, features = ["multipart"] }
+rusqlite.workspace = true
 rustix.workspace = true
 rustls.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+tower-service = "0.3.3"
+dekopon-broker.workspace = true
+dekopon-broker-host.workspace = true
+dekopon-capability.workspace = true
+dekopon-http-host.workspace = true
+ring.workspace = true
 dekopon-provider-sdk.workspace = true
-schemars.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 opentelemetry.workspace = true

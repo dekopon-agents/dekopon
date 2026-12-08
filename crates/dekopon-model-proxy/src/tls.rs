@@ -55,8 +55,6 @@ pub enum TlsError {
     Config(#[source] rustls::Error),
 }
 
-/// Requires a client certificate that chains to the configured CA and carries `identity` as a URI
-/// SAN; any other certificate fails the handshake.
 #[derive(Debug)]
 struct JailVerifier {
     inner: Arc<dyn ClientCertVerifier>,
@@ -166,6 +164,21 @@ pub fn server_config(files: &TlsFiles, identity: &str) -> Result<Arc<ServerConfi
     Ok(Arc::new(config))
 }
 
+pub fn server_only_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, TlsError> {
+    let private_key = PrivateKeyDer::from_pem_file(key).map_err(|source| TlsError::Read {
+        path: key.to_owned(),
+        source,
+    })?;
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(TlsError::Config)?
+            .with_no_client_auth()
+            .with_single_cert(certificates(cert)?, private_key)
+            .map_err(TlsError::Config)?;
+    Ok(Arc::new(config))
+}
+
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
     let certificates = CertificateDer::pem_file_iter(path)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
@@ -191,8 +204,6 @@ fn stamp(files: &TlsFiles) -> Stamp {
     })
 }
 
-/// Rebuilds the TLS configuration when cert-manager rotates the mounted files, checked by mtime
-/// on each accept, so a renewed certificate needs no restart.
 struct Reloading {
     files: TlsFiles,
     identity: String,
@@ -215,16 +226,21 @@ impl Reloading {
     }
 }
 
+enum ListenerTls {
+    Reloading(Reloading),
+    Fixed(TlsAcceptor),
+}
+
 pub struct Listener {
     tcp: TcpListener,
-    tls: Reloading,
+    tls: ListenerTls,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ListenError {
     #[error(transparent)]
     Tls(#[from] TlsError),
-    #[error("could not bind the model proxy to {bind}")]
+    #[error("could not bind the HTTPS listener to {bind}")]
     Bind {
         bind: SocketAddr,
         #[source]
@@ -244,11 +260,24 @@ impl Listener {
             .map_err(|source| ListenError::Bind { bind, source })?;
         Ok(Self {
             tcp,
-            tls: Reloading {
+            tls: ListenerTls::Reloading(Reloading {
                 current: Mutex::new((stamp(&files), TlsAcceptor::from(config))),
                 files,
                 identity,
-            },
+            }),
+        })
+    }
+
+    pub async fn bind_server(
+        bind: SocketAddr,
+        config: Arc<ServerConfig>,
+    ) -> Result<Self, ListenError> {
+        let tcp = TcpListener::bind(bind)
+            .await
+            .map_err(|source| ListenError::Bind { bind, source })?;
+        Ok(Self {
+            tcp,
+            tls: ListenerTls::Fixed(TlsAcceptor::from(config)),
         })
     }
 
@@ -256,9 +285,6 @@ impl Listener {
         self.tcp.local_addr()
     }
 
-    /// Serves until `shutdown` resolves, then aborts every connection; a stream cut there settles
-    /// its admission as cancelled. Past `max_connections` one more connection waits in the kernel
-    /// backlog until one closes.
     pub async fn serve(
         self,
         router: Router,
@@ -293,7 +319,10 @@ impl Listener {
                     continue;
                 }
             };
-            let acceptor = self.tls.acceptor();
+            let acceptor = match &self.tls {
+                ListenerTls::Reloading(reloading) => reloading.acceptor(),
+                ListenerTls::Fixed(acceptor) => acceptor.clone(),
+            };
             let service = TowerToHyperService::new(router.clone());
             connections.spawn(async move {
                 let _permit = permit;

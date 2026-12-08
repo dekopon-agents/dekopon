@@ -1,4 +1,3 @@
-//! Bounded line transport over the same shell dispatcher as the interactive console.
 use std::{
     fs::File,
     io::{self, Read as _},
@@ -97,7 +96,6 @@ async fn read_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> io::Resul
     }
 }
 
-/// Drains the turn's events to channel close, then joins it without giving up the handle.
 async fn complete(
     app: &mut App,
     turn: &mut RunningTurn,
@@ -110,7 +108,6 @@ async fn complete(
     (&mut turn.handle).await
 }
 
-/// Stops a timed-out turn through the broker cancel, aborting it only once the grace runs out.
 async fn cancel_turn(running: &mut Option<RunningTurn>, stop: &StopFlag, grace: Duration) {
     let Some(turn) = running.as_mut() else {
         return;
@@ -126,10 +123,6 @@ async fn cancel_turn(running: &mut Option<RunningTurn>, stop: &StopFlag, grace: 
     stop.reset();
 }
 
-/// Run the selected agent and accept at most 64 sequential commands. No input is echoed.
-/// READY is emitted only after a successful hop; END follows event drain and task join.
-/// # Errors
-/// Returns bounded input, output or session failures.
 pub async fn run(
     app: App,
     client: BrokerClient,
@@ -318,7 +311,7 @@ mod tests {
         std::fs::write(&component, std::fs::read(wasm).unwrap()).unwrap();
         std::fs::write(&policy, r#"@id("console-agent") permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"reviewer") when { context.via == "dekopon-console" };
 @id("console-read") permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when { context.via == "dekopon-console" && context.agent == "reviewer" };"#).unwrap();
-        std::fs::write(&config, format!("apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: {}\npoliciesPath: {}\nproviders: [{}]\nidentities:\n  - uid: {}\n    principal: dekopon-console\n    attestor:\n      namespaces: [slack.t0123abc]\nprincipals:\n  maintainer:\n    subjects: [slack.t0123abc.u9xyz]\ncapabilities:\n  cli-probe:\n    capabilities:\n      cli-probe.upper:\n        constraints: {{timeoutMs: 30000}}\n", socket.display(), policy.display(), component.display(), rustix::process::geteuid().as_raw())).unwrap();
+        std::fs::write(&config, format!("apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: {}\npoliciesPath: {}\nproviders: [{}]\nidentities:\n  - uid: {}\n    principal: dekopon-console\n    attestor:\n      namespaces: [drn:slack:*:t0123abc:*]\nprincipals:\n  maintainer:\n    subjects: [drn:slack:user:t0123abc:u9xyz]\ncapabilities:\n  cli-probe:\n    capabilities:\n      cli-probe.upper:\n        constraints: {{timeoutMs: 30000}}\n", socket.display(), policy.display(), component.display(), rustix::process::geteuid().as_raw())).unwrap();
         for path in [&component, &policy, &config] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -350,7 +343,7 @@ mod tests {
             return;
         };
         let socket = fixture.dir.path().join("broker.sock");
-        let subject = "slack.t0123abc.u9xyz".parse().unwrap();
+        let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
         let mut options = ConsoleOptions::new(
             subject,
             "unused".into(),
@@ -373,7 +366,7 @@ mod tests {
         };
         let app = App::new(
             vec![agent],
-            "slack.t0123abc.u9xyz".into(),
+            "drn:slack:user:t0123abc:u9xyz".into(),
             socket.display().to_string(),
             "none".into(),
         );
@@ -426,7 +419,7 @@ mod tests {
                 panic!("broker fixture required for child");
             };
             let socket = fixture.dir.path().join("broker.sock");
-            let subject = "slack.t0123abc.u9xyz".parse().unwrap();
+            let subject = "drn:slack:user:t0123abc:u9xyz".parse().unwrap();
             let mut options = ConsoleOptions::new(
                 subject,
                 "unused".into(),
@@ -449,7 +442,7 @@ mod tests {
             };
             let app = App::new(
                 vec![agent],
-                "slack.t0123abc.u9xyz".into(),
+                "drn:slack:user:t0123abc:u9xyz".into(),
                 socket.display().to_string(),
                 "none".into(),
             );

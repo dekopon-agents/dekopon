@@ -1,7 +1,3 @@
-//! The daemon holds no provider authority; every effect is submitted to dekopon-brokerd as an
-//! attested proposal, and nothing from chat, including the agent's own instructions, can assert
-//! identity or widen a grant.
-
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
@@ -17,6 +13,7 @@ mod asset;
 mod cache_key;
 mod collection;
 mod config;
+mod control;
 mod conversation;
 #[cfg(feature = "fauxlack")]
 pub mod fauxlack;
@@ -30,9 +27,12 @@ mod metering;
 mod probe;
 mod progress;
 mod proxy;
-mod pull_request_links;
+pub use control::openapi as control_openapi;
+mod pr_subscription;
 mod routes;
 mod session;
+mod settings;
+mod store;
 mod threads;
 mod transport;
 mod wake;
@@ -44,29 +44,30 @@ use std::{
     future::Future,
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use dekopon_broker_protocol::BrokerClient;
 use dekopon_config::LocalCatalog;
+use dekopon_core::offload;
 use dekopon_process::ShellThreads;
 use thiserror::Error;
 use tokio::{sync::mpsc, task::JoinSet};
 
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
-    DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewaydConfig, HARD_MAX_CONFIG_BYTES,
-    IndicatorSurface, JournalConfig, KeepAliveConfig, LivenessConfig, LivenessMode,
-    LivenessOverride, LivenessSettings, MemoryConfig, MemoryPolicy, MemoryScope, MemoryWindow,
-    ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig, ResolvedJournal, ResolvedRoute,
-    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
-    TransportConfig, WorkingReaction,
+    DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, JournalConfig, KeepAliveConfig, LivenessConfig,
+    LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy,
+    MemoryScope, MemoryWindow, ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig,
+    ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience,
+    TelemetryConfig, TemplateOverrides, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
 pub use session::SessionError;
+pub use store::{ConversationKey, StoreError, SyncMode};
 pub use transport::TransportError;
-pub use wake::WakeStoreError;
 
 use crate::{
     asset::AssetStore,
@@ -90,6 +91,7 @@ use crate::{
 
 pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
 
+const EGRESS_USER_AGENT: &str = concat!("dekopon-gatewayd/", env!("CARGO_PKG_VERSION"));
 const INBOUND_BUFFER: usize = 64;
 const ONE_SHOT_ASSET_IDLE: Duration = Duration::from_secs(60 * 60);
 
@@ -200,6 +202,7 @@ where
         },
     ) = boot_candidate_with_service(config_path, service).await?;
     let config = &candidate.config;
+    let (durable, store_fatal, restored) = acquire_store(config, &generation.load().routes).await?;
 
     let broker_client = BrokerClient::new(
         &config.broker.socket_path,
@@ -227,8 +230,12 @@ where
         Some((journal, boot)) => (Some(journal), Some(boot)),
         None => (None, None),
     };
-    let follow =
-        load_follow_table(&journal, config.routes.iter().any(|route| route.follow)).await?;
+    let follow = follow_table(
+        config.routes.iter().any(|route| route.follow),
+        config.journal.is_some(),
+        durable.clone(),
+        restored.follows,
+    );
     generation.set_follow(follow.clone());
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     let mut asset_fetchers: HashMap<String, Arc<dyn AssetFetcher>> = HashMap::new();
@@ -244,27 +251,46 @@ where
         );
         readers.spawn(read_transport(Box::new(transport), sender.clone()));
     }
+    for (key, claim) in restored.ownership {
+        if let Some(ownership) = key
+            .transport()
+            .and_then(|transport| thread_ownership.get(transport.as_str()))
+        {
+            ownership.claim(claim);
+        }
+    }
 
     let journal_dir = config.journal.as_ref().map(|journal| journal.dir.clone());
-    let cache_keys = tokio::task::spawn_blocking(move || match journal_dir {
+    let cache_keys = offload(move || match journal_dir {
         Some(dir) => cache_key::CacheKeySecret::load_or_create(&dir),
         None => cache_key::CacheKeySecret::generate(),
     })
     .await
-    .map_err(GatewaydError::TransportTask)??;
+    .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??;
     if journal.is_some() {
         for route in generation.load().routes.routes() {
             memory::generation::report_policy(route);
         }
     }
-    let wakes = match config.wakes.clone() {
-        Some(wakes) => Some(Arc::new(
-            tokio::task::spawn_blocking(move || wake::WakeStore::open(&wakes))
-                .await
-                .map_err(GatewaydError::TransportTask)??,
-        )),
-        None => None,
+    let bounds = match (config.wakes.as_ref(), &durable) {
+        (Some(wakes), _) => Some(wakes.bounds),
+        (None, Some(_)) => Some(config::WakeBounds::default()),
+        (None, None) => None,
     };
+    let (wakes, replay) = match bounds {
+        Some(bounds) => {
+            let (store, replay) = wake::WakeStore::restored(
+                durable.as_ref(),
+                restored.wakes,
+                restored.reserved,
+                restored.jobs,
+                bounds,
+            );
+            (Some(store), Some(replay))
+        }
+        None => (None, None),
+    };
+    let reserved_jobs = wakes.as_ref().and_then(|store| store.reserved_job_ids());
     let configured = Arc::new(ConfiguredModels::default());
     let metering = Arc::new(metering::build(
         &config.metering,
@@ -274,7 +300,7 @@ where
     let conversations = config.sessions.max_conversations;
     let budget = config.sessions.asset_retention_bytes;
     let journal_assets = journal.clone();
-    let assets = tokio::task::spawn_blocking(move || {
+    let assets = offload(move || {
         let store = AssetStore::with_retention(conversations, ONE_SHOT_ASSET_IDLE, budget);
         let store = match assets_path {
             Some(path) => store
@@ -298,7 +324,7 @@ where
         Ok::<_, GatewaydError>(Arc::new(store))
     })
     .await
-    .map_err(GatewaydError::TransportTask)??;
+    .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??;
     let models = Arc::new(ModelCache::new(
         Arc::clone(&configured) as Arc<dyn session::ModelFactory>
     ));
@@ -330,15 +356,17 @@ where
         asset_fetchers,
         thread_ownership,
         wakes,
-        jobs: Arc::new(jobs::Jobs::new(
-            config.sessions.max_jobs,
-            Arc::clone(&thread_owner),
-        )),
+        durable: durable.clone(),
+        jobs: Arc::new(
+            jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
+                .with_durable(durable.clone(), reserved_jobs),
+        ),
         metering: Arc::clone(&metering),
         shell_threads: ShellThreads::new(shell_threads, tokio::runtime::Handle::current()),
         thread_owner: Arc::clone(&thread_owner),
     });
-    let (mut owned_tasks, boot_proxy) = start_metering_tasks(config, &configured, &metering)?;
+    let (mut owned_tasks, boot_proxy) =
+        start_metering_tasks(config, &candidate.routes, &configured, &metering)?;
 
     tracing::info!(
         event = "gateway_started",
@@ -355,6 +383,8 @@ where
     let shutdown_grace = config.shutdown_grace;
     let collector = collection::Collector::new(&config.transports, config.sessions.max_concurrent);
     let proxy_listener = config.proxy.clone();
+    let control_listener = config.control_api.clone();
+    let control_store = durable.clone();
     let runner_threads = runner.shell_threads.clone();
     let gateway = gateway::Gateway::serving(
         runner,
@@ -362,6 +392,7 @@ where
         Arc::new(BTreeMap::new()),
         Arc::new(drivers),
     )
+    .with_durable(durable, store_fatal, replay)
     .with_reload_owners(
         config_path.to_path_buf(),
         candidate,
@@ -376,6 +407,12 @@ where
         proxy::listen(resolved, gateway.proxy_router(), &mut owned_tasks)
             .await
             .map_err(GatewaydError::Proxy)?;
+    }
+    if let Some(control) = control_listener {
+        control
+            .listen(generation.clone(), control_store, &mut owned_tasks)
+            .await
+            .map_err(GatewaydError::ControlApi)?;
     }
     if let Some((sender, dispatcher)) = engine {
         dispatcher.start(
@@ -406,7 +443,8 @@ where
                 "gateway.transport.stopped"
             ),
             Err(error) if !error.is_cancelled() => tracing::error!(
-                event = "gateway_transport_task_failed", error = %error,
+                event = "gateway_transport_task_failed",
+                failure = dekopon_core::TaskOutcome::from_join_error(error).category(),
                 "gateway.transport.task.failed"
             ),
             Ok(Ok(())) | Err(_) => {}
@@ -441,7 +479,183 @@ where
             );
             Err(GatewaydError::TransportsLost)
         }
+        ServeOutcome::ReloadStopped(cause) => {
+            tracing::error!(
+                event = "gateway_stopped",
+                reason = "reload-stopped",
+                "gateway.stopped"
+            );
+            Err(*cause)
+        }
+        ServeOutcome::ReloadPanicked(failure) => {
+            tracing::error!(
+                event = "gateway_stopped",
+                reason = "reload-task-failed",
+                "gateway.stopped"
+            );
+            Err(GatewaydError::ReloadTask(failure))
+        }
+        ServeOutcome::StoreFailed(cause) => {
+            tracing::error!(
+                event = "gateway_stopped",
+                reason = "store-failed",
+                error.category = cause.category(),
+                "gateway.stopped"
+            );
+            Err(GatewaydError::Store(cause))
+        }
     }
+}
+
+struct RestoredState {
+    wakes: Vec<store::WakeRow>,
+    reserved: Option<dekopon_agent::wake::WakeId>,
+    jobs: Vec<(store::ConversationKey, store::JobRow)>,
+    follows: Vec<(follow::FollowHome, store::FollowRow)>,
+    ownership: Vec<(store::ConversationKey, transport::ThreadClaim)>,
+}
+
+async fn acquire_store(
+    config: &ResolvedConfig,
+    routes: &RoutingTable,
+) -> Result<
+    (
+        Option<Arc<store::DurableStore>>,
+        Option<store::FatalWatch>,
+        RestoredState,
+    ),
+    GatewaydError,
+> {
+    let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
+    let settings = config.durable.clone();
+    let legacy = store::LegacyInputs {
+        wakes: settings
+            .as_ref()
+            .and_then(|settings| settings.path.parent())
+            .map(|directory| directory.join(LEGACY_WAKES)),
+        journal: config.journal.as_ref().map(|journal| journal.dir.clone()),
+    };
+    let persistence = offload(move || store::Persistence::at_boot(settings.as_ref(), &legacy))
+        .await
+        .map_err(task)??;
+    let mut restored = RestoredState {
+        wakes: Vec::new(),
+        reserved: None,
+        jobs: Vec::new(),
+        follows: Vec::new(),
+        ownership: Vec::new(),
+    };
+    let acquired = match persistence {
+        store::Persistence::Memory => {
+            if config.wakes.is_some() || config.routes.iter().any(|route| route.follow) {
+                tracing::warn!(
+                    event = "gateway_store_memory",
+                    warning = "waits-lost-on-restart",
+                    "gateway.store.memory"
+                );
+            }
+            return Ok((None, None, restored));
+        }
+        store::Persistence::Durable(acquired) => *acquired,
+    };
+    let store::Acquired {
+        store,
+        report,
+        fatal,
+    } = acquired;
+    tracing::info!(
+        event = "gateway_store_acquired",
+        store.schema = %report.schema,
+        store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
+        store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
+        store.converted = report.conversion.is_some(),
+        "gateway.store.acquired"
+    );
+    let reading = Arc::clone(&store);
+    let rows = offload(move || reading.restore(SystemTime::now()))
+        .await
+        .map_err(task)??;
+    let durable_route = |anchor: &store::AnchorRow| {
+        routes
+            .find(
+                anchor.transport.as_str(),
+                &anchor.conversation,
+                &anchor.subject,
+            )
+            .is_some_and(|(_, route)| {
+                route.agent == anchor.agent
+                    && store::Durability::of(route.memory) == store::Durability::Durable
+            })
+    };
+    let mut skipped = 0usize;
+    for (_, row) in rows.wakes {
+        restored.reserved = restored.reserved.max(Some(row.id));
+        if durable_route(&row.anchor) {
+            restored.wakes.push(row);
+        } else {
+            skipped += 1;
+        }
+    }
+    for (key, row) in rows.interrupted_jobs {
+        if durable_route(&row.anchor) {
+            restored.jobs.push((key, row));
+        } else {
+            skipped += 1;
+        }
+    }
+    for (key, row) in rows.follows {
+        let durable = key.as_ref().is_some_and(|key| {
+            let (Some(transport), Some(conversation)) = (key.transport(), key.conversation_id())
+            else {
+                return false;
+            };
+            routes.routes().iter().any(|route| {
+                route.follow
+                    && route.transport == transport.as_str()
+                    && store::Durability::of(route.memory) == store::Durability::Durable
+                    && follow::follow_key(
+                        &route.transport,
+                        route.agent.as_str(),
+                        &route.conversation,
+                        &conversation,
+                    ) == row.key
+            })
+        });
+        match key {
+            Some(key) if durable => restored
+                .follows
+                .push((follow::FollowHome::Conversation(key), row)),
+            Some(_) => skipped += 1,
+            None => restored.follows.push((follow::FollowHome::Retained, row)),
+        }
+    }
+    for (key, claim) in rows.ownership {
+        let durable = key
+            .transport()
+            .zip(claim.subject())
+            .is_some_and(|(transport, subject)| {
+                routes
+                    .find(transport.as_str(), &claim.conversation(), &subject)
+                    .is_some_and(|(_, route)| {
+                        store::Durability::of(route.memory) == store::Durability::Durable
+                    })
+            });
+        if durable {
+            restored.ownership.push((key, claim));
+        } else {
+            skipped += 1;
+        }
+    }
+    tracing::info!(
+        event = "gateway_store_restored",
+        store.wakes = restored.wakes.len(),
+        store.jobs.interrupted = restored.jobs.len(),
+        store.follows = restored.follows.len(),
+        store.ownership = restored.ownership.len(),
+        store.skipped = skipped,
+        "gateway.store.restored"
+    );
+    Ok((Some(store), Some(fatal), restored))
 }
 
 async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::records::Boot) {
@@ -480,14 +694,14 @@ async fn open_journal(
         .collect();
     let max_bytes_per_agent = memory.retention.max_bytes_per_agent.get();
     let queue = memory.summaries.queue;
-    let journal = tokio::task::spawn_blocking(move || {
+    let journal = offload(move || {
         let (mut journal, boot) = journal::Journal::boot(
             &config.dir,
             max_age,
             config.retention,
             config.seal_retention,
             queue,
-            std::time::SystemTime::now(),
+            SystemTime::now(),
         )?;
         journal.agent_ages = agent_ages;
         journal.agent_bytes = agent_bytes;
@@ -496,7 +710,7 @@ async fn open_journal(
         Ok::<_, journal::JournalError>((journal, boot))
     })
     .await
-    .map_err(GatewaydError::TransportTask)?
+    .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
     .map_err(|error| GatewaydError::Journal {
         kind: match error {
             journal::JournalError::Io { kind } => kind,
@@ -506,38 +720,41 @@ async fn open_journal(
     Ok(Some((Arc::new(journal.0), journal.1)))
 }
 
-async fn load_follow_table(
-    journal: &Option<Arc<journal::Journal>>,
+const LEGACY_WAKES: &str = "wakes.jsonl";
+
+fn follow_table(
     enabled: bool,
-) -> Result<Option<Arc<follow::FollowTable>>, GatewaydError> {
-    if !enabled && journal.is_none() {
-        return Ok(None);
-    }
-    let journal = Arc::clone(journal.as_ref().ok_or(GatewaydError::Journal {
-        kind: std::io::ErrorKind::InvalidInput,
-    })?);
-    let table = tokio::task::spawn_blocking(move || follow::FollowTable::load(journal))
-        .await
-        .map_err(GatewaydError::TransportTask)?
-        .map_err(|error| GatewaydError::Journal {
-            kind: match error {
-                journal::JournalError::Io { kind } => kind,
-                journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
-            },
-        })?;
-    Ok(Some(Arc::new(table)))
+    journal: bool,
+    durable: Option<Arc<store::DurableStore>>,
+    follows: Vec<(follow::FollowHome, store::FollowRow)>,
+) -> Option<Arc<follow::FollowTable>> {
+    (enabled || journal).then(|| {
+        Arc::new(follow::FollowTable::restored(
+            durable,
+            follows,
+            SystemTime::now(),
+        ))
+    })
 }
 
 fn start_metering_tasks(
     config: &ResolvedConfig,
+    routes: &RoutingTable,
     configured: &ConfiguredModels,
     metering: &Arc<dekopon_model_token_governor::Metering>,
 ) -> Result<(JoinSet<()>, Option<Arc<dekopon_model_proxy::ModelProxy>>), GatewaydError> {
     let mut owned_tasks = JoinSet::new();
+    for subject in proxy::listed_guests(config.proxy.as_ref()) {
+        tracing::warn!(
+            event = "gateway_proxy_guest_models_deprecated",
+            vm.subject = subject,
+            "gateway.proxy.guest_models_deprecated"
+        );
+    }
     let boot_proxy = config
         .proxy
         .as_ref()
-        .map(|resolved| proxy::build(resolved, &config.models, configured, metering))
+        .map(|_| proxy::build(routes.guests(), &config.models, configured, metering))
         .transpose()
         .map_err(GatewaydError::Proxy)?;
     meter_restore::spawn(
@@ -550,6 +767,12 @@ fn start_metering_tasks(
         &mut owned_tasks,
     );
     Ok((owned_tasks, boot_proxy))
+}
+
+fn guest_model_warnings(config: &ResolvedConfig) -> impl Iterator<Item = CheckWarning> + '_ {
+    proxy::listed_guests(config.proxy.as_ref()).map(|subject| CheckWarning::GuestModels {
+        subject: subject.to_owned(),
+    })
 }
 
 #[derive(Debug, Default)]
@@ -572,6 +795,10 @@ pub enum CheckWarning {
     ModelCredential { model: String, variable: String },
     #[error("persistent memory has no journal: window-only, memory tools unavailable")]
     MemoryWithoutJournal,
+    #[error(
+        "proxy guest {subject:?} lists models, which is deprecated: drop the key to run it on its agent's model"
+    )]
+    GuestModels { subject: String },
     #[error("{stage} not checked: a stage it needs failed")]
     Skipped { stage: Stage },
     #[error("model {model} not probed: {reason}")]
@@ -603,8 +830,6 @@ impl std::fmt::Display for Stage {
     }
 }
 
-/// Runs the validation `run` runs, then stops: the broker socket is never contacted, no model login
-/// or journal is read, and a credential variable is read only to probe a model's vendor.
 pub async fn check(
     config_path: impl AsRef<Path>,
     catalog_path: Option<&Path>,
@@ -620,6 +845,38 @@ pub async fn check(
     .1
 }
 
+pub async fn check_diff(
+    config: &Path,
+    previous: &Path,
+    catalog: Option<&Path>,
+) -> Result<GatewayChanges, Vec<GatewaydError>> {
+    let (previous, proposed) = tokio::join!(
+        load_candidate(previous, catalog, config::LoadMode::Check, None),
+        load_candidate(config, catalog, config::LoadMode::Check, None),
+    );
+    match (previous, proposed) {
+        ((Some(mut previous), _), (Some(mut proposed), _)) => {
+            previous
+                .sources
+                .relativize_catalog(catalog.unwrap_or(&previous.config.catalog_path));
+            proposed
+                .sources
+                .relativize_catalog(catalog.unwrap_or(&proposed.config.catalog_path));
+            let mut changes = previous
+                .sources
+                .changes(&proposed.sources)
+                .map_err(|error| vec![error.into()])?;
+            let mut seen = std::collections::BTreeSet::new();
+            changes.swap.retain(|category| seen.insert(*category));
+            Ok(changes)
+        }
+        ((_, mut previous), (_, proposed)) => {
+            previous.problems.extend(proposed.problems);
+            Err(previous.problems)
+        }
+    }
+}
+
 pub(crate) struct Candidate {
     pub(crate) sources: config::GatewaySources,
     pub(crate) config: ResolvedConfig,
@@ -627,8 +884,6 @@ pub(crate) struct Candidate {
     pub(crate) prepared: Option<Prepared>,
 }
 
-/// Every stage whose inputs loaded runs, so one report names every problem; a stage whose inputs
-/// did not is reported as skipped. `Check` reads no credential and builds no transport.
 pub(crate) async fn load_candidate(
     config_path: &Path,
     catalog_path: Option<&Path>,
@@ -719,6 +974,9 @@ async fn load_candidate_with_service(
                 && routes.has_persistent_memory()
             {
                 report.warnings.push(CheckWarning::MemoryWithoutJournal);
+            }
+            if mode == config::LoadMode::Check {
+                report.warnings.extend(guest_model_warnings(config));
             }
             if active.is_none() {
                 credentials(config, routes, mode, &mut report)
@@ -873,21 +1131,38 @@ fn transport_credential_variables(spec: &TransportConfig) -> Vec<&str> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 enum ServeOutcome {
     Shutdown,
     TransportsLost,
+    ReloadStopped(Box<GatewaydError>),
+    ReloadPanicked(dekopon_core::TaskOutcome),
+    StoreFailed(StoreError),
+}
+
+impl ServeOutcome {
+    const fn is_clean(&self) -> bool {
+        match self {
+            Self::Shutdown => true,
+            Self::TransportsLost
+            | Self::ReloadStopped(_)
+            | Self::ReloadPanicked(_)
+            | Self::StoreFailed(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]
-pub(crate) use tests::{dispatch, serve};
+pub(crate) use tests::serve;
 
 fn observe_session(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result
         && !error.is_cancelled()
     {
+        let failure = dekopon_core::TaskOutcome::from_join_error(error);
         tracing::error!(
             event = "gateway_session_task_failed",
+            failure = failure.category(),
             "gateway.session.task.failed"
         );
     }
@@ -897,10 +1172,11 @@ fn spawn_tick(
     runner: &Arc<SessionRunner>,
     routes: &RoutingTable,
     store: &Arc<wake::WakeStore>,
-    ticks: &mut JoinSet<Option<wake::Fired>>,
+    ticks: &mut JoinSet<wake::TickEnd>,
     tick: wake::Tick,
 ) -> Result<(), threads::Failure> {
     let store = Arc::clone(store);
+    let wake = tick.id();
     // No transport is named "wake", so a tick's admission key never collides with a session's.
     let Some(admission) = runner
         .gate
@@ -932,19 +1208,19 @@ fn spawn_tick(
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits {
                 max_capability_calls: route.limits.max_capability_calls,
-                timeout: route.script_timeout,
+                timeout: store.bounds().watch_probe_max_runtime,
                 ..dekopon_process::Limits::default()
             },
             runner.shell_threads.clone(),
         )
     });
-    let job_limits = routes.route_for_anchor(tick.anchor()).and_then(|route| {
-        route.job_timeout.map(|timeout| dekopon_process::Limits {
+    let job_limits = routes
+        .route_for_anchor(tick.anchor())
+        .map(|route| dekopon_process::Limits {
             max_capability_calls: route.limits.max_capability_calls,
-            timeout,
+            timeout: route.background_job_max_runtime,
             ..dekopon_process::Limits::default()
-        })
-    });
+        });
     let jobs = Arc::clone(&runner.jobs);
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
@@ -964,14 +1240,14 @@ fn spawn_tick(
     })?;
     ticks.spawn(async move {
         match result.await {
-            Ok(Ok(fired)) => fired,
+            Ok(Ok(end)) => end,
             Ok(Err(failure)) => {
                 tracing::error!(event = "gateway_wake_task_failed", failure = failure.category(), error = %failure, "gateway.wake.task.failed");
-                None
+                wake::TickEnd { wake, result: wake::TickResult::Panicked }
             }
             Err(_closed) => {
                 tracing::error!(event = "gateway_wake_task_failed", failure = "cancelled", "gateway.wake.task.failed");
-                None
+                wake::TickEnd { wake, result: wake::TickResult::Gone }
             }
         }
     });
@@ -1072,7 +1348,7 @@ where
         () = shutdown => Ok(()),
         result = readers.join_next() => match result {
             Some(Ok(Err(problem))) => Err(GatewaydError::TransportConnect { problems: vec![problem] }),
-            Some(Err(source)) => Err(GatewaydError::TransportTask(source)),
+            Some(Err(source)) => Err(GatewaydError::TransportTask(dekopon_core::TaskOutcome::from_join_error(source))),
             Some(Ok(Ok(()))) | None => Err(GatewaydError::TransportsLost),
         }
     }
@@ -1375,7 +1651,7 @@ pub enum GatewaydError {
         problems: Vec<TransportConnectProblem>,
     },
     #[error("chat transport task failed")]
-    TransportTask(#[source] tokio::task::JoinError),
+    TransportTask(#[source] dekopon_core::TaskOutcome),
     #[error("every chat transport ended; the gateway can no longer be reached")]
     TransportsLost,
     #[error("conversation journal directory is unusable: {kind}")]
@@ -1383,13 +1659,17 @@ pub enum GatewaydError {
     #[error(transparent)]
     CacheKeySecret(#[from] cache_key::CacheKeySecretError),
     #[error(transparent)]
-    WakeStore(#[from] WakeStoreError),
+    Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
+    #[error("could not start the gateway control API")]
+    ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]
     Probe(Box<ProbeProblem>),
     #[error("{}", render_problems(.problems))]
     Problems { problems: Vec<GatewaydError> },
+    #[error("configuration reload task failed")]
+    ReloadTask(#[source] dekopon_core::TaskOutcome),
 }
 
 impl GatewaydError {

@@ -50,6 +50,12 @@ enum Value {
 }
 
 impl Fields {
+    pub fn values(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(_, value)| match value {
+            Value::Str(text) | Value::Formatted(text) => text.as_str(),
+        })
+    }
+
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0
@@ -224,11 +230,6 @@ impl CaptureLayer {
         )
     }
 
-    #[must_use]
-    pub fn saw(&self, marker: &str) -> bool {
-        self.events_text().contains(marker)
-    }
-
     pub fn clear(&self) {
         self.records.lock().clear();
     }
@@ -334,8 +335,6 @@ where
     }
 }
 
-/// This renders every field including Debug ones, since a redaction test checking only expected
-/// fields would miss a new one leaking a secret.
 struct Visitor<'a>(&'a mut Fields);
 
 impl Visit for Visitor<'_> {

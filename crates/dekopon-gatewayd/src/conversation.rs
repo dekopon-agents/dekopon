@@ -1,6 +1,3 @@
-//! Conversation text is never forwarded to the broker, so it stays out of the privileged process;
-//! only the gateway's own journal writes it to disk, and only when an operator configures one.
-
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -10,7 +7,7 @@ use std::{
 };
 
 use dekopon_agent::prompt::{ConversationTurn, History};
-use dekopon_core::{AgentId, ExternalSubject};
+use dekopon_core::{AgentId, Subject};
 use sha2::{Digest, Sha256, digest::Update};
 
 use crate::{
@@ -21,14 +18,17 @@ use crate::{
     routes::BoundRoute,
 };
 
+// Older gateways remove unrecognized records from files named with a bare digest at startup.
+pub(crate) const ROOM_JOURNAL_PREFIX: &str = "room-";
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ConversationAudience {
-    Private(ExternalSubject),
+    Private(Subject),
     Shared,
+    SlackRoom,
+    SlackRoomParticipant(Subject),
 }
 
-/// The transport, agent, and audience together stop two agents or installations from sharing
-/// history; the key has no Debug so a subject or native conversation id can't leak into a log span.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct ConversationKey {
     space: dekopon_core::SpaceKey,
@@ -41,7 +41,7 @@ impl ConversationKey {
         agent: &AgentId,
         transport: &str,
         conversation: &dekopon_broker_protocol::Conversation,
-        subject: Option<&ExternalSubject>,
+        subject: Option<&Subject>,
     ) -> Self {
         Self {
             space: dekopon_core::SpaceKey {
@@ -59,12 +59,7 @@ impl ConversationKey {
     }
 
     #[cfg(test)]
-    pub fn private(
-        agent: &AgentId,
-        transport: &str,
-        channel: &str,
-        subject: &ExternalSubject,
-    ) -> Self {
+    pub fn private(agent: &AgentId, transport: &str, channel: &str, subject: &Subject) -> Self {
         Self {
             space: dekopon_core::SpaceKey {
                 agent: agent.clone(),
@@ -98,6 +93,19 @@ impl ConversationKey {
         }
     }
 
+    pub(crate) fn slack_room(&self, thread: Option<&str>) -> Self {
+        Self {
+            space: self.space.clone(),
+            thread: thread.map(str::to_owned),
+            audience: ConversationAudience::SlackRoom,
+        }
+    }
+
+    pub(crate) fn slack_room_participant(mut self, subject: &Subject) -> Self {
+        self.audience = ConversationAudience::SlackRoomParticipant(subject.clone());
+        self
+    }
+
     pub(crate) fn absorb(&self, digest: &mut impl Update) {
         cache_key::absorb(digest, self.space.agent.as_str().as_bytes());
         cache_key::absorb(digest, self.space.transport.0.as_bytes());
@@ -122,6 +130,11 @@ impl ConversationKey {
                 cache_key::absorb(digest, subject.canonical().as_bytes());
             }
             ConversationAudience::Shared => digest.update(&[0]),
+            ConversationAudience::SlackRoom => digest.update(&[2]),
+            ConversationAudience::SlackRoomParticipant(subject) => {
+                digest.update(&[3]);
+                cache_key::absorb(digest, subject.canonical().as_bytes());
+            }
         }
     }
 
@@ -133,12 +146,16 @@ impl ConversationKey {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        format!("{}/{stem}", self.space.agent.as_str())
+        let prefix = match self.audience {
+            ConversationAudience::SlackRoom => ROOM_JOURNAL_PREFIX,
+            ConversationAudience::Private(_)
+            | ConversationAudience::Shared
+            | ConversationAudience::SlackRoomParticipant(_) => "",
+        };
+        format!("{}/{prefix}{stem}", self.space.agent.as_str())
     }
 }
 
-/// What a conversation slot replays: a journal-recall route keeps only the previous turn's
-/// projection report, and every other route keeps its own window of user and answer text.
 #[derive(Clone, Debug)]
 pub(crate) enum Window {
     Journal { prior: Vec<PriorRecord> },
@@ -243,15 +260,11 @@ struct StoreState {
     slots: HashMap<ConversationKey, Slot>,
 }
 
-/// The lease and asset token only bound this generation's history and assets; neither authorizes
-/// running a capability, and both go stale once a fresh grant, idle check, or eviction replaces the
-/// generation.
 pub(crate) struct ConversationSeed<'a> {
     pub window: Window,
     pub cache_key: String,
     pub assets: AssetAccess,
     pub lease: ConversationLease<'a>,
-    /// True only for the call that created this generation, which alone restores recalled assets.
     pub created: bool,
 }
 
@@ -413,7 +426,6 @@ impl ConversationStore {
             .for_route(&route.agent, &route.transport, route.route_index)
     }
 
-    /// Whether `begin` would continue a window already in memory, making a recall pointless.
     pub fn resident(
         &self,
         key: &ConversationKey,
@@ -555,8 +567,6 @@ impl ConversationStore {
         had_history
     }
 
-    /// Keep this test-only: exposing the count in production telemetry would give the conversation
-    /// store one more way to be observed.
     #[cfg(test)]
     pub fn tracked(&self) -> usize {
         self.state
@@ -605,8 +615,6 @@ fn allocate_generation(state: &mut StoreState) -> u64 {
     generation
 }
 
-/// Debug is hand-written so it prints only counts and byte totals, never the conversation text,
-/// pending keys, or identifiers a derived implementation would print.
 impl fmt::Debug for ConversationStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.lock();

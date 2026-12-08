@@ -65,9 +65,9 @@ fn request_at(
         "c0123abc",
         conversation,
         if scope == StorageScope::PrivateConversation {
-            ContinuityPolicy::AuthorityBound
+            ContinuityPolicy::Paranoid
         } else {
-            ContinuityPolicy::Stable
+            ContinuityPolicy::Relaxed
         },
         surface.to_vec(),
     )
@@ -113,6 +113,73 @@ fn old_marker(path: &std::path::Path) {
 }
 
 #[test]
+fn an_instance_survives_transport_changes_and_is_private_to_its_agent_and_principal() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("storage");
+    let host = StorageHost::open(&root, StorageLimits::default()).unwrap();
+    let at = |agent, principal, discord| {
+        let (subject, kind, transport, conversation) = if discord {
+            (
+                "drn:discord:user::123",
+                "discord",
+                "scientist-discord",
+                "456",
+            )
+        } else {
+            (
+                "drn:slack:user:t0123abc:u9xyz",
+                "slack",
+                "scientist-slack",
+                "thread-1",
+            )
+        };
+        request_at(
+            StorageScope::Instance,
+            subject,
+            agent,
+            "storage-probe",
+            kind,
+            transport,
+            conversation,
+            b"same",
+        )
+        .with_principal(principal)
+    };
+    let alice = "alice".parse::<dekopon_core::PrincipalId>().unwrap();
+    let slack = host
+        .prepare_grant(at("reviewer", alice.clone(), false))
+        .unwrap();
+    let namespace = slack.namespace().to_owned();
+    assert_eq!(
+        namespace,
+        host.prepare_grant(at("reviewer", alice.clone(), true))
+            .unwrap()
+            .namespace()
+    );
+    assert_ne!(
+        namespace,
+        host.prepare_grant(at("reviewer", "bob".parse().unwrap(), false))
+            .unwrap()
+            .namespace()
+    );
+    assert_ne!(
+        namespace,
+        host.prepare_grant(at("other", alice, false))
+            .unwrap()
+            .namespace()
+    );
+
+    drop(slack.materialize().unwrap());
+    old_marker(&base(&root, &namespace).join("last-used"));
+    let policies = BTreeMap::from([(
+        ("storage-probe".parse().unwrap(), StorageScope::Instance),
+        StorageRetention::IdleTtl(Duration::from_secs(30)),
+    )]);
+    assert_eq!(host.sweep(&policies).unwrap().deleted, 1);
+    assert!(!base(&root, &namespace).exists());
+}
+
+#[test]
 fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
     let temporary = tempfile::tempdir().unwrap();
     let host = StorageHost::open(
@@ -136,11 +203,11 @@ fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
     let private = StorageScope::PrivateConversation;
     let shared = StorageScope::SharedConversation;
     let agent = StorageScope::Agent;
-    let a = "slack.t0123abc.u9xyz";
-    let b = "slack.t0123abc.u8xyz";
+    let a = "drn:slack:user:t0123abc:u9xyz";
+    let b = "drn:slack:user:t0123abc:u8xyz";
     assert_eq!(
         token(private, a, "reviewer", "storage-probe", "thread-1"),
-        "48f374ed95a5c6ae899b727e9d7648d5a9f9443c3f97bc0c2e4134019432380a"
+        "6b2bba73389f531924dac95bb3fe66cd5c38298c911047b79a41c01cbd1494da"
     );
     assert_ne!(
         token(private, a, "reviewer", "storage-probe", "thread-1"),
@@ -173,7 +240,7 @@ fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
     let cross_transport = |scope| {
         host.prepare_grant(request_at(
             scope,
-            "discord.123456789012345678",
+            "drn:discord:user::123456789012345678",
             "reviewer",
             "storage-probe",
             "discord",
@@ -223,7 +290,7 @@ fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
                     .begin(
                         host.grant(request_at(
                             agent,
-                            "discord.123456789012345678",
+                            "drn:discord:user::123456789012345678",
                             "reviewer",
                             "storage-probe",
                             "discord",
@@ -248,7 +315,9 @@ fn private_shared_and_agent_scopes_have_distinct_resolved_identities() {
                 ));
                 elsewhere.finish_read().unwrap();
             }
-            StorageScope::PrivateConversation | StorageScope::Space => unreachable!(),
+            StorageScope::PrivateConversation | StorageScope::Space | StorageScope::Instance => {
+                unreachable!()
+            }
         }
     }
 }
@@ -264,7 +333,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     let host = StorageHost::open(&root, limits).unwrap();
     let first = request(
         StorageScope::Agent,
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         "reviewer",
         "storage-probe",
         "thread-1",
@@ -273,7 +342,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     let token = host
         .prepare_grant(request(
             StorageScope::Agent,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
@@ -305,7 +374,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     assert!(!base(&root, &token).exists());
     let second = request(
         StorageScope::PrivateConversation,
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         "reviewer",
         "storage-probe",
         "thread-2",
@@ -339,7 +408,7 @@ fn keep_and_legacy_are_preserved_while_expired_agent_data_is_removed_and_quota_r
     host.begin(
         host.grant(request(
             StorageScope::PrivateConversation,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-2",
@@ -362,7 +431,7 @@ fn admitted_reads_refresh_mtime_and_future_markers_and_busy_leases_are_not_expir
     let make = || {
         request(
             StorageScope::Agent,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
@@ -414,7 +483,7 @@ fn missing_or_corrupt_metadata_cannot_authorize_deletion() {
     let make = || {
         request(
             StorageScope::Agent,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
@@ -467,7 +536,7 @@ fn concurrent_grant_and_sweep_never_recreate_a_path_behind_an_unlinked_lease() {
     let make = || {
         request(
             StorageScope::Agent,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
@@ -537,7 +606,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
         let make = |surface: &[u8]| {
             request(
                 StorageScope::PrivateConversation,
-                "slack.t0123abc.u9xyz",
+                "drn:slack:user:t0123abc:u9xyz",
                 "reviewer",
                 "storage-probe",
                 "thread-1",
@@ -669,7 +738,7 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
         host.begin(
             host.grant(request(
                 StorageScope::Agent,
-                "slack.t0123abc.u9xyz",
+                "drn:slack:user:t0123abc:u9xyz",
                 "reviewer",
                 "storage-probe",
                 "thread-2",
@@ -691,7 +760,7 @@ fn idle_space_storage_is_swept_with_its_configured_retention() {
     let make = || {
         request(
             StorageScope::Space,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             "reviewer",
             "storage-probe",
             "thread-1",
@@ -726,7 +795,7 @@ fn a_long_space_identity_can_be_reopened_read_and_swept() {
     let make = || {
         request_at(
             StorageScope::Space,
-            "slack.t0123abc.u9xyz",
+            "drn:slack:user:t0123abc:u9xyz",
             &agent,
             "storage-probe",
             "slack",

@@ -9,6 +9,7 @@ use crate::{
 };
 use dekopon_agent::memory_tools::Rung;
 use dekopon_model::model::{AssistantTurn, ChatModel, ModelTool};
+use dekopon_model_token_governor::ModelUsage;
 use parking_lot::Mutex;
 use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 
@@ -21,6 +22,7 @@ const STEM: &str = "reviewer/0123456789abcdef0123456789abcdef0123456789abcdef012
 
 enum Action {
     Text(&'static str),
+    TextWithUsage(&'static str, ModelUsage),
     Timeout,
     Cancelled,
     Refused,
@@ -127,6 +129,13 @@ impl ChatModel for Script {
             .expect("one action per expected call");
         let text = match action {
             Action::Text(text) => text,
+            Action::TextWithUsage(text, usage) => {
+                return Ok(AssistantTurn::new(
+                    Some(text.to_owned()),
+                    Vec::new(),
+                    Some(usage),
+                ));
+            }
             Action::Timeout => return Err(InferenceError::DeadlineExceeded),
             Action::Cancelled => return Err(InferenceError::Cancelled),
             Action::Refused => {
@@ -230,6 +239,60 @@ async fn wait_for(journal: &Journal, predicate: impl Fn(&[Slot]) -> bool) {
 }
 fn failed(slot: &Slot, kind: SummaryFailure) -> bool {
     matches!(slot, Slot::Error(error) if error.kind == kind)
+}
+
+#[tokio::test]
+async fn a_summary_span_exports_the_reported_input_and_cached_counts() {
+    use opentelemetry::{Value, trace::TracerProvider as _};
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = crate::tests::exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("summary-test")))
+        .set_default();
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (resources, _) = resources(
+        journal,
+        [Action::TextWithUsage(
+            "summary",
+            ModelUsage {
+                input_tokens: Some(120),
+                cached_input_tokens: Some(90),
+                ..ModelUsage::default()
+            },
+        )],
+        true,
+    );
+    run(
+        Arc::new(resources),
+        Queued {
+            task: task(),
+            since: Instant::now(),
+        },
+        watch::channel(false).1,
+    )
+    .await;
+    provider.shutdown().unwrap();
+
+    let spans = exported.0.lock();
+    let summary = spans
+        .iter()
+        .find(|span| span.name == "memory.summarize")
+        .expect("summary span exported");
+    for (key, tokens) in [
+        ("usage.input_tokens", 120),
+        ("usage.cached_input_tokens", 90),
+    ] {
+        assert_eq!(
+            summary
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| &attribute.value),
+            Some(&Value::I64(tokens)),
+        );
+    }
 }
 
 #[tokio::test]
@@ -682,13 +745,12 @@ impl ModelFactory for FaultingFactory {
                 .open(&temporary)
                 .unwrap();
             out.write_all(&original).unwrap();
-            std::fs::OpenOptions::new()
+            let displaced = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&self.path)
-                .unwrap()
-                .set_len(0)
                 .unwrap();
             std::fs::rename(temporary, &self.path).unwrap();
+            displaced.set_len(0).unwrap();
         }
         Ok(Arc::<Script>::clone(&self.script))
     }
@@ -1130,8 +1192,25 @@ fn projection(
     max_turns: usize,
     max_bytes: usize,
 ) -> super::super::project::Projected {
+    projection_in_mode(
+        journal,
+        prior,
+        max_turns,
+        max_bytes,
+        crate::config::memory::JournalProjection::Ladder,
+    )
+}
+
+fn projection_in_mode(
+    journal: &Journal,
+    prior: &[super::super::project::PriorRecord],
+    max_turns: usize,
+    max_bytes: usize,
+    mode: crate::config::memory::JournalProjection,
+) -> super::super::project::Projected {
     let snapshot = journal.record_snapshot(STEM, false).unwrap().unwrap();
     super::super::project::project(&super::super::project::ProjectionInput {
+        projection: mode,
         file: &snapshot.file,
         records: &snapshot.records,
         prior,
@@ -1236,6 +1315,56 @@ async fn a_failing_or_refusing_summarizer_leaves_errors_not_fakes() {
         assert!(!text.contains("fake summary error"), "{text}");
         assert!(!text.contains("summary 1/"), "{text}");
     }
+}
+
+#[test]
+fn native_only_retains_originals_across_the_hot_edge_and_reload() {
+    use crate::config::memory::JournalProjection::NativeOnly;
+
+    let (_dir, journal) = journal();
+    let mut older = record(1, "older original", 1);
+    older.summaries[0] = Slot::Generated("stored summary".to_owned());
+    journal.append_record(STEM, &older, Vec::new()).unwrap();
+    journal
+        .append_record(STEM, &record(2, "newer original", 0), Vec::new())
+        .unwrap();
+
+    let ladder = projection(&journal, &[], 8, 64 * 1024);
+    assert_eq!(ladder.rungs.summary, 1);
+
+    let native = projection_in_mode(&journal, &ladder.prior, 8, 64 * 1024, NativeOnly);
+    assert_eq!(native.rungs.native, 2);
+    assert_eq!(projected_text(&native), "older originalnewer original");
+    assert_eq!(
+        projected_text(&projection_in_mode(&journal, &[], 8, 64 * 1024, NativeOnly)),
+        projected_text(&native),
+    );
+
+    journal
+        .append_record(STEM, &record(3, "appended original", 0), Vec::new())
+        .unwrap();
+
+    let appended = projection_in_mode(&journal, &native.prior, 8, 64 * 1024, NativeOnly);
+    assert!(!appended.repacked);
+    assert_eq!(
+        projected_text(&appended),
+        "older originalnewer originalappended original",
+    );
+
+    let pressure = projection_in_mode(&journal, &appended.prior, 8, 36, NativeOnly);
+    assert!(pressure.repacked);
+    assert_eq!(pressure.omitted.len(), 2);
+    assert_eq!(projected_text(&pressure), "appended original");
+    assert_eq!(
+        summaries_of(&journal, 1),
+        vec![Slot::Generated("stored summary".to_owned())],
+    );
+    assert_eq!(
+        projection(&journal, &pressure.prior, 8, 64 * 1024)
+            .rungs
+            .summary,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1379,6 +1508,7 @@ fn window_projection(
     let walked = snapshot.records.len().saturating_sub(max_turns * 2);
     snapshot.records.drain(..walked);
     let projected = super::super::project::project(&super::super::project::ProjectionInput {
+        projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,
         prior,

@@ -95,9 +95,6 @@ impl From<LimitExceeded> for FatalError {
 pub(crate) enum FatalError {
     Limit(LimitExceeded),
     Unsupported(String),
-    /// Terminal rather than recoverable, because that is the point of the construct: reporting a
-    /// status and continuing with an empty string would be exactly the silent wrongness this shell
-    /// exists to refuse.
     Assertion(String),
 }
 
@@ -107,160 +104,64 @@ pub(crate) struct BuiltinContext<'a> {
     pub started_jobs: &'a [dekopon_process::JobId],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Builtin {
-    Awk,
-    Echo,
-    Printf,
-    Test,
-    TestBracket,
-    True,
-    False,
-    Progress,
-    Sleep,
-    Cat,
-    Jobs,
-    Wait,
-    Kill,
-    Cap,
-    Head,
-    Tail,
-    Grep,
-    Sed,
-    Cut,
-    Uniq,
-    Wc,
-    Sort,
-    Jq,
-    Base64,
-    Xargs,
+macro_rules! builtins {
+    ($($variant:ident => $name:expr, $help:expr;)*) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum Builtin {
+            $($variant,)*
+        }
+
+        const BUILTINS: &[(Builtin, &str, &str)] = &[$((Builtin::$variant, $name, $help),)*];
+    };
+}
+
+builtins! {
+    Awk => "awk", "-F SEP -v NAME=VALUE";
+    Echo => "echo", misc::ECHO_HELP;
+    Printf => "printf", "";
+    Test => "test", misc::TEST_HELP;
+    TestBracket => "[", misc::TEST_HELP;
+    True => "true", "";
+    False => "false", "";
+    Progress => "progress", "--eta";
+    Sleep => "sleep", "";
+    Cat => "cat", "";
+    Jobs => "jobs", "List this person's jobs; -p prints ids only, -l keeps the normal listing.";
+    Wait => "wait", "Wait for this script's jobs, or for named job ids.";
+    Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
+    Cap => "cap", cap::USAGE;
+    Head => "head", "-n N --lines N -N -c N --bytes N";
+    Tail => "tail", "-n N --lines N -N -n +N";
+    Grep => "grep", "-v -i -c -n -E -q -A N -B N -C N";
+    Sed => "sed", "-e -E";
+    Cut => "cut", "-d -f -c";
+    Uniq => "uniq", "-c -d -u";
+    Wc => "wc", "-l -w -c";
+    Sort => "sort", "-r -n -u";
+    Jq => "jq", jq::HELP;
+    Base64 => "base64", encode::HELP;
+    Xargs => xargs::NAME, xargs::HELP;
 }
 
 impl Builtin {
     pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Awk => "awk",
-            Self::Echo => "echo",
-            Self::Printf => "printf",
-            Self::Test => "test",
-            Self::TestBracket => "[",
-            Self::True => "true",
-            Self::False => "false",
-            Self::Progress => "progress",
-            Self::Sleep => "sleep",
-            Self::Cat => "cat",
-            Self::Jobs => "jobs",
-            Self::Wait => "wait",
-            Self::Kill => "kill",
-            Self::Cap => "cap",
-            Self::Head => "head",
-            Self::Tail => "tail",
-            Self::Grep => "grep",
-            Self::Sed => "sed",
-            Self::Cut => "cut",
-            Self::Uniq => "uniq",
-            Self::Wc => "wc",
-            Self::Sort => "sort",
-            Self::Jq => "jq",
-            Self::Base64 => "base64",
-            Self::Xargs => xargs::NAME,
-        }
+        BUILTINS[self as usize].1
     }
     pub(crate) const fn help(self) -> &'static str {
-        match self {
-            Self::Awk => "-F SEP -v NAME=VALUE",
-            Self::Echo => misc::ECHO_HELP,
-            Self::Printf => "",
-            Self::Test => misc::TEST_HELP,
-            Self::TestBracket => misc::TEST_HELP,
-            Self::True => "",
-            Self::False => "",
-            Self::Progress => "--eta",
-            Self::Sleep => "",
-            Self::Cat => "",
-            Self::Jobs => {
-                "List this person's jobs; -p prints ids only, -l keeps the normal listing."
-            }
-            Self::Wait => "Wait for this script's jobs, or for named job ids.",
-            Self::Kill => "Cancel a job by id; signal options are accepted but all cancel.",
-            Self::Cap => cap::USAGE,
-            Self::Head => "-n N --lines N -N -c N --bytes N",
-            Self::Tail => "-n N --lines N -N -n +N",
-            Self::Grep => "-v -i -c -n -E -q -A N -B N -C N",
-            Self::Sed => "-e -E",
-            Self::Cut => "-d -f -c",
-            Self::Uniq => "-c -d -u",
-            Self::Wc => "-l -w -c",
-            Self::Sort => "-r -n -u",
-            Self::Jq => jq::HELP,
-            Self::Base64 => encode::HELP,
-            Self::Xargs => xargs::HELP,
-        }
+        BUILTINS[self as usize].2
     }
 }
 
 pub(crate) fn lookup(name: &str) -> Option<Builtin> {
-    match name {
-        "awk" => Some(Builtin::Awk),
-        "echo" => Some(Builtin::Echo),
-        "printf" => Some(Builtin::Printf),
-        "test" => Some(Builtin::Test),
-        "[" => Some(Builtin::TestBracket),
-        "true" => Some(Builtin::True),
-        "false" => Some(Builtin::False),
-        "progress" => Some(Builtin::Progress),
-        "sleep" => Some(Builtin::Sleep),
-        "cat" => Some(Builtin::Cat),
-        "jobs" => Some(Builtin::Jobs),
-        "wait" => Some(Builtin::Wait),
-        "kill" => Some(Builtin::Kill),
-        "cap" => Some(Builtin::Cap),
-        "head" => Some(Builtin::Head),
-        "tail" => Some(Builtin::Tail),
-        "grep" => Some(Builtin::Grep),
-        "sed" => Some(Builtin::Sed),
-        "cut" => Some(Builtin::Cut),
-        "uniq" => Some(Builtin::Uniq),
-        "wc" => Some(Builtin::Wc),
-        "sort" => Some(Builtin::Sort),
-        "jq" => Some(Builtin::Jq),
-        "base64" => Some(Builtin::Base64),
-        xargs::NAME => Some(Builtin::Xargs),
-        _ => None,
-    }
+    BUILTINS
+        .iter()
+        .find(|(_, row, _)| *row == name)
+        .map(|(builtin, _, _)| *builtin)
 }
 
 #[cfg(test)]
 pub(crate) fn names() -> Vec<&'static str> {
-    let mut names = [
-        Builtin::Awk,
-        Builtin::Echo,
-        Builtin::Printf,
-        Builtin::Test,
-        Builtin::TestBracket,
-        Builtin::True,
-        Builtin::False,
-        Builtin::Progress,
-        Builtin::Sleep,
-        Builtin::Cat,
-        Builtin::Jobs,
-        Builtin::Wait,
-        Builtin::Kill,
-        Builtin::Cap,
-        Builtin::Head,
-        Builtin::Tail,
-        Builtin::Grep,
-        Builtin::Sed,
-        Builtin::Cut,
-        Builtin::Uniq,
-        Builtin::Wc,
-        Builtin::Sort,
-        Builtin::Jq,
-        Builtin::Base64,
-        Builtin::Xargs,
-    ]
-    .map(Builtin::name)
-    .to_vec();
+    let mut names: Vec<_> = BUILTINS.iter().map(|(_, name, _)| *name).collect();
     names.sort_unstable();
     names
 }
@@ -768,6 +669,14 @@ pub(crate) fn resolve(
     }
     if functions.contains(word) {
         return Resolution::Function;
+    }
+    if word == "progress" {
+        if invoker.has_command_word(word) {
+            return Resolution::ProviderCommand;
+        }
+        if !invoker.has_local_progress() {
+            return Resolution::NotFound;
+        }
     }
     if let Some(builtin) = lookup(word) {
         return Resolution::Builtin(builtin);

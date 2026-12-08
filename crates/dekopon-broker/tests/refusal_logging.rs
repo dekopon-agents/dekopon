@@ -3,23 +3,23 @@
 use std::sync::Arc;
 
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditEvent, AuthenticatedContext, Broker, BrokerLimits,
+    Attestation, AttestorGrant, AuditEvent, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
     CapabilityRoute, ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet,
-    Conversation, ConversationKind, CredentialStore, IdentityDirectory, InMemoryAuditLog,
-    InvocationRequest, PolicyEngine, PolicyWorld,
+    Conversation, ConversationKind, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
+    PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, ExternalSubject, PrincipalId, ProviderId, RiskLevel, TransportId,
+    Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject, TransportId,
 };
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
-const MAPPED_SUBJECT: &str = "slack.t0123abc.u9xyz";
-const UNMAPPED_SUBJECT: &str = "slack.t0123abc.unobody";
+const MAPPED_SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+const UNMAPPED_SUBJECT: &str = "drn:slack:user:t0123abc:unobody";
 
 const POLICIES: &str = r#"
 @id("attested-reverse")
@@ -55,7 +55,7 @@ fn agent(name: &str) -> AgentId {
     name.parse().expect("valid agent fixture")
 }
 
-fn subject(canonical: &str) -> ExternalSubject {
+fn subject(canonical: &str) -> Subject {
     canonical.parse().expect("canonical subject fixture")
 }
 
@@ -65,6 +65,7 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             .parse()
             .expect("valid capability fixture"),
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe"
@@ -72,13 +73,12 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
                 .expect("valid provider fixture"),
             effect: EffectKind::ReadOnly,
             risk: RiskLevel::Low,
-            credential: None,
             constraints: ExecutionConstraints::default(),
         },
     )
 }
 
-async fn broker() -> (Broker<InMemoryAuditLog>, Arc<InMemoryAuditLog>) {
+async fn broker() -> (Broker, Arc<InMemoryAuditLog>) {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -101,10 +101,9 @@ async fn broker() -> (Broker<InMemoryAuditLog>, Arc<InMemoryAuditLog>) {
         principal("broker-test"),
         PolicyEngine::new(POLICIES, &world).expect("the refusal policy set validates"),
         ConstraintCatalog::new([constraint_set()]).expect("one capability builds a catalog"),
-        CredentialStore::empty(),
         IdentityDirectory::new([(subject(MAPPED_SUBJECT), principal("cpetersen"))])
             .expect("one mapping builds a directory"),
-        Arc::clone(&audit),
+        Arc::new(AuditSink::InMemory(Arc::clone(&audit))),
         BrokerLimits::default(),
     )
     .expect("the broker starts");
@@ -123,7 +122,7 @@ fn gateway() -> AuthenticatedContext {
 
 fn grant() -> AttestorGrant {
     AttestorGrant {
-        namespaces: Some(vec!["slack.t0123abc".to_owned()]),
+        namespaces: Some(vec!["drn:slack:*:t0123abc:*".parse().unwrap()]),
     }
 }
 
@@ -141,7 +140,7 @@ fn proposal(id: &str) -> InvocationRequest {
 
 fn chat_claim(canonical: &str, agent_id: &str) -> Attestation {
     Attestation::for_chat(
-        subject(canonical),
+        dekopon_core::AttestedSubject::one(subject(canonical)).expect("one-form subject"),
         agent(agent_id),
         ChatScopeClaim {
             participant: None,
@@ -175,7 +174,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
     let (broker, audit) = broker().await;
 
     let narrow = AttestorGrant {
-        namespaces: Some(vec!["slack.tother".to_owned()]),
+        namespaces: Some(vec!["drn:slack:*:tother:*".parse().unwrap()]),
     };
     assert!(
         broker
@@ -183,7 +182,8 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
                 &gateway(),
                 Some(&narrow),
                 Some(&Attestation::for_subject(
-                    subject(MAPPED_SUBJECT),
+                    dekopon_core::AttestedSubject::one(subject(MAPPED_SUBJECT))
+                        .expect("one-form subject"),
                     agent("some-agent")
                 )),
             )
@@ -197,8 +197,12 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
             &gateway(),
             Some(&grant()),
             Some(
-                &Attestation::for_subject(subject(MAPPED_SUBJECT), agent("broken-agent"))
-                    .bound_to(denied.id.clone()),
+                &Attestation::for_subject(
+                    dekopon_core::AttestedSubject::one(subject(MAPPED_SUBJECT))
+                        .expect("one-form subject"),
+                    agent("broken-agent"),
+                )
+                .bound_to(denied.id.clone()),
             ),
             denied,
             Default::default(),
@@ -287,7 +291,8 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
                 &gateway(),
                 attestor.as_ref(),
                 Some(&Attestation::for_subject(
-                    subject(canonical),
+                    dekopon_core::AttestedSubject::one(subject(canonical))
+                        .expect("one-form subject"),
                     agent(agent_id),
                 )),
             )
@@ -367,7 +372,8 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
                 &gateway(),
                 Some(&grant()),
                 Some(&Attestation::for_subject(
-                    subject(MAPPED_SUBJECT),
+                    dekopon_core::AttestedSubject::one(subject(MAPPED_SUBJECT))
+                        .expect("one-form subject"),
                     agent("some-agent")
                 )),
             )
@@ -384,7 +390,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
 async fn out_of_namespace_subjects_keep_the_same_opaque_refusal_whether_mapped_or_not() {
     let (broker, _) = broker().await;
     let outside = AttestorGrant {
-        namespaces: Some(vec!["slack.tother".to_owned()]),
+        namespaces: Some(vec!["drn:slack:*:tother:*".parse().unwrap()]),
     };
     for canonical in [MAPPED_SUBJECT, UNMAPPED_SUBJECT] {
         let refusal = broker
@@ -392,7 +398,8 @@ async fn out_of_namespace_subjects_keep_the_same_opaque_refusal_whether_mapped_o
                 &gateway(),
                 Some(&outside),
                 Some(&Attestation::for_subject(
-                    subject(canonical),
+                    dekopon_core::AttestedSubject::one(subject(canonical))
+                        .expect("one-form subject"),
                     agent("some-agent"),
                 )),
             )
@@ -422,7 +429,8 @@ async fn omitted_namespaces_allow_the_unmapped_refusal_cause() {
             &gateway(),
             Some(&grant),
             Some(&Attestation::for_subject(
-                subject(UNMAPPED_SUBJECT),
+                dekopon_core::AttestedSubject::one(subject(UNMAPPED_SUBJECT))
+                    .expect("one-form subject"),
                 agent("some-agent"),
             )),
         )

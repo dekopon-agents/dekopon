@@ -15,8 +15,8 @@ use opentelemetry_sdk::{
 use serde::Deserialize;
 use thiserror::Error;
 
-/// `Grpc` is still a recognised token so a configuration that names it gets
-/// [`TelemetryError::GrpcTransport`] rather than an unknown-value parse error.
+use crate::egress::{Timeout, client_builder};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Transport {
@@ -71,12 +71,19 @@ impl ExporterSettings {
                 &endpoint[index..index + 1]
             )));
         }
-        let endpoint_authority = endpoint
-            .split_once("://")
-            .map_or(endpoint, |(_, rest)| rest)
-            .split('/')
-            .next()
-            .unwrap_or_default();
+        let (scheme, rest) = endpoint.split_once("://").unwrap_or_default();
+        let endpoint_authority = rest.split('/').next().unwrap_or_default();
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || endpoint_authority.is_empty()
+            || endpoint_authority.starts_with(':')
+            || !["traces", "logs"]
+                .iter()
+                .all(|signal| transport_accepts(&signal_endpoint(endpoint, signal)))
+        {
+            return Err(TelemetryError::Configuration(
+                "OTLP endpoint must be an absolute http:// or https:// URL with a host".to_owned(),
+            ));
+        }
         if endpoint_authority.contains('@') {
             return Err(TelemetryError::Configuration(
                 "OTLP endpoint must not contain username/password userinfo; use OTEL_EXPORTER_OTLP_HEADERS"
@@ -220,29 +227,41 @@ fn signal_endpoint(base: &str, signal: &str) -> String {
     format!("{}/v1/{signal}", base.trim_end_matches('/'))
 }
 
+fn transport_accepts(endpoint: &str) -> bool {
+    let uri = |text: &str| {
+        Request::builder()
+            .uri(text)
+            .body(())
+            .ok()
+            .map(|request| request.uri().to_string())
+    };
+    uri(endpoint)
+        .and_then(|uri| reqwest::Url::parse(&uri).ok())
+        .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
+        .and_then(|url| uri(url.as_str()))
+        .is_some()
+}
+
 #[derive(Clone, Debug)]
 struct OtlpHttpClient {
     client: reqwest::Client,
     runtime: tokio::runtime::Handle,
 }
 
-/// Redirects are disabled so the ingest credential header can't follow a redirect to an unnamed
-/// host, and environment proxies are disabled so it never routes through one either.
 fn otlp_client_from(
     builder: reqwest::ClientBuilder,
     timeout: Duration,
     ca_certificate: Option<&[u8]>,
 ) -> Result<reqwest::ClientBuilder, reqwest::Error> {
-    let mut builder = builder
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    if let Some(pem) = ca_certificate {
-        for certificate in reqwest::Certificate::from_pem_bundle(pem)? {
-            builder = builder.add_root_certificate(certificate);
-        }
-    }
-    Ok(builder)
+    let certificates = ca_certificate
+        .map(reqwest::Certificate::from_pem_bundle)
+        .transpose()?;
+    Ok(client_builder(
+        builder,
+        Timeout::Request(timeout),
+        concat!("dekopon-telemetry/", env!("CARGO_PKG_VERSION")),
+        certificates.into_iter().flatten(),
+    ))
 }
 
 impl OtlpHttpClient {
@@ -254,16 +273,6 @@ impl OtlpHttpClient {
             .map_err(TelemetryError::HttpClient)?;
         Ok(Self { client, runtime })
     }
-}
-
-pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        return (*message).to_owned();
-    }
-    if let Some(message) = payload.downcast_ref::<String>() {
-        return message.clone();
-    }
-    "no panic message".to_owned()
 }
 
 #[async_trait]
@@ -320,7 +329,7 @@ pub enum TelemetryError {
 mod tests {
     use super::{
         ExporterSettings, OtlpHttpClient, TelemetryError, Transport, otlp_client_from,
-        panic_message, read_ca_certificate, signal_endpoint,
+        read_ca_certificate, signal_endpoint,
     };
     use opentelemetry::{
         logs::{Logger as _, LoggerProvider as _},
@@ -431,6 +440,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_egress_client_disables_retries() {
+        const UNAVAILABLE: &str =
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let receiver = Receiver::start(UNAVAILABLE).await;
+        let builder = reqwest::Client::builder().retry(
+            reqwest::retry::for_host("127.0.0.1")
+                .no_budget()
+                .max_retries_per_request(1)
+                .classify_fn(|exchange| exchange.retryable()),
+        );
+        let client = otlp_client_from(builder, Duration::from_secs(5), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("{}/v1/logs", receiver.endpoint))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(receiver.requests().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_signals_export_from_the_sdk_threads_to_their_full_signal_uris() {
         let receiver = Receiver::start(ACCEPTED).await;
@@ -482,17 +516,6 @@ mod tests {
             OtlpHttpClient::new(Duration::from_secs(5), None),
             Err(TelemetryError::NoRuntime)
         ));
-    }
-
-    #[test]
-    fn a_panic_payload_keeps_its_message() {
-        let literal = std::panic::catch_unwind(|| panic!("failed to create tokio runtime"))
-            .expect_err("the closure panics");
-        assert_eq!(panic_message(&*literal), "failed to create tokio runtime");
-
-        let formatted = std::panic::catch_unwind(|| panic!("{} roots missing", 3))
-            .expect_err("the closure panics");
-        assert_eq!(panic_message(&*formatted), "3 roots missing");
     }
 
     #[test]
@@ -572,6 +595,39 @@ mod tests {
                     .is_err(),
                 "accepted endpoint userinfo in {endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_reject_endpoints_the_http_transport_cannot_use() {
+        let timeout = Duration::from_secs(5);
+        for endpoint in [
+            "/collector",
+            "collector:4318",
+            "ftp://collector",
+            "http:///collector",
+            "http://:4318",
+            "http://collector:65536",
+            "http://collector:abc",
+            "http://collector:-1",
+            "http://[::1/base",
+            "http://coll ector",
+            "http://collector/a b",
+            &format!("http://collector/{}", "{".repeat(22_000)),
+        ] {
+            assert!(
+                ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                    .is_err(),
+                "accepted {endpoint}"
+            );
+        }
+        for endpoint in [
+            "http://collector",
+            "HTTPS://collector:4318/base/",
+            "http://[::1]:65535",
+        ] {
+            ExporterSettings::new(endpoint, Transport::Http, "svc", "exe", "1.2.3", timeout)
+                .expect(endpoint);
         }
     }
 

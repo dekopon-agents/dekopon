@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset,
+    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
@@ -8,12 +8,13 @@ use std::{fmt, future::Future, io::Read, os::fd::OwnedFd, pin::Pin, sync::Arc};
 use thiserror::Error;
 
 pub use dekopon_model::asset::MAX_ATTACHMENT_BYTES;
-pub const MAX_INVOCATION_ASSET_BYTES: usize = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES;
+pub const MAX_INVOCATION_ASSET_BYTES: usize = dekopon_broker_protocol::MAX_DECODED_INPUT_BYTES;
 
 pub struct GeneratedImage {
     data: DiskBlob,
     content_type: String,
     encoding: AssetEncoding,
+    chat_asset: Option<u64>,
 }
 impl GeneratedImage {
     pub fn new(data: DiskBlob, content_type: String, encoding: AssetEncoding) -> Self {
@@ -21,6 +22,7 @@ impl GeneratedImage {
             data,
             content_type,
             encoding,
+            chat_asset: None,
         }
     }
     pub fn from_png(data: Vec<u8>) -> Result<Self, BlobError> {
@@ -32,6 +34,12 @@ impl GeneratedImage {
     }
     pub fn media_type(&self) -> &str {
         &self.content_type
+    }
+    pub fn attachment_reference(&self, index: usize) -> AttachmentReference {
+        match self.chat_asset {
+            Some(id) => AttachmentReference::ChatAsset(id),
+            None => AttachmentReference::ReplyAttachment(index + 1),
+        }
     }
     pub fn filename(&self, index: usize) -> String {
         let content_type = self
@@ -47,6 +55,11 @@ impl GeneratedImage {
             "image/webp" => "webp",
             "image/gif" => "gif",
             "video/mp4" => "mp4",
+            "audio/ogg" => "ogg",
+            "audio/mpeg" => "mp3",
+            "audio/mp4" => "m4a",
+            "audio/aac" => "aac",
+            "audio/amr" => "amr",
             "text/plain" => "txt",
             "application/pdf" => "pdf",
             "text/markdown" => "md",
@@ -91,7 +104,24 @@ impl GeneratedImage {
             }
         }
     }
-    /// This does blocking I/O and must be called off the async worker thread, the same as bytes().
+    pub fn prefix(&self, limit: usize) -> Result<Vec<u8>, BlobError> {
+        match self.encoding {
+            AssetEncoding::Identity => self.data.read_prefix(limit),
+            AssetEncoding::Base64 => {
+                let mut decoded = Vec::with_capacity(self.decoded_len()?.min(limit));
+                DecoderReader::new(
+                    BlobReader {
+                        blob: &self.data,
+                        offset: 0,
+                    },
+                    &STANDARD,
+                )
+                .take(limit as u64)
+                .read_to_end(&mut decoded)?;
+                Ok(decoded)
+            }
+        }
+    }
     pub fn decoded_len(&self) -> Result<usize, BlobError> {
         match self.encoding {
             AssetEncoding::Identity => Ok(self.data.len()),
@@ -150,8 +180,6 @@ impl Read for BlobReader<'_> {
 }
 
 pub trait GeneratedAssetStore: Send + Sync {
-    /// A failure here happens after the provider effect already occurred, so callers must not retry
-    /// automatically.
     fn register(
         &self,
         descriptor: OwnedFd,
@@ -164,47 +192,160 @@ pub trait GeneratedAssetStore: Send + Sync {
     fn delivery_failed(&self);
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AssetDeliveryDisposition {
     Abandoned,
     Failed,
     Delivered,
+    Partial { failed: Vec<usize> },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Holding {
+    OneAtATime,
+    AllAtOnce { bytes: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AttachmentLimit {
+    count: u8,
+    holding: Holding,
+}
+impl AttachmentLimit {
+    pub const NONE: Self = Self::new(0, Holding::OneAtATime);
+
+    pub const fn new(count: u8, holding: Holding) -> Self {
+        Self { count, holding }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentReference {
+    ChatAsset(u64),
+    ReplyAttachment(usize),
+}
+
+impl fmt::Display for AttachmentReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChatAsset(id) => write!(f, "chat-asset:{id}"),
+            Self::ReplyAttachment(number) => write!(f, "attachment {number}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum MediaSendRefusal {
+    #[error("WhatsApp has no GIF type. Ask the user for an MP4 copy of {asset}.")]
+    WhatsappGif { asset: AttachmentReference },
+    #[error("WhatsApp cannot send WebP replies. Ask the user for an MP4 copy of {asset}.")]
+    WhatsappWebp { asset: AttachmentReference },
+    #[error(
+        "{platform} cannot send {asset} with this MIME type. Ask the user for a copy in one of these formats ({accepted})."
+    )]
+    UnsupportedType {
+        asset: AttachmentReference,
+        platform: &'static str,
+        accepted: String,
+    },
+    #[error("WhatsApp caps {media} at {megabytes} MB. Ask the user for a smaller copy of {asset}.")]
+    WhatsappSize {
+        asset: AttachmentReference,
+        media: &'static str,
+        megabytes: usize,
+    },
+}
+
+pub type AttachmentPreflight = fn(AttachmentReference, &GeneratedImage) -> Result<(), SendRefusal>;
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum SendRefusal {
+    #[error("this reply already carries its limit of {limit} attachments")]
+    Allowance { limit: u8 },
+    #[error("this reply's attachments would exceed {} MiB", bytes / (1024 * 1024))]
+    ByteBudget { bytes: usize },
+    #[error("{0}")]
+    Storage(BlobError),
+    #[error(transparent)]
+    Media(#[from] MediaSendRefusal),
 }
 
 struct Queued {
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
     spent: u8,
+    bytes: usize,
     finished: bool,
 }
 pub struct ReplyAttachments {
-    limit: u8,
+    limit: AttachmentLimit,
     queued: Mutex<Queued>,
     registrar: Arc<dyn GeneratedAssetStore>,
     transport: String,
+    preflight: Option<AttachmentPreflight>,
 }
 impl ReplyAttachments {
-    pub fn new(limit: u8, registrar: Arc<dyn GeneratedAssetStore>, transport: String) -> Self {
+    pub fn new(
+        limit: AttachmentLimit,
+        registrar: Arc<dyn GeneratedAssetStore>,
+        transport: String,
+    ) -> Self {
         Self {
             limit,
             registrar,
             transport,
+            preflight: None,
             queued: Mutex::new(Queued {
                 images: Vec::new(),
                 ids: Vec::new(),
                 spent: 0,
+                bytes: 0,
                 finished: false,
             }),
         }
     }
+    pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
+        self.preflight = preflight;
+        self
+    }
     pub fn remaining(&self) -> u8 {
-        self.limit.saturating_sub(self.queued.lock().spent)
+        self.limit.count.saturating_sub(self.queued.lock().spent)
     }
     pub fn has_queued(&self) -> bool {
         !self.queued.lock().images.is_empty()
     }
     pub fn take(&self) -> Vec<GeneratedImage> {
         std::mem::take(&mut self.queued.lock().images)
+    }
+    fn admit(&self, id: u64, mut image: GeneratedImage) -> Result<usize, SendRefusal> {
+        let verified = self.preflight.map_or(Ok(()), |verify| {
+            verify(AttachmentReference::ChatAsset(id), &image)
+        });
+        let decoded = match self.limit.holding {
+            Holding::OneAtATime => Ok(0),
+            Holding::AllAtOnce { .. } => image.decoded_len().map_err(SendRefusal::Storage),
+        };
+        let mut queued = self.queued.lock();
+        if queued.spent >= self.limit.count {
+            return Err(SendRefusal::Allowance {
+                limit: self.limit.count,
+            });
+        }
+        // The broker already spent this send's allowance, so a refusal below still costs a slot.
+        queued.spent += 1;
+        verified?;
+        let bytes = match self.limit.holding {
+            Holding::OneAtATime => queued.bytes,
+            Holding::AllAtOnce { bytes } => decoded?
+                .checked_add(queued.bytes)
+                .filter(|total| *total <= bytes)
+                .ok_or(SendRefusal::ByteBudget { bytes })?,
+        };
+        queued.bytes = bytes;
+        queued.ids.push(id);
+        image.chat_asset = Some(id);
+        queued.images.push(image);
+        Ok(queued.ids.len())
     }
     #[expect(
         clippy::too_many_arguments,
@@ -226,33 +367,30 @@ impl ReplyAttachments {
             }
         }
         for id in sent {
-            match self.registrar.send(id) {
-                Ok(Some(image)) => {
-                    let mut queued = self.queued.lock();
-                    if queued.spent < self.limit {
-                        queued.spent += 1;
-                        queued.ids.push(id);
-                        queued.images.push(image);
-                    } else {
-                        tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = "turn send allowance exhausted" }, "agent.asset.send");
-                        note.push_str(
-                            "[gateway: turn send allowance exhausted; asset was not queued]\n",
-                        );
-                        self.registrar.delivery_failed();
+            let refusal = match self.registrar.send(id) {
+                Ok(Some(image)) => match self.admit(id, image) {
+                    Ok(position) => {
+                        note.push_str(&format!(
+                            "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
+                            self.limit.count
+                        ));
+                        continue;
                     }
-                }
-                Ok(None) => (),
+                    Err(refusal) => refusal,
+                },
+                Ok(None) => continue,
                 Err(error) => {
-                    tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %error }, "agent.asset.send");
-                    note.push_str(&format!(
-                        "[gateway: chat-asset:{id} was not queued: {error}]\n"
-                    ));
                     let mut queued = self.queued.lock();
                     // This accepted send spent broker allowance even though no upload can start.
                     queued.spent = queued.spent.saturating_add(1);
-                    self.registrar.delivery_failed();
+                    SendRefusal::Storage(error)
                 }
-            }
+            };
+            tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
+            note.push_str(&format!(
+                "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
+            ));
+            self.registrar.delivery_failed();
         }
         for (metadata, descriptor) in attached.into_iter().zip(descriptors) {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
@@ -271,15 +409,20 @@ impl ReplyAttachments {
             return;
         }
         queued.finished = true;
-        let error = match disposition {
-            AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
-            AssetDeliveryDisposition::Failed => Some("delivery failed"),
-            AssetDeliveryDisposition::Delivered => None,
-        };
-        for id in &queued.ids {
-            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = !matches!(disposition, AssetDeliveryDisposition::Abandoned), error }, "agent.asset.send");
+        let mut undelivered = false;
+        for (index, id) in queued.ids.iter().enumerate() {
+            let error = match &disposition {
+                AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
+                AssetDeliveryDisposition::Failed => Some("delivery failed"),
+                AssetDeliveryDisposition::Delivered => None,
+                AssetDeliveryDisposition::Partial { failed } => {
+                    failed.contains(&index).then_some("upload failed")
+                }
+            };
+            undelivered |= error.is_some();
+            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
         }
-        if disposition != AssetDeliveryDisposition::Delivered && !queued.ids.is_empty() {
+        if undelivered {
             self.registrar.delivery_failed();
         }
     }
@@ -308,8 +451,13 @@ pub enum ChatAssetRefusal {
     UnsupportedMedia,
     #[error("one invocation may reference at most {MAX_ASSET_DESCRIPTORS} distinct assets")]
     PerInvocationLimit,
-    #[error("the assets exceed the 40 MiB per-invocation decoded-byte budget")]
+    #[error(
+        "the assets exceed the {} MiB per-invocation decoded-byte budget",
+        MAX_INVOCATION_ASSET_BYTES / (1024 * 1024)
+    )]
     ByteBudget,
+    #[error("chat-asset:{asset} exceeds the {} MiB asset cap. Ask the user for a smaller file.", limit / (1024 * 1024))]
+    AssetTooLarge { asset: u64, limit: u64 },
     #[error("the attachment's bytes could not be read")]
     Unavailable,
     #[error("data URLs are refused; use chat-asset:<N> instead")]
@@ -327,6 +475,7 @@ impl ChatAssetRefusal {
             Self::UnsupportedMedia => "unsupported-media",
             Self::PerInvocationLimit => "per-invocation-limit",
             Self::ByteBudget => "byte-budget",
+            Self::AssetTooLarge { .. } => "asset-too-large",
             Self::Unavailable => "unavailable",
             Self::DataUrl => "data-url",
         }
@@ -343,11 +492,31 @@ pub type ResolveFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ResolvedInput, ChatAssetRefusal>> + Send + 'a>>;
 pub trait ChatAssetSource: Send + Sync {
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
+
+    fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        None
+    }
+
+    fn derived_assets(&self, _source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
+        Vec::new()
+    }
 }
+
+pub trait ThreadAssetImport: Send + Sync {
+    fn import(
+        &self,
+        input: &serde_json::Value,
+        streams: dekopon_shell::Streams,
+        tree: &dekopon_process::TreeContext,
+        cancel: &dekopon_process::CancelSignal,
+    ) -> dekopon_shell::CapabilityCallResult;
+}
+
 pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
+    pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub struct ChatAssetInputs {
@@ -363,6 +532,16 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<PreparedRun, ChatAssetRefusal> {
+        self.prepare_run_offering(argv, sends_remaining, Reuse::Never)
+            .await
+    }
+
+    pub async fn prepare_run_offering(
+        &self,
+        argv: &[dekopon_shell::Arg],
+        sends_remaining: u8,
+        reuse: Reuse,
+    ) -> Result<PreparedRun, ChatAssetRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
             sends_remaining,
@@ -370,8 +549,13 @@ impl ChatAssetInputs {
         };
         let mut pins = Vec::with_capacity(ids.len());
         let mut total = 0;
+        let offering = match reuse {
+            Reuse::Derived => ids.len() == 1,
+            Reuse::Never => false,
+        };
+        let mut derivation_guard = None;
         for id in ids {
-            let ResolvedInput { row, blob } = self.source.resolve_input(id).await?;
+            let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
                 .decoded_len()
                 .map_err(ChatAssetRefusal::Storage)?;
@@ -379,10 +563,24 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
+            // A held lock means another stage, perhaps of this very pipeline, is deriving from
+            // the same bytes; waiting could deadlock, so this call runs without reuse.
+            if offering
+                && let Some(lock) = self.source.derivation_lock(id)
+                && let Ok(guard) = lock.try_lock_owned()
+            {
+                derivation_guard = Some(guard);
+                row.derived = Some(self.source.derived_assets(id));
+            }
             assets.rows.push(row);
             pins.push(blob);
         }
-        Ok(PreparedRun { argv, assets, pins })
+        Ok(PreparedRun {
+            argv,
+            assets,
+            pins,
+            derivation_guard,
+        })
     }
 }
 fn input_total(total: usize, bytes: usize) -> Result<usize, ChatAssetRefusal> {
@@ -446,7 +644,7 @@ mod tests {
     fn decoded_limit_matches_the_shared_contract() {
         assert_eq!(
             MAX_INVOCATION_ASSET_BYTES,
-            dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES
+            dekopon_broker_protocol::MAX_DECODED_INPUT_BYTES
         );
     }
 
@@ -464,6 +662,7 @@ mod tests {
             bytes: Some(blob.len() as u64),
             origin: "chat".to_owned(),
             sent: false,
+            derived: None,
         }
     }
     impl ChatAssetSource for Source {
@@ -496,8 +695,9 @@ mod tests {
                 .map(|id| DiskBlob::from_bytes(&[id]).unwrap())
                 .collect(),
         }));
-        let PreparedRun { argv, assets, pins } =
-            inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
+        let PreparedRun {
+            argv, assets, pins, ..
+        } = inputs.prepare_run(&arguments(&[7, 3, 7]), 4).await.unwrap();
         assert_eq!(
             assets.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [7, 3]
@@ -522,6 +722,59 @@ mod tests {
                 rustix::fs::OFlags::RDONLY
             );
         }
+    }
+
+    struct Deriving {
+        source: Source,
+        lock: Arc<tokio::sync::Mutex<()>>,
+    }
+    impl ChatAssetSource for Deriving {
+        fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
+            self.source.resolve_input(id)
+        }
+        fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            Some(Arc::clone(&self.lock))
+        }
+        fn derived_assets(&self, source: u64) -> Vec<dekopon_broker_protocol::DerivedAsset> {
+            let derivation = dekopon_broker_protocol::Derivation {
+                source,
+                key: "a".repeat(64),
+                stdout: String::new(),
+            };
+            vec![dekopon_broker_protocol::DerivedAsset { id: 9, derivation }]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_derivation_already_in_progress_runs_the_next_stage_without_reuse() {
+        let inputs = ChatAssetInputs::new(Arc::new(Deriving {
+            source: Source {
+                blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
+            },
+            lock: Arc::default(),
+        }));
+        let first = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(first.derivation_guard.is_some());
+        assert_eq!(first.assets.rows[0].derived.as_ref().map(Vec::len), Some(1));
+        assert_eq!(first.pins.len(), 1);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            inputs.prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived),
+        )
+        .await
+        .expect("a pipeline's second stage must not wait for the first")
+        .unwrap();
+        assert!(second.derivation_guard.is_none());
+        assert_eq!(second.assets.rows[0].derived, None);
+        drop(first);
+        let third = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(third.derivation_guard.is_some());
     }
 
     #[test]
@@ -562,10 +815,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn five_eight_mib_inputs_fit() {
+    async fn five_full_size_documents_fit_one_invocation() {
         let inputs = ChatAssetInputs::new(Arc::new(Source {
             blobs: (0..5)
-                .map(|_| DiskBlob::from_bytes(&vec![0; MAX_ATTACHMENT_BYTES]).unwrap())
+                .map(|_| {
+                    let file = tempfile::tempfile().unwrap();
+                    file.set_len(MAX_ATTACHMENT_BYTES as u64).unwrap();
+                    DiskBlob::from_descriptor(file.into(), MAX_ATTACHMENT_BYTES).unwrap()
+                })
                 .collect(),
         }));
         let PreparedRun { assets, pins, .. } = inputs
@@ -636,7 +893,11 @@ mod tests {
             .set_default();
         {
             let store = Arc::new(Store(std::sync::atomic::AtomicUsize::new(0)));
-            let queue = ReplyAttachments::new(1, Arc::<Store>::clone(&store), "local".into());
+            let queue = ReplyAttachments::new(
+                AttachmentLimit::new(1, Holding::OneAtATime),
+                Arc::<Store>::clone(&store),
+                "local".into(),
+            );
             let blob = DiskBlob::from_bytes(b"mp4\0frames").unwrap();
             let metadata = NewAsset {
                 descriptor: 0,
@@ -644,6 +905,7 @@ mod tests {
                 encoding: AssetEncoding::Identity,
                 bytes: 10,
                 sha256: String::new(),
+                derivation: None,
             };
             assert!(
                 queue
@@ -665,7 +927,11 @@ mod tests {
             assert_eq!(images[0].media_type(), "video/mp4");
             assert_eq!(images[0].bytes().unwrap(), b"mp4\0frames");
             queue.finish(AssetDeliveryDisposition::Delivered);
-            let cancelled = ReplyAttachments::new(1, store, "local".into());
+            let cancelled = ReplyAttachments::new(
+                AttachmentLimit::new(1, Holding::OneAtATime),
+                store,
+                "local".into(),
+            );
             cancelled.receive(vec![], vec![], vec![], vec![7], "", "");
             cancelled.finish(AssetDeliveryDisposition::Abandoned);
         }
@@ -690,6 +956,46 @@ mod tests {
                 )
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn an_all_at_once_reply_refuses_the_send_that_crosses_its_byte_budget() {
+        struct Store;
+        impl GeneratedAssetStore for Store {
+            fn register(
+                &self,
+                _: OwnedFd,
+                _: &NewAsset,
+                _: &str,
+                _: &str,
+            ) -> Result<u64, BlobError> {
+                unreachable!()
+            }
+            fn remove(&self, _: u64) -> Result<(), BlobError> {
+                unreachable!()
+            }
+            fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
+                unreachable!()
+            }
+            fn delivery_failed(&self) {}
+        }
+        let six = || GeneratedImage::from_png(b"sixsix".to_vec()).unwrap();
+        let queue = ReplyAttachments::new(
+            AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),
+            Arc::new(Store),
+            "discord".into(),
+        );
+        assert_eq!(queue.admit(1, six()), Ok(1));
+        assert_eq!(
+            queue.admit(2, six()),
+            Err(SendRefusal::ByteBudget { bytes: 10 })
+        );
+        assert_eq!(queue.take().len(), 1);
+        assert_eq!(
+            queue.remaining(),
+            8,
+            "the refused send still spent its allowance"
         );
     }
 
@@ -755,6 +1061,8 @@ mod tests {
             );
             assert_eq!(image.decoded_len().unwrap(), raw.len());
             assert_eq!(image.bytes().unwrap(), raw);
+            assert_eq!(image.prefix(9).unwrap(), &raw[..9]);
+            assert_eq!(image.prefix(usize::MAX).unwrap(), raw);
             assert!(!format!("{image:?}").contains("payload"));
         }
     }

@@ -13,7 +13,7 @@ broker:
     inline: |
       apiVersion: dekopon.dev/brokerd/v1alpha1
       socketPath: /run/dekopon/broker.sock
-      credentialsPath: /etc/dekopon/broker-credentials.yaml
+      secretMapPath: /etc/dekopon/secret-map.yaml
       policiesPath: /etc/dekopon/policies.cedar
       strict: true
       identities:
@@ -23,7 +23,7 @@ broker:
             type: service
             principal: dekopon-gatewayd
           attestor:
-            namespaces: [slack.t0123abcd]
+            namespaces: ["drn:slack:*:t0123abcd:*"]
         - uid: 65532
           principal: dekopon-gatewayd
           actor:
@@ -31,10 +31,10 @@ broker:
             principal: dekopon-gatewayd
       principals:
         maintainer:
-          subjects: [slack.t0123abcd.u0123abcd]
+          subjects: [drn:slack:user:t0123abcd:u0123abcd]
       capabilities:
         gh:
-          credential: github-pat
+          defaultSecretUse: { drn: "drn:secret:github/pat", sink: httpBearer }
           constraints:
             timeoutMs: 10000
             maxOutputBytes: 262144
@@ -78,7 +78,7 @@ broker:
         maxConnections: 64
         shutdownGraceMs: 120000
       telemetry:
-        endpoint: http://rpi.localdomain
+        endpoint: http://otel-collector:4318
         transport: http
         serviceName: dekopon-brokerd
         exportTimeoutMs: 5000
@@ -104,11 +104,13 @@ broker:
           && context has via && context.via == "dekopon-gatewayd" };
 
   # Created out of band, so the token never enters a values file or release:
-  #   kubectl create secret generic dekopon-broker-credentials \
-  #     --from-file=broker-credentials.yaml=./broker-credentials.yaml
-  credentials:
-    existingSecret: dekopon-broker-credentials
-    existingSecretKey: broker-credentials.yaml
+  #   kubectl create secret generic dekopon-broker-secret-map \
+  #     --from-file=secret-map.yaml=./secret-map.yaml
+  # Its entry for drn:secret:github/pat binds each gh capability above once, inside its
+  # destinations, and names where the token lives.
+  secretMap:
+    existingSecret: dekopon-broker-secret-map
+    existingSecretKey: secret-map.yaml
 
   env:
     - name: RUST_LOG
@@ -147,13 +149,12 @@ gateway:
           apiKeyEnv: OPENAI_API_KEY
           timeoutMs: 120000
           classes: [reasoning]
+          generation:
+            tokenParam: maxCompletionTokens
       routes:
         - transport: workspace-slack
           conversation: { kind: [directMessage] }
           agent: pr-summarizer-linter
-          limits:
-            maxSteps: 8
-            maxCapabilityCalls: 16
           memory:
             mode: persistent
             # Never broaden the deployment example's replay audience implicitly.

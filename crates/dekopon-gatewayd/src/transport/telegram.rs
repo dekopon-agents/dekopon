@@ -1,12 +1,9 @@
-//! The offset advance is the only acknowledgment Telegram has; polling blocks until something
-//! arrives, so there is no separate ack and no ack-before-work ordering problem.
-
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
-use dekopon_core::{ExternalSubject, Redacted};
+use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tracing::{Instrument as _, Span};
@@ -28,16 +25,12 @@ use crate::{
 
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 4_096;
-/// This counts Unicode scalars while MAX_MESSAGE_CHARS counts UTF-16 units; an astral scalar costs
-/// two units, so the headroom between them covers the worst-case gap.
 const MAX_STREAM_CHARS: usize = 4_000;
-const MAX_PHOTO_CAPTION_CHARS: usize = 1_024;
+const MAX_MEDIA_CAPTION_CHARS: usize = 1_024;
 
 const POLL_SECONDS: u64 = 50;
 const POLL_TIMEOUT: Duration = Duration::from_secs(POLL_SECONDS + 20);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// Telegram's typing indicator auto-expires after five seconds with no way to clear it early, so it
-/// must be renewed more often than that until the final answer.
 const TYPING_RENEW_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_LIVENESS_COOLDOWN: Duration = Duration::from_secs(300);
 const MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
@@ -228,10 +221,14 @@ impl TelegramTransport {
         record_conversation(received, &conversation);
 
         Ok(Some(InboundMessage {
-            pull_request_links: None,
+            control_text: None,
+            slack_private_follow: false,
+            slack_room_text: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Telegram,
-            subject: ExternalSubject::telegram(&user.to_string())
+            subject: Subject::telegram_user(&user.to_string())
+                .and_then(AttestedSubject::one)
                 .map_err(TransportError::Subject)?,
             conversation,
             message_id: MessageId::Native(message_id.to_string()),
@@ -258,6 +255,7 @@ impl TelegramTransport {
             constituents: Vec::new(),
             folded: Vec::new(),
             asset_overflow: false,
+            input_refusal: None,
         }))
     }
 
@@ -307,7 +305,7 @@ impl TelegramTransport {
         if claimed != conversation_id {
             return ignored("conversation-mismatch");
         }
-        let Ok(subject) = ExternalSubject::telegram(&user.to_string()) else {
+        let Ok(subject) = Subject::telegram_user(&user.to_string()) else {
             return ignored("subject");
         };
         received.record("message.id", message_id.to_string().as_str());
@@ -348,22 +346,29 @@ impl TelegramTransport {
                 }),
             }];
         }
-        let document = &message["document"];
-        if let Some(file_id) = document["file_id"].as_str() {
-            let name = document["file_name"].as_str().unwrap_or("attachment");
-            return vec![PendingAsset {
+        [
+            ("voice", crate::asset::VOICE_NOTE_NAME),
+            ("audio", "audio"),
+            ("video", "video"),
+            ("animation", "animation"),
+            ("document", "attachment"),
+        ]
+        .into_iter()
+        .find_map(|(field, default_name)| {
+            let media = &message[field];
+            let file_id = media["file_id"].as_str()?;
+            let name = media["file_name"].as_str().unwrap_or(default_name);
+            Some(PendingAsset {
                 name: name[..floor_boundary(name, MAX_ATTACHMENT_NAME_BYTES)].to_owned(),
-                mime: document["mime_type"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                size: document["file_size"].as_u64(),
+                mime: crate::asset::platform_mime(media["mime_type"].as_str().unwrap_or_default()),
+                size: media["file_size"].as_u64(),
                 source: Some(AssetSourceRef::Telegram {
                     file_id: file_id.to_owned(),
                 }),
-            }];
-        }
-        Vec::new()
+            })
+        })
+        .into_iter()
+        .collect()
     }
 }
 
@@ -452,12 +457,16 @@ impl AssetFetcher for TelegramDriver {
                 });
             }
             let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            if let Some(size) = response.content_length()
+                && size > max_bytes
+            {
+                return Err(TransportError::AssetTooLarge { size });
+            }
             let mut body = asset_buffer(response.content_length(), limit);
             while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
-                if body.len().saturating_add(chunk.len()) as u64 > max_bytes {
-                    return Err(TransportError::Service {
-                        code: "asset-too-large".to_owned(),
-                    });
+                let size = body.len().saturating_add(chunk.len()) as u64;
+                if size > max_bytes {
+                    return Err(TransportError::AssetTooLarge { size });
                 }
                 reserve_for_chunk(&mut body, chunk.len(), limit);
                 body.extend_from_slice(&chunk);
@@ -568,6 +577,7 @@ impl ProgressMessage for TelegramDriver {
             bounded(text.as_str()),
             cancel,
             LinkPreviews::Disabled,
+            None,
         )
         .await
     }
@@ -620,7 +630,7 @@ impl TextStream for TelegramDriver {
                 .post_text(target, rendered, cancel, LinkPreviews::Default)
                 .await;
         };
-        self.edit_text(message, rendered, cancel, LinkPreviews::Default)
+        self.edit_text(message, rendered, cancel, LinkPreviews::Default, None)
             .await?;
         Ok(message.clone())
     }
@@ -744,6 +754,7 @@ impl TelegramDriver {
         text: String,
         cancel: bool,
         previews: LinkPreviews,
+        footer: Option<&crate::progress::Footer>,
     ) -> Result<(), TransportError> {
         let (chat_id, message_thread_id, message_id) = addressed(message)?;
         let mut body = json!({
@@ -755,6 +766,7 @@ impl TelegramDriver {
         if let LinkPreviews::Disabled = previews {
             body["link_preview_options"] = json!({"is_disabled": true});
         }
+        add_footer_entity(&mut body, footer);
         match self.liveness_call("editMessageText", &body).await {
             Ok(_) => Ok(()),
             Err(TransportError::Service { ref code }) if code.contains(NOT_MODIFIED) => Ok(()),
@@ -767,14 +779,43 @@ impl TelegramDriver {
         message: &MessageRef,
         reply: &OutboundReply,
     ) -> Result<(), TransportError> {
-        if !reply.images.is_empty() || reply.text.encode_utf16().count() > MAX_MESSAGE_CHARS {
+        let chunks = crate::progress::Footer::chunks(
+            &reply.text,
+            reply.footer.as_ref().map(crate::progress::Footer::line),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+        );
+        if !reply.images.is_empty() || chunks.len() != 1 {
             return Err(TransportError::Service {
                 code: "answer-does-not-fit".to_owned(),
             });
         }
-        self.edit_text(message, bounded(&reply.text), false, LinkPreviews::Default)
-            .await
+        self.edit_text(
+            message,
+            chunks[0].clone(),
+            false,
+            LinkPreviews::Default,
+            reply.footer.as_ref(),
+        )
+        .await
     }
+}
+
+fn add_footer_entity(body: &mut Value, footer: Option<&crate::progress::Footer>) {
+    if let Some(entities) = body["text"]
+        .as_str()
+        .and_then(|text| footer_entities(text, footer))
+    {
+        body["entities"] = entities;
+    }
+}
+
+fn footer_entities(text: &str, footer: Option<&crate::progress::Footer>) -> Option<Value> {
+    let footer = footer?;
+    let answer = text.strip_suffix(footer.line())?;
+    Some(
+        json!([{"type": "italic", "offset": answer.encode_utf16().count(), "length": footer.line().encode_utf16().count()}]),
+    )
 }
 
 fn addressed(message: &MessageRef) -> Result<(i64, Option<i64>, i64), TransportError> {
@@ -817,16 +858,102 @@ fn bounded(text: &str) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
+enum TelegramMedia {
+    Photo,
+    Animation,
+    Voice,
+    Audio,
+    Video,
+}
+
+impl TelegramMedia {
+    const TYPES: [(&'static str, Self); 7] = [
+        ("image/png", Self::Photo),
+        ("image/jpeg", Self::Photo),
+        ("image/gif", Self::Animation),
+        ("audio/ogg", Self::Voice),
+        ("audio/mpeg", Self::Audio),
+        ("audio/mp4", Self::Audio),
+        ("video/mp4", Self::Video),
+    ];
+
+    fn classify(
+        asset: dekopon_agent::attachment::AttachmentReference,
+        image: &dekopon_agent::attachment::GeneratedImage,
+    ) -> Result<Self, dekopon_agent::attachment::MediaSendRefusal> {
+        Self::TYPES
+            .iter()
+            .find_map(|(mime, method)| (*mime == image.media_type()).then_some(*method))
+            .ok_or_else(
+                || dekopon_agent::attachment::MediaSendRefusal::UnsupportedType {
+                    asset,
+                    platform: "Telegram",
+                    accepted: Self::TYPES.map(|(mime, _)| mime).join(", "),
+                },
+            )
+    }
+
+    fn method(self) -> &'static str {
+        match self {
+            Self::Photo => "sendPhoto",
+            Self::Animation => "sendAnimation",
+            Self::Voice => "sendVoice",
+            Self::Audio => "sendAudio",
+            Self::Video => "sendVideo",
+        }
+    }
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Photo => "photo",
+            Self::Animation => "animation",
+            Self::Voice => "voice",
+            Self::Audio => "audio",
+            Self::Video => "video",
+        }
+    }
+
+    fn accepted(self, value: Option<&Value>) -> bool {
+        match self {
+            Self::Photo => value
+                .and_then(Value::as_array)
+                .is_some_and(|photo| !photo.is_empty()),
+            Self::Animation | Self::Voice | Self::Audio | Self::Video => value
+                .and_then(|file| file["file_id"].as_str())
+                .is_some_and(|id| !id.is_empty()),
+        }
+    }
+}
+
 #[async_trait]
 impl ChatDriver for TelegramDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        // Each attachment is its own message, so the count bounds how many messages one reply posts.
+        dekopon_agent::attachment::AttachmentLimit::new(
+            4,
+            dekopon_agent::attachment::Holding::OneAtATime,
+        )
+    }
+
+    fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
+        Some(|asset, image| {
+            TelegramMedia::classify(asset, image)
+                .map(drop)
+                .map_err(Into::into)
+        })
+    }
+
     async fn reply(
         &self,
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply { text, images } = reply;
-        super::hydration::validate_types(&images, super::hydration::AcceptedTypes::Photos)?;
-        let mut images = super::hydration::ImageQueue::new(images);
+        let mut reply = reply;
+        let media = super::hydration::classify_media(&reply.images, TelegramMedia::classify)?;
+        let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
+        let text = &reply.text;
+        let footer = reply.footer.as_ref();
         let ReplyTarget::Telegram {
             chat_id,
             reply_to,
@@ -837,32 +964,49 @@ impl ChatDriver for TelegramDriver {
         };
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
         if !images.is_empty() {
-            let caption_fits = text.encode_utf16().count() <= MAX_PHOTO_CAPTION_CHARS;
-            let mut accepted = false;
-            while let Some(read) = images.next().await {
-                let (index, image) = match read {
+            let total = images.len();
+            let unsent = |sent: usize| TransportError::PartialDelivery {
+                failed_attachments: (sent..total).collect(),
+            };
+            let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
+            let caption = footer.and_then(|footer| {
+                crate::progress::Footer::caption(
+                    text,
+                    footer.line(),
+                    MAX_MEDIA_CAPTION_CHARS,
+                    TextUnit::Utf16,
+                )
+            });
+            let caption_footer = caption.as_ref().and(footer);
+            let mut sent = 0;
+            for kind in media {
+                let (index, image) = match images.next().await.ok_or(TransportError::Response)? {
                     Ok(read) => read,
-                    Err(_) if accepted => return Err(TransportError::PartialDelivery),
+                    Err(_) if sent > 0 => return Err(unsent(sent)),
                     Err(error) => return Err(error),
                 };
-                let caption = (index == 0 && caption_fits).then_some(text.as_str());
+                let caption = (index == 0 && caption_fits)
+                    .then_some((caption.as_deref().unwrap_or(text), caption_footer));
                 match self
-                    .send_photo(chat_id, reply_to, message_thread_id, caption, image)
+                    .send_media(chat_id, reply_to, message_thread_id, caption, (kind, image))
                     .await
                 {
-                    Ok(()) => accepted = true,
-                    Err(_) if accepted => return Err(TransportError::PartialDelivery),
+                    Ok(()) => sent += 1,
+                    Err(_) if sent > 0 => return Err(unsent(sent)),
                     Err(error) => return Err(error),
                 }
             }
+            if caption_fits && (footer.is_none() || caption.is_some()) {
+                return (sent > 0).then_some(()).ok_or(TransportError::Response);
+            }
             if caption_fits {
-                return accepted.then_some(()).ok_or(TransportError::Response);
+                reply.text.clear();
             }
             return self
-                .send_text_chunks(chat_id, reply_to, message_thread_id, &text, true)
+                .send_text_chunks(chat_id, reply_to, message_thread_id, &reply, true)
                 .await;
         }
-        self.send_text_chunks(chat_id, reply_to, message_thread_id, &text, false)
+        self.send_text_chunks(chat_id, reply_to, message_thread_id, &reply, false)
             .await
     }
 
@@ -897,27 +1041,42 @@ impl TelegramDriver {
         chat_id: i64,
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
-        text: &str,
+        reply: &OutboundReply,
         prior_accepted: bool,
     ) -> Result<(), TransportError> {
         let mut accepted = prior_accepted;
         let mut delivered = false;
-        for (index, chunk) in split_message(text, MAX_MESSAGE_CHARS, TextUnit::Utf16)
-            .into_iter()
-            .enumerate()
-        {
+        let footer = reply.footer.as_ref();
+        let chunks = crate::progress::Footer::chunks(
+            &reply.text,
+            footer.map(crate::progress::Footer::line),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+        );
+        let last = chunks.len().saturating_sub(1);
+        for (index, chunk) in chunks.into_iter().enumerate() {
             let first_text_reply = (!prior_accepted && index == 0)
                 .then_some(reply_to)
                 .flatten();
             match self
-                .send_text(chat_id, first_text_reply, message_thread_id, chunk)
+                .send_text(
+                    chat_id,
+                    first_text_reply,
+                    message_thread_id,
+                    chunk,
+                    if index == last { footer } else { None },
+                )
                 .await
             {
                 Ok(()) => {
                     accepted = true;
                     delivered = true;
                 }
-                Err(_) if accepted => return Err(TransportError::PartialDelivery),
+                Err(_) if accepted => {
+                    return Err(TransportError::PartialDelivery {
+                        failed_attachments: Vec::new(),
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -930,8 +1089,10 @@ impl TelegramDriver {
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
         text: String,
+        footer: Option<&crate::progress::Footer>,
     ) -> Result<(), TransportError> {
         let mut body = json!({ "chat_id": chat_id, "text": text });
+        add_footer_entity(&mut body, footer);
         if let Some(reply_to) = reply_to {
             body["reply_to_message_id"] = json!(reply_to);
         }
@@ -972,13 +1133,13 @@ impl TelegramDriver {
         Ok(())
     }
 
-    async fn send_photo(
+    async fn send_media(
         &self,
         chat_id: i64,
         reply_to: Option<i64>,
         message_thread_id: Option<i64>,
-        caption: Option<&str>,
-        image: super::hydration::HydratedImage,
+        caption: Option<(&str, Option<&crate::progress::Footer>)>,
+        (kind, image): (TelegramMedia, super::hydration::HydratedImage),
     ) -> Result<(), TransportError> {
         let filename = image.filename;
         #[allow(
@@ -992,9 +1153,12 @@ impl TelegramDriver {
             .map_err(|_| TransportError::Response)?;
         let mut form = reqwest::multipart::Form::new()
             .text("chat_id", chat_id.to_string())
-            .part("photo", part);
-        if let Some(caption) = caption {
+            .part(kind.field(), part);
+        if let Some((caption, footer)) = caption {
             form = form.text("caption", caption.to_owned());
+            if let Some(entities) = footer_entities(caption, footer) {
+                form = form.text("caption_entities", entities.to_string());
+            }
         }
         if let Some(reply_to) = reply_to {
             form = form.text(
@@ -1007,7 +1171,7 @@ impl TelegramDriver {
         }
         let response = self
             .http
-            .post(self.url("sendPhoto"))
+            .post(self.url(kind.method()))
             .multipart(form)
             .send()
             .await
@@ -1027,14 +1191,10 @@ impl TelegramDriver {
             .and_then(Value::as_i64)
             .ok_or(TransportError::Response)?;
         let response_thread = result.get("message_thread_id").and_then(Value::as_i64);
-        let accepted_photo = result
-            .get("photo")
-            .and_then(Value::as_array)
-            .is_some_and(|photo| !photo.is_empty());
         if !posted
             || response_chat != chat_id
             || response_thread != message_thread_id
-            || !accepted_photo
+            || !kind.accepted(result.get(kind.field()))
         {
             return Err(TransportError::Response);
         }
@@ -1042,8 +1202,6 @@ impl TelegramDriver {
     }
 }
 
-/// reqwest's error embeds the request URL, which carries the bot token, in both its Display and
-/// Debug; this is the only Bot API failure built with that URL removed.
 fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
 }
@@ -1821,7 +1979,7 @@ mod tests {
         assert_eq!(request.transport, "family");
         assert_eq!(request.conversation_id, "42");
         assert_eq!(
-            request.subject, "telegram.16034700182",
+            request.subject, "drn:telegram:user::16034700182",
             "the presser comes from the authenticated envelope, never from the payload"
         );
         assert_eq!(request.via, CancelVia::Button);
@@ -1912,5 +2070,25 @@ mod tests {
             .expect_err("a Discord surface is not a Telegram one");
         assert!(matches!(&error, TransportError::Response), "{error:?}");
         assert!(api.methods().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_finalized_answer_ends_with_an_italic_footer_at_a_utf16_offset() {
+        let api = bot_api(posting);
+        let driver = driver(&api.base);
+        let reply = OutboundReply::text("😀 done").with_footer(Some(crate::progress::Footer::new(
+            &["model-a".into()],
+            1,
+            Duration::from_millis(7999),
+        )));
+        ProgressMessage::finalize(&driver, &surface(), &reply)
+            .await
+            .unwrap();
+        let posted = api.body("editMessageText");
+        assert_eq!(posted["text"], "😀 done\n\nmodel-a · 1 step · 8 s");
+        assert_eq!(
+            posted["entities"],
+            json!([{"type":"italic", "offset":9,"length":22}])
+        );
     }
 }

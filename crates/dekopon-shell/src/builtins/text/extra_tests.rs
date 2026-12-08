@@ -188,10 +188,68 @@ fn streaming_sort_reverse_and_unique_compose() {
 }
 
 #[test]
-fn streaming_sort_orders_nan_keys_as_text_before_numbers() {
+fn streaming_sort_unique_keeps_the_first_line_of_each_equal_key() {
     assert_eq!(
-        sorted(&["-n"], "5\nnan\n3\nNaN\n1\n").expect("sort"),
-        "NaN\nnan\n1\n3\n5\n"
+        sorted(&["-nu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "3 pears\n10 figs\n"
+    );
+    assert_eq!(sorted(&["-nu"], "1\n01\n").expect("sort"), "1\n");
+    assert_eq!(
+        sorted(&["-rnu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "10 figs\n3 pears\n"
+    );
+}
+
+#[test]
+fn streaming_sort_keys_numeric_lines_by_their_leading_number() {
+    assert_eq!(sorted(&["-n"], "10 b\n9 a\n").expect("sort"), "9 a\n10 b\n");
+    assert_eq!(
+        sorted(&["-rn"], "3 b\n10 c\n1 a\n").expect("sort"),
+        "10 c\n3 b\n1 a\n"
+    );
+    assert_eq!(
+        sorted(&["-n"], "  7 x\n-2.5 y\n.5 z\n").expect("sort"),
+        "-2.5 y\n.5 z\n  7 x\n"
+    );
+}
+
+#[test]
+fn streaming_sort_keys_lines_without_a_leading_number_as_zero() {
+    assert_eq!(
+        sorted(&["-n"], "5\nnan\n-3\nNaN\n1\n+9 apple\n").expect("sort"),
+        "-3\n+9 apple\nNaN\nnan\n1\n5\n"
+    );
+}
+
+#[test]
+fn streaming_sort_breaks_numeric_ties_on_whole_line_bytes_before_reversing() {
+    assert_eq!(sorted(&["-n"], "1\n01\n").expect("sort"), "01\n1\n");
+    assert_eq!(sorted(&["-n"], "01\n1\n").expect("sort"), "01\n1\n");
+    assert_eq!(sorted(&["-rn"], "1\n01\n").expect("sort"), "1\n01\n");
+    assert_eq!(sorted(&["-rn"], "01\n1\n").expect("sort"), "1\n01\n");
+}
+
+#[test]
+fn streaming_sort_places_underflowing_decimals_by_value_not_as_zero() {
+    let tiny = format!("0.{}1", "0".repeat(323));
+    let negative_tiny = format!("-{tiny}");
+    let input = format!("{tiny}\nnan\n-1\n{negative_tiny}\n");
+    assert_eq!(
+        sorted(&["-n"], &input).expect("sort"),
+        format!("-1\n{negative_tiny}\nnan\n{tiny}\n")
+    );
+}
+
+#[test]
+fn streaming_sort_keeps_integers_beyond_f64_precision_in_numeric_order() {
+    let input = "09007199254740993\n9007199254740992\n";
+    assert_eq!(
+        sorted(&["-n"], input).expect("sort"),
+        "9007199254740992\n09007199254740993\n"
+    );
+    assert_eq!(
+        sorted(&["-rn"], input).expect("sort"),
+        "09007199254740993\n9007199254740992\n"
     );
 }
 
@@ -203,8 +261,9 @@ fn streaming_sort_refuses_unsupported_flags() {
 
 #[test]
 fn sorted_lines_hold_their_charges_until_the_command_finishes() {
+    let entry = 2 + size_of::<(Vec<u8>, dekopon_process::RetainedBytes)>() as u64;
     let mut budget = Budget::start(Limits {
-        max_value_bytes: 3,
+        max_value_bytes: 2 * entry - 1,
         ..Limits::default()
     });
     let mut reader = PipeReader::from_bytes(
@@ -214,7 +273,7 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
     );
     let failure = Builtin::Sort
         .run_text(&[], &mut reader, &mut budget, |_| Ok(true))
-        .expect_err("two retained two-byte lines do not fit in three bytes");
+        .expect_err("two retained two-byte entries do not fit one byte short of their charge");
     assert!(matches!(
         failure,
         CommandFailure::Fatal(FatalError::Limit(LimitExceeded::ValueBytes { .. }))
@@ -225,7 +284,7 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
         crate::interp::telemetry::stage_read,
     );
     let mut budget = Budget::start(Limits {
-        max_value_bytes: 4,
+        max_value_bytes: 2 * entry,
         ..Limits::default()
     });
     for _ in 0..2 {
@@ -241,4 +300,19 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
             crate::interp::telemetry::stage_read,
         );
     }
+}
+
+#[test]
+fn uniq_count_of_empty_input_prints_nothing() {
+    let mut reader = PipeReader::from_bytes(Vec::new(), None, crate::interp::telemetry::stage_read);
+    let mut budget = Budget::start(Limits::default());
+    let mut output = Vec::new();
+    let status = Builtin::Uniq
+        .run_text(&["-c".to_owned()], &mut reader, &mut budget, |part| {
+            output.extend_from_slice(part);
+            Ok(true)
+        })
+        .expect("uniq runs");
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert!(output.is_empty(), "{output:?}");
 }

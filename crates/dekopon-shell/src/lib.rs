@@ -1,63 +1,3 @@
-//! A sandboxed, bash-flavored scripting language whose commands dispatch to Dekopon capabilities.
-//!
-//! Capability calls go through [`CapabilityInvoker`]. `jq` runs in a worker executable supplied by
-//! the embedder, with an address-space limit on Linux; the worker is killed on deadline or cancel.
-//!
-//! # What this is for
-//!
-//! Exposing one model-facing tool schema per provider capability bloats a system prompt and forces
-//! a model into many small round trips. A single scripting tool lets a model express a multi-step
-//! plan — loops, conditionals, functions, JSON handling — in one tool call. The "commands" in that
-//! script are builtins and the command words loaded providers contribute, each of which proposes a
-//! capability invocation; `jq` alone uses a worker process.
-//!
-//! # Safety model
-//!
-//! The shell is a native tree-walking evaluator, with bounds enforced in [`limits`]:
-//!
-//! - a step budget covering statements, loop iterations, function calls, arithmetic nodes, and
-//!   values pulled from a `jq` filter,
-//! - one run-time nesting depth that function calls, `$( )` substitutions, `${ }` expansions and
-//!   compound commands share, because each recurses on the native stack,
-//! - independent output byte and line ceilings with head-and-tail truncation,
-//! - a wall-clock deadline, re-read on every step and around every capability call,
-//! - a capability-invocation ceiling that is deliberately separate from the step budget,
-//! - a cumulative ceiling on the value bytes a script may materialize, which is what bounds memory
-//!   for a script that is cheap in steps and expensive in bytes. `jq` also has a worker address-space
-//!   limit on Linux.
-//!
-//! One bound is *not* in [`limits`], because it applies before any budget exists: the parser caps
-//! grammar nesting depth at a fixed ceiling. Parsing is recursive and runs on the native stack, so
-//! without it a few kilobytes of nested `$( $( ... ) )` aborts the host process instead of
-//! returning a [`ScriptOutcome`].
-//!
-//! The variable namespace is seeded only from the script's own assignments. This interpreter never
-//! reads the host process environment — including through `jq`, whose standard library exports an
-//! `env` filter that is deliberately not linked.
-//!
-//! A `jq` filter that does not yield is killed with its worker at the deadline or on cancel.
-//!
-//! # Observability
-//!
-//! Each script run opens one `shell.script` span carrying the totals for the whole run, and every
-//! command word inside it opens a `shell.command` span — no events — carrying the command word
-//! whoever wrote it, its resolution kind, its argv, the value piped into it, what it produced, its
-//! exit code, and a stable outcome label. The argv, stdin, and output are each bounded by
-//! `dekopon_core::bounded_attribute` beside a byte total. A trace therefore reads as the ordered
-//! list of commands a script actually executed rather than as one opaque "a script ran" entry.
-//!
-//! A model-authored `while` loop can execute tens of thousands of command words inside one tool
-//! call, and every one of them gets its span; the `shell.script` span's counters give the totals in
-//! constant size beside them.
-//!
-//! This crate depends on `tracing` and nothing else for that. It knows no exporter, no collector,
-//! and no telemetry protocol; the embedding binary's own subscriber decides where these go. The
-//! dependency does not compromise the synchronous design constraint below — `tracing` imposes no
-//! async runtime and is routinely used from fully synchronous code — but it does mean spans may
-//! leave the process, so `interp::telemetry` documents exactly which fields a command carries.
-//!
-//! # Example
-//!
 //! ```
 //! use std::io::Write;
 //!
@@ -143,7 +83,7 @@ mod ast;
 mod builtins;
 mod interp;
 mod job;
-pub use job::{JobControl, JobRefusal, JobSeed};
+pub use job::{JobControl, JobRefusal, JobSeed, START_JOB_CAPABILITY};
 mod jq_worker;
 mod lexer;
 pub use jq_worker::{run_jq_worker_if_requested, set_jq_worker_executable};
@@ -161,7 +101,6 @@ pub struct CapabilityDescription {
     pub description: String,
 }
 
-/// The stream ends one provider invocation runs on: stdin only when something is piped in.
 #[derive(Debug)]
 pub struct Streams {
     pub stdin: Option<std::os::fd::OwnedFd>,
@@ -169,8 +108,6 @@ pub struct Streams {
 }
 
 impl Streams {
-    /// Writes `value` to stdout as the shell displays it, one line, for an invoker that answers
-    /// in-process; a closed reader exits 141 as a provider would.
     #[must_use]
     pub fn reply(self, value: &Value) -> CapabilityCallResult {
         use std::io::Write;
@@ -192,7 +129,6 @@ impl Streams {
 pub enum CapabilityCallResult {
     Succeeded,
     SucceededWithStderr(String),
-    /// The provider ran and exited nonzero, its own failure rather than the host's.
     Exited {
         status: std::num::NonZeroU8,
         stderr: String,
@@ -202,8 +138,6 @@ pub enum CapabilityCallResult {
     },
     Failed {
         error: String,
-        /// The provider's own code and message are rendered after the classification, not instead
-        /// of it, since a class alone can't tell a model whether to retry, wait, or stop.
         detail: Option<ProviderFailureDetail>,
     },
     NotFound,
@@ -219,10 +153,7 @@ pub enum CommandRun {
     Failed {
         message: String,
     },
-    /// A run that failed before the provider could answer is reported like an errored capability,
-    /// not a usage error, since telling the model to fix its argv would be wrong.
     Errored {
-        /// This names the cause of failure and must never be a filesystem path.
         message: String,
     },
     Denied {
@@ -309,6 +240,40 @@ pub fn render_run(call: RunCall, parsed: Option<CommandRun>, streams: Streams) -
     }
 }
 
+/// Invoke an explicitly registered authorization capability before a host-owned action.
+pub fn authorize_host_action(
+    invoker: &dyn CapabilityInvoker,
+    capability: &str,
+    input: Value,
+    tree: &TreeContext,
+) -> bool {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    if tree.is_cancelled() || tree.expired() || !invoker.is_granted(capability) {
+        return false;
+    }
+    let Ok((sink, stdout)) = UnixStream::pair() else {
+        return false;
+    };
+    // These capabilities do not return data. Do not let an unexpected writer block.
+    if sink.shutdown(Shutdown::Read).is_err() || tree.calls().charge().is_err() {
+        return false;
+    }
+    matches!(
+        invoker.invoke(
+            CommandProposal::new(capability, input, None),
+            Streams {
+                stdin: None,
+                stdout: stdout.into()
+            },
+            tree,
+        ),
+        CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
+    ) && !tree.is_cancelled()
+        && !tree.expired()
+}
+
 pub trait CapabilityInvoker: Send + Sync {
     fn participant_handle(&self) -> Option<&str> {
         None
@@ -345,6 +310,10 @@ pub trait CapabilityInvoker: Send + Sync {
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let _ = capability;
         None
+    }
+
+    fn has_local_progress(&self) -> bool {
+        true
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {
@@ -409,6 +378,10 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         self.as_ref().describe(capability)
+    }
+
+    fn has_local_progress(&self) -> bool {
+        self.as_ref().has_local_progress()
     }
 
     fn note(&self, text: &str, eta: Option<Duration>) {
@@ -478,8 +451,6 @@ impl ScriptOutcome {
 pub struct ChildStdin(pipe::PipeReader<StageObservation>);
 
 impl ChildStdin {
-    /// Adopt the socket before anything writes to its peer: macOS refuses the read timeout on a
-    /// socket whose peer has already closed.
     pub fn adopt(socket: std::os::unix::net::UnixStream) -> std::io::Result<Self> {
         pipe::PipeReader::from_socket(socket, None, crate::interp::telemetry::stage_read).map(Self)
     }
@@ -500,6 +471,17 @@ impl Interpreter {
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    pub fn authorize_host_action(
+        &self,
+        invoker: &dyn CapabilityInvoker,
+        capability: &str,
+        input: Value,
+    ) -> bool {
+        let tree = TreeContext::new(self.limits, CallBudget::new(1), self.threads.clone())
+            .with_cancel(invoker.cancel_signals());
+        authorize_host_action(invoker, capability, input, &tree)
     }
 
     pub fn run(&self, script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
@@ -593,11 +575,21 @@ mod tests {
     use dekopon_process::{CallBudget, Limits, TreeContext};
 
     #[derive(Default)]
+    enum Completion {
+        #[default]
+        Parsed,
+        Uncertain,
+        NotExecuted,
+    }
+
+    #[derive(Default)]
     struct RecordingInvoker {
         secret_uses: Mutex<Vec<Option<SecretUseProposal>>>,
         scripts_finished: AtomicU32,
         tree: Option<TreeContext>,
         retained: Mutex<Vec<u64>>,
+        completion: Completion,
+        admitted: Mutex<Vec<u32>>,
     }
 
     impl RecordingInvoker {
@@ -656,6 +648,21 @@ mod tests {
             streams: crate::Streams,
             tree: &dekopon_process::TreeContext,
         ) -> crate::RunResult {
+            self.admitted.lock().push(tree.calls().used());
+            match self.completion {
+                Completion::Parsed => {}
+                Completion::Uncertain => {
+                    return crate::RunResult::Uncertain(CapabilityCallResult::Failed {
+                        error: "execution outcome is unknown".to_owned(),
+                        detail: None,
+                    });
+                }
+                Completion::NotExecuted => {
+                    return crate::RunResult::Returned(CapabilityCallResult::Denied {
+                        reason: "not granted".to_owned(),
+                    });
+                }
+            }
             let argv = call
                 .argv
                 .iter()
@@ -731,6 +738,71 @@ mod tests {
         ) -> CapabilityCallResult {
             CapabilityCallResult::NotFound
         }
+    }
+
+    #[test]
+    fn a_budget_of_n_never_executes_call_n_plus_one() {
+        for maximum in [0, 1, 3] {
+            let invoker = RecordingInvoker::default();
+            let limits = Limits {
+                max_capability_calls: maximum,
+                ..Limits::default()
+            };
+            let script = (0..=maximum)
+                .map(|_| "gh.pr-view")
+                .collect::<Vec<_>>()
+                .join("; ");
+            let outcome = Interpreter::new(limits, crate::test_threads()).run(&script, &invoker);
+            assert_eq!(
+                invoker.secret_uses.lock().len(),
+                usize::try_from(maximum).unwrap()
+            );
+            assert_eq!(outcome.capability_calls, maximum);
+            assert_eq!(*invoker.admitted.lock(), (1..=maximum).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_uncertain_outcome_stays_charged() {
+        let invoker = RecordingInvoker {
+            completion: Completion::Uncertain,
+            ..RecordingInvoker::default()
+        };
+        let limits = Limits {
+            max_capability_calls: 1,
+            ..Limits::default()
+        };
+        let outcome = Interpreter::new(limits, crate::test_threads()).run("late", &invoker);
+        assert_eq!(*invoker.admitted.lock(), vec![1]);
+        assert_eq!(outcome.capability_calls, 1);
+    }
+
+    #[test]
+    fn a_definite_not_executed_outcome_is_refunded() {
+        let invoker = RecordingInvoker {
+            completion: Completion::NotExecuted,
+            ..RecordingInvoker::default()
+        };
+        let limits = Limits {
+            max_capability_calls: 1,
+            ..Limits::default()
+        };
+        let outcome = Interpreter::new(limits, crate::test_threads()).run("late", &invoker);
+        assert_eq!(*invoker.admitted.lock(), vec![1]);
+        assert_eq!(outcome.capability_calls, 0);
+    }
+
+    #[test]
+    fn a_capability_invoked_from_an_unresolved_word_still_spends_a_call() {
+        let invoker = RecordingInvoker::default();
+        let limits = Limits {
+            max_capability_calls: 1,
+            ..Limits::default()
+        };
+        let outcome = Interpreter::new(limits, crate::test_threads()).run("gh.pr-view", &invoker);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+        assert_eq!(outcome.capability_calls, 1);
+        assert_eq!(invoker.secret_uses.lock().len(), 1);
     }
 
     #[test]
@@ -922,7 +994,7 @@ mod tests {
             assert_eq!(tree.value_bytes(), 0, "{script}");
         }
         let streaming_limits = Limits {
-            max_value_bytes: 2 * 2 * 1024 * 1024 + 4096,
+            max_value_bytes: 2 * 2 * 1024 * 1024 + 1024 * 1024 + 4096,
             ..limits
         };
         let streaming_tree =
@@ -1011,7 +1083,7 @@ mod tests {
 
     fn proposal() -> SecretUseProposal {
         SecretUseProposal::HttpBearer {
-            secret: "drn:com.xrl:secret:prod:api/token"
+            secret: "drn:secret:api/token"
                 .parse::<SecretDrn>()
                 .expect("canonical DRN"),
         }

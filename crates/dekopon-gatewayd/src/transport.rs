@@ -1,6 +1,3 @@
-//! The subject is trusted only as service-authenticated routing metadata, never as content; message
-//! text is always untrusted and bounded before reaching a model.
-
 use std::{
     collections::{HashSet, VecDeque},
     fmt,
@@ -10,11 +7,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dekopon_agent::attachment::GeneratedImage;
+use dekopon_agent::attachment::{AttachmentLimit, GeneratedImage, Holding};
 use dekopon_agent::wake::WakeId;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, Trigger};
-use dekopon_core::ExternalSubject;
+use dekopon_core::{AttestedSubject, Backoff, Subject};
 use dekopon_model::ModelText;
+use dekopon_telemetry::egress::{Timeout, client_builder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,37 +37,27 @@ pub(crate) mod webhook;
 pub(crate) mod whatsapp;
 
 pub(crate) const MAX_INBOUND_TEXT_BYTES: usize = 16 * 1024;
-/// Outbound text is bounded because chat services reject or silently mangle oversized posts.
 pub(crate) const MAX_OUTBOUND_TEXT_BYTES: usize = 8 * 1024;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 const BASE_RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const RECONNECT_JITTER_MS: u64 = 250;
-const MAX_RECONNECT_DOUBLINGS: u32 = 7;
 
 #[derive(Clone, Debug)]
 pub(crate) struct InboundMessage {
     pub transport: String,
     pub transport_kind: ChatTransportKind,
-    pub subject: ExternalSubject,
-    /// Slack omits thread_ts on the message that opens a thread but includes it on every reply, so
-    /// this is derived from the bot's own reply, not raw thread_ts.
+    pub subject: AttestedSubject,
     pub conversation: Conversation,
-    /// This is checked against the separately attested chat scope so a Slack timestamp cannot be
-    /// replayed as a Discord snowflake; it is not used for redelivery rejection.
     pub message_id: MessageId,
-    /// Reference lines naming attachments are appended by the session, not the transport, because
-    /// AssetStore assigns the numbers and a transport minting its own would collide.
     pub text: String,
-    pub pull_request_links: Option<crate::pull_request_links::PullRequestLinkContext>,
+    pub control_text: Option<String>,
+    pub slack_private_follow: bool,
+    pub slack_room_text: Option<String>,
+    pub trigger_instructions: Option<String>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
-    /// Discord sets addressed to Some(false) deliberately from its authenticated mentions array so
-    /// presentation text cannot override it; other transports use None and match identifier or
-    /// handle syntax instead.
+    pub input_refusal: Option<InputRefusal>,
     pub addressed: Option<bool>,
-    /// Claims are recorded only after fresh broker authorization, and inherited is true only when
-    /// the same authenticated sender continues that exact thread; no model text can create this
-    /// state.
     pub thread_continuation: Option<ThreadContinuation>,
     pub reply: ReplyTarget,
     pub liveness: Option<LivenessTarget>,
@@ -80,11 +68,55 @@ pub(crate) struct InboundMessage {
     pub folded: Vec<String>,
 }
 
+impl InboundMessage {
+    pub(crate) fn is_slack_group_dm(&self) -> bool {
+        self.transport_kind == ChatTransportKind::Slack
+            && self.conversation.kind
+                == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
+    }
+
+    pub(crate) fn control_text(&self) -> &str {
+        self.control_text.as_deref().unwrap_or(&self.text)
+    }
+
+    pub(crate) fn absorb(&mut self, late: Self) {
+        let control = bound_inbound(&format!("{}\n{}", self.control_text(), late.control_text()));
+        self.text = bound_inbound(&format!("{}\n{}", self.text, late.text));
+        self.control_text = Some(control);
+        self.assets.extend(late.assets);
+    }
+
+    pub(crate) fn unheld(&self) {
+        self.receive_span
+            .record("drop.reason", "late-forward-unheld");
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MediaRefusal {
+    Gone,
+    Signature,
+    Download { status: u16 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InputRefusal {
+    Unsupported,
+}
+
+impl InputRefusal {
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported-message",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
     Github(Box<dekopon_core::github::GithubBatch>),
-    Follow(String),
+    Follow(String, u64),
     Wake {
         id: WakeId,
         notice: String,
@@ -97,16 +129,23 @@ pub(crate) enum MessageId {
 }
 
 impl MessageId {
+    pub(crate) fn native_id(&self) -> Option<&str> {
+        match self {
+            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
+        }
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(_) | Self::Job { .. } => None,
+            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(_) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
@@ -123,7 +162,7 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id) => formatter.write_str(id),
+            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -131,12 +170,11 @@ impl fmt::Display for MessageId {
     }
 }
 
-/// drop.reason is declared on this span rather than by the transport that records it, because
-/// recording a field a span never declared is a silent no-op.
 pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
     tracing::info_span!(
         "transport.receive",
         transport.kind = %kind,
+        subject = tracing::field::Empty,
         message.id = tracing::field::Empty,
         drop.reason = tracing::field::Empty,
         mention.roles = tracing::field::Empty,
@@ -144,6 +182,14 @@ pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
         conversation.container = tracing::field::Empty,
         conversation.id = tracing::field::Empty,
         conversation.thread = tracing::field::Empty,
+        slack.event.subtype = tracing::field::Empty,
+        slack.attachments.count = tracing::field::Empty,
+        slack.attachments.msg_unfurl = tracing::field::Empty,
+        slack.attachments.is_share_present = tracing::field::Empty,
+        slack.attachments.quotes_message = tracing::field::Empty,
+        whatsapp.message.type = tracing::field::Empty,
+        whatsapp.message.declared_mime = tracing::field::Empty,
+        whatsapp.message.disposition_reason = tracing::field::Empty,
     )
 }
 
@@ -165,13 +211,32 @@ pub(crate) enum TransportEvent {
         identity: TransportIdentity,
     },
     Message(Box<InboundMessage>),
+    LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
     FollowLeave {
+        subject: Box<AttestedSubject>,
         transport: String,
         conversation: Conversation,
+        invitation: u64,
+        private_thread: bool,
         received: tracing::Span,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OwnerStop {
+    All,
+    ExplicitThrough(std::time::Instant),
+}
+
+impl OwnerStop {
+    pub(crate) fn includes(self, received: std::time::Instant, followed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::ExplicitThrough(cutoff) => !followed && received <= cutoff,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,7 +247,12 @@ pub(crate) struct CancelRequest {
     pub via: dekopon_agent::CancelVia,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum ThreadClaim {
     Slack {
         team_id: String,
@@ -190,6 +260,72 @@ pub(crate) enum ThreadClaim {
         thread_ts: String,
         user_id: String,
     },
+}
+
+impl ThreadClaim {
+    pub(crate) fn normalized(&self) -> Self {
+        match self {
+            Self::Slack {
+                team_id,
+                channel_id,
+                thread_ts,
+                user_id,
+            } => Self::Slack {
+                team_id: team_id.to_ascii_lowercase(),
+                channel_id: channel_id.to_ascii_lowercase(),
+                thread_ts: thread_ts.clone(),
+                user_id: user_id.to_ascii_lowercase(),
+            },
+        }
+    }
+
+    pub(crate) fn conversation(&self) -> dekopon_broker_protocol::Conversation {
+        match self {
+            Self::Slack {
+                team_id,
+                channel_id,
+                thread_ts,
+                ..
+            } => dekopon_broker_protocol::Conversation {
+                kind: dekopon_broker_protocol::ConversationKind::Thread,
+                container: Some(team_id.to_ascii_lowercase()),
+                id: channel_id.to_ascii_lowercase(),
+                thread: Some(thread_ts.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn subject(&self) -> Option<dekopon_core::Subject> {
+        match self {
+            Self::Slack {
+                team_id, user_id, ..
+            } => dekopon_core::Subject::new(dekopon_core::SubjectKind::SlackUser, team_id, user_id)
+                .ok(),
+        }
+    }
+
+    pub(crate) fn same_thread(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Slack {
+                    team_id,
+                    channel_id,
+                    thread_ts,
+                    ..
+                },
+                Self::Slack {
+                    team_id: other_team,
+                    channel_id: other_channel,
+                    thread_ts: other_thread,
+                    ..
+                },
+            ) => {
+                team_id.eq_ignore_ascii_case(other_team)
+                    && channel_id.eq_ignore_ascii_case(other_channel)
+                    && thread_ts == other_thread
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -237,7 +373,7 @@ pub(crate) struct MessageRef {
     pub id: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct StreamedText {
     pub generation: u64,
     pub text: ModelText,
@@ -425,17 +561,25 @@ pub(crate) trait ChatTransport: Send {
 pub(crate) trait ThreadOwnership: Send + Sync {
     fn claim(&self, claim: ThreadClaim);
     fn revoke(&self, claim: &ThreadClaim);
+    fn release_thread(&self, claim: &ThreadClaim);
 }
 
 #[derive(Debug)]
 pub(crate) struct OutboundReply {
+    pub footer: Option<crate::progress::Footer>,
     pub text: String,
     pub images: Vec<GeneratedImage>,
 }
 
 impl OutboundReply {
+    pub(crate) fn with_footer(mut self, footer: Option<crate::progress::Footer>) -> Self {
+        self.footer = footer;
+        self
+    }
+
     pub(crate) fn text(text: impl Into<String>) -> Self {
         Self {
+            footer: None,
             text: text.into(),
             images: Vec::new(),
         }
@@ -443,6 +587,7 @@ impl OutboundReply {
 
     pub(crate) fn with_images(text: impl Into<String>, images: Vec<GeneratedImage>) -> Self {
         Self {
+            footer: None,
             text: text.into(),
             images,
         }
@@ -522,6 +667,12 @@ pub(crate) trait TextStream: Send + Sync {
     ) -> Result<(), TransportError>;
 }
 
+// A driver that holds a whole reply's attachments in memory at once stays within the decoded bytes
+// one invocation may already carry.
+pub(crate) const HELD_REPLY: Holding = Holding::AllAtOnce {
+    bytes: dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES,
+};
+
 #[async_trait]
 pub(crate) trait InboundReaction: Send + Sync {
     async fn set(&self, target: &LivenessTarget, present: bool) -> Result<(), TransportError>;
@@ -532,8 +683,6 @@ pub(crate) trait SteerAck: Send + Sync {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError>;
 }
 
-/// Implementations must acknowledge before the event reaches the bounded inbound channel, since
-/// that send can block past the interaction deadline.
 #[async_trait]
 pub(crate) trait CancelButton: Send + Sync {
     async fn ack(&self, press: &CancelPress) -> Result<(), TransportError>;
@@ -543,6 +692,12 @@ pub(crate) trait CancelButton: Send + Sync {
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
+
+    fn attachments_per_reply(&self) -> AttachmentLimit;
+
+    fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
+        None
+    }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
         None
@@ -581,8 +736,6 @@ pub(crate) trait ChatDriver: Send + Sync {
     }
 }
 
-/// Messages the chat service shows in a conversation, oldest first, strictly between `after` and
-/// `before`; when more than `limit` fall in that range, the newest `limit` of them.
 #[async_trait]
 pub(crate) trait ChatHistory: Send + Sync {
     async fn recent(
@@ -592,6 +745,25 @@ pub(crate) trait ChatHistory: Send + Sync {
         before: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PastMessage>, TransportError>;
+
+    async fn shared_at_group_move(
+        &self,
+        _conversation: &Conversation,
+        _before: &str,
+        _known_roots: &HashSet<String>,
+        _limit: usize,
+    ) -> Result<Option<(String, Vec<PastMessage>)>, TransportError> {
+        Ok(None)
+    }
+
+    async fn attachment(
+        &self,
+        _conversation: &Conversation,
+        _message_ts: &str,
+        _file_id: &str,
+    ) -> Result<Option<PendingAsset>, TransportError> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -599,7 +771,7 @@ pub(crate) struct PastMessage {
     pub id: String,
     pub from_bot: bool,
     pub author: String,
-    pub subject: ExternalSubject,
+    pub subject: Subject,
     pub text: String,
     pub assets: Vec<PendingAsset>,
     pub at: std::time::SystemTime,
@@ -659,10 +831,12 @@ pub(crate) fn reserve_for_chunk(buffer: &mut Vec<u8>, chunk: usize, limit: usize
 pub enum TransportError {
     #[error("unsupported asset content type; this transport accepts {accepted}")]
     AssetType { accepted: &'static str },
+    #[error(transparent)]
+    MediaSend(#[from] dekopon_agent::attachment::MediaSendRefusal),
     #[error("{0}")]
     Attachment(#[from] dekopon_model::asset::BlobError),
-    #[error("attachment hydration task failed ({reason}); provider already executed")]
-    AttachmentTask { reason: &'static str },
+    #[error("attachment hydration task failed ({outcome}); provider already executed")]
+    AttachmentTask { outcome: dekopon_core::TaskOutcome },
     #[error("credential environment variable {name} is not set")]
     MissingCredential { name: String },
     #[error("credential environment variable {name} is set to an empty value")]
@@ -673,6 +847,10 @@ pub enum TransportError {
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
     Service { code: String },
+    #[error("chat service media is {size} bytes, over the limit the gateway will read")]
+    AssetTooLarge { size: u64 },
+    #[error("chat service media was refused: {cause:?}")]
+    AssetRefused { cause: MediaRefusal },
     #[error(
         "Discord refused the requested gateway intents (close 4014): messageContent: true needs \
          Developer Portal > Bot > Privileged Gateway Intents > Message Content Intent turned on"
@@ -682,8 +860,10 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
-    #[error("chat service accepted only part of a split answer")]
-    PartialDelivery,
+    #[error("chat service accepted only part of the reply")]
+    PartialDelivery { failed_attachments: Vec<usize> },
+    #[error("chat service posted the reply without {} of its attachments", failed.len())]
+    AttachmentsMissing { failed: Vec<usize> },
     #[error("chat transport connection attempt exceeded its deadline")]
     ConnectTimeout,
     #[error("chat transport recovery exhausted after {failures} failures")]
@@ -702,6 +882,8 @@ pub enum TransportError {
     InsecureSocket { path: String },
     #[error("subject could not be represented canonically")]
     Subject(#[source] dekopon_core::SubjectError),
+    #[error("could not draw entropy for a message marker")]
+    Entropy(#[source] getrandom::Error),
 }
 
 impl TransportError {
@@ -710,15 +892,19 @@ impl TransportError {
             Self::Attachment(_) => "attachment-storage",
             Self::AttachmentTask { .. } => "attachment-task",
             Self::AssetType { .. } => "asset-type",
+            Self::MediaSend(_) => "media-send-refused",
             Self::MissingCredential { .. } => "missing-credential",
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
             Self::Service { .. } => "service",
+            Self::AssetTooLarge { .. } => "asset-too-large",
+            Self::AssetRefused { .. } => "asset-refused",
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
-            Self::PartialDelivery => "partial-delivery",
+            Self::PartialDelivery { .. } => "partial-delivery",
+            Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::Closed => "closed",
             Self::ConnectTimeout => "connect-timeout",
             Self::RecoveryExhausted { .. } => "recovery-exhausted",
@@ -726,6 +912,7 @@ impl TransportError {
             Self::Io(_) => "io",
             Self::InsecureSocket { .. } => "insecure-socket",
             Self::Subject(_) => "subject",
+            Self::Entropy(_) => "entropy",
         }
     }
 }
@@ -764,18 +951,12 @@ pub(crate) fn credential_value(name: &str, value: String) -> Result<String, Tran
 }
 
 pub(crate) fn credential_client(timeout: Duration) -> reqwest::ClientBuilder {
-    credential_client_from(reqwest::Client::builder(), timeout)
-}
-
-fn credential_client_from(
-    builder: reqwest::ClientBuilder,
-    timeout: Duration,
-) -> reqwest::ClientBuilder {
-    builder
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .timeout(timeout)
+    client_builder(
+        reqwest::Client::builder(),
+        Timeout::Request(timeout),
+        crate::EGRESS_USER_AGENT,
+        [],
+    )
 }
 
 pub(crate) fn bound_inbound(text: &str) -> String {
@@ -799,8 +980,6 @@ pub(crate) fn bound_outbound(text: &str) -> String {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TextUnit {
-    /// Discord and Telegram count UTF-16 code units, not Unicode scalars; counting scalars would
-    /// let astral emoji through at double their counted size and reject the whole message.
     Utf16,
     Scalar,
 }
@@ -814,8 +993,6 @@ impl TextUnit {
     }
 }
 
-/// max_units is counted in the given unit because chat services disagree on what they count, and a
-/// chunk measured in the wrong unit is rejected whole rather than trimmed.
 pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec<String> {
     if text.trim().is_empty() {
         return vec!["[empty response]".to_owned()];
@@ -1003,10 +1180,12 @@ fn chunk_end<'f>(
     (end, open)
 }
 
-pub(crate) fn reconnect_delay(failures: u32) -> Duration {
-    let step = BASE_RECONNECT_DELAY.saturating_mul(1_u32 << failures.min(MAX_RECONNECT_DOUBLINGS));
-    step.min(MAX_RECONNECT_DELAY)
-        .saturating_add(Duration::from_millis(jitter_below(RECONNECT_JITTER_MS)))
+fn reconnect_backoff() -> Backoff {
+    Backoff::new(
+        BASE_RECONNECT_DELAY,
+        MAX_RECONNECT_DELAY,
+        Duration::from_millis(RECONNECT_JITTER_MS),
+    )
 }
 
 pub(crate) fn jitter_below(upper: u64) -> u64 {
@@ -1088,6 +1267,10 @@ impl SeenIds {
         }
         true
     }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.seen.contains(key)
+    }
 }
 
 pub(crate) fn floor_boundary(text: &str, index: usize) -> usize {
@@ -1110,12 +1293,12 @@ fn ceil_boundary(text: &str, index: usize) -> usize {
 mod tests {
     use std::{collections::HashSet, time::Duration};
 
+    use dekopon_telemetry::egress::{Timeout, client_builder};
     use serde_json::json;
 
     use super::{
-        BASE_RECONNECT_DELAY, MAX_RECONNECT_DELAY, MAX_RECONNECT_DOUBLINGS, RECONNECT_JITTER_MS,
-        SeenIds, TextUnit, TransportIdentity, asset_buffer, credential_client_from, is_stop_word,
-        jitter_below, reconnect_delay, reserve_for_chunk, retry_after_from_body, split_message,
+        RECONNECT_JITTER_MS, SeenIds, TextUnit, TransportIdentity, asset_buffer, is_stop_word,
+        jitter_below, reconnect_backoff, reserve_for_chunk, retry_after_from_body, split_message,
     };
 
     #[test]
@@ -1140,7 +1323,7 @@ mod tests {
 
     #[test]
     fn a_declared_length_sizes_the_buffer_and_is_clamped_to_the_ceiling() {
-        let limit = 8 * 1024 * 1024;
+        let limit = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
 
         assert_eq!(asset_buffer(Some(1_000), limit).capacity(), 1_000);
         assert_eq!(asset_buffer(None, limit).capacity(), 0);
@@ -1172,7 +1355,12 @@ mod tests {
 
         let rendered = format!(
             "{:?}",
-            credential_client_from(proxied_builder(), Duration::from_secs(30))
+            client_builder(
+                proxied_builder(),
+                Timeout::Request(Duration::from_secs(30)),
+                crate::EGRESS_USER_AGENT,
+                [],
+            )
         );
 
         assert!(
@@ -1190,22 +1378,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reconnect_delay_doubles_within_its_ceiling_and_jitter() {
-        let ceiling = MAX_RECONNECT_DELAY + Duration::from_millis(RECONNECT_JITTER_MS);
-        for failures in [0_u32, 1, 2, 7, 8, 20, u32::MAX] {
-            let floor = BASE_RECONNECT_DELAY
-                .saturating_mul(1 << failures.min(MAX_RECONNECT_DOUBLINGS))
-                .min(MAX_RECONNECT_DELAY);
-            let delay = reconnect_delay(failures);
-            assert!(
-                delay >= floor && delay <= ceiling,
-                "{failures} failures produced {delay:?}, outside {floor:?}..={ceiling:?}"
-            );
+    fn reconnect_delays_keep_their_schedule_and_add_jitter_after_the_cap() {
+        for jitter in [Duration::ZERO, Duration::from_millis(249)] {
+            let mut backoff = reconnect_backoff();
+            for millis in [500, 1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000] {
+                assert_eq!(
+                    backoff.next_delay(jitter),
+                    Duration::from_millis(millis) + jitter
+                );
+            }
         }
-        assert_eq!(
-            reconnect_delay(7).min(MAX_RECONNECT_DELAY),
-            reconnect_delay(u32::MAX).min(MAX_RECONNECT_DELAY)
-        );
     }
 
     #[test]

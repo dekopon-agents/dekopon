@@ -4,6 +4,7 @@ use crate::{
     model::{CompletionOptions, ModelTool, assistant_message},
 };
 use serde_json::json;
+use std::num::NonZeroU32;
 use tracing::instrument::WithSubscriber as _;
 
 const TOOL: &str = include_str!("../fixtures/openrouter-tool.sse");
@@ -64,6 +65,7 @@ fn requests_have_only_the_authored_headers(server: &MockServer) {
                     "authorization"
                         | "content-type"
                         | "accept"
+                        | "user-agent"
                         | "x-openrouter-cache"
                         | "content-length"
                         | "host"
@@ -75,6 +77,9 @@ fn requests_have_only_the_authored_headers(server: &MockServer) {
         assert!(headers.contains("authorization: bearer synthetic-key"));
         assert!(headers.contains("content-type: application/json"));
         assert!(headers.contains("accept: text/event-stream"));
+        assert!(headers.lines().any(|header| {
+            header == concat!("user-agent: dekopon-model/", env!("CARGO_PKG_VERSION"))
+        }));
         assert!(headers.contains(&format!(
             "content-length: {}",
             request.split_once("\r\n\r\n").unwrap().1.len()
@@ -276,7 +281,7 @@ fn indexed_merges_preserve_first_seen_order_and_unindexed_reasoning() {
 }
 
 #[tokio::test]
-async fn omitted_controls_stay_absent_and_authored_controls_map_exactly() {
+async fn omitted_optional_controls_stay_absent_and_authored_controls_map_exactly() {
     for settings in [
         Settings::default(),
         Settings {
@@ -323,13 +328,7 @@ async fn omitted_controls_stay_absent_and_authored_controls_map_exactly() {
                 json!({"allow_fallbacks":false,"require_parameters":true,"only":["alpha"]})
             );
         } else {
-            for absent in [
-                "max_tokens",
-                "temperature",
-                "top_p",
-                "reasoning",
-                "provider",
-            ] {
+            for absent in ["temperature", "top_p", "reasoning", "provider"] {
                 assert!(body.get(absent).is_none());
             }
         }
@@ -515,6 +514,54 @@ async fn explicit_cache_marks_the_replayed_history_end_with_the_configured_ttl_a
             "len {len}, stable prefix {stable_prefix:?}"
         );
     }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_changing_memory_notice_leaves_the_marked_system_prefix_byte_identical_across_turns() {
+    let server = MockServer::start(Vec::new());
+    let client = client(
+        &server,
+        Settings {
+            cache: Some(settings::Cache {
+                style: CacheStyle::ExplicitPrefix,
+                ttl: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let answer = || assistant_message(&AssistantTurn::new(Some("answer".into()), vec![], None));
+    let mut prefixes = Vec::new();
+    for (first_shown, earlier) in [(3, "turn 3"), (4, "turn 4")] {
+        let messages = [
+            ModelMessage::system("rules"),
+            ModelMessage::system("skills"),
+            ModelMessage::system(format!("Turns before record {first_shown} are not shown.")),
+            ModelMessage::user(earlier),
+            answer(),
+            ModelMessage::user("now"),
+        ];
+        let options = CompletionOptions::default()
+            .with_stable_prefix(5)
+            .with_stable_system(2);
+        let bytes = client
+            .prepare(GenerateRequest {
+                messages: &messages,
+                tools: &[],
+                options: &options,
+            })
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let messages = body["messages"].as_array().unwrap().clone();
+        let marked = messages
+            .iter()
+            .position(|message| message["content"][0].get("cache_control").is_some())
+            .unwrap();
+        assert_eq!(marked, 1);
+        prefixes.push(serde_json::to_vec(&messages[..=marked]).unwrap());
+    }
+    assert_eq!(prefixes[0], prefixes[1]);
     assert!(server.requests().is_empty());
 }
 

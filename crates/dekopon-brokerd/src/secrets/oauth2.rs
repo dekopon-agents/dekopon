@@ -5,15 +5,16 @@ use std::{
     time::Duration,
 };
 
+use dekopon_core::OffloadTrace;
 use dekopon_core::{
-    FileHygieneError, FileTier, Redacted, SecretDrn, private_file::PrivateFileLock,
+    FileHygieneError, FileTier, Redacted, SecretDrn, offload, private_file::PrivateFileLock,
     read_trusted_file,
 };
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
-use super::{SourceError, classified};
+use super::{SourceError, classified, classify_http_failure};
 
 const RECORD_BYTES: usize = 64 * 1024;
 const CYCLE: u64 = 22 * 60 * 60;
@@ -323,15 +324,8 @@ async fn run(inputs: RefreshInputs, span: tracing::Span) -> Result<Vec<u8>, Sour
     let started = std::time::Instant::now();
     let locked_path = inputs.path.clone();
     let uid = inputs.uid;
-    let read_span = span.clone();
-    let read_dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let outcome = match tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&read_dispatch, || {
-            read_span.in_scope(|| read_locked(locked_path, uid))
-        })
-    })
-    .await
-    {
+    let trace = OffloadTrace::capture(Some(span.clone()));
+    let outcome = match offload(move || trace.in_scope(|| read_locked(locked_path, uid))).await {
         Ok(Ok(opened)) => refresh(opened, inputs)
             .await
             .and_then(RefreshResult::checked),
@@ -444,10 +438,7 @@ async fn refresh(
             else {
                 return Err(SourceError::ReauthorizationRequired);
             };
-            clock()
-                >= last_refresh
-                    .saturating_add(CYCLE)
-                    .min(expires_at.saturating_sub(BUFFER))
+            clock() >= scheduled_due_at(*last_refresh, *expires_at)
         } else {
             clock() >= expires_at.saturating_sub(60)
         };
@@ -558,7 +549,7 @@ async fn save_bytes(path: &Path, lock: PrivateFileLock, bytes: Vec<u8>) -> Resul
         return Err(SourceError::Malformed);
     }
     let path = path.to_path_buf();
-    let saved = tokio::task::spawn_blocking(move || {
+    let saved = offload(move || {
         let _lock = lock;
         drop(dekopon_core::private_file::sweep_stale_temporaries(
             &path, None,
@@ -586,16 +577,10 @@ async fn post(
         ("client_id", client_id),
     ]);
     tokio::time::timeout(timeout, async {
-        let response = request.send().await.map_err(|source| {
-            classified(
-                if source.is_timeout() {
-                    SourceError::Timeout
-                } else {
-                    SourceError::Transport
-                },
-                &source,
-            )
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|source| classify_http_failure(&source))?;
         let status = response.status();
         if !super::headers_within_limits(&response) {
             return Err(SourceError::TooLarge);
@@ -603,16 +588,7 @@ async fn post(
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|source| {
-                classified(
-                    if source.is_timeout() {
-                        SourceError::Timeout
-                    } else {
-                        SourceError::Transport
-                    },
-                    &source,
-                )
-            })?;
+            let chunk = chunk.map_err(|source| classify_http_failure(&source))?;
             if body.len().saturating_add(chunk.len()) > RECORD_BYTES {
                 return Err(SourceError::Malformed);
             }
@@ -625,7 +601,7 @@ async fn post(
         } else if status.is_client_error() {
             let response: Option<ErrorResponse> = serde_json::from_slice(&body).ok();
             if response.as_ref().is_some_and(|value| {
-                crate::credentials::REAUTHORIZATION_CODES.contains(&value.error.as_str())
+                crate::secrets::REAUTHORIZATION_CODES.contains(&value.error.as_str())
             }) {
                 Err(SourceError::ReauthorizationRequired)
             } else {
@@ -641,19 +617,36 @@ async fn post(
     .map_err(|source| classified(SourceError::Timeout, &source))?
 }
 
-pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) {
+pub(super) enum RecordInspection {
+    Missing,
+    Invalid,
+    Valid,
+}
+
+pub(super) fn inspect_boot(path: &Path, uid: u32, credential: &SecretDrn) -> RecordInspection {
     match read_record(path, uid) {
         Ok(OAuth2Record::Sealed { since, cause, .. }) => {
             tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential, since, cause = cause.label(), instruction = "provide a new seed" }, "broker.credential.sealed");
+            RecordInspection::Valid
         }
         Err(SourceError::Io)
             if std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-        Err(error) => {
-            tracing::error!(event = "broker_credential_record_invalid", credential = %credential, category = error.category(), instruction = "delete the record and provide a new seed", "broker.credential.record.invalid")
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            RecordInspection::Missing
         }
-        Ok(OAuth2Record::Live { .. }) => {}
+        Err(error) => {
+            tracing::error!(event = "broker_credential_record_invalid", credential = %credential, category = error.category(), instruction = "delete the record and provide a new seed", "broker.credential.record.invalid");
+            RecordInspection::Invalid
+        }
+        Ok(OAuth2Record::Live { .. }) => RecordInspection::Valid,
     }
+}
+
+fn scheduled_due_at(last_refresh: u64, expires_at: u64) -> u64 {
+    last_refresh
+        .saturating_add(CYCLE)
+        .min(expires_at.saturating_sub(BUFFER.min(expires_at.saturating_sub(last_refresh) / 2)))
 }
 
 pub(crate) fn due_at(path: &Path, uid: u32) -> Result<Option<u64>, SourceError> {
@@ -662,11 +655,7 @@ pub(crate) fn due_at(path: &Path, uid: u32) -> Result<Option<u64>, SourceError> 
             expires_at,
             last_refresh,
             ..
-        }) => Ok(Some(
-            last_refresh
-                .saturating_add(CYCLE)
-                .min(expires_at.saturating_sub(BUFFER)),
-        )),
+        }) => Ok(Some(scheduled_due_at(last_refresh, expires_at))),
         Ok(OAuth2Record::Sealed { .. }) => Ok(None),
         Err(SourceError::Io)
             if std::fs::symlink_metadata(path)

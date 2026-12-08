@@ -1,6 +1,3 @@
-//! Every response from a credentialed context is checked for the raw or encoded secret and refused
-//! as Denied rather than returned to the component.
-
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![cfg_attr(
@@ -16,6 +13,7 @@ mod signed_download;
 mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
+mod vm_exec_stdin;
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
@@ -28,7 +26,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -38,16 +36,20 @@ use dekopon_capability::{
 use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 use reqwest::{
     Method, Url,
-    header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue},
+    header::{ACCEPT_ENCODING, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
     redirect,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::time::{Instant, timeout};
 use tracing::Instrument as _;
+use vm_exec_stdin::VmExecStdin;
 
 const DEFAULT_HTTPS_PORT: u16 = 443;
 const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
+const EGRESS_PUSH_HEADER: &str = "x-dekopon-egress-push";
+const EGRESS_RETURN_HEADER: &str = "x-dekopon-egress-return";
 const MAX_ERROR_MESSAGE_BYTES: usize = 256;
 const MAX_RESOLVED_ADDRESSES: usize = 16;
 const REQUEST_ENCODING_OVERHEAD_BYTES: u64 = 128;
@@ -58,8 +60,6 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_HEADERS: usize = 128;
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
-/// The minimum is 16 bytes because the echo check substring-searches every response, and a shorter
-/// secret like token would falsely match unrelated text.
 pub const MIN_CREDENTIAL_BYTES: usize = 16;
 const _: () = assert!(MIN_CREDENTIAL_BYTES == 16);
 
@@ -113,7 +113,55 @@ pub enum PolicyViolation {
     RedirectRefused,
     HostCallLimit,
     InvalidHttpRequest,
-    ByteLimit,
+    ByteLimit(Option<ByteLimitExceeded>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ByteLimitKey {
+    MaxRequestBytes,
+    MaxResponseBytes,
+}
+
+impl ByteLimitKey {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxRequestBytes => "maxRequestBytes",
+            Self::MaxResponseBytes => "maxResponseBytes",
+        }
+    }
+
+    const fn code(self) -> ErrorCode {
+        match self {
+            Self::MaxRequestBytes => ErrorCode::RequestTooLarge,
+            Self::MaxResponseBytes => ErrorCode::ResponseTooLarge,
+        }
+    }
+
+    const fn direction(self) -> &'static str {
+        match self {
+            Self::MaxRequestBytes => "request",
+            Self::MaxResponseBytes => "response",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteLimitExceeded {
+    pub key: ByteLimitKey,
+    pub limit: u64,
+    pub observed: u64,
+}
+
+impl fmt::Display for ByteLimitExceeded {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the grant allows {} bytes and the {} is at least {} bytes",
+            self.limit,
+            self.key.direction(),
+            self.observed
+        )
+    }
 }
 
 impl PolicyViolation {
@@ -123,18 +171,20 @@ impl PolicyViolation {
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
-            Self::ByteLimit => "byte-limit",
+            Self::ByteLimit(_) => "byte-limit",
         }
     }
 
-    fn from_code(code: ErrorCode) -> Option<Self> {
-        match code {
+    fn from_error(error: &HttpError) -> Option<Self> {
+        match error.code {
             ErrorCode::Denied => Some(Self::Denied),
             ErrorCode::HostCallLimit => Some(Self::HostCallLimit),
             ErrorCode::InvalidMethod | ErrorCode::InvalidUri | ErrorCode::InvalidHeader => {
                 Some(Self::InvalidHttpRequest)
             }
-            ErrorCode::RequestTooLarge | ErrorCode::ResponseTooLarge => Some(Self::ByteLimit),
+            ErrorCode::RequestTooLarge | ErrorCode::ResponseTooLarge => {
+                Some(Self::ByteLimit(error.byte_limit))
+            }
             ErrorCode::Dns
             | ErrorCode::Connect
             | ErrorCode::Tls
@@ -149,6 +199,7 @@ impl PolicyViolation {
 pub struct HttpError {
     pub code: ErrorCode,
     pub message: String,
+    pub byte_limit: Option<ByteLimitExceeded>,
 }
 
 impl fmt::Display for HttpError {
@@ -267,7 +318,42 @@ impl NonPublicHttpsAuthority {
     }
 }
 
-/// Explicit HTTPS test destination pinned to loopback and a dedicated trust root.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReachableDestinationSettings {
+    pub plaintext_hosts: BTreeSet<String>,
+    pub non_public_https: BTreeSet<String>,
+}
+
+// Matches `plaintext_permitted` (bare host, any port) and `authority_matches` (bare allowed host is
+// HTTPS port 443), so a setting enters the projection whenever enforcement could consult it.
+#[must_use]
+pub fn reachable_destination_settings<'a>(
+    allowed: impl IntoIterator<Item = &'a str>,
+    plaintext_hosts: &PlaintextHosts,
+    non_public_https: &[NonPublicHttpsAuthority],
+) -> ReachableDestinationSettings {
+    let mut reachable = ReachableDestinationSettings::default();
+    for entry in allowed {
+        let entry = entry.trim().to_ascii_lowercase();
+        let (host, authority) = match entry.rsplit_once(':') {
+            Some((host, port)) if !host.ends_with(':') && port.parse::<u16>().is_ok() => {
+                (host.to_owned(), entry.clone())
+            }
+            Some(_) | None => (entry.clone(), format!("{entry}:{DEFAULT_HTTPS_PORT}")),
+        };
+        if plaintext_hosts.contains(&host) {
+            reachable.plaintext_hosts.insert(host);
+        }
+        if non_public_https
+            .iter()
+            .any(|configured| configured.authority == authority)
+        {
+            reachable.non_public_https.insert(authority);
+        }
+    }
+    reachable
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoopbackHttpsPin {
     authority: String,
@@ -349,15 +435,33 @@ pub enum ConfigurationError {
     InvalidCredential { reason: &'static str },
 }
 
-/// This lets an agent use a credential without ever seeing it: the value stays in a Redacted
-/// wrapper end to end, and a guest-supplied authorization header is rejected, never overwritten.
 #[derive(Clone)]
 pub struct BoundCredential {
     header_value: Redacted<String>,
+    assertion: Option<HttpAssertion>,
     companion_header: Option<(HeaderName, Redacted<String>)>,
     destinations: Vec<String>,
     secret_binding: Option<SecretBindingIdentity>,
+    vm_exec_stdin: Option<VmExecStdin>,
+    egress_push: Option<EgressPushHeaders>,
     echo_values: Vec<SecretBytes>,
+}
+
+pub type AssertionIssuer =
+    Arc<dyn Fn(u64, u64, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync>;
+
+#[derive(Clone)]
+struct HttpAssertion {
+    method: Method,
+    audience: String,
+    path: String,
+    issue: AssertionIssuer,
+}
+
+#[derive(Clone)]
+pub struct EgressPushHeaders {
+    pub every: Redacted<String>,
+    pub exec: Redacted<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -379,6 +483,7 @@ impl fmt::Debug for BoundCredential {
             )
             .field("destinations", &self.destinations)
             .field("secret_binding", &self.secret_binding.is_some())
+            .field("egress_push", &self.egress_push.is_some())
             .field("echo_values", &self.echo_values)
             .finish()
     }
@@ -423,19 +528,112 @@ impl BoundCredential {
         let header_value = Redacted::new(format!("{scheme} {}", secret.expose()));
         Ok(Self {
             header_value,
+            assertion: None,
             companion_header: None,
             destinations,
             secret_binding: None,
+            vm_exec_stdin: None,
+            egress_push: None,
             echo_values: vec![echo_value],
         })
     }
 
-    pub fn chatgpt_subscription(
-        access: Redacted<String>,
-        account_id: &str,
-        destinations: Vec<String>,
+    pub fn attested_bearer(
+        grant: &SecretUseGrant,
+        audience: String,
+        issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
+        let [dekopon_capability::HttpPathRule::Exact { path }] = grant.allowed_paths.as_slice()
+        else {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one exact path",
+            });
+        };
+        let method = match grant.allowed_methods.as_slice() {
+            [method] if method == "GET" => Method::GET,
+            [method] if method == "PATCH" => Method::PATCH,
+            _ => {
+                return Err(ConfigurationError::InvalidCredential {
+                    reason: "an attested bearer requires one GET or PATCH method",
+                });
+            }
+        };
+        if grant.sink != SecretSinkKind::HttpBearer
+            || grant.max_injections != 1
+            || grant.allow_query
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an attested bearer requires one injection without a query",
+            });
+        }
+        Ok(Self {
+            header_value: Redacted::new(String::new()),
+            assertion: Some(HttpAssertion {
+                method,
+                audience,
+                path: path.clone(),
+                issue,
+            }),
+            companion_header: None,
+            destinations: grant.allowed_hosts.clone(),
+            secret_binding: Some(SecretBindingIdentity {
+                grant: grant.clone(),
+            }),
+            vm_exec_stdin: None,
+            egress_push: None,
+            echo_values: Vec::new(),
+        })
+    }
+
+    fn authorize_assertion(
+        &mut self,
+        request: &PreparedRequest,
+        streamed: bool,
+        remaining: Duration,
+    ) -> Result<(), HttpError> {
+        let Some(assertion) = &self.assertion else {
+            return Ok(());
+        };
+        if request.method != assertion.method
+            || request.url.origin().ascii_serialization() != assertion.audience
+            || request.url.path() != assertion.path
+            || request.url.query().is_some()
+            || streamed
+            || (assertion.method == Method::GET && !request.body.is_empty())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "request is outside the assertion scope",
+            ));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
+        let body_sha256 =
+            (assertion.method == Method::PATCH).then(|| Sha256::digest(&request.body).into());
+        let token = (assertion.issue)(
+            now.as_secs(),
+            now.saturating_add(remaining).as_secs(),
+            body_sha256,
+        )
+        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
+        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
+        self.echo_values
+            .push(SecretBytes::new(token.into_inner().into_bytes()));
+        Ok(())
+    }
+
+    pub fn with_chatgpt_account(mut self, account_id: &str) -> Result<Self, ConfigurationError> {
         let invalid = |reason| ConfigurationError::InvalidCredential { reason };
+        if self
+            .secret_binding
+            .as_ref()
+            .is_none_or(|identity| identity.grant.sink != SecretSinkKind::HttpBearer)
+        {
+            return Err(invalid(
+                "a ChatGPT account accompanies only a secret-bound Bearer credential",
+            ));
+        }
         if account_id.is_empty()
             || account_id.len() > MAX_CREDENTIAL_BYTES
             || !account_id.bytes().all(|byte| byte.is_ascii_graphic())
@@ -444,21 +642,36 @@ impl BoundCredential {
                 "ChatGPT account identifier must be a printable ASCII token",
             ));
         }
-        let mut credential = Self::bearer("Bearer", access, destinations)?;
-        credential.companion_header = Some((
+        self.companion_header = Some((
             HeaderName::from_static(CHATGPT_ACCOUNT_HEADER),
             Redacted::new(account_id.to_owned()),
         ));
-        Ok(credential)
+        Ok(self)
     }
 
     pub fn secret_bearer(
         secret: SecretBytes,
         grant: &SecretUseGrant,
     ) -> Result<Self, ConfigurationError> {
-        if grant.sink != SecretSinkKind::HttpBearer || grant.basic_username.is_some() {
+        Self::secret_token(SecretSinkKind::HttpBearer, "Bearer", secret, grant)
+    }
+
+    pub fn secret_bot(
+        secret: SecretBytes,
+        grant: &SecretUseGrant,
+    ) -> Result<Self, ConfigurationError> {
+        Self::secret_token(SecretSinkKind::HttpBot, "Bot", secret, grant)
+    }
+
+    fn secret_token(
+        sink: SecretSinkKind,
+        scheme: &str,
+        secret: SecretBytes,
+        grant: &SecretUseGrant,
+    ) -> Result<Self, ConfigurationError> {
+        if grant.sink != sink || grant.basic_username.is_some() {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "Bearer material does not match the secret-use sink",
+                reason: "token material does not match the secret-use sink",
             });
         }
         #[allow(
@@ -468,12 +681,12 @@ impl BoundCredential {
         )]
         let token = std::str::from_utf8(secret.expose()).map_err(|_| {
             ConfigurationError::InvalidCredential {
-                reason: "Bearer secret must be UTF-8",
+                reason: "token secret must be UTF-8",
             }
         })?;
         if token.len() < MIN_CREDENTIAL_BYTES {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "Bearer secret is shorter than the 16-byte minimum",
+                reason: "token secret is shorter than the 16-byte minimum",
             });
         }
         if token.len() > MAX_CREDENTIAL_BYTES
@@ -482,14 +695,17 @@ impl BoundCredential {
                 .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
         {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "Bearer secret must be a bounded token without whitespace or controls",
+                reason: "token secret must be bounded and free of whitespace or controls",
             });
         }
-        let rendered = format!("Bearer {token}");
+        let rendered = format!("{scheme} {token}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
+            vm_exec_stdin: None,
+            egress_push: None,
             secret_binding: Some(SecretBindingIdentity {
                 grant: grant.clone(),
             }),
@@ -531,8 +747,11 @@ impl BoundCredential {
         let rendered = format!("Basic {encoded}");
         Ok(Self {
             header_value: Redacted::new(rendered),
+            assertion: None,
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
+            vm_exec_stdin: None,
+            egress_push: None,
             secret_binding: Some(SecretBindingIdentity {
                 grant: grant.clone(),
             }),
@@ -556,18 +775,82 @@ impl BoundCredential {
             .any(|destination| authority_matches(destination, host, port, scheme))
     }
 
-    #[must_use]
-    pub fn matches_secret_grant(&self, grant: Option<&SecretUseGrant>) -> bool {
-        match (&self.secret_binding, grant) {
-            (None, None) => true,
-            (Some(identity), Some(grant)) => &identity.grant == grant,
-            _ => false,
+    pub fn with_vm_exec_stdin(
+        mut self,
+        token: SecretBytes,
+        jti: String,
+        exp: u64,
+        helper_path: String,
+        grant: &SecretUseGrant,
+    ) -> Result<Self, ConfigurationError> {
+        grant
+            .validate()
+            .map_err(|source| ConfigurationError::InvalidSecretGrant { source })?;
+        if grant.sink != SecretSinkKind::VmExecStdin
+            || grant.allow_query
+            || grant.max_injections != 1
+            || self
+                .secret_binding
+                .as_ref()
+                .is_none_or(|binding| binding.grant.sink != SecretSinkKind::HttpBearer)
+        {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "signed exec requires a one-shot stdin grant and a bound runner bearer",
+            });
         }
+        self.vm_exec_stdin = Some(VmExecStdin::new(
+            grant.clone(),
+            token,
+            jti,
+            exp,
+            helper_path,
+        ));
+        Ok(self)
     }
 
-    /// Appends `bytes` behind the held tail and scans the window. `None` is an echo; otherwise the
-    /// count of leading window bytes that no later byte can complete into a secret, leaving
-    /// exactly `overlap` bytes held.
+    pub fn with_egress_push(
+        mut self,
+        headers: EgressPushHeaders,
+        pushed_secrets: Vec<SecretBytes>,
+    ) -> Result<Self, ConfigurationError> {
+        if self.secret_binding.is_none() {
+            return Err(ConfigurationError::InvalidCredential {
+                reason: "an egress push rides only a secret-bound credential",
+            });
+        }
+        for value in [&headers.every, &headers.exec] {
+            let value = value.expose();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(ConfigurationError::InvalidCredential {
+                    reason: "an egress push must be a printable ASCII token",
+                });
+            }
+        }
+        self.echo_values.extend(pushed_secrets);
+        self.echo_values.extend(
+            [&headers.every, &headers.exec]
+                .map(|value| SecretBytes::new(value.expose().as_bytes().to_vec())),
+        );
+        self.egress_push = Some(headers);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn matches_secret_grant(&self, grant: Option<&SecretUseGrant>) -> bool {
+        let bound = self
+            .vm_exec_stdin
+            .as_ref()
+            .map(|stdin| &stdin.grant)
+            .or_else(|| self.secret_binding.as_ref().map(|identity| &identity.grant));
+        bound == grant
+    }
+
+    fn echo_values(&self) -> impl Iterator<Item = &SecretBytes> {
+        self.echo_values
+            .iter()
+            .chain(self.vm_exec_stdin.as_ref().map(|stdin| &stdin.token))
+    }
+
     fn scan_stream_chunk(
         &self,
         window: &mut Vec<u8>,
@@ -576,8 +859,7 @@ impl BoundCredential {
     ) -> Option<usize> {
         window.extend_from_slice(bytes);
         if self
-            .echo_values
-            .iter()
+            .echo_values()
             .any(|secret| !secret.expose().is_empty() && contains_bytes(window, secret.expose()))
         {
             return None;
@@ -586,15 +868,14 @@ impl BoundCredential {
     }
 
     fn echo_overlap(&self) -> usize {
-        self.echo_values
-            .iter()
+        self.echo_values()
             .map(|secret| secret.expose().len().saturating_sub(1))
             .max()
             .unwrap_or(0)
     }
 
     fn echoes_credential(&self, response: &Response) -> bool {
-        self.echo_values.iter().any(|secret| {
+        self.echo_values().any(|secret| {
             let secret = secret.expose();
             !secret.is_empty()
                 && (contains_bytes(&response.body, secret)
@@ -618,8 +899,32 @@ impl BoundCredential {
         Ok(value)
     }
 
-    fn companion_name(&self) -> Option<&HeaderName> {
-        self.companion_header.as_ref().map(|(name, _)| name)
+    fn pushes_egress(&self) -> bool {
+        self.egress_push.is_some()
+    }
+
+    fn render_egress_push(
+        &self,
+        request: &PreparedRequest,
+    ) -> Option<Result<HeaderValue, HttpError>> {
+        let push = self.egress_push.as_ref()?;
+        let value = if is_vm_exec(request) {
+            &push.exec
+        } else {
+            &push.every
+        };
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "`InvalidHeaderValue` reports only that parsing failed, and the constructor \
+                      already restricted these bytes to ASCII graphic; nothing derived from a \
+                      pushed secret may be reported anyway"
+        )]
+        let rendered = HeaderValue::from_str(value.expose())
+            .map_err(|_| http_error(ErrorCode::Internal, "egress push could not be rendered"));
+        Some(rendered.map(|mut rendered| {
+            rendered.set_sensitive(true);
+            rendered
+        }))
     }
 
     fn render_companion(&self) -> Option<Result<(HeaderName, HeaderValue), HttpError>> {
@@ -639,8 +944,6 @@ impl BoundCredential {
     }
 }
 
-/// This must agree exactly with BoundCredential's own coverage check, since a divergence would let
-/// the policy layer accept a host the runtime injector then refuses.
 #[must_use]
 pub fn destinations_cover(destinations: &[String], allowed_host: &str) -> bool {
     let allowed = allowed_host.trim().to_ascii_lowercase();
@@ -658,6 +961,12 @@ fn is_destination_scope(value: &str) -> bool {
         && !value.contains(['/', '?', '#', '@', '*'])
 }
 
+#[derive(Clone, Debug)]
+pub struct EgressReturnCapture {
+    pub call: usize,
+    pub value: SecretBytes,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HttpCallEvidence {
@@ -665,12 +974,12 @@ pub struct HttpCallEvidence {
     pub authority: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
-    /// request_bytes deliberately excludes any broker-injected credential header, since its length
-    /// must not leak into evidence or cost the guest's byte grant.
     pub request_bytes: u64,
     pub response_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_session: Option<dekopon_core::VmSession>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub credential_injected: bool,
 }
@@ -735,7 +1044,9 @@ pub struct BufferedHttpClient {
     attempted: bool,
     policy_violation: Option<PolicyViolation>,
     asset_over_budget: bool,
+    asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
+    egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
     pinned_client: Option<PinnedClient>,
     #[cfg(feature = "native-test")]
@@ -842,7 +1153,9 @@ impl BufferedHttpClient {
             attempted: false,
             policy_violation: None,
             asset_over_budget: false,
+            asset_spool_failed: false,
             evidence: Vec::new(),
+            egress_returns: Vec::new(),
             resolved: HashMap::new(),
             pinned_client: None,
             #[cfg(feature = "native-test")]
@@ -873,12 +1186,20 @@ impl BufferedHttpClient {
         self.asset_over_budget
     }
 
+    pub fn asset_spool_failed(&self) -> bool {
+        self.asset_spool_failed
+    }
+
     pub fn attempted(&self) -> bool {
         self.attempted
     }
 
     pub fn policy_violation(&self) -> Option<PolicyViolation> {
         self.policy_violation
+    }
+
+    pub fn take_egress_returns(&mut self) -> Vec<EgressReturnCapture> {
+        std::mem::take(&mut self.egress_returns)
     }
 
     pub fn into_evidence(self) -> Vec<HttpCallEvidence> {
@@ -895,7 +1216,10 @@ impl BufferedHttpClient {
             "dekopon.http.response.accounted_bytes" = tracing::field::Empty,
             "error.code" = tracing::field::Empty,
             "error.message" = tracing::field::Empty,
+            "dekopon.http.byte_limit.key" = tracing::field::Empty,
+            "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
+            "secret.jti" = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
         span.record("url.full", request.uri.as_str());
@@ -918,6 +1242,7 @@ impl BufferedHttpClient {
     ) {
         let outcome = outcome_label(result);
         let failure = result.as_ref().err();
+        let byte_limit = failure.and_then(|error| error.byte_limit);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
             if let Some(evidence) = evidence {
@@ -941,6 +1266,10 @@ impl BufferedHttpClient {
                 span.record("error.code", tracing::field::debug(error.code));
                 span.record("error.message", error.message.as_str());
             }
+            if let Some(exceeded) = byte_limit {
+                span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
+                span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
+            }
             span.record("outcome", outcome);
 
             tracing::info!(
@@ -956,6 +1285,8 @@ impl BufferedHttpClient {
                         evidence.map(|evidence| evidence.response_bytes),
                     "error.code" = failure.map(|error| tracing::field::debug(error.code)),
                     "error.message" = failure.map(|error| error.message.as_str()),
+                    "dekopon.http.byte_limit.key" = byte_limit.map(|exceeded| exceeded.key.as_str()),
+                    "dekopon.http.byte_limit.bytes" = byte_limit.map(|exceeded| exceeded.limit),
                     outcome = outcome,
                 },
                 "accounting.http.request"
@@ -963,8 +1294,7 @@ impl BufferedHttpClient {
         });
 
         if let Some(error) = failure {
-            self.policy_violation =
-                PolicyViolation::from_code(error.code).or(self.policy_violation);
+            self.policy_violation = PolicyViolation::from_error(error).or(self.policy_violation);
         }
     }
 
@@ -1008,27 +1338,13 @@ impl BufferedHttpClient {
         // Credential injection happens strictly after every guest-facing check, and its binding is
         // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
         // rather than sent unauthenticated.
-        if let Some(secret) = &self.secret_grant {
-            let path_allowed = secret
-                .allowed_paths
-                .iter()
-                .any(|rule| rule.matches(prepared.url.path()));
-            let method_allowed = secret
-                .allowed_methods
-                .iter()
-                .any(|method| method == prepared.method.as_str());
-            let port = prepared
-                .url
-                .port_or_known_default()
-                .unwrap_or(DEFAULT_HTTPS_PORT);
-            let host_allowed = secret.allowed_hosts.iter().any(|authority| {
-                authority_matches(authority, &prepared.host, port, prepared.url.scheme())
-            });
-            if !path_allowed
-                || !method_allowed
-                || !host_allowed
-                || (!secret.allow_query && prepared.url.query().is_some())
-            {
+        let transport_grant = self
+            .credential
+            .as_ref()
+            .and_then(|credential| credential.secret_binding.as_ref())
+            .map(|identity| &identity.grant);
+        if let Some(secret) = transport_grant {
+            if !secret_allows_request(secret, &prepared) {
                 return Err(http_error(
                     ErrorCode::Denied,
                     "request is outside this secret's authorized HTTP scope",
@@ -1040,6 +1356,21 @@ impl BufferedHttpClient {
                     "the authorized secret injection limit is exhausted",
                 ));
             }
+        }
+        if let Some(stdin) = self
+            .credential
+            .as_mut()
+            .and_then(|credential| credential.vm_exec_stdin.as_mut())
+        {
+            stdin.authorize(&mut prepared, streamed.is_some(), grant.max_request_bytes)?;
+        }
+
+        if let Some(credential) = self.credential.as_mut() {
+            credential.authorize_assertion(
+                &prepared,
+                streamed.is_some(),
+                self.deadline.saturating_duration_since(Instant::now()),
+            )?;
         }
 
         let credential_header = self.credential.as_ref().map(|credential| {
@@ -1067,6 +1398,7 @@ impl BufferedHttpClient {
             request_bytes: prepared.request_bytes,
             response_bytes: 0,
             upstream_request_id: None,
+            vm_session: None,
             credential_injected: false,
         });
         if let Some(header) = credential_header {
@@ -1080,6 +1412,15 @@ impl BufferedHttpClient {
             {
                 let (name, value) = companion?;
                 prepared.headers.insert(name, value);
+            }
+            if let Some(push) = self
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.render_egress_push(&prepared))
+            {
+                prepared
+                    .headers
+                    .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
             }
             self.evidence[evidence_index].credential_injected = true;
             if self.secret_grant.is_some() {
@@ -1125,6 +1466,13 @@ impl BufferedHttpClient {
             .is_some_and(|credential| credential.echoes_credential(&response))
         {
             return Err(stream::echoed());
+        }
+        if let Some(stdin) = self
+            .credential
+            .as_mut()
+            .and_then(|credential| credential.vm_exec_stdin.as_mut())
+        {
+            stdin.observe_response(&response);
         }
         Ok(response)
     }
@@ -1173,8 +1521,10 @@ impl BufferedHttpClient {
             encoded_request_bytes(method.as_str(), &request.uri, 0, bounded_body_bytes)
                 .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
         if minimum_request_bytes > grant.max_request_bytes {
-            return Err(http_error(
-                ErrorCode::RequestTooLarge,
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxRequestBytes,
+                grant.max_request_bytes,
+                minimum_request_bytes,
                 "request exceeds the authorized byte limit",
             ));
         }
@@ -1249,11 +1599,6 @@ impl BufferedHttpClient {
                 "request has too many headers",
             ));
         }
-        let companion = self
-            .credential
-            .as_ref()
-            .and_then(BoundCredential::companion_name)
-            .cloned();
         let mut headers = HeaderMap::new();
         let mut guest_headers = Vec::with_capacity(request.headers.len());
         let mut header_bytes = 0_u64;
@@ -1279,7 +1624,7 @@ impl BufferedHttpClient {
             let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
                 http_error(ErrorCode::InvalidHeader, "request header name is invalid")
             })?;
-            if is_forbidden_request_header(&name, companion.as_ref()) {
+            if is_forbidden_request_header(&name) {
                 return Err(http_error(
                     ErrorCode::InvalidHeader,
                     "request header is broker-owned or hop-by-hop",
@@ -1296,6 +1641,18 @@ impl BufferedHttpClient {
             guest_headers.push((name.as_str().to_owned(), header.value));
             headers.append(name, value);
         }
+        let agent = user_agent(&headers)?;
+        headers
+            .try_insert(USER_AGENT, agent)
+            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
+            .map_err(|cause| {
+                http_error(
+                    ErrorCode::RequestTooLarge,
+                    format!(
+                        "request headers leave no room for host and transport headers: {cause}"
+                    ),
+                )
+            })?;
 
         let request_bytes = encoded_request_bytes(
             method.as_str(),
@@ -1305,22 +1662,34 @@ impl BufferedHttpClient {
         )
         .ok_or_else(|| http_error(ErrorCode::RequestTooLarge, "request size overflowed"))?;
         if request_bytes > grant.max_request_bytes {
-            return Err(http_error(
-                ErrorCode::RequestTooLarge,
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxRequestBytes,
+                grant.max_request_bytes,
+                request_bytes,
                 "request exceeds the authorized byte limit",
             ));
         }
 
+        let mut types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+        let content_type = types.next().and_then(|value| {
+            types
+                .next()
+                .is_none()
+                .then(|| value.to_str().ok())
+                .flatten()
+        });
+        if self.attested_patch()
+            && (streamed.is_some()
+                || !content_type.is_some_and(dekopon_core::strict_json::is_json)
+                || dekopon_core::strict_json::object(&request.body).is_err())
+        {
+            return Err(http_error(
+                ErrorCode::Denied,
+                "an attested PATCH requires a strict JSON object",
+            ));
+        }
+
         if let Some(authorize) = &self.request_authorizer {
-            let content_types = headers.get_all(reqwest::header::CONTENT_TYPE);
-            let mut types = content_types.iter();
-            let content_type = types.next().and_then(|value| {
-                types
-                    .next()
-                    .is_none()
-                    .then(|| value.to_str().ok())
-                    .flatten()
-            });
             let facts = HttpRequestFacts {
                 method: method.as_str().to_owned(),
                 host: host.clone(),
@@ -1493,9 +1862,15 @@ impl BufferedHttpClient {
             ResponseMetadata::SignedDownload => None,
         };
         let output_head = returned_head_bytes(&headers);
-        if output_head > grant.max_response_bytes
-            || (redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64)
-        {
+        if output_head > grant.max_response_bytes {
+            return Err(byte_limit_error(
+                ByteLimitKey::MaxResponseBytes,
+                grant.max_response_bytes,
+                output_head,
+                "redacted headers exceed the authorized byte limit",
+            ));
+        }
+        if redactor.is_some() && output_head > self.ceilings.max_header_bytes as u64 {
             return Err(http_error(
                 ErrorCode::ResponseTooLarge,
                 "redacted headers exceed the authorized byte limit",
@@ -1511,8 +1886,10 @@ impl BufferedHttpClient {
                 })?;
             self.evidence[evidence_index].response_bytes += chunk.len() as u64;
             if response_bytes > grant.max_response_bytes {
-                return Err(http_error(
-                    ErrorCode::ResponseTooLarge,
+                return Err(byte_limit_error(
+                    ByteLimitKey::MaxResponseBytes,
+                    grant.max_response_bytes,
+                    response_bytes,
                     "response exceeds the authorized byte limit",
                 ));
             }
@@ -1537,6 +1914,13 @@ impl BufferedHttpClient {
         })
     }
 
+    fn attested_patch(&self) -> bool {
+        self.credential
+            .as_ref()
+            .and_then(|credential| credential.assertion.as_ref())
+            .is_some_and(|assertion| assertion.method == Method::PATCH)
+    }
+
     fn pinned_client(
         &mut self,
         host: &str,
@@ -1558,6 +1942,9 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(host, addresses);
+        if self.attested_patch() {
+            builder = builder.retry(reqwest::retry::never());
+        }
         let pinned_ca = self
             .ceilings
             .loopback_https_pin
@@ -1597,8 +1984,6 @@ impl BufferedHttpClient {
     }
 }
 
-/// The outgoing path is rebuilt from the template rather than edited in place, so how the provider
-/// percent-encoded its placeholders can never change what the upstream receives.
 fn apply_request_templates(
     grant: &HttpConstraints,
     slots: &ChatSlotValues,
@@ -1721,7 +2106,6 @@ fn validate_configuration(
     Ok(())
 }
 
-#[derive(Debug)]
 struct PreparedRequest {
     method: Method,
     url: Url,
@@ -1731,6 +2115,25 @@ struct PreparedRequest {
     authority: String,
     addresses: Vec<SocketAddr>,
     request_bytes: u64,
+}
+
+fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> bool {
+    let port = request
+        .url
+        .port_or_known_default()
+        .unwrap_or(DEFAULT_HTTPS_PORT);
+    secret
+        .allowed_paths
+        .iter()
+        .any(|rule| rule.matches(request.url.path()))
+        && secret
+            .allowed_methods
+            .iter()
+            .any(|method| method == request.method.as_str())
+        && secret.allowed_hosts.iter().any(|authority| {
+            authority_matches(authority, &request.host, port, request.url.scheme())
+        })
+        && (secret.allow_query || request.url.query().is_none())
 }
 
 async fn resolve_destination(host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
@@ -1743,8 +2146,6 @@ async fn resolve_destination(host: &str, port: u16) -> Result<Vec<SocketAddr>, H
     bounded_addresses(addresses)
 }
 
-/// The bound truncates rather than refuses because refusing at the limit would make a large
-/// round-robin or dual-stack destination permanently or intermittently unreachable.
 fn bounded_addresses(
     addresses: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
@@ -1782,8 +2183,6 @@ fn canonical_authority(host: &str, port: u16) -> String {
     format!("{}:{port}", canonical_host(host))
 }
 
-/// The loopback branch requires every resolved address to be loopback; the list matches by
-/// hostname, not address, since address alone can't distinguish a LAN answer from a chosen one.
 fn plaintext_permitted(
     scheme: &str,
     host: &str,
@@ -1803,13 +2202,52 @@ fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool
             && port == DEFAULT_HTTPS_PORT)
 }
 
-fn is_forbidden_request_header(name: &HeaderName, companion: Option<&HeaderName>) -> bool {
-    if companion == Some(name) {
-        return true;
-    }
+const LATER_HEADERS: usize = [
+    "authorization",
+    "credential companion",
+    EGRESS_PUSH_HEADER,
+    "traceparent",
+    "accept",
+    "accept-encoding",
+    "content-length",
+    "transfer-encoding",
+    "host",
+    "entry spare",
+]
+.len();
+
+const USER_AGENT_SUFFIX: &str = concat!(
+    "dekopon/",
+    env!("CARGO_PKG_VERSION"),
+    " (+",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
+
+fn user_agent(headers: &HeaderMap) -> Result<HeaderValue, HttpError> {
+    let value = headers
+        .get_all(USER_AGENT)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .chain([USER_AGENT_SUFFIX.as_bytes()])
+        .collect::<Vec<_>>()
+        .join(&b' ');
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "`InvalidHeaderValue` is an opaque unit error naming neither the offending byte \
+                  nor its position"
+    )]
+    HeaderValue::from_bytes(&value)
+        .map_err(|_| http_error(ErrorCode::InvalidHeader, "request user agent is invalid"))
+}
+
+fn is_forbidden_request_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "authorization"
+            | CHATGPT_ACCOUNT_HEADER
+            | EGRESS_PUSH_HEADER
+            | EGRESS_RETURN_HEADER
             | "connection"
             | "content-length"
             | "cookie"
@@ -1831,6 +2269,8 @@ fn is_forbidden_response_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "connection"
+            | EGRESS_PUSH_HEADER
+            | EGRESS_RETURN_HEADER
             | "keep-alive"
             | "proxy-authenticate"
             | "proxy-authorization"
@@ -1841,6 +2281,15 @@ fn is_forbidden_response_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "www-authenticate"
     )
+}
+
+fn is_vm_exec(request: &PreparedRequest) -> bool {
+    let mut segments = request.url.path().rsplit('/');
+    request.method == reqwest::Method::POST
+        && segments.next() == Some("exec")
+        && segments.next().is_some_and(|session| !session.is_empty())
+        && segments.next() == Some("sessions")
+        && segments.next() == Some("v1")
 }
 
 fn encoded_request_bytes(
@@ -1948,6 +2397,24 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
     HttpError {
         code,
         message: bounded_message(message.as_ref()),
+        byte_limit: None,
+    }
+}
+
+pub(crate) fn byte_limit_error(
+    key: ByteLimitKey,
+    limit: u64,
+    observed: u64,
+    message: &str,
+) -> HttpError {
+    HttpError {
+        code: key.code(),
+        message: bounded_message(message),
+        byte_limit: Some(ByteLimitExceeded {
+            key,
+            limit,
+            observed,
+        }),
     }
 }
 
@@ -1984,34 +2451,36 @@ fn response_head_bytes(
         ));
     }
     let mut bytes = 16_u64;
-    if bytes > ceilings.max_header_bytes as u64 || bytes > maximum {
-        return Err(http_error(
-            ErrorCode::ResponseTooLarge,
-            "response headers exceed an authorized bound",
-        ));
-    }
+    head_within(bytes, ceilings, maximum)?;
     for (name, value) in headers {
         bytes = bytes
             .checked_add((name.as_str().len() + value.as_bytes().len() + 4) as u64)
             .ok_or_else(|| http_error(ErrorCode::ResponseTooLarge, "response size overflow"))?;
-        if bytes > ceilings.max_header_bytes as u64 || bytes > maximum {
-            return Err(http_error(
-                ErrorCode::ResponseTooLarge,
-                "response headers exceed an authorized bound",
-            ));
-        }
+        head_within(bytes, ceilings, maximum)?;
     }
     Ok(bytes)
 }
 
-fn violation_label(code: ErrorCode) -> Option<&'static str> {
-    PolicyViolation::from_code(code).map(PolicyViolation::label)
+fn head_within(bytes: u64, ceilings: &HttpHostCeilings, maximum: u64) -> Result<(), HttpError> {
+    const MESSAGE: &str = "response headers exceed an authorized bound";
+    if bytes > maximum {
+        return Err(byte_limit_error(
+            ByteLimitKey::MaxResponseBytes,
+            maximum,
+            bytes,
+            MESSAGE,
+        ));
+    }
+    if bytes > ceilings.max_header_bytes as u64 {
+        return Err(http_error(ErrorCode::ResponseTooLarge, MESSAGE));
+    }
+    Ok(())
 }
 
 fn outcome_label<T>(result: &Result<T, HttpError>) -> &'static str {
     match result {
         Ok(_) => "succeeded",
-        Err(error) => violation_label(error.code).unwrap_or("failed"),
+        Err(error) => PolicyViolation::from_error(error).map_or("failed", PolicyViolation::label),
     }
 }
 
@@ -2031,11 +2500,11 @@ mod tests {
     use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 
     use super::{
-        BoundCredential, BufferedHttpClient, ConfigurationError, ErrorCode, Header,
-        HttpCallEvidence, HttpHostCeilings, MAX_RESOLVED_ADDRESSES, MIN_CREDENTIAL_BYTES,
-        PlaintextHostError, PlaintextHosts, PolicyViolation, Request, authority_matches,
-        bounded_addresses, bounded_message, is_forbidden_public_destination, map_reqwest_error,
-        plaintext_permitted,
+        BoundCredential, BufferedHttpClient, ConfigurationError, EGRESS_PUSH_HEADER,
+        EGRESS_RETURN_HEADER, EgressPushHeaders, ErrorCode, Header, HttpCallEvidence,
+        HttpHostCeilings, MAX_RESOLVED_ADDRESSES, MIN_CREDENTIAL_BYTES, PlaintextHostError,
+        PlaintextHosts, PolicyViolation, Request, authority_matches, bounded_addresses,
+        bounded_message, is_forbidden_public_destination, map_reqwest_error, plaintext_permitted,
     };
 
     fn grant(authority: String, method: &str) -> HttpConstraints {
@@ -2451,6 +2920,26 @@ mod tests {
     }
 
     #[test]
+    fn reachable_settings_follow_the_enforcing_destination_rules() {
+        let plaintext = PlaintextHosts::new(["rpi.lan", "other.lan"]).expect("plaintext hosts");
+        let non_public = ["api.example:8443", "other.example:8443"]
+            .map(|authority| super::NonPublicHttpsAuthority::new(authority).expect("authority"));
+        let reachable = super::reachable_destination_settings(
+            ["rpi.lan:8080", " API.example:8443 ", "bare.example"],
+            &plaintext,
+            &non_public,
+        );
+        assert_eq!(
+            reachable.plaintext_hosts.into_iter().collect::<Vec<_>>(),
+            ["rpi.lan"]
+        );
+        assert_eq!(
+            reachable.non_public_https.into_iter().collect::<Vec<_>>(),
+            ["api.example:8443"]
+        );
+    }
+
+    #[test]
     fn non_public_https_requires_exact_authority_independent_of_trust() {
         let profile = super::NonPublicHttpsAuthority::new(
             "OpenObserve-TLS.openobserve.svc.cluster.local:5443",
@@ -2653,6 +3142,164 @@ mod tests {
         server.join();
     }
 
+    #[tokio::test]
+    async fn every_request_carries_one_user_agent_ending_in_the_host_suffix() {
+        for (sent, expected) in [
+            (vec![], crate::USER_AGENT_SUFFIX.to_owned()),
+            (
+                vec!["probe/1"],
+                format!("probe/1 {}", crate::USER_AGENT_SUFFIX),
+            ),
+            (
+                vec!["probe/1", "extra/2"],
+                format!("probe/1 extra/2 {}", crate::USER_AGENT_SUFFIX),
+            ),
+        ] {
+            let server = LoopbackServer::once(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let authority = server.authority().to_owned();
+            let mut client = BufferedHttpClient::authorized(
+                grant(authority.clone(), "GET"),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .expect("valid fixture authorization");
+            client
+                .send(Request {
+                    method: "GET".to_owned(),
+                    uri: format!("http://{authority}/agent"),
+                    headers: sent
+                        .into_iter()
+                        .map(|value| Header {
+                            name: "user-agent".to_owned(),
+                            value: value.as_bytes().to_vec(),
+                        })
+                        .collect(),
+                    body: vec![],
+                })
+                .await
+                .expect("bounded request succeeds");
+            let request = server.request_text();
+            let agents = request
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value.trim())
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(agents, [expected.as_str()]);
+            server.join();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_map_without_room_for_later_headers_is_refused_and_the_largest_fits() {
+        let refused = 24576 - 3;
+        let fits = 24576 - 1 - crate::LATER_HEADERS;
+        for (count, admitted) in [(24576, false), (refused, false), (fits, true)] {
+            let server = LoopbackServer::once(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let authority = server.authority().to_owned();
+            let mut client = BufferedHttpClient::authorized(
+                HttpConstraints {
+                    max_request_bytes: 1048576,
+                    ..grant(authority.clone(), "GET")
+                },
+                HttpHostCeilings {
+                    max_headers: 24576,
+                    max_header_bytes: 1048576,
+                    ..HttpHostCeilings::default()
+                },
+                Duration::from_secs(5),
+            )
+            .expect("valid fixture authorization");
+            let result = client
+                .send(Request {
+                    method: "GET".to_owned(),
+                    uri: format!("http://{authority}/agent"),
+                    headers: (0..count)
+                        .map(|index| Header {
+                            name: format!("x-{index}"),
+                            value: b"x".to_vec(),
+                        })
+                        .collect(),
+                    body: vec![],
+                })
+                .await;
+            if admitted {
+                assert_eq!(
+                    result.expect("the largest admitted map is sent").status,
+                    200
+                );
+                assert!(
+                    server
+                        .request_text()
+                        .contains(&format!("\r\nx-{}: x\r\n", count - 1))
+                );
+                server.join();
+            } else {
+                assert_eq!(
+                    result.expect_err("no room for later headers").code,
+                    ErrorCode::RequestTooLarge
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vm_session_response_header_reaches_evidence_only_in_canonical_form() {
+        const SESSION: &str = "019a3c2e-7b4d-7c1a-9e2f-0123456789ab";
+        let cases = [
+            (Some(SESSION), Some(SESSION)),
+            (Some("019A3C2E-7B4D-7C1A-9E2F-0123456789AB"), None),
+            (Some("019a3c2e-7b4d-4c1a-9e2f-0123456789ab"), None),
+            (None, None),
+        ];
+        for (header, recorded) in cases {
+            let session = header
+                .map(|value| format!("x-dekopon-vm-session: {value}\r\n"))
+                .unwrap_or_default();
+            let server = LoopbackServer::once(
+                format!("HTTP/1.1 201 Created\r\n{session}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}")
+                    .as_bytes(),
+            );
+            let authority = server.authority().to_owned();
+            let mut client = BufferedHttpClient::authorized(
+                grant(authority.clone(), "POST"),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .expect("valid fixture authorization");
+            let response = client
+                .send(Request {
+                    method: "POST".to_owned(),
+                    uri: format!("http://{authority}/v1/sessions"),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+                .await
+                .expect("bounded request succeeds");
+            let returned = response
+                .headers
+                .iter()
+                .find(|header| header.name == "x-dekopon-vm-session")
+                .map(|header| header.value.as_slice());
+            assert_eq!(returned, header.map(str::as_bytes));
+            let evidence = client.into_evidence();
+            assert_eq!(
+                evidence[0]
+                    .vm_session
+                    .as_ref()
+                    .map(dekopon_core::VmSession::as_str),
+                recorded
+            );
+            server.join();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_listed_plaintext_host_still_needs_the_authorization_to_allow_it() {
         let ceilings = HttpHostCeilings {
@@ -2785,6 +3432,165 @@ mod tests {
         assert!(!error.message.contains("api.example.test"), "{error}");
     }
 
+    fn generated(label: &str) -> String {
+        use std::hash::{BuildHasher as _, RandomState};
+        let state = RandomState::new();
+        format!(
+            "{label}-{:016x}{:016x}",
+            state.hash_one(1_u8),
+            state.hash_one(2_u8)
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_egress_push_rides_each_vm_call_and_its_return_never_reaches_the_guest() {
+        let returned = "v1.eyJhcHBsaWVkIjp0cnVlfQ";
+        let server = LoopbackServer::serving(
+            format!(
+                "HTTP/1.1 200 OK\r\n{EGRESS_RETURN_HEADER}: {returned}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+            2,
+        );
+        let authority = server.authority().to_owned();
+        let secret = SecretUseGrant {
+            allowed_methods: vec!["POST".to_owned()],
+            allowed_paths: vec![HttpPathRule::SegmentPrefix {
+                path: "/v1/sessions".to_owned(),
+            }],
+            max_injections: 2,
+            ..secret_grant(&authority, SecretSinkKind::HttpBearer, None, "/v1/sessions")
+        };
+        let every = generated("v1.every");
+        let exec = generated("v1.exec");
+        let credential = BoundCredential::secret_bearer(
+            SecretBytes::new(generated("runner").into_bytes()),
+            &secret,
+        )
+        .expect("valid runner credential")
+        .with_egress_push(
+            EgressPushHeaders {
+                every: Redacted::new(every.clone()),
+                exec: Redacted::new(exec.clone()),
+            },
+            vec![SecretBytes::new(generated("pushed").into_bytes())],
+        )
+        .expect("valid push");
+        let mut client = BufferedHttpClient::authorized_with_secret_credential(
+            HttpConstraints {
+                max_requests: 3,
+                ..grant(authority.clone(), "POST")
+            },
+            secret,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid secret authorization");
+
+        let forged = client
+            .send(Request {
+                method: "POST".to_owned(),
+                uri: format!("http://{authority}/v1/sessions"),
+                headers: vec![Header {
+                    name: EGRESS_PUSH_HEADER.to_owned(),
+                    value: b"v1.guest".to_vec(),
+                }],
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("the guest cannot set the push header");
+        assert_eq!(forged.code, ErrorCode::InvalidHeader);
+
+        for (path, push) in [("/v1/sessions", &every), ("/v1/sessions/s-1/exec", &exec)] {
+            let response = client
+                .send(Request {
+                    method: "POST".to_owned(),
+                    uri: format!("http://{authority}{path}"),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+                .await
+                .expect("bounded request succeeds");
+            assert!(
+                response
+                    .headers
+                    .iter()
+                    .all(|header| header.name != EGRESS_RETURN_HEADER)
+            );
+            let request = String::from_utf8(server.request()).expect("request is UTF-8");
+            let pushes = request
+                .lines()
+                .filter(|line| line.starts_with(EGRESS_PUSH_HEADER))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                pushes,
+                [format!("{EGRESS_PUSH_HEADER}: {push}")],
+                "{request}"
+            );
+        }
+        let captured = client.take_egress_returns();
+        assert_eq!(
+            captured
+                .iter()
+                .map(|capture| (capture.call, capture.value.expose()))
+                .collect::<Vec<_>>(),
+            [(0, returned.as_bytes()), (1, returned.as_bytes())]
+        );
+        server.join();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_response_reflecting_the_egress_push_is_refused() {
+        let push = &generated("v1.reflected");
+        let server = LoopbackServer::once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{push}",
+                push.len()
+            )
+            .as_bytes(),
+        );
+        let authority = server.authority().to_owned();
+        let secret = SecretUseGrant {
+            allowed_methods: vec!["POST".to_owned()],
+            ..secret_grant(&authority, SecretSinkKind::HttpBearer, None, "/v1/sessions")
+        };
+        let credential = BoundCredential::secret_bearer(
+            SecretBytes::new(generated("runner").into_bytes()),
+            &secret,
+        )
+        .expect("valid runner credential")
+        .with_egress_push(
+            EgressPushHeaders {
+                every: Redacted::new(push.clone()),
+                exec: Redacted::new(push.clone()),
+            },
+            Vec::new(),
+        )
+        .expect("valid push");
+        let mut client = BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.clone(), "POST"),
+            secret,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid secret authorization");
+
+        let error = client
+            .send(Request {
+                method: "POST".to_owned(),
+                uri: format!("http://{authority}/v1/sessions"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("a reflected push is refused");
+        assert_eq!(error.code, ErrorCode::Denied);
+        assert!(!error.message.contains(push));
+        server.join();
+    }
+
     fn secret_grant(
         authority: &str,
         sink: SecretSinkKind,
@@ -2792,9 +3598,7 @@ mod tests {
         path: &str,
     ) -> SecretUseGrant {
         SecretUseGrant {
-            secret: "drn:com.xrl:secret:test:api/credential"
-                .parse()
-                .expect("canonical DRN"),
+            secret: "drn:secret:api/credential".parse().expect("canonical DRN"),
             sink,
             basic_username: username.map(str::to_owned),
             allowed_hosts: vec![authority.to_owned()],
@@ -3393,6 +4197,66 @@ mod tests {
             .expect("a minimum-length resolved password is a valid credential");
     }
 
+    #[tokio::test]
+    async fn an_attested_patch_rejects_bad_json_before_request_authorization() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let authority = "settings.example.test";
+        let evaluated = Arc::new(AtomicUsize::new(0));
+        let signed = Arc::new(AtomicUsize::new(0));
+        let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/v1/settings");
+        secret.allowed_methods = vec!["PATCH".to_owned()];
+        let minted = Arc::clone(&signed);
+        let credential = BoundCredential::attested_bearer(
+            &secret,
+            format!("https://{authority}"),
+            Arc::new(move |_, _, _| {
+                minted.fetch_add(1, Ordering::Relaxed);
+                None
+            }),
+        )
+        .unwrap();
+        let bodies = [
+            br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
+            br#"{"set":{"progressDetail":"off"}}"#,
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let evaluated_by_policy = Arc::clone(&evaluated);
+            let mut client = BufferedHttpClient::authorized_with_secret_credential(
+                grant(authority.to_owned(), "PATCH"),
+                secret.clone(),
+                credential.clone(),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_request_authorizer(Arc::new(move |facts| {
+                assert_eq!(facts.body.as_deref(), Some(body));
+                assert_eq!(facts.content_type.as_deref(), Some("application/json"));
+                evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { false })
+            }));
+            let error = client
+                .send(Request {
+                    method: "PATCH".to_owned(),
+                    uri: format!("https://{authority}/v1/settings"),
+                    headers: vec![Header {
+                        name: "content-type".to_owned(),
+                        value: b"application/json".to_vec(),
+                    }],
+                    body: body.to_vec(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert_eq!(evaluated.load(Ordering::Relaxed), index);
+            assert_eq!(signed.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn direct_credential_echo_is_discarded() {
         let response: &[u8] =
@@ -3491,13 +4355,27 @@ mod tests {
         assert!(!evidence[0].credential_injected);
     }
 
-    fn chatgpt_credential_for(authority: &str) -> BoundCredential {
-        BoundCredential::chatgpt_subscription(
-            Redacted::new("fixture-access-token".to_owned()),
-            "acct-fixture",
-            vec![authority.to_owned()],
+    fn chatgpt_client(authority: &str, secret_host: &str) -> BufferedHttpClient {
+        let secret = secret_grant(
+            secret_host,
+            SecretSinkKind::HttpBearer,
+            None,
+            "/images/generations",
+        );
+        let credential = BoundCredential::secret_bearer(
+            SecretBytes::new(b"fixture-access-token".to_vec()),
+            &secret,
         )
-        .expect("valid fixture credential")
+        .and_then(|credential| credential.with_chatgpt_account("acct-fixture"))
+        .expect("valid fixture credential");
+        BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.to_owned(), "GET"),
+            secret,
+            credential,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid fixture authorization")
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3529,13 +4407,7 @@ mod tests {
             .await
             .expect("uncredentialed request succeeds");
 
-        let mut client = BufferedHttpClient::authorized_with_credential(
-            grant(authority.clone(), "GET"),
-            Some(chatgpt_credential_for(&authority)),
-            HttpHostCeilings::default(),
-            Duration::from_secs(5),
-        )
-        .expect("valid fixture authorization");
+        let mut client = chatgpt_client(&authority, &authority);
         client
             .send(request_to(&authority))
             .await
@@ -3569,10 +4441,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_guest_set_companion_header_is_rejected_not_overwritten() {
+    async fn a_guest_chatgpt_account_header_is_refused_with_or_without_a_credential() {
         let forged = || Request {
             method: "GET".to_owned(),
-            uri: "http://127.0.0.1:9/".to_owned(),
+            uri: "http://127.0.0.1:9/images/generations".to_owned(),
             headers: vec![Header {
                 name: "chatgpt-account-id".to_owned(),
                 value: b"acct-guest-forged".to_vec(),
@@ -3580,13 +4452,7 @@ mod tests {
             body: Vec::new(),
         };
 
-        let mut client = BufferedHttpClient::authorized_with_credential(
-            grant("127.0.0.1:9".to_owned(), "GET"),
-            Some(chatgpt_credential_for("127.0.0.1:9")),
-            HttpHostCeilings::default(),
-            Duration::from_secs(1),
-        )
-        .expect("valid fixture authorization");
+        let mut client = chatgpt_client("127.0.0.1:9", "127.0.0.1:9");
         let error = client
             .send(forged())
             .await
@@ -3603,54 +4469,62 @@ mod tests {
         let error = uncompanioned
             .send(forged())
             .await
-            .expect_err("nothing listens on port 9");
-        assert_ne!(error.code, ErrorCode::InvalidHeader);
-    }
+            .expect_err("a guest account header is refused beside any credential");
+        assert_eq!(error.code, ErrorCode::InvalidHeader);
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_chatgpt_subscription_credential_refuses_destinations_outside_its_binding() {
-        let mut client = BufferedHttpClient::authorized_with_credential(
+        let mut unauthenticated = BufferedHttpClient::authorized(
             grant("127.0.0.1:9".to_owned(), "GET"),
-            Some(chatgpt_credential_for("other.example.test")),
             HttpHostCeilings::default(),
             Duration::from_secs(1),
         )
         .expect("valid fixture authorization");
+        let error = unauthenticated
+            .send(forged())
+            .await
+            .expect_err("a guest account header is refused without a credential");
+        assert_eq!(error.code, ErrorCode::InvalidHeader);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chatgpt_subscription_credential_refuses_destinations_outside_its_binding() {
+        let mut client = chatgpt_client("127.0.0.1:9", "other.example.test");
         let error = client
             .send(Request {
                 method: "GET".to_owned(),
-                uri: "http://127.0.0.1:9/".to_owned(),
+                uri: "http://127.0.0.1:9/images/generations".to_owned(),
                 headers: Vec::new(),
                 body: Vec::new(),
             })
             .await
             .expect_err("unbound destinations are refused, not sent unauthenticated");
         assert_eq!(error.code, ErrorCode::Denied);
-        let evidence = client.into_evidence();
-        assert_eq!(evidence.len(), 1);
-        assert!(!evidence[0].credential_injected);
+        assert!(
+            client
+                .into_evidence()
+                .iter()
+                .all(|call| !call.credential_injected)
+        );
     }
 
     #[test]
-    fn a_chatgpt_subscription_credential_fails_closed_on_a_structural_account_id() {
+    fn a_chatgpt_account_accompanies_only_a_secret_bearer_and_fails_closed_when_malformed() {
+        let bearer = secret_grant("chatgpt.com", SecretSinkKind::HttpBearer, None, "/");
+        let token = || SecretBytes::new(b"fixture-access-token".to_vec());
         for account in ["", "acct with space", "acct\u{7f}control"] {
-            let error = BoundCredential::chatgpt_subscription(
-                Redacted::new("fixture-access-token".to_owned()),
-                account,
-                vec!["chatgpt.com".to_owned()],
-            )
-            .expect_err("a structurally invalid account identifier is refused");
+            let error = BoundCredential::secret_bearer(token(), &bearer)
+                .and_then(|credential| credential.with_chatgpt_account(account))
+                .expect_err("a structurally invalid account identifier is refused");
             let rendered = error.to_string();
             assert!(rendered.contains("account identifier"), "{rendered}");
             assert!(!rendered.contains("fixture-access-token"), "{rendered}");
         }
-        let error = BoundCredential::chatgpt_subscription(
-            Redacted::new(String::new()),
-            "acct-fixture",
-            vec!["chatgpt.com".to_owned()],
-        )
-        .expect_err("an empty access token is refused");
-        assert!(error.to_string().contains("16-byte minimum"), "{error}");
+        let bot = secret_grant("chatgpt.com", SecretSinkKind::HttpBot, None, "/");
+        BoundCredential::secret_bot(token(), &bot)
+            .and_then(|credential| credential.with_chatgpt_account("acct-fixture"))
+            .expect_err("a Bot credential carries no ChatGPT account");
+        credential_for("chatgpt.com")
+            .with_chatgpt_account("acct-fixture")
+            .expect_err("an unbound credential carries no ChatGPT account");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3697,6 +4571,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_oversized_request_names_max_request_bytes_and_its_least_size() {
+        let mut limited = grant("127.0.0.1:9".to_owned(), "POST");
+        limited.max_request_bytes = 64;
+        let mut client = BufferedHttpClient::authorized(
+            limited,
+            HttpHostCeilings::default(),
+            Duration::from_secs(1),
+        )
+        .expect("valid fixture authorization");
+        let error = client
+            .send(Request {
+                method: "POST".to_owned(),
+                uri: "http://127.0.0.1:9/upload".to_owned(),
+                headers: Vec::new(),
+                body: vec![b'x'; 128],
+            })
+            .await
+            .expect_err("the request bound refuses before sending");
+        assert!(matches!(
+            error.byte_limit,
+            Some(super::ByteLimitExceeded {
+                key: super::ByteLimitKey::MaxRequestBytes,
+                limit: 64,
+                observed,
+            }) if observed > 128
+        ));
+        assert_eq!(
+            client.policy_violation(),
+            Some(PolicyViolation::ByteLimit(error.byte_limit))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn response_headers_over_max_response_bytes_name_the_key() {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nx-pad: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "p".repeat(256)
+        );
+        let server = LoopbackServer::once(wire.as_bytes());
+        let authority = server.authority().to_owned();
+        let mut limited = grant(authority.clone(), "GET");
+        limited.max_response_bytes = 128;
+        let mut client = BufferedHttpClient::authorized(
+            limited,
+            HttpHostCeilings::default(),
+            Duration::from_secs(5),
+        )
+        .expect("valid fixture authorization");
+        let error = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri: format!("http://{authority}/headers"),
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .expect_err("the head alone exceeds the response bound");
+        assert_eq!(error.code, ErrorCode::ResponseTooLarge);
+        assert!(matches!(
+            error.byte_limit,
+            Some(super::ByteLimitExceeded {
+                key: super::ByteLimitKey::MaxResponseBytes,
+                limit: 128,
+                observed,
+            }) if observed > 128
+        ));
+        server.join();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn streams_into_response_bound_and_never_follows_redirects() {
         let body = "x".repeat(512);
@@ -3725,7 +4669,14 @@ mod tests {
             .await
             .expect_err("response bound must stop buffering");
         assert_eq!(error.code, ErrorCode::ResponseTooLarge);
-        assert_eq!(client.policy_violation(), Some(PolicyViolation::ByteLimit));
+        assert!(matches!(
+            client.policy_violation(),
+            Some(PolicyViolation::ByteLimit(Some(super::ByteLimitExceeded {
+                key: super::ByteLimitKey::MaxResponseBytes,
+                limit: 128,
+                observed,
+            }))) if observed > 128
+        ));
         server.join();
 
         let server = LoopbackServer::once(

@@ -1,7 +1,3 @@
-//! Broker-owned namespace-bound provider storage.
-//!
-//! `StorageGrant` is single-use process authority. Its fields are private:
-//!
 //! ```compile_fail
 //! use dekopon_storage_host::StorageGrant;
 //!
@@ -9,31 +5,23 @@
 //!     StorageGrant { host_id: [0; 32] }
 //! }
 //! ```
-//!
-//! It is neither cloneable nor serializable or deserializable:
-//!
 //! ```compile_fail
 //! use dekopon_storage_host::StorageGrant;
 //! fn require_clone<T: Clone>() {}
 //! fn main() { require_clone::<StorageGrant>(); }
 //! ```
-//!
 //! ```compile_fail
 //! use dekopon_storage_host::StorageGrant;
 //! use serde::Serialize;
 //! fn require_serialize<T: Serialize>() {}
 //! fn main() { require_serialize::<StorageGrant>(); }
 //! ```
-//!
 //! ```compile_fail
 //! use dekopon_storage_host::StorageGrant;
 //! use serde::de::DeserializeOwned;
 //! fn require_deserialize<T: DeserializeOwned>() {}
 //! fn main() { require_deserialize::<StorageGrant>(); }
 //! ```
-//!
-//! Rust visibility is defense in depth. Host ownership, trusted broker derivation, exact binding,
-//! and filesystem isolation are the authority boundary.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
@@ -56,7 +44,7 @@ use std::{
 };
 
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
-use dekopon_core::{AgentId, CapabilityId, ExternalSubject, InvocationId, ProviderId};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, Subject};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -73,6 +61,7 @@ mod vfs;
 pub use config::{StorageConfigError, StorageLimits};
 pub use handle::StorageHandle;
 pub use jsonl::JsonlChunk;
+pub use namespace::{StorageCopyError, copy_agent_database};
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 
@@ -81,15 +70,90 @@ use key::{
     DOMAIN_RECORD_ID, commitment, random_bytes, token,
 };
 use layout::{Layout, scan_root_usage, scan_usage, usage_with_directory_entry};
-use namespace::{Namespace, NamespacePlan, Reset, deadline_after};
+use namespace::{ContinuityOutcome, Namespace, NamespacePlan, Reset, deadline_after};
 use quota::QuotaLedger;
+
+const AGENT_SCOPE_VERSION: &str = "agent-v1";
+const INSTANCE_SCOPE_VERSION: &str = "instance-v1";
+
+fn agent_values(provider: String, agent: String) -> Vec<String> {
+    vec![AGENT_SCOPE_VERSION.to_owned(), provider, agent]
+}
+
+fn instance_values(provider: String, agent: String, principal: String) -> Vec<String> {
+    vec![
+        INSTANCE_SCOPE_VERSION.to_owned(),
+        provider,
+        agent,
+        principal,
+    ]
+}
+
+fn namespace_token(values: &[String]) -> String {
+    let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
+    token(DOMAIN_NAMESPACE_PATH, &fields)
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContinuityPolicy {
-    Stable,
+    Relaxed,
     #[default]
-    AuthorityBound,
+    Paranoid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContinuityCheck {
+    Absent,
+    DigestMismatch,
+    SpaceBound,
+    RoutingDependent,
+    IdOnlySubject,
+    NoCandidate,
+}
+
+impl ContinuityCheck {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::DigestMismatch => "digest-mismatch",
+            Self::SpaceBound => "space-bound",
+            Self::RoutingDependent => "routing-dependent",
+            Self::IdOnlySubject => "id-only-subject",
+            Self::NoCandidate => "no-candidate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnprovenDisposition {
+    #[default]
+    Refuse,
+    FreshEpoch,
+}
+
+pub enum LegacyContinuity {
+    Unproven(ContinuityCheck),
+    Candidates(Vec<Vec<u8>>),
+}
+
+pub enum MemoryContinuity {
+    Relaxed,
+    Paranoid {
+        surface: Vec<u8>,
+        legacy: LegacyContinuity,
+        on_unproven: UnprovenDisposition,
+    },
+}
+
+pub(crate) enum Comparison {
+    Provider {
+        policy: ContinuityPolicy,
+        surface: Vec<u8>,
+    },
+    Memory(MemoryContinuity),
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,8 +179,6 @@ pub struct StorageEvidence {
     pub operations: u64,
     pub syncs: u64,
     pub quota_denials: u64,
-    /// Exact bytes charged against this invocation's read budget: each read counts the length it
-    /// asked for, whatever it returned.
     pub read_bytes: u64,
     pub write_bytes: u64,
     pub evidence_commitment: String,
@@ -130,15 +192,15 @@ pub struct StorageGrantRequest {
     access: StorageAccess,
     scope: StorageScope,
     agent: AgentId,
-    subject: ExternalSubject,
+    subject: Subject,
     transport_kind: String,
     transport: String,
     channel: String,
     conversation: String,
-    continuity_policy: ContinuityPolicy,
-    authority_surface: Vec<u8>,
+    comparison: Comparison,
     shared_namespace: Option<ProviderId>,
     space_key: Option<dekopon_core::SpaceKey>,
+    principal: Option<PrincipalId>,
 }
 
 impl fmt::Debug for StorageGrantRequest {
@@ -160,7 +222,7 @@ impl StorageGrantRequest {
         access: StorageAccess,
         scope: StorageScope,
         agent: AgentId,
-        subject: ExternalSubject,
+        subject: Subject,
         transport_kind: impl Into<String>,
         transport: impl Into<String>,
         channel: impl Into<String>,
@@ -181,10 +243,13 @@ impl StorageGrantRequest {
             transport: transport.into(),
             channel: channel.into(),
             conversation: conversation.into(),
-            continuity_policy,
-            authority_surface,
+            comparison: Comparison::Provider {
+                policy: continuity_policy,
+                surface: authority_surface,
+            },
             shared_namespace: None,
             space_key: None,
+            principal: None,
         }
     }
 
@@ -195,8 +260,20 @@ impl StorageGrantRequest {
     }
 
     #[must_use]
+    pub fn with_memory_continuity(mut self, continuity: MemoryContinuity) -> Self {
+        self.comparison = Comparison::Memory(continuity);
+        self
+    }
+
+    #[must_use]
     pub fn with_space_key(mut self, key: Option<dekopon_core::SpaceKey>) -> Self {
         self.space_key = key;
+        self
+    }
+
+    #[must_use]
+    pub fn with_principal(mut self, principal: PrincipalId) -> Self {
+        self.principal = Some(principal);
         self
     }
 
@@ -226,7 +303,14 @@ impl StorageGrantRequest {
                 self.channel.clone(),
                 self.conversation.clone(),
             ],
-            StorageScope::Agent => vec!["agent-v1".to_owned(), provider, agent],
+            StorageScope::Agent => agent_values(provider, agent),
+            StorageScope::Instance => instance_values(
+                provider,
+                agent,
+                self.principal
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string),
+            ),
             StorageScope::Space => vec![
                 "space-v1".to_owned(),
                 provider,
@@ -242,11 +326,8 @@ impl StorageGrantRequest {
     pub(crate) fn scope(&self) -> StorageScope {
         self.scope
     }
-    pub(crate) fn continuity_policy(&self) -> ContinuityPolicy {
-        self.continuity_policy
-    }
-    pub(crate) fn authority_surface(&self) -> &[u8] {
-        &self.authority_surface
+    pub(crate) const fn comparison(&self) -> &Comparison {
+        &self.comparison
     }
 }
 
@@ -407,10 +488,7 @@ impl StorageHost {
     pub fn open(root: impl AsRef<Path>, limits: StorageLimits) -> Result<Self, StorageHostError> {
         limits.validate()?;
         let root = resolve_storage_root_path(root.as_ref())?;
-        let minimum = Layout::minimum_usage(&root)?;
-        if minimum.bytes > limits.max_root_bytes || minimum.entries > limits.startup_max_entries {
-            return Err(StorageHostError::QuotaExceeded);
-        }
+        Self::validate_layout_capacity(&root, &limits)?;
         let layout = Layout::open(&root)?;
         let (usage, namespace_count) = scan_root_usage(&layout, limits.startup_max_entries)?;
         if usage.bytes > limits.max_root_bytes {
@@ -463,11 +541,14 @@ impl StorageHost {
         {
             return Err(StorageHostError::InvalidArgument);
         }
+        if request.scope == StorageScope::Instance && request.principal.is_none() {
+            return Err(StorageHostError::InvalidArgument);
+        }
         let values = request.scope_values();
         let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
         Ok(StorageGrantPreparation {
             host: self.clone(),
-            base_token: token(DOMAIN_NAMESPACE_PATH, &fields),
+            base_token: namespace_token(&values),
             scope_commitment: StorageScopeCommitment(commitment(DOMAIN_AUDIT_SCOPE, &fields)),
             request,
         })
@@ -482,17 +563,7 @@ impl StorageHost {
         request: StorageGrantRequest,
         base: String,
     ) -> Result<StorageGrant, StorageHostError> {
-        debug_assert_eq!(
-            base,
-            token(
-                DOMAIN_NAMESPACE_PATH,
-                &request
-                    .scope_values()
-                    .iter()
-                    .map(String::as_bytes)
-                    .collect::<Vec<_>>()
-            )
-        );
+        debug_assert_eq!(base, namespace_token(&request.scope_values()));
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.limits.lock_timeout_ms)?;
@@ -522,6 +593,7 @@ impl StorageHost {
             self.inner.limits.startup_max_entries,
         )?;
         let reset = plan.take_reset();
+        let continuity = plan.take_continuity();
         if plan.maximum_generation_peak_bytes() > self.inner.limits.max_namespace_bytes {
             return Err(StorageHostError::QuotaExceeded);
         }
@@ -601,6 +673,24 @@ impl StorageHost {
         if let Some(cause) = reset {
             return Err(report_namespace_reset(cause, &namespace));
         }
+        match continuity {
+            Some(ContinuityOutcome::Migrated) => tracing::info!(
+                event = "storage_continuity_migrated",
+                category = "storage",
+                storage.namespace = %namespace.base_token,
+                storage.generation = %namespace.generation_token,
+                "storage.continuity.migrated"
+            ),
+            Some(ContinuityOutcome::FreshEpoch { check }) => tracing::warn!(
+                event = "storage_continuity_fresh_epoch",
+                category = "storage",
+                storage.namespace = %namespace.base_token,
+                storage.generation = %namespace.generation_token,
+                storage.continuity.check = check.label(),
+                "storage.continuity.fresh_epoch"
+            ),
+            None => {}
+        }
         Ok(StorageGrant {
             host_id: self.inner.id,
             invocation: request.invocation,
@@ -620,6 +710,17 @@ impl StorageHost {
             return Err(StorageHostError::GrantHostMismatch);
         }
         StorageHandle::begin(grant, Arc::clone(&self.inner.ledger))
+    }
+
+    pub fn validate_layout_capacity(
+        root: &Path,
+        limits: &StorageLimits,
+    ) -> Result<(), StorageHostError> {
+        let minimum = Layout::minimum_usage(root)?;
+        if minimum.bytes > limits.max_root_bytes || minimum.entries > limits.startup_max_entries {
+            return Err(StorageHostError::QuotaExceeded);
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -777,8 +878,6 @@ impl std::fmt::Display for StorageFailureClass {
     }
 }
 
-/// No variant carries guest content; paths and tokens here are for operator logs only. A guest sees
-/// just the WIT error enum, and a model only the broker's fixed public code.
 #[derive(Debug, Error)]
 pub enum StorageHostError {
     #[error(transparent)]
@@ -835,6 +934,8 @@ pub enum StorageHostError {
     StartupEntryLimit { count: u64, maximum: u64 },
     #[error("storage grant belongs to another host instance")]
     GrantHostMismatch,
+    #[error("broker memory continuity could not be proved: {}", check.label())]
+    ContinuityUnproven { check: ContinuityCheck },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -917,7 +1018,9 @@ impl StorageHostError {
             Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
             Self::Timeout => StorageFailureClass::Timeout,
             Self::Corrupt { .. } | Self::CorruptLayout { .. } => StorageFailureClass::Corrupt,
-            Self::PermissionDenied | Self::GrantHostMismatch => StorageFailureClass::Denied,
+            Self::PermissionDenied | Self::GrantHostMismatch | Self::ContinuityUnproven { .. } => {
+                StorageFailureClass::Denied
+            }
             _ => StorageFailureClass::Io,
         }
     }

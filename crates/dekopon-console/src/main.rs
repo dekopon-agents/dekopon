@@ -1,12 +1,3 @@
-//! `dekopon-console` — an interactive terminal view over a running Dekopon broker.
-//!
-//! This binary owns exactly one decision the library cannot make for it: what a command line means.
-//! Everything after that — connecting, authenticating, drawing, running turns — is `dekopon-tui`.
-//!
-//! It is an ordinary unprivileged client of `dekopon-brokerd`'s Unix socket. It holds a model
-//! credential and nothing else: no policy, no provider credential, no authorization. Every
-//! capability call it makes is a proposal the broker alone decides.
-
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![cfg_attr(
@@ -27,7 +18,7 @@ use std::{
 
 use clap::{CommandFactory as _, Parser, error::ErrorKind};
 use dekopon_config::load_discovered;
-use dekopon_core::{AgentId, ExternalSubject};
+use dekopon_core::{AgentId, Subject};
 use dekopon_process::ShellThreads;
 use dekopon_tui::OperatorProfile;
 use dekopon_tui::{
@@ -88,7 +79,7 @@ struct Cli {
     #[arg(long, value_name = "UID", env = "DEKOPON_BROKER_UID")]
     server_uid: Option<u32>,
 
-    /// Canonical external subject sessions propose on behalf of.
+    /// Subject DRN sessions propose on behalf of, such as `drn:slack:user:T0123ABC:U9XYZ`.
     ///
     /// The broker still has to hold an attestor grant covering its namespace and a mapping
     /// resolving it to a principal; declaring one here grants nothing at all.
@@ -97,7 +88,7 @@ struct Cli {
     /// console guessed would be an identity nobody chose, and the broker would refuse it anyway one
     /// step later having told you nothing useful.
     #[arg(long, value_name = "SUBJECT", env = "DEKOPON_CONSOLE_SUBJECT")]
-    subject: Option<ExternalSubject>,
+    subject: Option<Subject>,
 
     /// Exact catalog agent to enter directly; otherwise use the picker.
     #[arg(long, value_name = "AGENT")]
@@ -125,6 +116,8 @@ struct Cli {
     model: Option<String>,
 
     /// Optional OTLP YAML configuration; ignored by --idle.
+    ///
+    /// Without it, OTEL_EXPORTER_OTLP_ENDPOINT (when set) exports as dekopon-console over HTTP.
     #[arg(long, value_name = "PATH")]
     telemetry: Option<PathBuf>,
 
@@ -172,24 +165,18 @@ struct Cli {
     verbose: u8,
 }
 
-/// Failure opening or running the console.
 #[derive(Debug, Error)]
 enum ConsoleError {
-    /// The catalog would not load.
     #[error(transparent)]
     Config(Box<dekopon_config::ConfigError>),
-    /// Connecting, authenticating, or choosing a model failed.
     #[error(transparent)]
     Session(#[from] dekopon_tui::SessionError),
-    /// The console ran and the terminal failed under it.
     #[error(transparent)]
     Exit(#[from] dekopon_tui::ConsoleExit),
-    /// The async runtime could not be built.
     #[error("could not start the console runtime")]
     Runtime(#[source] io::Error),
     #[error(transparent)]
     Telemetry(#[from] telemetry::TelemetryError),
-    /// No subject was supplied.
     #[error(
         "no console identity: pass --subject <SUBJECT>, set DEKOPON_CONSOLE_SUBJECT, or select an authored --profile / defaultProfile; the broker must map the subject and authorize this console UID"
     )]
@@ -222,11 +209,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Opens the console.
-///
-/// Returns before drawing anything when the catalog will not load, no broker is listening, or the
-/// credential guard refuses. Once the console is drawing, only a terminal failure comes back here:
-/// a refused hop or a failed session is something the console shows and stays open after.
 #[expect(
     clippy::too_many_lines,
     reason = "the existing startup sequence validates CLI modes before creating any broker or model client"
@@ -615,17 +597,21 @@ fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
     })
 }
 
-/// Exporters are created and drained while their runtime is alive, including startup refusals.
 fn run_console(cli: &Cli, mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
     let _entered = runtime.enter();
-    let telemetry = telemetry::initialize(cli.telemetry.as_deref(), cli.verbose, cli.no_color)?;
+    let telemetry = telemetry::initialize(
+        cli.telemetry.as_deref(),
+        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"),
+        cli.verbose,
+        cli.no_color,
+    )?;
     let result = execute(cli, &runtime);
     let shutdown = telemetry
         .shutdown()
         .map_err(|_sensitive_error| telemetry::TelemetryError::Shutdown);
     drop(_entered);
-    // A timed-out structured shell may leave unabortable spawn_blocking work behind. The
+    // A timed-out structured shell may leave unabortable blocking work behind. The
     // RESULT/END has already been flushed; do not let runtime Drop wait for that worker forever.
     shutdown_console_runtime(runtime, cli.structured, std::time::Duration::from_secs(5));
     result?;

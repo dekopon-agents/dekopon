@@ -65,16 +65,19 @@ PACKAGE_ROOT_INPUTS = {
 
 RELEASE_METADATA_INPUTS = {
     ".github/release-crates.txt",
+    ".github/scripts/release_prep.py",
+    ".github/scripts/test_release_prep.py",
     ".github/scripts/test_verify_changelog.py",
     ".github/scripts/test_verify_release_metadata.py",
     ".github/scripts/verify-release-metadata.py",
     ".github/scripts/verify_changelog.py",
     "CHANGELOG.md",
     "Cargo.toml",
+    "scripts/release-prep.sh",
 }
 
 CRATE_INPUT = re.compile(
-    r"^crates/([^/]+)/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches|wit)/.+|"
+    r"^crates/([^/]+)/(Cargo\.toml|build\.rs|(?:src|tests|examples|benches|wit|transcripts)/.+|"
     r"(?:\.clippy|clippy|\.rustfmt|rustfmt)\.toml)$"
 )
 PROVIDER_INPUT = re.compile(
@@ -115,6 +118,9 @@ def classify_path(path: str) -> dict[str, bool]:
     if (
         path.startswith("examples/conditional-write/")
         or re.fullmatch(r"examples/slack/[^/]+\.yaml", path)
+        or path.startswith("examples/standalone-gateways/")
+        or path.startswith("examples/whatsapp/")
+        or path == "examples/native-readonly/catalog.yaml"
         or path == "examples/providers/build-component.sh"
     ):
         flags["run_rust"] = True

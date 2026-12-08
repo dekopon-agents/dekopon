@@ -42,7 +42,7 @@
 # back from cleanly at runtime — but glibc's dynamic linker refuses to load a binary naming a
 # version node the runtime library lacks at all, weak reference or not, so the weak binding does
 # not exempt it from this floor. Debian 13 (glibc 2.41) covers it with room to spare.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 
 # BuildKit sets this per requested platform. It is the only thing that differs between the two.
 ARG TARGETARCH
@@ -83,4 +83,4 @@ LABEL org.opencontainers.image.title="dekopon" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.source="https://github.com/dekopon-agents/dekopon" \
       org.opencontainers.image.url="https://github.com/dekopon-agents/dekopon" \
-      org.opencontainers.image.documentation="https://github.com/dekopon-agents/dekopon/blob/main/docs/container-image.md"
+      org.opencontainers.image.documentation="https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md"

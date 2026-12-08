@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use dekopon_core::offload;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
 use tracing::instrument::WithSubscriber as _;
 
@@ -71,7 +72,7 @@ where
             }
             let uid = crate::socket::current_uid();
             let record = path.clone();
-            let inspected = tokio::task::spawn_blocking(move || oauth2::due_at(&record, uid)).await;
+            let inspected = offload(move || oauth2::due_at(&record, uid)).await;
             let due = match inspected {
                 Ok(Ok(due)) => {
                     unreadable.remove(&path);
@@ -79,6 +80,7 @@ where
                 }
                 Ok(Err(error)) => {
                     if unreadable.insert(path.clone()) && !new_generation {
+                        current.mark_record_invalid(&drn);
                         tracing::error!(event = "broker_credential_record_invalid", credential = %drn, category = error.category(), instruction = "delete the record and provide a new seed", "broker.credential.record.invalid");
                     }
                     false

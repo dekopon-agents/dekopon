@@ -13,7 +13,7 @@ catalogPath: dekopon.yaml
 broker:
   # Must be the socketPath from broker.yaml. serverUid is the UID that owns the broker process;
   # the client verifies it before sending anything.
-  socketPath: /home/xavier/.local/run/dekopon/broker.sock
+  socketPath: /home/you/.local/run/dekopon/broker.sock
   serverUid: 501
 
 # Each adapter connects independently with bounded exponential recovery; a terminal failure
@@ -25,7 +25,7 @@ transports:
     # missing variable is reported by name. ../slack/ holds the app manifests.
     appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-    # This example uses examples/slack/manifest-agent.yaml. Agent DMs are thread-scoped; if the
+    # This example uses examples/slack/manifest.yaml. Agent DMs are thread-scoped; if the
     # workspace plan/admin disables Agent status, the fixed tangerine reaction is used instead.
     experience: agent
     indicators:
@@ -49,14 +49,10 @@ models:
 routes:
   - transport: workspace-slack
     conversation: { kind: [directMessage] }
-    agent: xaviers-conditional-writer
+    agent: conditional-writer
     # Asset references resolve automatically; attaching retains a file, while sending requires
     # a separately broker-authorized asset.send invocation.
-    limits:
-      # One review is a handful of steps: view the pull request, read the files, approve, answer.
-      # A budget that cannot finish the job is a bug; a budget that can loop is a bill.
-      maxSteps: 8
-      maxCapabilityCalls: 16
+    # To size route and model limits, see https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
     memory:
       # Remembered, so "and the second one?" is a question this bot can answer. Omit this block
       # entirely for `mode: oneShot`, where every message starts from an empty prompt. The window
@@ -85,7 +81,7 @@ shutdownGraceMs: 120000
 # needs `telemetry`) every restart starts the window empty.
 metering:
   budgets:
-    xaviers-conditional-writer:
+    conditional-writer:
       meters:
       - {kind: rolling, limit: 200000, period: 5h}
   # restore:

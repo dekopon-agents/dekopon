@@ -56,6 +56,7 @@ impl ConsoleAssets {
                     bytes: Some(len as u64),
                     origin,
                     sent: false,
+                    derived: None,
                 },
                 blob,
             ),
@@ -63,7 +64,6 @@ impl ConsoleAssets {
         Ok(id)
     }
 
-    /// Decode only an operator-entered, bounded standard-base64 literal; never store encoded text.
     pub fn attach_base64(&self, mime: &str, encoded: &str) -> Result<u64, String> {
         let valid_mime = mime.len() <= 127
             && !mime.is_empty()
@@ -140,10 +140,6 @@ impl GeneratedAssetStore for ConsoleAssets {
 
     fn remove(&self, id: u64) -> Result<(), BlobError> {
         let mut inventory = self.0.lock();
-        let (_, blob) = inventory.items.get(&id).ok_or(BlobError::Unknown)?;
-        if blob.is_pinned() {
-            return Err(BlobError::Capacity);
-        }
         let (_, blob) = inventory.items.remove(&id).ok_or(BlobError::Unknown)?;
         inventory.bytes -= blob.len();
         Ok(())
@@ -181,6 +177,7 @@ mod tests {
                     encoding: AssetEncoding::Identity,
                     bytes: 8,
                     sha256: String::new(),
+                    derivation: None,
                 },
                 "x",
                 "y",
@@ -278,6 +275,35 @@ mod tests {
             other_agent.resolve_input(returned).await,
             Err(ChatAssetRefusal::UnknownAsset)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_provider_removal_during_its_own_run_succeeds() {
+        let store = std::sync::Arc::new(ConsoleAssets::default());
+        let id = store.attach_base64("text/plain", "b3RoZXI=").unwrap();
+        let PreparedRun { pins, .. } =
+            ChatAssetInputs::new(std::sync::Arc::<ConsoleAssets>::clone(&store))
+                .prepare_run(
+                    &[dekopon_shell::Arg::Asset(
+                        AssetNumber::parse("chat-asset:1").unwrap(),
+                    )],
+                    0,
+                )
+                .await
+                .unwrap();
+        let note = dekopon_agent::attachment::ReplyAttachments::new(
+            dekopon_agent::attachment::AttachmentLimit::NONE,
+            std::sync::Arc::<ConsoleAssets>::clone(&store),
+            "console".into(),
+        )
+        .receive(vec![], vec![], vec![id], vec![], "", "");
+        assert_eq!(note, "");
+        assert!(matches!(
+            store.resolve_input(id).await,
+            Err(ChatAssetRefusal::UnknownAsset)
+        ));
+        assert_eq!(store.0.lock().bytes, 0);
+        assert_eq!(pins[0].read().unwrap(), b"other");
     }
 
     #[test]

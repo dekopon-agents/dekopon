@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -17,10 +18,13 @@ use dekopon_broker_protocol::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError,
 };
 use dekopon_core::{
-    Actor, AgentId, ExternalSubject, FileHygieneError, FileTier, GroupId,
-    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId,
+    Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
+    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, SecretDrn, Subject,
     fragments::{self, FragmentError, MergeRules},
+    offload,
+    projection::{Projection, ProjectionError},
     read_trusted_file,
+    yaml::{self, YamlError},
 };
 use dekopon_storage_host::StorageLimits;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
@@ -35,7 +39,6 @@ use crate::provider_manager;
 
 pub const CONFIG_API_VERSION: &str = "dekopon.dev/brokerd/v1alpha1";
 pub const HARD_MAX_CONFIG_BYTES: usize = 1024 * 1024;
-/// Ceiling on the owner-only Cedar policy file, matching `dekopon-policy`'s own source bound.
 pub const HARD_MAX_POLICY_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_CONNECTIONS: usize = 1_024;
 pub const MINIMUM_RESPONSE_OVERHEAD_BYTES: usize = 64 * 1024;
@@ -54,10 +57,6 @@ pub struct BrokerdConfig {
     pub api_version: ConfigApiVersion,
     pub socket_path: PathBuf,
     #[serde(default)]
-    pub credentials_path: Option<PathBuf>,
-    /// Loading validates descriptors without network access; an actual secret source is resolved
-    /// only after both capability and secret.use policy decisions permit the invocation.
-    #[serde(default)]
     pub secret_map_path: Option<PathBuf>,
     #[serde(default)]
     pub providers: Vec<PathBuf>,
@@ -65,8 +64,6 @@ pub struct BrokerdConfig {
     pub provider_set: Option<ManagedProviderSetConfig>,
     #[serde(default)]
     pub compile_on_load: bool,
-    /// Tolerating a startup mismatch never grants anything at runtime: a capability nothing routes
-    /// is still denied unconstrained-capability at invocation regardless of this setting.
     #[serde(default)]
     pub strict: bool,
     #[serde(default)]
@@ -102,9 +99,6 @@ pub struct BrokerdConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct HttpConfig {
-    /// Listing a host here doesn't grant access by itself: it must still be named in a constraint
-    /// set's allowedHosts with allowPlaintextLoopback set; this only permits plaintext once already
-    /// authorized.
     pub plaintext_hosts: Vec<String>,
     #[serde(rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
@@ -123,6 +117,8 @@ pub struct ManagedProviderSetConfig {
 pub struct AssetsConfig {
     pub root_path: PathBuf,
     pub max_in_flight_bytes: u64,
+    #[serde(default = "dekopon_http_host::asset::AssetDirectory::default_max_live_spools")]
+    pub max_live_spools_per_invocation: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -185,13 +181,13 @@ impl PeerIdentity {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgentBindingConfig {
-    pub credentials: BTreeMap<String, String>,
+    pub secrets: BTreeMap<SecretDrn, SecretDrn>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct PrincipalConfig {
-    pub subjects: Vec<ExternalSubject>,
+    pub subjects: Vec<Subject>,
     pub groups: BTreeSet<GroupId>,
 }
 
@@ -211,9 +207,8 @@ pub struct HostLimitsConfig {
     pub max_http_headers: usize,
     pub max_http_header_bytes: usize,
     pub fuel: u64,
+    pub fuel_by_capability: BTreeMap<CapabilityId, NonZeroU64>,
     pub max_timeout_ms: u64,
-    /// This memory ceiling is deliberately left out of the authority commitment; including it would
-    /// rotate stored authority whenever the concurrency budget changes.
     pub max_total_memory_bytes: Option<usize>,
 }
 
@@ -234,6 +229,7 @@ impl Default for HostLimitsConfig {
             max_http_headers: defaults.max_http_headers,
             max_http_header_bytes: defaults.max_http_header_bytes,
             fuel: defaults.fuel,
+            fuel_by_capability: defaults.fuel_by_capability,
             max_timeout_ms: u64::try_from(defaults.max_timeout.as_millis()).unwrap_or(u64::MAX),
             max_total_memory_bytes: Some(DEFAULT_MAX_TOTAL_MEMORY_BYTES),
         }
@@ -256,6 +252,7 @@ impl HostLimitsConfig {
             max_http_headers: self.max_http_headers,
             max_http_header_bytes: self.max_http_header_bytes,
             fuel: self.fuel,
+            fuel_by_capability: self.fuel_by_capability.clone(),
             max_timeout: Duration::from_millis(self.max_timeout_ms),
         }
     }
@@ -264,7 +261,6 @@ impl HostLimitsConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServerLimitsConfig {
-    /// Defaults to the smallest frame every configured request and response fits in.
     pub max_frame_bytes: Option<usize>,
     pub io_timeout_ms: u64,
     pub max_connections: usize,
@@ -310,19 +306,28 @@ pub(crate) enum Resident {
     Assets,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct BrokerChanges {
+    pub restart_required: Vec<String>,
+    pub swap: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub managed_set_validation_skipped: Vec<&'static str>,
+}
+
+const PROVIDER_LOCK_DIGEST: &str = "providerLockDigest";
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Value)>);
 
 impl ConfigSnapshot {
-    fn from_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
-        let mapping = serde_yaml::from_slice::<serde_yaml::Mapping>(bytes)
-            .map_err(|source| ConfigError::Decode { source })?;
+    fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
+        let mapping = yaml::from_slice::<serde_yaml::Mapping>(bytes)
+            .map_err(|error| ConfigError::yaml(path, error))?;
         Ok(Self::from_mapping(&mapping))
     }
 
     pub(crate) fn from_mapping(mapping: &serde_yaml::Mapping) -> Self {
         const SWAP: &[&str] = &[
-            "credentialsPath",
             "secretMapPath",
             "strict",
             "identities",
@@ -423,18 +428,12 @@ impl ConfigSnapshot {
 
     pub(crate) fn record_authority_references(
         &mut self,
-        credentials: Option<&serde_yaml::Value>,
         secret_map: Option<&[u8]>,
     ) -> Result<(), ConfigError> {
-        if let Some(value) = credentials {
-            self.0.insert(
-                "credentialReferences".to_owned(),
-                (Disposition::Swap, value.clone()),
-            );
-        }
         if let Some(bytes) = secret_map {
-            let value = serde_yaml::from_slice(bytes).map_err(|source: serde_yaml::Error| {
-                ConfigError::SecretMapDecode {
+            let value = yaml::from_slice(bytes).map_err(|error| match error {
+                YamlError::Expansion { budget } => ConfigError::SecretMapExpansion { budget },
+                YamlError::Syntax(source) => ConfigError::SecretMapDecode {
                     diagnostic: format!(
                         "invalid YAML/JSON at {}",
                         source.location().map_or_else(
@@ -446,7 +445,7 @@ impl ConfigSnapshot {
                             )
                         )
                     ),
-                }
+                },
             })?;
             self.0
                 .insert("secretMapReferences".to_owned(), (Disposition::Swap, value));
@@ -457,7 +456,7 @@ impl ConfigSnapshot {
     pub(crate) fn record_lock(&mut self, lock: Option<&LoadedLock>) {
         if let Some(lock) = lock {
             self.0.insert(
-                "providerLockDigest".to_owned(),
+                PROVIDER_LOCK_DIGEST.to_owned(),
                 (
                     Disposition::Restart,
                     serde_yaml::Value::String(lock.digest.clone()),
@@ -486,23 +485,29 @@ impl ConfigSnapshot {
             .collect())
     }
 
-    pub(crate) fn changed_categories(&self, next: &Self) -> Vec<String> {
-        let null = serde_yaml::Value::Null;
+    fn changed_sources<'a>(
+        &'a self,
+        next: &'a Self,
+    ) -> impl Iterator<Item = (&'a str, Disposition)> {
         self.0
             .keys()
             .chain(next.0.keys())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|category| {
-                self.0
-                    .get(category.as_str())
-                    .map_or(&null, |(_, value)| value)
-                    != next
-                        .0
-                        .get(category.as_str())
-                        .map_or(&null, |(_, value)| value)
+            .filter_map(move |category| {
+                let null = serde_yaml::Value::Null;
+                let current = self.0.get(category);
+                let proposed = next.0.get(category);
+                let (disposition, _) = current.or(proposed)?;
+                let old = current.map_or(&null, |(_, value)| value);
+                let new = proposed.map_or(&null, |(_, value)| value);
+                (old != new).then_some((category.as_str(), *disposition))
             })
-            .cloned()
+    }
+
+    pub(crate) fn changed_categories(&self, next: &Self) -> Vec<String> {
+        self.changed_sources(next)
+            .map(|(category, _)| category.to_owned())
             .collect()
     }
 
@@ -517,31 +522,29 @@ impl ConfigSnapshot {
     }
 
     pub(crate) fn restart_required(&self, next: &Self) -> Vec<String> {
-        let null = serde_yaml::Value::Null;
-        self.0
-            .keys()
-            .chain(next.0.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|category| {
-                let current = self.0.get(category.as_str());
-                let proposed = next.0.get(category.as_str());
-                let disposition = current.or(proposed).map(|(disposition, _)| disposition)?;
-                let old = current.map_or(&null, |(_, value)| value);
-                let new = proposed.map_or(&null, |(_, value)| value);
-                match disposition {
-                    Disposition::Swap => None,
-                    Disposition::Restart if old == new => None,
-                    Disposition::Restart => Some(match category.as_str() {
-                        "providerArtifacts" => "providers".to_owned(),
-                        "caBundles" => "http".to_owned(),
-                        _ => category.clone(),
-                    }),
+        self.changes(next).restart_required
+    }
+
+    pub(crate) fn changes(&self, next: &Self) -> BrokerChanges {
+        let mut restart_required = BTreeSet::new();
+        let mut swap = Vec::new();
+        for (category, disposition) in self.changed_sources(next) {
+            match disposition {
+                Disposition::Swap => swap.push(category.to_owned()),
+                Disposition::Restart => {
+                    restart_required.insert(match category {
+                        "providerArtifacts" => "providers",
+                        "caBundles" => "http",
+                        other => other,
+                    });
                 }
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+            }
+        }
+        BrokerChanges {
+            restart_required: restart_required.into_iter().map(str::to_owned).collect(),
+            swap,
+            managed_set_validation_skipped: Vec::new(),
+        }
     }
 }
 
@@ -583,11 +586,11 @@ pub struct ResolvedConfig {
     pub source: PathBuf,
     pub(crate) snapshot: ConfigSnapshot,
     pub socket_path: PathBuf,
-    pub credentials_path: Option<PathBuf>,
     pub secret_map_path: Option<PathBuf>,
     pub providers: Vec<PathBuf>,
     pub locked_providers: Option<Vec<LockedProviderSource>>,
     pub provider_lock: Option<LoadedLock>,
+    pub(crate) managed_set_validation_skipped: bool,
     pub strict: bool,
     pub identities: Vec<PeerIdentity>,
     pub principals: BTreeMap<PrincipalId, PrincipalConfig>,
@@ -596,6 +599,7 @@ pub struct ResolvedConfig {
     pub policies: String,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
     pub host_limits: BrokerHostLimits,
+    pub(crate) compile_on_load: bool,
     pub host_options: BrokerHostOptions,
     pub plaintext_hosts: PlaintextHosts,
     pub broker_limits: BrokerLimits,
@@ -606,9 +610,65 @@ pub struct ResolvedConfig {
     pub telemetry: Option<ResolvedTelemetry>,
 }
 
-/// `Check` resolves the runtime-only paths (socket, credentials, secret map, storage and assets
-/// roots, the managed provider lock and store, extra CA bundles) without requiring them to exist and
-/// loads no managed provider lock; every other rule is the one boot applies.
+pub(crate) struct DiffSnapshot {
+    pub(crate) source: PathBuf,
+    pub(crate) providers: Vec<PathBuf>,
+    pub(crate) snapshot: ConfigSnapshot,
+    pub(crate) managed_set_validation_skipped: bool,
+}
+
+impl DiffSnapshot {
+    pub(crate) fn changes(mut self, mut next: Self) -> Result<BrokerChanges, ConfigError> {
+        self.relativize_provider_artifacts(&next.providers)?;
+        next.relativize_provider_artifacts(&self.providers)?;
+        let skipped: Vec<_> = [
+            self.managed_set_validation_skipped.then_some("previous"),
+            next.managed_set_validation_skipped.then_some("proposed"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !skipped.is_empty() {
+            self.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
+            next.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
+        }
+        let mut changes = self.snapshot.changes(&next.snapshot);
+        changes.managed_set_validation_skipped = skipped;
+        Ok(changes)
+    }
+
+    fn relativize_provider_artifacts(
+        &mut self,
+        other_providers: &[PathBuf],
+    ) -> Result<(), ConfigError> {
+        let base = self.source.parent().ok_or(ConfigError::MissingParent)?;
+        let Some((_, serde_yaml::Value::Sequence(artifacts))) =
+            self.snapshot.0.get_mut("providerArtifacts")
+        else {
+            return Ok(());
+        };
+        for (path, artifact) in self.providers.iter().zip(artifacts) {
+            if other_providers.contains(path) {
+                continue;
+            }
+            if let serde_yaml::Value::String(artifact) = artifact
+                && let Some((_, hash)) = artifact.rsplit_once(':')
+                && let Some((levels, suffix)) =
+                    base.ancestors().enumerate().find_map(|(levels, ancestor)| {
+                        path.strip_prefix(ancestor)
+                            .ok()
+                            .map(|suffix| (levels, suffix))
+                    })
+            {
+                let mut relative: PathBuf = std::iter::repeat_n("..", levels).collect();
+                relative.push(suffix);
+                *artifact = format!("{}:{hash}", relative.display());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum LoadMode<'a> {
     Boot,
@@ -617,6 +677,7 @@ pub enum LoadMode<'a> {
         provider_lock: Option<&'a LoadedLock>,
     },
     Check,
+    Diff,
 }
 
 impl LoadMode<'_> {
@@ -627,7 +688,7 @@ impl LoadMode<'_> {
     ) -> Result<PathBuf, ConfigError> {
         match self {
             Self::Boot | Self::Reload { .. } => boot(path),
-            Self::Check => Ok(path),
+            Self::Check | Self::Diff => Ok(path),
         }
     }
 }
@@ -654,17 +715,17 @@ pub async fn load_in(
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
         return load_directory(path, expected_uid, mode).await;
     }
-    let bytes = read_owner_only(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-    let config = serde_yaml::from_slice::<BrokerdConfig>(&bytes)
-        .map_err(|source| ConfigError::Decode { source })?;
+    let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
+    let config = yaml::from_slice::<BrokerdConfig>(&bytes)
+        .map_err(|error| ConfigError::yaml(&path, error))?;
     if !config.capabilities.is_empty() && config.policies_path.is_none() {
         return Err(ConfigError::MissingPoliciesPath);
     }
-    let snapshot = ConfigSnapshot::from_bytes(&bytes)?;
+    let snapshot = ConfigSnapshot::from_bytes(&path, &bytes)?;
     let mut resolved = resolve(config, path, expected_uid, mode).await?;
     resolved.snapshot = snapshot;
     if let Some(policies_path) = resolved.policies_path.clone() {
-        let bytes = read_owner_only(&policies_path, expected_uid, HARD_MAX_POLICY_BYTES).await?;
+        let bytes = read_config_source(&policies_path, expected_uid, HARD_MAX_POLICY_BYTES).await?;
         resolved.policies = String::from_utf8(bytes).map_err(|_| ConfigError::PolicyNotUtf8 {
             path: policies_path,
         })?;
@@ -700,8 +761,13 @@ async fn load_directory(
     expected_uid: u32,
     mode: LoadMode<'_>,
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
-    let fragments = fragments::scan_directory(&directory, expected_uid, FRAGMENT_EXTENSION)?;
-    let policy_files = fragments::scan_directory(&directory, expected_uid, POLICY_EXTENSION)?;
+    let [fragments, policy_files]: [Vec<PathBuf>; 2] = fragments::scan_recognised(
+        &directory,
+        expected_uid,
+        &[FRAGMENT_EXTENSION, POLICY_EXTENSION],
+    )?
+    .try_into()
+    .expect("one group per requested extension");
     let first = fragments
         .first()
         .cloned()
@@ -711,12 +777,19 @@ async fn load_directory(
     let mut parsed = Vec::with_capacity(fragments.len());
     for path in fragments {
         let bytes = read_owner_only(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-        let mapping = serde_yaml::from_slice::<serde_yaml::Mapping>(&bytes).map_err(|source| {
-            ConfigError::DecodeFragment {
-                path: path.clone(),
-                source,
+        let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+            Ok(mapping) => mapping,
+            Err(YamlError::Expansion { budget }) => {
+                return Err(ConfigError::Expansion { path, budget });
             }
-        })?;
+            Err(YamlError::Syntax(source)) => {
+                let location = source.location();
+                return Err(ConfigError::DecodeFragment {
+                    line: location.as_ref().map(serde_yaml::Location::line),
+                    column: location.as_ref().map(serde_yaml::Location::column),
+                });
+            }
+        };
         parsed.push((path, mapping));
     }
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
@@ -729,7 +802,7 @@ async fn load_directory(
     let snapshot = ConfigSnapshot::from_mapping(&merged);
     let config = match serde_yaml::from_value::<BrokerdConfig>(serde_yaml::Value::Mapping(merged)) {
         Ok(config) => config,
-        Err(source) => return Err(later(ConfigError::Decode { source }, refusal)),
+        Err(source) => return Err(later(ConfigError::decode(source), refusal)),
     };
     if config.policies_path.is_some() {
         return Err(later(ConfigError::PoliciesPathInDirectory, refusal));
@@ -771,6 +844,66 @@ async fn load_directory(
     Ok((resolved, refusal))
 }
 
+async fn read_config_source(
+    path: &Path,
+    expected_uid: u32,
+    maximum: usize,
+) -> Result<Vec<u8>, ConfigError> {
+    if let Some(bytes) =
+        read_broker_source(path, expected_uid, maximum, Projection::resolve).await?
+    {
+        return Ok(bytes);
+    }
+    read_owner_only(path, expected_uid, maximum).await
+}
+
+fn projected_entry(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::read_link(path).ok()?;
+    let name = path.file_name()?;
+    let alias = Path::new(".@live").join(name);
+    if link == alias {
+        return Some(path.with_file_name(alias));
+    }
+    (link == Path::new("..data").join(name) || Projection::is_claimed(path))
+        .then(|| path.to_path_buf())
+}
+
+pub(crate) async fn read_broker_source(
+    path: &Path,
+    expected_uid: u32,
+    maximum: usize,
+    resolve: impl FnOnce(&Path, u32) -> Result<Projection, ProjectionError> + Send + 'static,
+) -> Result<Option<Vec<u8>>, ConfigError> {
+    let owned = path.to_path_buf();
+    offload(move || read_broker_source_with(&owned, expected_uid, maximum, resolve))
+        .await
+        .map_err(|join| ConfigError::Read {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        })?
+}
+
+fn read_broker_source_with(
+    path: &Path,
+    expected_uid: u32,
+    maximum: usize,
+    resolve: impl FnOnce(&Path, u32) -> Result<Projection, ProjectionError>,
+) -> Result<Option<Vec<u8>>, ConfigError> {
+    let Some(entry) = projected_entry(path) else {
+        return Ok(None);
+    };
+    let projection = resolve(&entry, expected_uid)?;
+    let bytes = read_trusted_file(
+        projection.target(),
+        projection.owner(),
+        FileTier::NotWorldWritable,
+        maximum,
+    )
+    .map_err(|error| trusted_read_error(path, error))?;
+    projection.confirm()?;
+    Ok(Some(bytes))
+}
+
 async fn read_owner_only(
     path: &Path,
     expected_uid: u32,
@@ -787,14 +920,12 @@ pub(crate) async fn read_not_world_writable(
     maximum: usize,
 ) -> Result<Vec<u8>, FileHygieneError> {
     let owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        read_trusted_file(&owned, expected_uid, FileTier::NotWorldWritable, maximum)
-    })
-    .await
-    .map_err(|join| FileHygieneError::Io {
-        path: path.to_path_buf(),
-        source: io::Error::other(join),
-    })?
+    offload(move || read_trusted_file(&owned, expected_uid, FileTier::NotWorldWritable, maximum))
+        .await
+        .map_err(|join| FileHygieneError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        })?
 }
 
 #[expect(
@@ -834,9 +965,6 @@ fn resolve_future_path(path: PathBuf) -> Result<PathBuf, ConfigError> {
     Ok(parent.join(name))
 }
 
-/// Entries are scanned in filename order deliberately: the registry builds its capability route
-/// table in load order, so an unsorted scan would make identical directories disagree about which
-/// provider claims a duplicate capability.
 fn expand_provider_entry(path: &Path, expected_uid: u32) -> Result<Vec<PathBuf>, ConfigError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -913,7 +1041,7 @@ async fn resolve(
     if config.identities.is_empty()
         && match mode {
             LoadMode::Boot | LoadMode::Reload { .. } => true,
-            LoadMode::Check => false,
+            LoadMode::Check | LoadMode::Diff => false,
         }
     {
         return Err(ConfigError::NoIdentities);
@@ -932,28 +1060,24 @@ async fn resolve(
     };
     let source = resolve_future_path(source)?;
     let socket_path = mode.runtime_path(resolve_path(config.socket_path), resolve_future_path)?;
-    let canonical = |path: Option<PathBuf>| {
-        path.map(|path| {
+    // Preserve the leaf so the map loader can verify a projection or apply O_NOFOLLOW.
+    let secret_map_path = config
+        .secret_map_path
+        .map(|path| mode.runtime_path(resolve_path(path), resolve_future_path))
+        .transpose()?;
+    let policies_path = config
+        .policies_path
+        .map(|path| {
             let unresolved = resolve_path(path);
+            if projected_entry(&unresolved).is_some() {
+                return resolve_future_path(unresolved);
+            }
             std::fs::canonicalize(&unresolved).map_err(|source| ConfigError::ResolvePath {
                 path: unresolved,
                 source,
             })
         })
-        .transpose()
-    };
-    let credentials_path = match mode {
-        LoadMode::Boot | LoadMode::Reload { .. } => canonical(config.credentials_path)?,
-        LoadMode::Check => config.credentials_path.map(resolve_path),
-    };
-    // The final path component is left uncanonicalized so the secret-map loader's O_NOFOLLOW check
-    // can actually reject a symlink, rather than being handed a target canonicalization already
-    // resolved away.
-    let secret_map_path = config
-        .secret_map_path
-        .map(|path| mode.runtime_path(resolve_path(path), resolve_future_path))
         .transpose()?;
-    let policies_path = canonical(config.policies_path)?;
     let storage = config
         .storage
         .map(|mut storage| {
@@ -971,6 +1095,9 @@ async fn resolve(
     let assets = config
         .assets
         .map(|mut assets| {
+            if assets.max_live_spools_per_invocation == 0 {
+                return Err(ConfigError::InvalidAssetSpoolLimit);
+            }
             assets.root_path = mode.runtime_path(resolve_path(assets.root_path), |path| {
                 dekopon_storage_host::resolve_storage_root_path(&path)
                     .map_err(|source| ConfigError::AssetsPath { source })
@@ -991,30 +1118,42 @@ async fn resolve(
             .validate(&storage.limits)
             .map_err(|_| ConfigError::InvalidChatMemory)?;
     }
+    let mut managed_set_validation_skipped = false;
     let managed_provider_paths = config
         .provider_set
         .map(|managed| {
-            let canonical = |unresolved: PathBuf| {
-                std::fs::canonicalize(&unresolved).map_err(|source| ConfigError::ResolvePath {
-                    path: unresolved,
-                    source,
-                })
+            let lock_path = resolve_path(managed.lock_path);
+            let store_path = resolve_path(managed.store_path);
+            managed_set_validation_skipped = match mode {
+                LoadMode::Diff => managed_artifacts_absent(&lock_path, &store_path)?,
+                LoadMode::Boot | LoadMode::Reload { .. } | LoadMode::Check => false,
+            };
+            let provider_path = |unresolved| match mode {
+                LoadMode::Check => Ok(unresolved),
+                LoadMode::Diff if managed_set_validation_skipped => Ok(unresolved),
+                LoadMode::Boot | LoadMode::Reload { .. } | LoadMode::Diff => {
+                    std::fs::canonicalize(&unresolved).map_err(|source| ConfigError::ResolvePath {
+                        path: unresolved,
+                        source,
+                    })
+                }
             };
             let lock_path = match mode {
                 LoadMode::Reload {
                     provider_lock: Some(lock),
                     ..
                 } => lock.path.clone(),
-                LoadMode::Boot | LoadMode::Reload { .. } | LoadMode::Check => {
-                    mode.runtime_path(resolve_path(managed.lock_path), canonical)?
+                LoadMode::Boot | LoadMode::Reload { .. } | LoadMode::Check | LoadMode::Diff => {
+                    provider_path(lock_path)?
                 }
             };
-            let store_path = mode.runtime_path(resolve_path(managed.store_path), canonical)?;
+            let store_path = provider_path(store_path)?;
             Ok::<_, ConfigError>((lock_path, store_path))
         })
         .transpose()?;
     let (locked_providers, provider_lock) = match (&managed_provider_paths, mode) {
         (None, _) | (Some(_), LoadMode::Check) => (None, None),
+        (Some(_), LoadMode::Diff) if managed_set_validation_skipped => (None, None),
         (
             Some(_),
             LoadMode::Reload {
@@ -1029,11 +1168,14 @@ async fn resolve(
             },
             provider_lock.cloned(),
         ),
-        (Some((lock_path, store_path)), LoadMode::Boot) => {
+        (Some((lock_path, store_path)), LoadMode::Boot | LoadMode::Diff) => {
             let (sources, digest) =
                 provider_manager::load_locked_digest(lock_path, store_path, expected_uid)
                     .await
-                    .map_err(|source| ConfigError::ProviderLock { source })?;
+                    .map_err(|source| ConfigError::ProviderLock {
+                        path: lock_path.as_path().into(),
+                        source,
+                    })?;
             (
                 Some(sources),
                 Some(LoadedLock {
@@ -1074,15 +1216,13 @@ async fn resolve(
     }
     let require_providers = match mode {
         LoadMode::Boot => true,
+        LoadMode::Diff => !managed_set_validation_skipped,
         LoadMode::Reload { .. } | LoadMode::Check => managed_provider_paths.is_none(),
     };
     if providers.is_empty() && require_providers {
         return Err(ConfigError::NoProviders);
     }
     let mut reserved = vec![source.clone(), socket_path.clone()];
-    if let Some(credentials_path) = &credentials_path {
-        reserved.push(credentials_path.clone());
-    }
     if let Some(secret_map_path) = &secret_map_path {
         reserved.push(secret_map_path.clone());
     }
@@ -1172,7 +1312,7 @@ async fn resolve(
         let kinds = entry
             .subjects
             .iter()
-            .map(ExternalSubject::kind)
+            .map(Subject::principal_kind)
             .collect::<BTreeSet<_>>();
         if kinds.len() > 1 {
             mixed_principals.push(principal.clone());
@@ -1200,7 +1340,7 @@ async fn resolve(
             return Err(ConfigError::InvalidHttpsConfiguration);
         }
         match mode {
-            LoadMode::Check => continue,
+            LoadMode::Check | LoadMode::Diff => continue,
             LoadMode::Boot | LoadMode::Reload { .. } => {}
         }
         let metadata =
@@ -1331,11 +1471,11 @@ async fn resolve(
         source,
         snapshot: ConfigSnapshot::default(),
         socket_path,
-        credentials_path,
         secret_map_path,
         providers,
         locked_providers,
         provider_lock,
+        managed_set_validation_skipped,
         strict: config.strict,
         identities: config.identities,
         principals: config.principals,
@@ -1344,6 +1484,7 @@ async fn resolve(
         policies: String::new(),
         capabilities: config.capabilities,
         host_limits,
+        compile_on_load: config.compile_on_load,
         host_options: BrokerHostOptions {
             cwasm_dir: managed_provider_paths
                 .as_ref()
@@ -1351,7 +1492,7 @@ async fn resolve(
                     !config.compile_on_load
                         && match mode {
                             LoadMode::Boot | LoadMode::Reload { .. } => true,
-                            LoadMode::Check => false,
+                            LoadMode::Check | LoadMode::Diff => false,
                         }
                 })
                 .map(|(_, store)| store.join("cwasm")),
@@ -1374,8 +1515,28 @@ async fn resolve(
     })
 }
 
+fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool, ConfigError> {
+    let paths = [lock_path, store_path];
+    let metadata = paths.map(std::fs::symlink_metadata);
+    if metadata
+        .iter()
+        .all(|result| matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound))
+    {
+        return Ok(true);
+    }
+    for (path, result) in paths.into_iter().zip(metadata) {
+        result.map_err(|source| ConfigError::ResolvePath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(false)
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error(transparent)]
+    Projection(#[from] ProjectionError),
     #[error("could not determine the current directory")]
     CurrentDirectory {
         #[source]
@@ -1399,13 +1560,23 @@ pub enum ConfigError {
     },
     #[error("broker configuration is {length} bytes; maximum is {maximum}")]
     TooLarge { length: u64, maximum: usize },
-    #[error("broker configuration is not strict valid YAML/JSON")]
+    #[error(
+        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
+        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
+        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
+    )]
     Decode {
-        #[source]
-        source: serde_yaml::Error,
+        line: Option<usize>,
+        column: Option<usize>,
     },
     #[error("secret map references could not be decoded: {diagnostic}")]
     SecretMapDecode { diagnostic: String },
+    #[error("secret map YAML aliases expand past the {budget}-byte decode budget")]
+    SecretMapExpansion { budget: usize },
+    #[error(
+        "broker configuration {path} has YAML aliases that expand past the {budget}-byte decode budget"
+    )]
+    Expansion { path: PathBuf, budget: usize },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("configured socket path has no file name")]
@@ -1422,6 +1593,7 @@ pub enum ConfigError {
     MixedProviderSources,
     #[error("managed provider lock or store is invalid")]
     ProviderLock {
+        path: Box<Path>,
         #[source]
         source: provider_manager::ProviderManagerError,
     },
@@ -1460,11 +1632,14 @@ pub enum ConfigError {
     PoliciesPathInDirectory,
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
-    #[error("configuration fragment {path} is not strict valid YAML")]
+    #[error(
+        "broker configuration is not strict valid YAML/JSON (line {}, column {})",
+        line.map_or_else(|| "unknown".to_owned(), |line| line.to_string()),
+        column.map_or_else(|| "unknown".to_owned(), |column| column.to_string())
+    )]
     DecodeFragment {
-        path: PathBuf,
-        #[source]
-        source: serde_yaml::Error,
+        line: Option<usize>,
+        column: Option<usize>,
     },
     #[error(transparent)]
     Fragments(#[from] FragmentError),
@@ -1508,6 +1683,8 @@ pub enum ConfigError {
     },
     #[error("assets.rootPath must not overlap broker files, provider storage or provider paths")]
     AssetsStateCollision,
+    #[error("assets.maxLiveSpoolsPerInvocation must be positive")]
+    InvalidAssetSpoolLimit,
     #[error("could not safely resolve a configured provider storage path")]
     StoragePath {
         #[source]
@@ -1535,18 +1712,132 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    fn yaml(path: &Path, error: YamlError) -> Self {
+        match error {
+            YamlError::Syntax(source) => Self::decode(source),
+            YamlError::Expansion { budget } => Self::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            },
+        }
+    }
+
+    fn decode(source: serde_yaml::Error) -> Self {
+        let location = source.location();
+        Self::Decode {
+            line: location.as_ref().map(serde_yaml::Location::line),
+            column: location.as_ref().map(serde_yaml::Location::column),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn alias_bomb() -> String {
+    format!(
+        "anchor: &a {}\ncopies: [{}*a]\n",
+        "x".repeat(300 * 1024),
+        "*a,".repeat(230_000)
+    )
+}
+
 #[cfg(test)]
 mod secret_map_reference_tests {
     use super::*;
+
+    #[test]
+    fn an_alias_bomb_secret_map_reference_is_refused_as_expansion() {
+        let error = ConfigSnapshot::default()
+            .record_authority_references(Some(alias_bomb().as_bytes()))
+            .expect_err("alias bomb");
+        assert!(matches!(error, ConfigError::SecretMapExpansion { .. }));
+    }
 
     #[test]
     fn invalid_reference_yaml_does_not_echo_a_token_shaped_value() {
         let sentinel = "sensitive-token-in-invalid-map-reference";
         let bytes = format!("source: [{{invalid: {sentinel}}}");
         let error = ConfigSnapshot::default()
-            .record_authority_references(None, Some(bytes.as_bytes()))
+            .record_authority_references(Some(bytes.as_bytes()))
             .expect_err("invalid YAML");
         assert!(matches!(error, ConfigError::SecretMapDecode { .. }));
         assert!(!dekopon_core::error_chain(&error).contains(sentinel));
+    }
+}
+
+#[cfg(test)]
+mod decode_diagnostic_tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use super::*;
+
+    fn owner_only(path: &Path, contents: &str) {
+        fs::write(path, contents).expect("write fixture");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure fixture");
+    }
+
+    async fn refusal(path: &Path) -> ConfigError {
+        load_in(path, crate::socket::current_uid(), LoadMode::Check)
+            .await
+            .expect_err("malformed configuration")
+    }
+
+    async fn single_file(contents: &str) -> ConfigError {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("brokerd.yaml");
+        owner_only(&path, contents);
+        refusal(&path).await
+    }
+
+    async fn directory(fragments: &[(&str, &str)]) -> ConfigError {
+        let directory = tempfile::tempdir().expect("temp dir");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("secure directory");
+        for (name, contents) in fragments {
+            owner_only(&directory.path().join(name), contents);
+        }
+        refusal(directory.path()).await
+    }
+
+    #[tokio::test]
+    async fn decode_refusals_keep_only_their_location() {
+        let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
+        assert!(matches!(
+            single_file(&format!("{base}strict: \"open\n")).await,
+            ConfigError::Decode {
+                line: Some(4),
+                column: Some(1)
+            }
+        ));
+        assert!(matches!(
+            single_file(&format!("{base}strict: maybe\n")).await,
+            ConfigError::Decode {
+                line: Some(3),
+                column: Some(9)
+            }
+        ));
+        assert!(matches!(
+            directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: \"open\n")]).await,
+            ConfigError::DecodeFragment {
+                line: Some(2),
+                column: Some(1)
+            }
+        ));
+        assert!(matches!(
+            directory(&[("00-base.yaml", base), ("10-bad.yaml", "strict: maybe\n")]).await,
+            ConfigError::Decode {
+                line: None,
+                column: None
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_alias_bomb_fragment_is_refused_before_it_expands() {
+        let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
+        assert!(matches!(
+            directory(&[("00-base.yaml", base), ("10-bomb.yaml", &alias_bomb())]).await,
+            ConfigError::Expansion { path, .. } if path.ends_with("10-bomb.yaml")
+        ));
     }
 }

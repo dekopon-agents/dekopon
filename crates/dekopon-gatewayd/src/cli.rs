@@ -33,6 +33,8 @@ pub struct Cli {
     /// Private KEY=VALUE file loaded before serving; options and inherited variables win.
     #[arg(long, value_name = "PATH")]
     pub env_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub log: dekopon_telemetry::LogFileArgs,
     /// Operator command; absent means serve the gateway.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -41,6 +43,8 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Print the versioned gateway control OpenAPI contract
+    ControlOpenapi,
     /// Manage model-account authentication without starting the gateway.
     Auth(AuthOptions),
     /// Run startup validation on a configuration without serving: the broker is never contacted,
@@ -65,7 +69,14 @@ pub struct CheckArgs {
     /// its parsed settings differ. Without it, every model is probed.
     #[arg(long, value_name = "CONFIG", requires = "probe")]
     pub against: Option<PathBuf>,
-    /// Render problems and warnings as a table or JSON.
+    #[arg(
+        long,
+        value_name = "PREVIOUS",
+        conflicts_with_all = ["probe", "against"],
+        help = "Compare reload dispositions against a previous configuration. Exit 0 if no restart is needed, 3 if a restart is required, or 1 on load or classification failure."
+    )]
+    pub diff: Option<PathBuf>,
+    /// Render the check or diff as a table or JSON.
     #[arg(long, value_enum, default_value_t = CheckFormat::Table, value_name = "FORMAT")]
     pub output: CheckFormat,
 }
@@ -74,9 +85,11 @@ pub struct CheckArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 #[value(rename_all = "lower")]
 pub enum CheckFormat {
-    /// One line per problem or warning.
+    #[value(help = "One line per problem, warning, or changed category.")]
     Table,
-    /// `{ "ok", "problems", "warnings" }`.
+    #[value(
+        help = r#"Check returns "ok", "problems", and "warnings". Diff returns "restart_required" and "swap"."#
+    )]
     Json,
 }
 
@@ -212,15 +225,10 @@ pub enum ExportFormat {
     Raw,
 }
 
-/// Validates a Kubernetes object name as an RFC 1123 DNS subdomain.
-///
-/// The API server would reject a bad name anyway, but only after the manifest — and the credential
-/// inside it — had already been printed and piped somewhere.
 fn dns_subdomain(value: &str) -> Result<String, String> {
     dns_name(value, 253, true)
 }
 
-/// Validates a namespace as an RFC 1123 DNS label, which is a subdomain without dots.
 fn dns_label(value: &str) -> Result<String, String> {
     dns_name(value, 63, false)
 }

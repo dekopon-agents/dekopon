@@ -1,6 +1,6 @@
 use crate::{
     StorageEvidence, StorageGrant, StorageHostError,
-    key::{DOMAIN_LOGICAL_PATH, DOMAIN_OPERATION_EVIDENCE, commitment, token},
+    key::{DOMAIN_OPERATION_EVIDENCE, commitment, logical_path_token},
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, deadline_after, lock_exclusive, logical_file},
     quota::{QuotaLedger, Reservation},
@@ -15,7 +15,6 @@ use std::{
 };
 #[derive(Clone, Debug)]
 pub(crate) struct FileEntry {
-    /// Bounded working bytes, authoritative only while `loaded` is true.
     pub(crate) data: Option<Vec<u8>>,
     pub(crate) loaded: bool,
     exists: bool,
@@ -165,8 +164,6 @@ impl StorageHandle {
         })
     }
 
-    /// Corruption found here signals a race with a writer that skipped the leases this generation
-    /// was already validated under.
     fn open_generation(
         grant: &StorageGrant,
     ) -> Result<(File, Usage, BTreeSet<String>), StorageHostError> {
@@ -298,13 +295,10 @@ impl StorageHandle {
 
     pub(crate) fn logical_token(&self, name: &str) -> Result<String, StorageHostError> {
         Self::validate_name(name)?;
-        Ok(token(
-            DOMAIN_LOGICAL_PATH,
-            &[
-                self.namespace.base_token.as_bytes(),
-                self.namespace.generation_token.as_bytes(),
-                name.as_bytes(),
-            ],
+        Ok(logical_path_token(
+            &self.namespace.base_token,
+            &self.namespace.generation_token,
+            name,
         ))
     }
 
@@ -733,12 +727,12 @@ mod tests {
                 StorageAccess::ReadWrite,
                 StorageScope::PrivateConversation,
                 "reviewer".parse().expect("agent"),
-                "slack.t0123abc.u9xyz".parse().expect("subject"),
+                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "scientist-slack",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                ContinuityPolicy::Stable,
+                ContinuityPolicy::Relaxed,
                 b"authority".to_vec(),
             ))
             .expect("grant");

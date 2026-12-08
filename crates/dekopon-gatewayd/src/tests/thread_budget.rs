@@ -49,11 +49,11 @@ async fn a_job_at_the_shell_thread_cap_is_refused_without_a_row_or_permit() {
     let runner = with_thread_cap(runner(broker, ModelScript::new([]), 1), 1);
     let inbound = message("job");
     let owner = crate::jobs::JobOwner::of(&inbound);
-    let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config()).agent).unwrap();
+    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
     let mut notices = runner.jobs.take_notices();
     let held = runner.shell_threads.reserve::<1>().unwrap();
     let refusal = runner.jobs.admit(
-        owner.clone(),
+        (owner.clone(), inbound.received_at.into_std()),
         anchor,
         None,
         Arc::from("true"),
@@ -83,7 +83,7 @@ async fn a_tick_at_the_shell_thread_cap_is_refused_without_holding_admission() {
     let store = wakes::wake_store(directory.path());
     let now = std::time::SystemTime::now();
     let inbound = wakes::slack_message("tick");
-    let anchor = crate::wake::Anchor::from_inbound(&inbound, &route(model_config()).agent).unwrap();
+    let anchor = crate::wake::Anchor::from_inbound(&inbound, &journal_route()).unwrap();
     let id = store
         .register(
             anchor,
@@ -149,12 +149,12 @@ async fn a_panicking_job_returns_its_thread_permit_and_its_owner_observes_panick
     let runner = with_thread_cap(runner(broker, ModelScript::new([]), 1), 1);
     let inbound = message("panic");
     let owner = crate::jobs::JobOwner::of(&inbound);
-    let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config()).agent).unwrap();
+    let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
     let mut notices = runner.jobs.take_notices();
     let crate::jobs::Admitted { run, thread, .. } = runner
         .jobs
         .admit(
-            owner.clone(),
+            (owner.clone(), inbound.received_at.into_std()),
             anchor,
             None,
             Arc::from("panic fixture"),
@@ -167,9 +167,10 @@ async fn a_panicking_job_returns_its_thread_permit_and_its_owner_observes_panick
             panic!("job thread panicked");
         })
         .unwrap();
-    assert!(
-        matches!(result.await.unwrap(), Err(crate::session::TaskFailure::Panicked { cause }) if cause == "job thread panicked")
-    );
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(dekopon_core::TaskOutcome::Panicked)
+    ));
     let rows = runner.jobs.list(&owner);
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -232,7 +233,7 @@ async fn shutdown_joins_admitted_threads_even_after_their_callers_are_cancelled(
 async fn a_cancelled_session_task_keeps_its_cancelled_category() {
     let task = tokio::spawn(std::future::pending::<()>());
     task.abort();
-    let failure = crate::session::TaskFailure::from(task.await.unwrap_err());
-    assert!(matches!(failure, crate::session::TaskFailure::Cancelled));
+    let failure = dekopon_core::TaskOutcome::from_join_error(task.await.unwrap_err());
+    assert!(matches!(failure, dekopon_core::TaskOutcome::Cancelled));
     assert_eq!(failure.category(), "cancelled");
 }

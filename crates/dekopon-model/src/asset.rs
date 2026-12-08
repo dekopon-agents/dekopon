@@ -12,7 +12,7 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 use thiserror::Error;
 
-pub const MAX_ATTACHMENT_BYTES: usize = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
+pub const MAX_ATTACHMENT_BYTES: usize = dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES;
 pub const MAX_STORED_ATTACHMENT_BYTES: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
@@ -70,8 +70,6 @@ struct Owner {
     len: usize,
 }
 
-/// Equality here means the same lease, not equal file contents, and reads always use the original
-/// descriptor rather than a path lookup.
 #[derive(Clone)]
 pub struct DiskBlob(Arc<Owner>);
 
@@ -135,8 +133,6 @@ impl DiskBlob {
         })
     }
 
-    /// Callers must separately enforce the decoded per-asset byte ceiling; this only checks the
-    /// stored representation length.
     pub fn from_descriptor(descriptor: OwnedFd, len: usize) -> Result<Self, BlobError> {
         if len > MAX_STORED_ATTACHMENT_BYTES {
             return Err(BlobError::TooLarge);
@@ -152,8 +148,6 @@ impl DiskBlob {
         })))
     }
 
-    /// The returned descriptor may be duplicated only because every consumer reads positionally; a
-    /// seek-based reader would race the shared file offset.
     pub fn descriptor(&self) -> Result<OwnedFd, BlobError> {
         let guard = self.0.file.lock();
         let file = guard.as_ref().ok_or(BlobError::Reclaimed)?;
@@ -212,20 +206,26 @@ impl DiskBlob {
     }
 
     pub fn read(&self) -> Result<Vec<u8>, BlobError> {
-        operation("read", self.len(), || {
-            let mut bytes = vec![0; self.len()];
+        self.read_prefix(self.len())
+    }
+
+    pub fn read_prefix(&self, limit: usize) -> Result<Vec<u8>, BlobError> {
+        let len = self.len().min(limit);
+        operation("read", len, || {
+            let mut bytes = vec![0; len];
             self.read_exact_at(&mut bytes, 0)?;
             Ok(bytes)
         })
     }
 }
 
-/// Implementors must authorize the resolution before pin() or touching retention; nothing in the
-/// trait itself enforces that order.
 pub trait BlobSource: Send + Sync {
     fn pin(&self) -> Result<DiskBlob, BlobError>;
     fn read(&self) -> Result<Vec<u8>, BlobError> {
         self.pin()?.read()
+    }
+    fn read_prefix(&self, limit: usize) -> Result<Vec<u8>, BlobError> {
+        self.pin()?.read_prefix(limit)
     }
 }
 
@@ -272,6 +272,9 @@ impl BlobReference {
                 .collect()
         });
         Ok(bytes)
+    }
+    pub fn read_prefix(&self, limit: usize) -> Result<Vec<u8>, BlobError> {
+        self.source.read_prefix(limit)
     }
     pub fn sha256(&self) -> Option<&str> {
         self.sha256.get().map(String::as_str)
@@ -426,7 +429,7 @@ mod tests {
     fn decoded_limit_matches_the_shared_contract() {
         assert_eq!(
             MAX_ATTACHMENT_BYTES,
-            dekopon_core::asset::MAX_DECODED_ASSET_BYTES
+            dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES
         );
     }
 

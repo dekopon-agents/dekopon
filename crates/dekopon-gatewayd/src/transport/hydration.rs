@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use dekopon_agent::attachment::GeneratedImage;
+use dekopon_agent::attachment::{AttachmentReference, GeneratedImage, MediaSendRefusal};
+use dekopon_core::OffloadTrace;
+use dekopon_core::offload;
 use dekopon_model::asset::BlobError;
 
 use super::TransportError;
@@ -11,16 +13,12 @@ pub(super) struct HydratedImage {
     pub bytes: Vec<u8>,
 }
 
-/// Dropping the returned future does not abort the blocking task, which still disposes its leases
-/// when IO finishes; an unpolled future is not covered by this guarantee.
 pub(super) fn hydrate_images(
     images: Vec<GeneratedImage>,
 ) -> impl Future<Output = Result<Vec<HydratedImage>, TransportError>> + Send {
     hydrate_images_with(0, images, GeneratedImage::into_bytes)
 }
 
-/// Reading everything up front would hold all attachments resident at once, so single-attachment
-/// transports read one at a time; only Discord's multipart post reads all at once.
 #[derive(Default)]
 pub(super) struct ImageQueue {
     images: VecDeque<GeneratedImage>,
@@ -37,17 +35,14 @@ impl ImageQueue {
 
     pub(super) async fn decoded_lengths(&mut self) -> Result<Vec<usize>, TransportError> {
         let taken = std::mem::take(&mut self.images);
-        let span = tracing::Span::current();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let task = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                span.in_scope(move || {
-                    let lengths = taken
-                        .iter()
-                        .map(GeneratedImage::decoded_len)
-                        .collect::<Result<Vec<_>, BlobError>>();
-                    (taken, lengths)
-                })
+        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+        let task = offload(move || {
+            trace.in_scope(move || {
+                let lengths = taken
+                    .iter()
+                    .map(GeneratedImage::decoded_len)
+                    .collect::<Result<Vec<_>, BlobError>>();
+                (taken, lengths)
             })
         });
         let (taken, lengths) = join(task.await)?;
@@ -67,6 +62,10 @@ impl ImageQueue {
         self.images.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.images.len()
+    }
+
     pub(super) async fn next(&mut self) -> Option<Result<(usize, HydratedImage), TransportError>> {
         let image = self.images.pop_front()?;
         let index = self.next;
@@ -81,24 +80,21 @@ impl ImageQueue {
     pub(super) async fn read_all(&mut self) -> Result<Vec<HydratedImage>, TransportError> {
         let taken = std::mem::take(&mut self.images);
         let first = self.next;
-        let span = tracing::Span::current();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let task = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                span.in_scope(move || {
-                    let read = taken
-                        .iter()
-                        .enumerate()
-                        .map(|(index, image)| {
-                            Ok(HydratedImage {
-                                filename: image.filename(first + index),
-                                media_type: image.media_type().to_owned(),
-                                bytes: image.bytes()?,
-                            })
+        let trace = OffloadTrace::capture(Some(tracing::Span::current()));
+        let task = offload(move || {
+            trace.in_scope(move || {
+                let read = taken
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| {
+                        Ok(HydratedImage {
+                            filename: image.filename(first + index),
+                            media_type: image.media_type().to_owned(),
+                            bytes: image.bytes()?,
                         })
-                        .collect::<Result<Vec<_>, BlobError>>();
-                    (taken, read)
-                })
+                    })
+                    .collect::<Result<Vec<_>, BlobError>>();
+                (taken, read)
             })
         });
         let (taken, read) = join(task.await)?;
@@ -107,17 +103,11 @@ impl ImageQueue {
     }
 }
 
-fn join<T>(joined: Result<T, tokio::task::JoinError>) -> Result<T, TransportError> {
+fn join<T>(joined: Result<T, dekopon_core::OffloadError>) -> Result<T, TransportError> {
     joined.map_err(|error| {
-        // Panic payloads may contain arbitrary text, so only the fixed reason string is kept, never
-        // the payload itself.
-        let reason = if error.is_panic() {
-            "panic"
-        } else {
-            "cancelled"
-        };
-        tracing::error!(reason, "gateway.hydration.failed");
-        TransportError::AttachmentTask { reason }
+        let outcome = dekopon_core::TaskOutcome::from(error);
+        tracing::error!(reason = outcome.category(), "gateway.hydration.failed");
+        TransportError::AttachmentTask { outcome }
     })
 }
 
@@ -126,27 +116,24 @@ fn hydrate_images_with(
     images: Vec<GeneratedImage>,
     mut read: impl FnMut(GeneratedImage) -> Result<Vec<u8>, BlobError> + Send + 'static,
 ) -> impl Future<Output = Result<Vec<HydratedImage>, TransportError>> + Send {
-    let span = tracing::Span::current();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let trace = OffloadTrace::capture(Some(tracing::Span::current()));
     let task = (!images.is_empty()).then(|| {
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                span.in_scope(move || {
-                    images
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, image)| {
-                            let filename = image.filename(first_index + index);
-                            let media_type = image.media_type().to_owned();
-                            let bytes = read(image)?;
-                            Ok(HydratedImage {
-                                filename,
-                                media_type,
-                                bytes,
-                            })
+        offload(move || {
+            trace.in_scope(move || {
+                images
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, image)| {
+                        let filename = image.filename(first_index + index);
+                        let media_type = image.media_type().to_owned();
+                        let bytes = read(image)?;
+                        Ok(HydratedImage {
+                            filename,
+                            media_type,
+                            bytes,
                         })
-                        .collect::<Result<Vec<_>, BlobError>>()
-                })
+                    })
+                    .collect::<Result<Vec<_>, BlobError>>()
             })
         })
     });
@@ -158,28 +145,26 @@ fn hydrate_images_with(
     }
 }
 
-pub(super) enum AcceptedTypes {
-    Files,
-    Photos,
-}
-pub(super) fn validate_types(
+pub(super) fn classify_media<T>(
     images: &[GeneratedImage],
-    accepted: AcceptedTypes,
-) -> Result<(), TransportError> {
+    classify: fn(AttachmentReference, &GeneratedImage) -> Result<T, MediaSendRefusal>,
+) -> Result<Vec<T>, TransportError> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            classify(image.attachment_reference(index), image).map_err(TransportError::from)
+        })
+        .collect()
+}
+
+pub(super) fn validate_file_types(images: &[GeneratedImage]) -> Result<(), TransportError> {
     for image in images {
         let label = image.media_type();
-        let valid =
-            !label.contains('*') && reqwest::multipart::Part::text("").mime_str(label).is_ok();
-        let allowed = match accepted {
-            AcceptedTypes::Files => valid,
-            AcceptedTypes::Photos => valid && matches!(label, "image/png" | "image/jpeg"),
-        };
-        if !allowed {
-            let accepted = match accepted {
-                AcceptedTypes::Files => "any concrete valid media type",
-                AcceptedTypes::Photos => "image/png, image/jpeg",
-            };
-            return Err(TransportError::AssetType { accepted });
+        if label.contains('*') || reqwest::multipart::Part::text("").mime_str(label).is_err() {
+            return Err(TransportError::AssetType {
+                accepted: "any concrete valid media type",
+            });
         }
     }
     Ok(())
@@ -188,8 +173,7 @@ pub(super) fn validate_types(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn file_and_photo_adapters_refuse_unsupported_labels_before_hydration() {
-        use super::{AcceptedTypes, validate_types};
+    fn file_adapters_refuse_invalid_or_wildcard_labels_before_hydration() {
         use dekopon_broker_protocol::AssetEncoding;
         use dekopon_model::asset::DiskBlob;
         for label in [
@@ -208,26 +192,14 @@ mod tests {
                 label.to_owned(),
                 AssetEncoding::Identity,
             )];
-            for (adapter, allowed, expected) in [
-                (
-                    AcceptedTypes::Files,
-                    !matches!(label, "" | "image/*" | "not a mime"),
-                    "any concrete valid media type",
-                ),
-                (
-                    AcceptedTypes::Photos,
-                    matches!(label, "image/png" | "image/jpeg"),
-                    "image/png, image/jpeg",
-                ),
-            ] {
-                match validate_types(&images, adapter) {
-                    Ok(()) => assert!(allowed, "{label} must be refused"),
-                    Err(TransportError::AssetType { accepted }) => {
-                        assert!(!allowed, "{label} must be accepted");
-                        assert_eq!(accepted, expected);
-                    }
-                    Err(error) => panic!("expected AssetType for {label}, got {error:?}"),
+            let allowed = !matches!(label, "" | "image/*" | "not a mime");
+            match super::validate_file_types(&images) {
+                Ok(()) => assert!(allowed, "{label} must be refused"),
+                Err(TransportError::AssetType { accepted }) => {
+                    assert!(!allowed, "{label} must be accepted");
+                    assert_eq!(accepted, "any concrete valid media type");
                 }
+                Err(error) => panic!("expected AssetType for {label}, got {error:?}"),
             }
         }
     }
@@ -470,7 +442,9 @@ mod tests {
             .unwrap();
         assert!(matches!(
             error,
-            TransportError::AttachmentTask { reason: "panic" }
+            TransportError::AttachmentTask {
+                outcome: dekopon_core::TaskOutcome::Panicked
+            }
         ));
         assert_eq!(error.category(), "attachment-task");
         assert!(error.to_string().contains("provider already executed"));

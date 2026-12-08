@@ -1,10 +1,11 @@
-use std::{borrow::Cow, fmt, ops::ControlFlow};
+use std::{borrow::Cow, fmt, num::NonZeroU32, ops::ControlFlow};
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
+use dekopon_core::AgentId;
 use dekopon_model_token_governor::ModelUsage;
 
 use crate::{error::InferenceError, stream::TurnEvent};
@@ -16,9 +17,6 @@ pub struct ModelTool {
     pub parameters: Value,
 }
 
-/// Debug and Serialize summarize bytes rather than rendering them, since every message here passes
-/// through the audit log and an embedded base64 screenshot there would be enormous,
-/// sender-supplied, and permanent.
 #[derive(Clone, PartialEq)]
 pub enum ContentPart {
     Text(String),
@@ -68,8 +66,6 @@ impl Serialize for ContentPart {
     }
 }
 
-/// MessageContent must stay serde untagged; tagging it would change the wire and audit-log shape of
-/// every existing record.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum MessageContent {
@@ -130,6 +126,8 @@ impl Serialize for DataUrl<'_> {
         serializer.collect_str(self)
     }
 }
+
+pub const DEFAULT_MAX_OUTPUT_TOKENS: NonZeroU32 = NonZeroU32::new(32_768).unwrap();
 
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
@@ -231,7 +229,6 @@ impl ModelMessage {
         }
     }
 
-    /// Request-size estimate in bytes; journal slices count by their lengths and are never read.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         match self {
@@ -434,6 +431,10 @@ impl ModelKey {
         self
     }
 
+    pub fn upstream(&self) -> &str {
+        &self.upstream.0
+    }
+
     pub fn reported(&self) -> Option<&str> {
         self.reported.as_ref().map(|model| model.0.as_str())
     }
@@ -593,17 +594,37 @@ impl fmt::Debug for AssistantTurn {
     }
 }
 
-/// Passed per request rather than stored on the client, since gateway sessions share a pooled
-/// client and a value captured in a constructor would silently mislabel every later conversation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompletionOptions {
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
+    stable_system: Option<usize>,
+    pub(crate) session: Option<CompletionSession>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CompletionSession {
+    pub(crate) agent: AgentId,
+    pub(crate) conversation_id: String,
+    pub(crate) conversation_kind: &'static str,
 }
 
 impl CompletionOptions {
-    /// This is a cache-routing hint only, not an access-control boundary; the full conversation is
-    /// still sent and an endpoint that ignores it returns the same answer at full price.
+    #[must_use]
+    pub fn with_session(
+        mut self,
+        agent: AgentId,
+        conversation_id: impl Into<String>,
+        conversation_kind: &'static str,
+    ) -> Self {
+        self.session = Some(CompletionSession {
+            agent,
+            conversation_id: conversation_id.into(),
+            conversation_kind,
+        });
+        self
+    }
+
     #[must_use]
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
@@ -626,6 +647,17 @@ impl CompletionOptions {
     pub const fn stable_prefix(&self) -> Option<usize> {
         self.stable_prefix
     }
+
+    #[must_use]
+    pub const fn with_stable_system(mut self, messages: usize) -> Self {
+        self.stable_system = Some(messages);
+        self
+    }
+
+    #[must_use]
+    pub const fn stable_system(&self) -> Option<usize> {
+        self.stable_system
+    }
 }
 
 pub trait ChatModel: Send + Sync {
@@ -633,8 +665,6 @@ pub trait ChatModel: Send + Sync {
         ModelKey::new(Backend::OpenAiCompatible, "portable")
     }
 
-    /// Returning ControlFlow::Break from on_event cancels only the local exchange; it never
-    /// guarantees the pooled connection itself closes.
     fn complete(
         &self,
         messages: &[ModelMessage],
@@ -649,8 +679,6 @@ pub fn assistant_message(turn: &AssistantTurn) -> ModelMessage {
     ModelMessage::assistant(turn)
 }
 
-/// Sized large enough for a typical OpenAI-shaped error object but small enough that an endpoint
-/// answering with an HTML error page can't push a megabyte into a log line.
 pub(crate) const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
 
 pub(crate) fn sanitize_diagnostic(value: &str) -> String {

@@ -1,6 +1,3 @@
-//! Wire requests carry no trusted identity; the server derives authenticated context from OS peer
-//! credentials before dispatching them.
-
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![cfg_attr(
@@ -27,6 +24,12 @@ mod conversation;
 #[cfg(unix)]
 mod descriptor;
 #[cfg(unix)]
+mod send_gate;
+#[cfg(unix)]
+pub use send_gate::{SendDecision, SendGate};
+pub mod gateway_control;
+mod grant;
+#[cfg(unix)]
 pub use descriptor::DescriptorStream;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -40,11 +43,12 @@ use conversation::{
     canonical_signed_decimal, canonical_slack_timestamp, canonical_unsigned_decimal,
 };
 use dekopon_core::{
-    AgentId, CapabilityId, ExternalSubject, InvocationId, PrincipalId, ProviderId,
+    AgentId, AttestedSubject, CapabilityId, InvocationId, PrincipalId, ProviderId,
     SecretUseProposal, TraceId, TraceIdError, TransportId,
 };
 use dekopon_provider_sdk::ProviderCapability;
-pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure};
+pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
+pub use grant::{Grant, GrantId, PlanReading, Tally, UsageClasses};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
@@ -53,6 +57,8 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(unix)]
+use dekopon_core::Backoff;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
@@ -84,12 +90,8 @@ impl SessionRefusal {
 }
 
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
-/// Nothing executed for this failure, so the same work may safely be resubmitted under a fresh
-/// invocation identifier.
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
 
-/// The external effect may already have happened, so the request must never be resubmitted; the
-/// audit log is the only record of it.
 pub const ERROR_OUTCOME_UNAUDITED: &str = "outcome-unaudited";
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
 pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
@@ -97,8 +99,6 @@ pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
 pub const ERROR_STORAGE_CORRUPT: &str = "storage-corrupt";
 pub const ERROR_STORAGE_IO: &str = "storage-io";
 
-/// Nothing executed, but a full audit log cannot be fixed by a new identifier, so clients must not
-/// retry automatically.
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -109,8 +109,6 @@ pub enum ProtocolVersion {
     V1Alpha3,
 }
 
-/// This field is untrusted and reaches only telemetry and audit correlation; it is never an
-/// authorization or routing input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraceParent {
     trace: TraceId,
@@ -246,18 +244,12 @@ pub enum TraceParentError {
     ZeroParentId,
 }
 
-/// Actor and principal are deliberately absent here; the server derives them from transport
-/// identity, not client input. The principal a `Capabilities` answer names is display-only.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct InvocationRequest {
     pub id: InvocationId,
     pub capability: CapabilityId,
-    /// This field is untrusted and mandatory; a malformed value fails decoding rather than
-    /// defaulting, since an invalid trace is worse than refusing the frame.
     pub trace_parent: TraceParent,
-    /// This field is proposal data only, never a credential or bearer grant, and providers never
-    /// receive it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_use: Option<SecretUseProposal>,
     pub input: Value,
@@ -403,7 +395,7 @@ where
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Attestation {
-    pub subject: ExternalSubject,
+    pub subjects: AttestedSubject,
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ChatScopeClaim>,
@@ -419,9 +411,9 @@ impl fmt::Debug for Attestation {
 
 impl Attestation {
     #[must_use]
-    pub const fn for_subject(subject: ExternalSubject, agent: AgentId) -> Self {
+    pub const fn for_subject(subjects: AttestedSubject, agent: AgentId) -> Self {
         Self {
-            subject,
+            subjects,
             agent,
             scope: None,
             invocation: None,
@@ -429,9 +421,13 @@ impl Attestation {
     }
 
     #[must_use]
-    pub const fn for_chat(subject: ExternalSubject, agent: AgentId, scope: ChatScopeClaim) -> Self {
+    pub const fn for_chat(
+        subjects: AttestedSubject,
+        agent: AgentId,
+        scope: ChatScopeClaim,
+    ) -> Self {
         Self {
-            subject,
+            subjects,
             agent,
             scope: Some(scope),
             invocation: None,
@@ -446,7 +442,6 @@ impl Attestation {
         }
     }
 
-    /// This checks structure only; it consults no grant and decides nothing about authority.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
         self.scope.as_ref().is_none_or(ChatScopeClaim::is_bounded)
@@ -458,8 +453,6 @@ impl Attestation {
     }
 }
 
-/// The tagged shape stops one transport's identifier from being replayed as another's; scope is
-/// checked against the attested chat scope first.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -1057,10 +1050,11 @@ pub enum RunOutcome {
 
 pub const MAX_ASSET_ROWS: usize = MAX_ASSET_DESCRIPTORS;
 pub const MAX_ASSET_DESCRIPTORS: usize = 5;
+pub const MAX_DECODED_INPUT_BYTES: usize =
+    MAX_ASSET_DESCRIPTORS * dekopon_core::asset::MAX_DECODED_DOCUMENT_BYTES;
 pub const MAX_STREAM_DESCRIPTORS: usize = 2;
 pub const MAX_DESCRIPTORS_PER_FRAME: usize = 8;
 
-/// Which stream ends follow an Invoke frame's asset descriptors: stdin when piped, then stdout.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StreamDescriptors {
@@ -1074,7 +1068,6 @@ impl StreamDescriptors {
     }
 }
 
-/// What an Upcall frame's child reads as stdin, and so which descriptors follow its stdout.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpcallStdin {
@@ -1101,8 +1094,6 @@ impl UpcallStdin {
     }
 }
 
-/// An Upcall frame's descriptors in wire order, owned from receipt: the child's stdout write end,
-/// then its stdin read end unless the child reads none.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct UpcallStreams {
@@ -1166,7 +1157,6 @@ fn stream_socket(descriptor: OwnedFd) -> Result<OwnedFd, ProtocolError> {
     }
 }
 
-/// An invocation's stream ends: stdin when something is piped in, and stdout.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct Streams {
@@ -1183,8 +1173,6 @@ impl Streams {
         }
     }
 
-    /// Splits stream ends off the tail of a received Invoke frame's descriptors, leaving the
-    /// asset descriptors in place.
     pub fn split_from(
         descriptors: &mut Vec<OwnedFd>,
         shape: StreamDescriptors,
@@ -1217,6 +1205,24 @@ pub struct AssetRow {
     pub bytes: Option<u64>,
     pub origin: String,
     pub sent: bool,
+    // Some, even empty, says the gateway can retain a derivation of this asset's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<Vec<DerivedAsset>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Derivation {
+    pub source: u64,
+    pub key: String,
+    pub stdout: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DerivedAsset {
+    pub id: u64,
+    pub derivation: Derivation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1234,6 +1240,8 @@ pub struct NewAsset {
     pub encoding: AssetEncoding,
     pub bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation: Option<Derivation>,
 }
 
 #[cfg(unix)]
@@ -1436,7 +1444,6 @@ pub enum GenerationOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameLimits {
     pub max_frame_bytes: usize,
-    /// Bounds a frame once its first byte is readable; an invocation parked on a child or on stdio is bounded by hangup and cancellation instead.
     pub io_timeout: Duration,
 }
 
@@ -1466,8 +1473,6 @@ impl FrameLimits {
 const FRAME_PREFIX_BYTES: usize = 4;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Allocation follows bytes that actually arrive rather than the peer's claimed length, so a
-/// stalling peer holds one chunk, not a whole frame's memory.
 pub async fn read_frame<R, T>(reader: &mut R, limits: FrameLimits) -> Result<T, ProtocolError>
 where
     R: AsyncRead + Unpin,
@@ -1504,8 +1509,6 @@ where
     serde_json::from_slice(&bytes).map_err(|source| ProtocolError::Deserialize { source })
 }
 
-/// Growth reserves one chunk at a time and stops exactly at length, avoiding the overshoot a
-/// doubling strategy causes on large frames.
 async fn read_payload<R>(reader: &mut R, length: usize) -> Result<Vec<u8>, ReadFrameError>
 where
     R: AsyncRead + Unpin,
@@ -1744,12 +1747,68 @@ pub struct BrokerClient {
     expected_server_uid: u32,
     limits: FrameLimits,
     connect_window: Duration,
+    send_gate: Option<SendGate>,
 }
 
 #[cfg(unix)]
 const CONNECT_BACKOFF: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const MAX_CONNECT_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const CONNECT_JITTER_MS: u64 = 50;
+
+#[cfg(unix)]
+fn connect_backoff() -> Backoff {
+    Backoff::new(
+        CONNECT_BACKOFF,
+        MAX_CONNECT_BACKOFF,
+        Duration::from_millis(CONNECT_JITTER_MS),
+    )
+}
+
+#[cfg(unix)]
+fn connect_retry_delay(backoff: &mut Backoff, jitter: Duration, remaining: Duration) -> Duration {
+    backoff
+        .next_delay(jitter)
+        .min(MAX_CONNECT_BACKOFF)
+        .min(remaining)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn draw_connect_jitter(bytes: &mut [u8; 8]) -> io::Result<usize> {
+    rustix::rand::getrandom(bytes, rustix::rand::GetRandomFlags::NONBLOCK).map_err(Into::into)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn draw_connect_jitter(bytes: &mut [u8; 8]) -> io::Result<usize> {
+    let random = rustix::fs::open(
+        "/dev/urandom",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    rustix::io::read(random, bytes).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn connect_jitter_with(draw: impl FnOnce(&mut [u8; 8]) -> io::Result<usize>) -> Duration {
+    let mut bytes = [0; 8];
+    let result = draw(&mut bytes).and_then(|read| {
+        if read == bytes.len() {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        }
+    });
+    if let Err(error) = result {
+        tracing::warn!(
+            event = "broker_connect_jitter_unavailable",
+            error = %error,
+            "broker.connect.jitter.unavailable"
+        );
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from_le_bytes(bytes) % CONNECT_JITTER_MS)
+}
 
 #[cfg(unix)]
 impl BrokerClient {
@@ -1763,11 +1822,14 @@ impl BrokerClient {
             expected_server_uid,
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
+            send_gate: None,
         })
     }
 
-    /// Keeps retrying a missing or refusing broker socket for up to `window` per request, which
-    /// is safe only because nothing was written: a failure after the request is never retried.
+    pub fn set_send_gate(&mut self, gate: SendGate) {
+        self.send_gate = Some(gate);
+    }
+
     #[must_use]
     pub const fn with_connect_window(mut self, window: Duration) -> Self {
         self.connect_window = window;
@@ -1819,8 +1881,6 @@ impl BrokerClient {
         Ok(self.session_surface(None).await?.capabilities)
     }
 
-    /// Strict alternation: the broker writes nothing while a child runs, so no read is outstanding
-    /// and a parked invocation is bounded by the caller's cancellation, not the io timer.
     pub async fn run(
         &self,
         attestation: Option<Attestation>,
@@ -1867,6 +1927,7 @@ impl BrokerClient {
                     },
                 },
                 &descriptors,
+                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = loop {
@@ -1951,6 +2012,7 @@ impl BrokerClient {
                     shape,
                 ),
                 &descriptors,
+                self.send_gate.as_ref(),
             )
             .await?;
         let (response, descriptors) = loop {
@@ -2026,7 +2088,6 @@ impl BrokerClient {
         }
     }
 
-    /// The request digest is the observed active generation; the reply names the prepared candidate.
     pub async fn prepare_generation(
         &self,
         expected_active: String,
@@ -2113,7 +2174,7 @@ impl BrokerClient {
     }
 
     async fn exchange(&self, request: RequestEnvelope) -> Result<BrokerResponse, ClientError> {
-        let mut stream = self.open(request, &[]).await?;
+        let mut stream = self.open(request, &[], None).await?;
         let (response, descriptors) = stream
             .read_frame::<ResponseEnvelope>(self.limits)
             .await
@@ -2127,6 +2188,7 @@ impl BrokerClient {
         &self,
         request: RequestEnvelope,
         descriptors: &[BorrowedFd<'_>],
+        gate: Option<&SendGate>,
     ) -> Result<DescriptorStream, ClientError> {
         request
             .request
@@ -2150,7 +2212,14 @@ impl BrokerClient {
             });
         }
         let mut stream = DescriptorStream::new(stream);
-        if let Err(source) = stream.write_frame(&request, descriptors, self.limits).await {
+        let write = {
+            let _permit = match gate {
+                Some(gate) => Some(gate.acquire().await?),
+                None => None,
+            };
+            stream.write_frame(&request, descriptors, self.limits).await
+        };
+        if let Err(source) = write {
             return Err(refusal_after_write_failure(&mut stream, source, self.limits).await);
         }
         Ok(stream)
@@ -2161,7 +2230,7 @@ impl BrokerClient {
 impl BrokerClient {
     async fn connect(&self) -> Result<UnixStream, ClientError> {
         let started = tokio::time::Instant::now();
-        let mut backoff = CONNECT_BACKOFF;
+        let mut backoff = connect_backoff();
         let mut budget = if self.connect_window.is_zero() {
             self.limits.io_timeout
         } else {
@@ -2176,7 +2245,8 @@ impl BrokerClient {
             if remaining.is_zero() {
                 return Err(absent);
             }
-            tokio::time::sleep(backoff.min(remaining)).await;
+            let jitter = connect_jitter_with(draw_connect_jitter);
+            tokio::time::sleep(connect_retry_delay(&mut backoff, jitter, remaining)).await;
             budget = self
                 .connect_window
                 .saturating_sub(started.elapsed())
@@ -2184,7 +2254,6 @@ impl BrokerClient {
             if budget.is_zero() {
                 return Err(absent);
             }
-            backoff = backoff.saturating_mul(2).min(MAX_CONNECT_BACKOFF);
         }
     }
 
@@ -2295,8 +2364,6 @@ fn validate_response_descriptors(
     Ok(())
 }
 
-/// The parent directory is inspected regardless of the socket's own mode, so this client trusts
-/// exactly the sockets the broker would bind.
 #[cfg(unix)]
 async fn validate_socket_path(path: &Path, expected_uid: u32) -> Result<(), ClientError> {
     let metadata = tokio::fs::symlink_metadata(path)
@@ -2322,6 +2389,8 @@ async fn validate_socket_path(path: &Path, expected_uid: u32) -> Result<(), Clie
 #[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error("the request is no longer admitted")]
+    AdmissionEnded,
     #[error("could not inspect broker socket")]
     SocketMetadata {
         #[source]
@@ -2406,7 +2475,10 @@ impl ClientError {
     )]
     pub fn may_have_executed(&self) -> bool {
         match self {
-            Self::Protocol { phase, .. } => *phase == ExchangePhase::Response,
+            Self::Protocol { phase, source } => {
+                *phase == ExchangePhase::Response
+                    || matches!(source, ProtocolError::Timeout | ProtocolError::Io { .. })
+            }
             Self::Remote { code, .. } => code == ERROR_OUTCOME_UNAUDITED,
             Self::UnexpectedResponse => true,
             _ => false,
@@ -2477,8 +2549,6 @@ impl ResolvedBrokerSocket {
     }
 }
 
-/// The socket directory must be server-owned and never group-writable or reachable by others; no
-/// credential path uses this rule.
 #[cfg(unix)]
 #[must_use]
 pub fn secure_socket_parent(parent: &std::fs::Metadata, expected_uid: u32) -> bool {
@@ -2489,8 +2559,6 @@ pub fn secure_socket_parent(parent: &std::fs::Metadata, expected_uid: u32) -> bo
         && matches!(mode & 0o070, 0 | 0o010 | 0o050)
 }
 
-/// A 0600 socket is owner-only; a 0660 socket is trustworthy only inside a group-traversable parent
-/// whose group it carries.
 #[cfg(unix)]
 #[must_use]
 pub fn secure_socket(
@@ -2508,8 +2576,6 @@ pub fn secure_socket(
                 && socket.gid() == parent.gid()))
 }
 
-/// A private parent keeps the socket owner-only, which is why a broker under one refuses any peer
-/// UID but its own.
 #[cfg(unix)]
 #[must_use]
 pub fn ipc_socket_mode(parent: &std::fs::Metadata) -> u32 {

@@ -8,16 +8,16 @@ use dekopon_capability::{
 };
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, MAX_FAILURE_MESSAGE_BYTES, PrincipalId,
-    ProviderFailureDetail, ProviderId, TraceId,
+    ProviderFailureDetail, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal, TraceId,
 };
 
 use super::{
-    AuditConfigurationError, AuditError, AuditEvent, AuditLog, AuthenticatedContext,
+    AuditConfigurationError, AuditError, AuditEvent, AuditLog, AuditSink, AuthenticatedContext,
     AuthorityEncoder, Broker, BrokerLimits, CapabilityRoute, ChatMemoryConfig, ConstraintCatalog,
-    ConstraintSet, ContextError, CredentialStore, IdentityDirectory, InMemoryAuditLog,
-    PolicyEngine, PolicyWorld, encode_capability_authority, encode_execution_constraints,
-    encode_host_limits, encode_memory_config, encode_storage_limits, provider_exit_status,
-    provider_failure_detail, public_host_error, render_chat_slots,
+    ConstraintSet, ContextError, IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
+    encode_capability_authority, encode_execution_constraints, encode_host_limits,
+    encode_memory_config, encode_storage_limits, provider_exit_status, provider_failure_detail,
+    public_host_error, render_chat_slots,
 };
 
 #[tokio::test]
@@ -72,12 +72,12 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     let world = PolicyWorld::new([broker.clone()], []).expect("world");
     let policy = PolicyEngine::new("", &world).expect("policy");
     let set = ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: pin.provider_id().clone(),
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints::default(),
     };
     super::emit_audit_event(&super::execution_event(
@@ -91,7 +91,6 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
         artifact.as_deref(),
         &broker,
         &set,
-        None,
         InvocationOutcome::Failed,
         None,
         0,
@@ -119,7 +118,7 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
 
 #[tokio::test]
 async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
-    async fn broker() -> Broker<InMemoryAuditLog> {
+    async fn broker() -> Broker {
         let registry = dekopon_broker_host::BrokerProviderRegistry::load(
             [dekopon_test_support::provider_fixture(
                 "cli-probe-provider.wasm",
@@ -140,9 +139,10 @@ async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
             "broker".parse().expect("principal"),
             PolicyEngine::new("", &world).expect("policy"),
             ConstraintCatalog::new([]).expect("constraints"),
-            CredentialStore::empty(),
             IdentityDirectory::empty(),
-            Arc::new(InMemoryAuditLog::new(4).expect("audit")),
+            Arc::new(AuditSink::InMemory(Arc::new(
+                InMemoryAuditLog::new(4).expect("audit"),
+            ))),
             BrokerLimits::default(),
         )
         .expect("broker")
@@ -150,7 +150,7 @@ async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
     let first = broker().await;
     let second = broker().await;
     let via = "peer".parse().expect("via");
-    let subject = "slack.t0123abc.u9xyz".parse().expect("subject");
+    let subject = "drn:slack:user:t0123abc:u9xyz".parse().expect("subject");
     let agent = "reviewer".parse().expect("agent");
     let digest = first.console_smoke_conversation(&via, &subject, &agent);
     assert!(digest.starts_with("smoke-") && digest.len() == 70);
@@ -170,7 +170,7 @@ async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
         digest,
         first.console_smoke_conversation(
             &via,
-            &"slack.t0123abc.uother".parse().expect("subject"),
+            &"drn:slack:user:t0123abc:uother".parse().expect("subject"),
             &agent,
         )
     );
@@ -283,7 +283,7 @@ fn the_declared_route_is_what_reserves_a_capability_not_its_spelling() {
 #[test]
 fn memory_composition_reserves_host_calls_and_pre_compaction_peak() {
     let memory = ChatMemoryConfig {
-        continuity_policy: dekopon_storage_host::ContinuityPolicy::AuthorityBound,
+        continuity_policy: dekopon_storage_host::ContinuityPolicy::Paranoid,
         enabled_agents: vec!["reviewer".parse().expect("agent")],
         max_lookback_turns: 200,
         max_recent_turns: 20,
@@ -293,6 +293,7 @@ fn memory_composition_reserves_host_calls_and_pre_compaction_peak() {
         max_turn_bytes: 32_768,
         compaction_target_bytes: 8_388_608,
         compaction_threshold_bytes: 12_582_912,
+        continuity_migration: None,
     };
 
     let mut minimal = memory.clone();
@@ -523,7 +524,7 @@ fn every_authority_ceiling_is_canonical_and_semantic() {
     assert_rotations(&storage, storage_mutations, encoded_storage);
 
     let memory = ChatMemoryConfig {
-        continuity_policy: dekopon_storage_host::ContinuityPolicy::AuthorityBound,
+        continuity_policy: dekopon_storage_host::ContinuityPolicy::Paranoid,
         enabled_agents: vec![
             "reviewer".parse().expect("agent"),
             "other".parse().expect("agent"),
@@ -536,10 +537,11 @@ fn every_authority_ceiling_is_canonical_and_semantic() {
         max_turn_bytes: 32_768,
         compaction_target_bytes: 8_388_608,
         compaction_threshold_bytes: 12_582_912,
+        continuity_migration: None,
     };
     let memory_mutations: &[Mutation<ChatMemoryConfig>] = &[
         ("continuityPolicy", |v| {
-            v.continuity_policy = dekopon_storage_host::ContinuityPolicy::Stable;
+            v.continuity_policy = dekopon_storage_host::ContinuityPolicy::Relaxed;
         }),
         ("maxLookbackTurns", |v| v.max_lookback_turns += 1),
         ("maxRecentTurns", |v| v.max_recent_turns += 1),
@@ -584,12 +586,12 @@ fn capability_authority_commits_exactly_these_fields() {
     }
 
     let set = ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe".parse().expect("valid provider fixture"),
         effect: dekopon_capability::EffectKind::ReadOnly,
         risk: dekopon_core::RiskLevel::Low,
-        credential: Some("probe-token".to_owned()),
         constraints: ExecutionConstraints::default(),
     };
     let mut encoded = AuthorityEncoder::new();
@@ -599,7 +601,9 @@ fn capability_authority_commits_exactly_these_fields() {
             .parse::<CapabilityId>()
             .expect("valid fixture"),
         &set,
-        Some("probe-token"),
+        Some(&SecretUseProposal::HttpBearer {
+            secret: "drn:secret:probe/token".parse().expect("secret DRN"),
+        }),
         "sha256:artifact",
     );
 
@@ -610,8 +614,9 @@ fn capability_authority_commits_exactly_these_fields() {
             "provider",
             "effect",
             "risk",
-            "credential.present",
-            "credential",
+            "defaultSecretDrn",
+            "defaultSecretSink",
+            "defaultSecretBasicUsername.present",
             "execution.timeoutMs",
             "execution.http.present",
             "execution.storage.present",
@@ -646,7 +651,6 @@ fn capability_authority_commits_exactly_these_fields() {
             "provider",
             "effect",
             "risk",
-            "credential.present",
             "execution.timeoutMs",
             "execution.http.present",
             "execution.storage.present",
@@ -921,21 +925,18 @@ fn exhausted_bounds_are_terminal_rather_than_retriable() {
 }
 
 #[tokio::test]
-async fn a_panicking_storage_materialization_keeps_its_panic_and_its_public_category() {
+async fn a_panicking_storage_materialization_keeps_only_its_class_and_public_category() {
     let source = tokio::task::spawn_blocking(|| panic!("namespace generation pointer is missing"))
         .await
         .expect_err("the blocking task panics");
-    let error = super::BrokerError::StorageTask { source };
+    let error = super::BrokerError::StorageTask {
+        source: dekopon_core::TaskOutcome::from_join_error(source),
+    };
 
     assert_eq!(error.storage_failure_code(), Some("storage-io"));
     assert!(error.unaudited_outcome().is_none());
-    let cause = std::error::Error::source(&error).expect("the join failure is the cause");
-    assert!(
-        cause
-            .to_string()
-            .contains("namespace generation pointer is missing"),
-        "the panic message was discarded: {cause}"
-    );
+    let cause = std::error::Error::source(&error).expect("the task failure is the cause");
+    assert_eq!(cause.to_string(), "task panicked");
 }
 
 #[test]
@@ -976,12 +977,12 @@ async fn in_memory_audit_fails_closed_at_its_bound() {
 fn policy_http_scope_values_are_bounded() {
     fn constrain(http: dekopon_capability::HttpConstraints) -> ConstraintSet {
         ConstraintSet {
+            egress_profile: None,
             default_secret_use: None,
             route: CapabilityRoute::Generic,
             provider: "cli-probe".parse().expect("provider"),
             effect: dekopon_capability::EffectKind::ReadOnly,
             risk: dekopon_core::RiskLevel::Low,
-            credential: None,
             constraints: ExecutionConstraints {
                 http: Some(http),
                 ..ExecutionConstraints::default()
@@ -1064,22 +1065,23 @@ fn policy_http_scope_values_are_bounded() {
 }
 
 #[test]
-fn an_agent_rebinds_only_the_credential_name_its_set_already_uses() {
+fn an_agent_swaps_only_the_default_its_set_already_names() {
     let document = r#"{
+        "defaultSecretUse": { "drn": "drn:secret:github/app-ville", "sink": "httpBearer" },
         "provider": "gh",
         "effect": "external-write",
         "risk": "Medium",
-        "credential": "github-pat",
         "constraints": { "timeoutMs": 1000 }
     }"#;
     let named =
         serde_json::from_str::<super::ConstraintSet>(document).expect("authored set decodes");
     let unnamed = super::ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
-        credential: None,
         ..named.clone()
     };
     let agent = |name: &str| name.parse::<AgentId>().expect("valid agent");
+    let drn = |value: &str| value.parse::<SecretDrn>().expect("secret DRN");
     let catalog = super::ConstraintCatalog::new([(
         "gh.pull-request.merge"
             .parse::<CapabilityId>()
@@ -1087,25 +1089,36 @@ fn an_agent_rebinds_only_the_credential_name_its_set_already_uses() {
         named.clone(),
     )])
     .expect("one set builds a catalog")
-    .with_agent_credentials(BTreeMap::from([(
-        agent("nestedset-github"),
+    .with_agent_secrets(BTreeMap::from([(
+        agent("lange-family"),
         BTreeMap::from([(
-            "github-pat".to_owned(),
-            "github-pat-scientist-hq".to_owned(),
+            drn("drn:secret:github/app-ville"),
+            drn("drn:secret:github/pat-chat-is-this-real"),
         )]),
     )]));
     let actor = |name: &str| Actor::Agent { agent: agent(name) };
+    let effective = |set: &ConstraintSet, actor: &Actor| -> Option<(String, SecretSinkKind)> {
+        catalog
+            .effective_default(set, actor)
+            .map(|(secret, sink)| (secret.as_str().to_owned(), sink))
+    };
 
     assert_eq!(
-        catalog.credential_for(&named, &actor("nestedset-github")),
-        Some("github-pat-scientist-hq")
+        effective(&named, &actor("lange-family")),
+        Some((
+            "drn:secret:github/pat-chat-is-this-real".to_owned(),
+            SecretSinkKind::HttpBearer
+        ))
     );
     assert_eq!(
-        catalog.credential_for(&named, &actor("dekoponville-github")),
-        Some("github-pat")
+        effective(&named, &actor("ville-github")),
+        Some((
+            "drn:secret:github/app-ville".to_owned(),
+            SecretSinkKind::HttpBearer
+        ))
     );
     assert_eq!(
-        catalog.credential_for(
+        effective(
             &named,
             &Actor::Service {
                 principal: "local-user"
@@ -1113,20 +1126,20 @@ fn an_agent_rebinds_only_the_credential_name_its_set_already_uses() {
                     .expect("valid principal"),
             }
         ),
-        Some("github-pat")
+        Some((
+            "drn:secret:github/app-ville".to_owned(),
+            SecretSinkKind::HttpBearer
+        ))
     );
-    assert_eq!(
-        catalog.credential_for(&unnamed, &actor("nestedset-github")),
-        None
-    );
+    assert_eq!(effective(&unnamed, &actor("lange-family")), None);
 
     assert!(
         serde_json::from_str::<super::ConstraintSet>(&document.replace(
-            r#""credential": "github-pat","#,
-            r#""credential": "github-pat", "credentialByAgent": {},"#,
+            r#""provider": "gh","#,
+            r#""provider": "gh", "credential": "github-pat","#,
         ))
         .is_err(),
-        "the retired per-set override key must not decode"
+        "the retired credential key must not decode"
     );
 }
 
@@ -1238,7 +1251,11 @@ fn stdout_provider_exiting_eight() -> tempfile::NamedTempFile {
         manifest = hex(manifest.as_bytes()),
     );
     let mut provider = tempfile::NamedTempFile::new().unwrap();
-    std::io::Write::write_all(&mut provider, wat.as_bytes()).unwrap();
+    std::io::Write::write_all(
+        &mut provider,
+        &wat::parse_str(wat).expect("valid inline component"),
+    )
+    .unwrap();
     provider
 }
 
@@ -1281,7 +1298,11 @@ fn inline_provider_declaring(manifest: &str) -> tempfile::NamedTempFile {
         manifest = hex(manifest.as_bytes()),
     );
     let mut provider = tempfile::NamedTempFile::new().unwrap();
-    std::io::Write::write_all(&mut provider, wat.as_bytes()).unwrap();
+    std::io::Write::write_all(
+        &mut provider,
+        &wat::parse_str(wat).expect("valid inline component"),
+    )
+    .unwrap();
     provider
 }
 
@@ -1316,19 +1337,20 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
         ConstraintCatalog::new([(
             capability.clone(),
             ConstraintSet {
+                egress_profile: None,
                 default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: provider_id,
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
-                credential: None,
                 constraints: ExecutionConstraints::default(),
             },
         )])
         .unwrap(),
-        CredentialStore::empty(),
         IdentityDirectory::empty(),
-        Arc::new(InMemoryAuditLog::new(4).unwrap()),
+        Arc::new(AuditSink::InMemory(Arc::new(
+            InMemoryAuditLog::new(4).unwrap(),
+        ))),
         BrokerLimits::default(),
     )
     .unwrap();
@@ -1348,7 +1370,7 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
             agent: "provider-test".parse().unwrap(),
         },
         "gateway".parse().unwrap(),
-        "slack.team.user".parse().unwrap(),
+        "drn:slack:user:team:user".parse().unwrap(),
     )
     .unwrap();
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -1417,12 +1439,12 @@ fn asset_grants_preserve_effect_classes_and_the_http_storage_exclusion() {
         StorageScope,
     };
     let mut set = ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "probe".parse().unwrap(),
         effect: EffectKind::LocalWrite,
         risk: dekopon_core::RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints {
             asset: Some(AssetConstraints {
                 attach: true,
@@ -1477,12 +1499,12 @@ fn storage_retention_policy_rejects_conflicts_for_one_resource_family() {
     use super::{BrokerBuildError, ConstraintCatalog};
     use dekopon_capability::{EffectKind, StorageRetention};
     let make = |retention| ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "storage-probe".parse().unwrap(),
         effect: EffectKind::ReadOnly,
         risk: dekopon_core::RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 interface: StorageInterface::DurableFiles,
@@ -1626,6 +1648,7 @@ fn storage_set(
     namespace: Option<&str>,
 ) -> ConstraintSet {
     ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: provider.parse().unwrap(),
@@ -1634,7 +1657,6 @@ fn storage_set(
             StorageAccess::ReadWrite => dekopon_capability::EffectKind::LocalWrite,
         },
         risk: dekopon_core::RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 interface,
@@ -1697,7 +1719,7 @@ fn a_shared_namespace_keys_retention_and_conflicting_retention_fails() {
 }
 
 #[test]
-fn a_named_namespace_outside_agent_scope_and_every_interface_mismatch_are_refused_together() {
+fn invalid_namespace_scopes_and_interface_mismatches_are_refused_together() {
     use super::{BrokerBuildError, ConstraintCatalog, NamespaceConflict};
     let keep = dekopon_capability::StorageRetention::Keep;
     let set = |provider, interface, scope, namespace| {
@@ -1751,6 +1773,15 @@ fn a_named_namespace_outside_agent_scope_and_every_interface_mismatch_are_refuse
             ),
         ),
         (
+            "python.sqlite-eval".parse().unwrap(),
+            set(
+                "python",
+                StorageInterface::DurableFiles,
+                StorageScope::Instance,
+                Some("turso"),
+            ),
+        ),
+        (
             "memory.recent".parse().unwrap(),
             set(
                 "memory",
@@ -1773,15 +1804,30 @@ fn a_named_namespace_outside_agent_scope_and_every_interface_mismatch_are_refuse
     assert_eq!(
         conflicts,
         vec![
-            NamespaceConflict::NotAgentScope {
+            NamespaceConflict::UnsupportedScope {
                 capability: "memory.recent".parse().unwrap(),
                 namespace: "chat".parse().unwrap(),
                 scope: StorageScope::Space,
+            },
+            NamespaceConflict::ScopeMismatch {
+                namespace: "turso".parse().unwrap(),
+                capabilities: vec![
+                    ("python.eval".parse().unwrap(), StorageScope::Agent),
+                    (
+                        "python.sqlite-eval".parse().unwrap(),
+                        StorageScope::Instance
+                    ),
+                    ("turso.exec".parse().unwrap(), StorageScope::Agent),
+                ],
             },
             NamespaceConflict::Mismatch {
                 namespace: "turso".parse().unwrap(),
                 capabilities: vec![
                     ("python.eval".parse().unwrap(), StorageInterface::Jsonl),
+                    (
+                        "python.sqlite-eval".parse().unwrap(),
+                        StorageInterface::DurableFiles
+                    ),
                     (
                         "turso.exec".parse().unwrap(),
                         StorageInterface::DurableFiles
@@ -1836,6 +1882,46 @@ fn naming_a_namespace_leaves_its_owners_conversation_scoped_sets_alone() {
 }
 
 #[test]
+fn instance_capabilities_can_share_an_explicit_namespace() {
+    use super::ConstraintCatalog;
+    use dekopon_capability::StorageRetention;
+
+    let catalog = ConstraintCatalog::new([
+        (
+            "turso.exec".parse().unwrap(),
+            storage_set(
+                "turso",
+                StorageInterface::DurableFiles,
+                StorageAccess::ReadWrite,
+                StorageScope::Instance,
+                StorageRetention::Keep,
+                None,
+            ),
+        ),
+        (
+            "python.sqlite-eval".parse().unwrap(),
+            storage_set(
+                "python",
+                StorageInterface::DurableFiles,
+                StorageAccess::ReadOnly,
+                StorageScope::Instance,
+                StorageRetention::Keep,
+                Some("turso"),
+            ),
+        ),
+    ])
+    .unwrap();
+    assert!(catalog.validate_storage_namespaces().is_ok());
+    assert_eq!(
+        catalog.retention_policies().unwrap(),
+        dekopon_storage_host::RetentionPolicies::from([(
+            ("turso".parse().unwrap(), StorageScope::Instance),
+            StorageRetention::Keep
+        ),])
+    );
+}
+
+#[test]
 fn a_host_redirect_refusal_records_no_provider_exit_code() {
     use dekopon_capability::{EffectKind, InvocationOutcome};
     use dekopon_core::RiskLevel;
@@ -1858,12 +1944,12 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
     )
     .unwrap();
     let set = ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "gh".parse().unwrap(),
         effect: EffectKind::ReadOnly,
         risk: RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints::default(),
     };
     let captured = CaptureLayer::workspace();
@@ -1881,7 +1967,6 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
         None,
         &principal,
         &set,
-        None,
         InvocationOutcome::Failed,
         Some(&failure),
         0,
@@ -1927,7 +2012,7 @@ fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
 
 fn valid_memory_config() -> ChatMemoryConfig {
     ChatMemoryConfig {
-        continuity_policy: dekopon_storage_host::ContinuityPolicy::AuthorityBound,
+        continuity_policy: dekopon_storage_host::ContinuityPolicy::Paranoid,
         enabled_agents: vec!["reviewer".parse().expect("agent")],
         max_lookback_turns: 200,
         max_recent_turns: 20,
@@ -1937,6 +2022,7 @@ fn valid_memory_config() -> ChatMemoryConfig {
         max_turn_bytes: 32_768,
         compaction_target_bytes: 8_388_608,
         compaction_threshold_bytes: 12_582_912,
+        continuity_migration: None,
     }
 }
 
@@ -2059,23 +2145,6 @@ fn capability_routes_have_distinct_stable_names() {
 }
 
 #[test]
-fn credential_refresh_errors_have_distinct_categories() {
-    use super::CredentialRefreshError;
-
-    assert_eq!(
-        CredentialRefreshError::ReauthorizationRequired.category(),
-        "reauthorization-required"
-    );
-    assert_eq!(
-        CredentialRefreshError::Unavailable {
-            category: "timeout"
-        }
-        .category(),
-        "timeout"
-    );
-}
-
-#[test]
 fn a_default_secret_use_field_deserializes_to_some() {
     let set = |extra: serde_json::Value| {
         let mut value = serde_json::to_value(storage_set(
@@ -2095,7 +2164,7 @@ fn a_default_secret_use_field_deserializes_to_some() {
     };
     assert_eq!(set(serde_json::json!({})).default_secret_use, None);
     let secret = set(serde_json::json!({
-        "defaultSecretUse": {"drn": "drn:com.xrl:secret:prod:api/token", "sink": "httpBearer"}
+        "defaultSecretUse": {"drn": "drn:secret:api/token", "sink": "httpBearer"}
     }));
     assert_eq!(
         secret
@@ -2103,7 +2172,7 @@ fn a_default_secret_use_field_deserializes_to_some() {
             .expect("a present field decodes")
             .drn
             .as_str(),
-        "drn:com.xrl:secret:prod:api/token"
+        "drn:secret:api/token"
     );
 }
 
@@ -2138,7 +2207,7 @@ fn a_constraint_catalog_reports_its_length() {
 
 #[tokio::test]
 async fn a_catalog_over_the_constraint_set_ceiling_is_refused() {
-    use super::{BrokerBuildError, CredentialStore};
+    use super::BrokerBuildError;
 
     let registry = dekopon_broker_host::BrokerProviderRegistry::load(
         [dekopon_test_support::provider_fixture(
@@ -2149,7 +2218,7 @@ async fn a_catalog_over_the_constraint_set_ceiling_is_refused() {
     .await
     .expect("a real component loads");
     let error = two_probe_sets()
-        .validate(&registry, &CredentialStore::empty(), 1)
+        .validate(&registry, 1)
         .expect_err("two sets exceed a ceiling of one");
     assert!(matches!(
         error,
@@ -2189,6 +2258,7 @@ fn a_chat_route_needs_each_storage_attribute_to_match() {
     use dekopon_capability::StorageRetention;
 
     let route_set = |interface, scope, access| ConstraintSet {
+        egress_profile: None,
         route: CapabilityRoute::ChatMemoryRecord,
         ..storage_set(
             "memory",
@@ -2346,40 +2416,22 @@ fn a_secret_map_revision_must_be_nonempty_unpadded_control_free_and_bounded() {
 }
 
 #[test]
-fn an_attestor_grant_needs_each_field_valid() {
+fn an_attestor_grant_is_bounded() {
     use super::{AttestorGrant, BrokerBuildError};
 
+    let scope: dekopon_core::SubjectScope = "drn:slack:*:t0123abc:*".parse().unwrap();
     let too_many = AttestorGrant {
-        namespaces: Some(vec![
-            "slack.t0123abc".to_owned();
-            super::MAX_POLICY_SCOPE_ENTRIES + 5
-        ]),
+        namespaces: Some(vec![scope.clone(); super::MAX_POLICY_SCOPE_ENTRIES + 5]),
     };
-    let one_segment_too_deep = AttestorGrant {
-        namespaces: Some(vec!["slack.t0123abc.u9xyz.u9xyz".to_owned()]),
-    };
-    for grant in [too_many, one_segment_too_deep] {
-        assert!(
-            matches!(
-                grant.validate(),
-                Err(BrokerBuildError::InvalidAttestorScope { .. })
-            ),
-            "{grant:?}"
-        );
+    assert!(matches!(
+        too_many.validate(),
+        Err(BrokerBuildError::InvalidAttestorScope { .. })
+    ));
+    AttestorGrant {
+        namespaces: Some(vec![scope]),
     }
-
-    let long_repository = format!("github.dekopon-agents.{}", "r".repeat(60));
-    for namespace in [
-        "slack.t0123abc.u9xyz",
-        "tel.16034700182",
-        long_repository.as_str(),
-    ] {
-        AttestorGrant {
-            namespaces: Some(vec![namespace.to_owned()]),
-        }
-        .validate()
-        .unwrap_or_else(|error| panic!("{namespace}: {error}"));
-    }
+    .validate()
+    .expect("one scope is within bounds");
 }
 
 #[test]
@@ -2435,7 +2487,7 @@ fn permit(principal: &str, action: &str, kind: &str, resource: &str) -> String {
     )
 }
 
-const SECRET_DRN: &str = "drn:com.xrl:secret:test:http-probe/token";
+const SECRET_DRN: &str = "drn:secret:http-probe/token";
 
 fn capability_policy(permitted: &[(&str, &str)]) -> String {
     permitted
@@ -2476,6 +2528,7 @@ fn memory_route_sets() -> Vec<(CapabilityId, ConstraintSet)> {
         (
             name.parse().expect("capability"),
             ConstraintSet {
+                egress_profile: None,
                 route,
                 provider: "memory".parse().expect("provider"),
                 effect,
@@ -2496,12 +2549,12 @@ fn memory_route_sets() -> Vec<(CapabilityId, ConstraintSet)> {
 
 fn http_probe_set() -> ConstraintSet {
     ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "http-probe".parse().expect("provider"),
         effect: dekopon_capability::EffectKind::ReadOnly,
         risk: dekopon_core::RiskLevel::Low,
-        credential: None,
         constraints: ExecutionConstraints {
             http: Some(HttpConstraints {
                 allowed_hosts: vec!["127.0.0.1:1".to_owned()],
@@ -2524,12 +2577,12 @@ fn cli_probe_set(
     risk: dekopon_core::RiskLevel,
 ) -> ConstraintSet {
     ConstraintSet {
+        egress_profile: None,
         default_secret_use: None,
         route: CapabilityRoute::Generic,
         provider: "cli-probe".parse().expect("provider"),
         effect,
         risk,
-        credential: None,
         constraints: ExecutionConstraints::default(),
     }
 }
@@ -2538,7 +2591,7 @@ fn http_probe_binding() -> super::SecretUseBinding {
     super::SecretUseBinding {
         binding_id: "http-probe-token".to_owned(),
         secret: SECRET_DRN.parse().expect("secret"),
-        capability: "http-probe.fetch".parse().expect("capability"),
+        capabilities: ["http-probe.fetch".parse().expect("capability")].into(),
         sink: dekopon_core::SecretSinkKind::HttpBearer,
         basic_username: None,
         allowed_hosts: vec!["127.0.0.1:1".to_owned()],
@@ -2559,6 +2612,10 @@ struct SurfaceBroker<'a> {
     secret_binding: Option<Option<&'a str>>,
     identities: Vec<(&'a str, &'a str)>,
     storage: bool,
+    storage_limits: dekopon_storage_host::StorageLimits,
+    memory_config: ChatMemoryConfig,
+    binding: super::SecretUseBinding,
+    groups: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> SurfaceBroker<'a> {
@@ -2588,6 +2645,7 @@ impl<'a> SurfaceBroker<'a> {
                 (
                     "storage-probe.run".parse().expect("capability"),
                     ConstraintSet {
+                        egress_profile: None,
                         risk: dekopon_core::RiskLevel::Medium,
                         ..storage_set(
                             "storage-probe",
@@ -2604,7 +2662,36 @@ impl<'a> SurfaceBroker<'a> {
             secret_binding: None,
             identities: Vec::new(),
             storage: true,
+            storage_limits: dekopon_storage_host::StorageLimits::default(),
+            memory_config: valid_memory_config(),
+            binding: http_probe_binding(),
+            groups: Vec::new(),
         }
+    }
+
+    fn with_group_members(mut self, members: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        self.groups = members.into_iter().collect();
+        self
+    }
+
+    fn with_policy(mut self, policy: &str) -> Self {
+        self.policy.push_str(policy);
+        self
+    }
+
+    fn with_storage_limits(mut self, limits: dekopon_storage_host::StorageLimits) -> Self {
+        self.storage_limits = limits;
+        self
+    }
+
+    fn with_memory_config(mut self, config: ChatMemoryConfig) -> Self {
+        self.memory_config = config;
+        self
+    }
+
+    fn with_binding(mut self, binding: super::SecretUseBinding) -> Self {
+        self.binding = binding;
+        self
     }
 
     fn with_identities(mut self, identities: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
@@ -2627,11 +2714,11 @@ impl<'a> SurfaceBroker<'a> {
         self
     }
 
-    async fn build(self) -> Broker<InMemoryAuditLog> {
+    async fn build(self) -> Broker {
         self.try_build().await.expect("broker")
     }
 
-    async fn try_build(self) -> Result<Broker<InMemoryAuditLog>, super::BrokerBuildError> {
+    async fn try_build(self) -> Result<Broker, super::BrokerBuildError> {
         let _memoization = dekopon_broker_host::enable_test_component_memoization();
         let storage = self.storage.then(|| {
             dekopon_storage_host::StorageHost::open(
@@ -2639,7 +2726,7 @@ impl<'a> SurfaceBroker<'a> {
                     .canonicalize()
                     .expect("canonical tempdir")
                     .join("storage"),
-                dekopon_storage_host::StorageLimits::default(),
+                self.storage_limits.clone(),
             )
             .expect("storage")
         });
@@ -2663,13 +2750,18 @@ impl<'a> SurfaceBroker<'a> {
                 .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
         )
         .expect("world")
-        .with_secrets([SECRET_DRN.parse().expect("secret")]);
+        .with_secrets([SECRET_DRN.parse().expect("secret")])
+        .with_group_members(self.groups.iter().map(|(principal, group)| {
+            (
+                principal.parse().expect("principal"),
+                group.parse().expect("group"),
+            )
+        }));
         let mut broker = Broker::new(
             registry,
             "broker".parse().expect("principal"),
             PolicyEngine::new(&self.policy, &world).expect("policy"),
             ConstraintCatalog::new(self.constraints).expect("constraints"),
-            CredentialStore::empty(),
             IdentityDirectory::new(self.identities.iter().map(|(subject, principal)| {
                 (
                     subject.parse().expect("subject"),
@@ -2677,18 +2769,18 @@ impl<'a> SurfaceBroker<'a> {
                 )
             }))
             .expect("identities"),
-            Arc::new(InMemoryAuditLog::new(8).expect("audit")),
+            Arc::new(AuditSink::InMemory(Arc::new(
+                InMemoryAuditLog::new(8).expect("audit"),
+            ))),
             BrokerLimits::default(),
         )?;
         if self.memory {
-            broker = broker.with_chat_memory(valid_memory_config())?;
+            broker = broker.with_chat_memory(self.memory_config)?;
         }
         if let Some(revision) = self.secret_binding {
-            let mut secrets = super::SecretCatalog::new(
-                vec![http_probe_binding()],
-                Arc::new(super::EmptySecretResolver),
-            )
-            .expect("binding");
+            let mut secrets =
+                super::SecretCatalog::new(vec![self.binding], Arc::new(super::EmptySecretResolver))
+                    .expect("binding");
             if let Some(revision) = revision {
                 secrets = secrets
                     .with_authority_revision(revision.to_owned())
@@ -2700,11 +2792,11 @@ impl<'a> SurfaceBroker<'a> {
     }
 }
 
-fn surface(broker: &Broker<InMemoryAuditLog>, memory_route: bool) -> Vec<u8> {
+fn surface(broker: &Broker, memory_route: bool) -> Vec<u8> {
     use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
 
     let context = attested_agent_context(
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         chat_scope(
             ChatTransportKind::Slack,
             ConversationKind::Channel,
@@ -2712,7 +2804,12 @@ fn surface(broker: &Broker<InMemoryAuditLog>, memory_route: bool) -> Vec<u8> {
         ),
     );
     broker
-        .canonical_authority_surface(&context, StorageInterface::Jsonl, memory_route)
+        .authority_surface_v1(
+            &context,
+            StorageInterface::Jsonl,
+            memory_route,
+            &broker.current_operational().expect("operational"),
+        )
         .expect("surface")
 }
 
@@ -2773,6 +2870,7 @@ async fn the_authority_generation_covers_exactly_the_effective_capabilities_and_
 
     let mut space_scoped = broker(4, &[upper[0], ("cli-probe.count", "cli-probe")]);
     space_scoped.constraints[1].1 = ConstraintSet {
+        egress_profile: None,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 interface: StorageInterface::Jsonl,
@@ -2895,14 +2993,14 @@ fn secret_catalog_refuses_each_binding_that_exceeds_its_capability_http_constrai
     assert!(broker_error(http_probe_binding()).is_none());
     assert!(matches!(
         broker_error(SecretUseBinding {
-            capability: "missing.capability".parse().expect("capability"),
+            capabilities: ["missing.capability".parse().expect("capability")].into(),
             ..http_probe_binding()
         }),
         Some(BrokerBuildError::SecretBindingUnknownCapability { .. })
     ));
     assert!(matches!(
         broker_error(SecretUseBinding {
-            capability: "cli-probe.upper".parse().expect("capability"),
+            capabilities: ["cli-probe.upper".parse().expect("capability")].into(),
             ..http_probe_binding()
         }),
         Some(BrokerBuildError::SecretBindingWithoutHttp { .. })
@@ -2947,6 +3045,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
 
     let valid = |set: &ConstraintSet| validate_set_constraints(set);
     let with = |constraints: ExecutionConstraints, effect| ConstraintSet {
+        egress_profile: None,
         effect,
         constraints,
         ..cli_probe_set(EffectKind::ReadOnly, dekopon_core::RiskLevel::Low)
@@ -3275,11 +3374,11 @@ fn merge_space_decision_ands_each_verdict_and_unions_policy_ids() {
 fn an_identity_directory_lists_its_principals_and_the_ceiling_is_the_longest() {
     let directory = IdentityDirectory::new([
         (
-            "slack.t0123abc.u1".parse().expect("subject"),
+            "drn:slack:user:t0123abc:u1".parse().expect("subject"),
             "ann".parse().expect("principal"),
         ),
         (
-            "slack.t0123abc.u2".parse().expect("subject"),
+            "drn:slack:user:t0123abc:u2".parse().expect("subject"),
             "maintainer".parse().expect("principal"),
         ),
     ])
@@ -3298,8 +3397,8 @@ async fn the_capability_ceiling_lists_each_available_capability_with_its_words_a
     let broker = SurfaceBroker::new(root.path(), &[])
         .with_memory()
         .with_identities([
-            ("slack.t0123abc.u1", "ann"),
-            ("slack.t0123abc.u2", "maintainer"),
+            ("drn:slack:user:t0123abc:u1", "ann"),
+            ("drn:slack:user:t0123abc:u2", "maintainer"),
         ])
         .build()
         .await;
@@ -3342,7 +3441,12 @@ async fn the_capability_ceiling_lists_each_available_capability_with_its_words_a
         Some("maintainer".parse().expect("principal"))
     );
     assert_eq!(
-        broker.display_principal(&"slack.t0123abc.u1".parse().expect("subject")),
+        broker.display_principal(
+            &dekopon_core::AttestedSubject::one(
+                "drn:slack:user:t0123abc:u1".parse().expect("subject")
+            )
+            .expect("one form"),
+        ),
         Some("ann".parse().expect("principal"))
     );
     let memory = broker.chat_memory_ceiling().expect("memory is configured");
@@ -3359,7 +3463,12 @@ async fn without_memory_or_identities_the_ceilings_are_absent() {
     let broker = SurfaceBroker::new(root.path(), &[]).build().await;
     assert_eq!(broker.principal_ceiling(), None);
     assert_eq!(
-        broker.display_principal(&"slack.t0123abc.u1".parse().expect("subject")),
+        broker.display_principal(
+            &dekopon_core::AttestedSubject::one(
+                "drn:slack:user:t0123abc:u1".parse().expect("subject")
+            )
+            .expect("one form"),
+        ),
         None
     );
     assert!(broker.chat_memory_ceiling().is_none());
@@ -3413,7 +3522,7 @@ async fn memory_surface_requires_each_of_its_conditions() {
         .await;
     let reviewer: AgentId = "reviewer".parse().expect("agent");
     let stranger: AgentId = "stranger".parse().expect("agent");
-    let with_scope = attested_agent_context("slack.t0123abc.u9xyz", scope());
+    let with_scope = attested_agent_context("drn:slack:user:t0123abc:u9xyz", scope());
     let without_scope = AuthenticatedContext::new(
         "maintainer".parse().expect("principal"),
         Actor::Agent {
@@ -3466,7 +3575,7 @@ async fn reachable_providers_hides_storage_providers_outside_a_chat_scope() {
             .collect::<Vec<_>>()
     };
     let chat = attested_agent_context(
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         chat_scope(
             ChatTransportKind::Slack,
             ConversationKind::Channel,
@@ -3503,7 +3612,7 @@ async fn a_private_conversation_namespace_rotates_with_authority_and_other_scope
     use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
 
     let context = attested_agent_context(
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         chat_scope(
             ChatTransportKind::Slack,
             ConversationKind::Channel,
@@ -3517,6 +3626,7 @@ async fn a_private_conversation_namespace_rotates_with_authority_and_other_scope
     for (scope, rotates) in [
         (StorageScope::PrivateConversation, true),
         (StorageScope::Agent, false),
+        (StorageScope::Instance, false),
     ] {
         let root = tempfile::tempdir().expect("tempdir");
         let mut sizes = Vec::new();
@@ -3576,7 +3686,7 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
             Trigger::Message,
         )
     };
-    let context = attested_agent_context("slack.t0123abc.u9xyz", scope());
+    let context = attested_agent_context("drn:slack:user:t0123abc:u9xyz", scope());
 
     let erroring_secret_policy = permit("maintainer", "secret.use", "Secret", SECRET_DRN)
         .replace(");", ") when { 9223372036854775807 + 1 > 0 };");
@@ -3609,7 +3719,7 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
         "a secret policy error is remembered on the capability decision"
     );
 
-    let identities = [("slack.t0123abc.u9xyz", "maintainer")];
+    let identities = [("drn:slack:user:t0123abc:u9xyz", "maintainer")];
     let agents = SurfaceBroker::new(dirs[1].path(), &[])
         .with_identities(identities)
         .build()
@@ -3626,7 +3736,10 @@ async fn a_refusal_from_authorization_carries_its_policy_evaluation() {
     thread_scope.conversation.kind = ConversationKind::Thread;
     thread_scope.conversation.thread = Some("1712345678.000100".to_owned());
     let claim = Attestation::for_chat(
-        "slack.t0123abc.u9xyz".parse().expect("subject"),
+        dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+        )
+        .expect("subject"),
         "reviewer".parse().expect("agent"),
         thread_scope,
     );
@@ -3694,7 +3807,7 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
     .build()
     .await;
     let context = attested_agent_context(
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         chat_scope(
             dekopon_broker_protocol::ChatTransportKind::Slack,
             dekopon_broker_protocol::ConversationKind::Channel,
@@ -3708,10 +3821,8 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
         .find(|metadata| metadata.manifest.id == provider)
         .map(|metadata| metadata.artifact_sha256)
         .expect("the cli-probe artifact is loaded");
-    let artifacts = |broker: &Broker<InMemoryAuditLog>| {
-        broker
-            .audit
-            .records()
+    let artifacts = |broker: &Broker| {
+        records(broker)
             .into_iter()
             .filter_map(|event| match event {
                 AuditEvent::Execution {
@@ -3740,7 +3851,6 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
             "decision-early",
             broker.decision_reference("decision-early"),
             &set,
-            None,
             &[],
             Evidence {
                 kind: "policy-decision".to_owned(),
@@ -3749,6 +3859,7 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
                 uri: None,
             },
             "storage-io",
+            None,
         )
         .await
         .expect("the failure is recorded");
@@ -3787,19 +3898,20 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         ConstraintCatalog::new([(
             capability.clone(),
             ConstraintSet {
+                egress_profile: None,
                 default_secret_use: None,
                 route: CapabilityRoute::Generic,
                 provider: provider_id,
                 effect: EffectKind::ReadOnly,
                 risk: RiskLevel::Low,
-                credential: None,
                 constraints: ExecutionConstraints::default(),
             },
         )])
         .unwrap(),
-        CredentialStore::empty(),
         IdentityDirectory::empty(),
-        Arc::new(InMemoryAuditLog::new(4).unwrap()),
+        Arc::new(AuditSink::InMemory(Arc::new(
+            InMemoryAuditLog::new(4).unwrap(),
+        ))),
         BrokerLimits::default(),
     )
     .unwrap();
@@ -3809,7 +3921,7 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
             agent: "provider-test".parse().unwrap(),
         },
         "gateway".parse().unwrap(),
-        "slack.team.user".parse().unwrap(),
+        "drn:slack:user:team:user".parse().unwrap(),
     )
     .unwrap();
     let result = broker
@@ -3890,7 +4002,7 @@ async fn an_http_request_decision_digests_its_own_verdict_and_denial_reason() {
         .allowed_hosts = vec![authority.clone(), "127.0.0.1:1".to_owned()];
     let broker = builder.build().await;
     let context = attested_agent_context(
-        "slack.t0123abc.u9xyz",
+        "drn:slack:user:t0123abc:u9xyz",
         chat_scope(
             dekopon_broker_protocol::ChatTransportKind::Slack,
             dekopon_broker_protocol::ConversationKind::Channel,
@@ -3921,9 +4033,7 @@ async fn an_http_request_decision_digests_its_own_verdict_and_denial_reason() {
         captured.join().expect("stdout reader");
     }
 
-    let decisions = broker
-        .audit
-        .records()
+    let decisions = records(&broker)
         .into_iter()
         .filter_map(|event| match event {
             AuditEvent::Decision {
@@ -4047,9 +4157,10 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
         "broker".parse().expect("principal"),
         PolicyEngine::new("", &world).expect("policy"),
         ConstraintCatalog::new(routes).expect("constraints"),
-        CredentialStore::empty(),
         IdentityDirectory::empty(),
-        Arc::new(InMemoryAuditLog::new(4).expect("audit")),
+        Arc::new(AuditSink::InMemory(Arc::new(
+            InMemoryAuditLog::new(4).expect("audit"),
+        ))),
         BrokerLimits::default(),
     )
     .expect("constraints that match the declared risk start");
@@ -4058,4 +4169,817 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
         broker.with_chat_memory(valid_memory_config()),
         Err(BrokerBuildError::InvalidChatMemory)
     ));
+}
+
+const MEMBER: &str = "drn:slack:user:t0123abc:u9xyz";
+
+fn member_context() -> AuthenticatedContext {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    attested_agent_context(
+        MEMBER,
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    )
+}
+
+fn memory_broker(root: &std::path::Path) -> SurfaceBroker<'_> {
+    SurfaceBroker::new(root, &memory_policy())
+        .with_memory()
+        .with_identities([(MEMBER, "maintainer")])
+}
+
+fn paranoid_surface(broker: &Broker) -> Vec<u8> {
+    broker
+        .memory_surface_v2(&member_context())
+        .expect("paranoid surface")
+}
+
+fn memory_handle(
+    broker: &Broker,
+    capability: &str,
+) -> Result<dekopon_storage_host::StorageHandle, super::BrokerError> {
+    memory_handle_in(broker, &member_context(), capability)
+}
+
+fn memory_handle_in(
+    broker: &Broker,
+    context: &AuthenticatedContext,
+    capability: &str,
+) -> Result<dekopon_storage_host::StorageHandle, super::BrokerError> {
+    let request = dekopon_broker_protocol::InvocationRequest {
+        capability: capability.parse().expect("capability"),
+        ..invocation_with_input(serde_json::json!({}))
+    };
+    let set = broker
+        .constraints
+        .get(&request.capability)
+        .expect("constrained")
+        .clone();
+    let grant = broker
+        .prepare_storage_grant(context, &request, &set)?
+        .expect("a memory route prepares a grant")
+        .materialize()
+        .map_err(|source| super::BrokerError::Storage { source })?;
+    Ok(broker
+        .registry
+        .storage_host()
+        .expect("storage")
+        .begin(grant)
+        .expect("transaction"))
+}
+
+fn remembered_bytes(broker: &Broker) -> Result<u64, super::BrokerError> {
+    let mut handle = memory_handle(broker, "memory.chat.recent")?;
+    let size = handle.jsonl_size("turns.jsonl").unwrap_or(0);
+    handle.finish_read().expect("finish read");
+    Ok(size)
+}
+
+fn remember(broker: &Broker, line: &[u8]) {
+    let mut handle = memory_handle(broker, "memory.chat.record").expect("record grant");
+    let offset = handle.jsonl_size("turns.jsonl").unwrap_or(0);
+    handle
+        .jsonl_append("turns.jsonl", offset, line)
+        .expect("append");
+    handle.commit().expect("commit");
+}
+
+fn remember_as_released_broker(broker: &Broker, line: &[u8]) {
+    let context = member_context();
+    let capability: CapabilityId = "memory.chat.record".parse().expect("capability");
+    let set = broker.constraints.get(&capability).expect("record route");
+    let storage = set.constraints.storage.as_ref().expect("storage route");
+    let scope = context.chat_scope().expect("chat scope");
+    let surface = broker
+        .authority_surface_v1(
+            &context,
+            storage.interface,
+            true,
+            &broker.current_operational().expect("operational"),
+        )
+        .expect("v1 surface");
+    let request = dekopon_storage_host::StorageGrantRequest::new(
+        "released-record".parse().expect("invocation"),
+        capability.clone(),
+        set.provider.clone(),
+        storage.interface,
+        storage.access,
+        storage.scope,
+        "reviewer".parse().expect("agent"),
+        context.attested_subject().expect("subject").clone(),
+        scope.kind.to_string(),
+        scope.transport.to_string(),
+        scope.conversation.id.clone(),
+        scope.conversation.key(),
+        dekopon_storage_host::ContinuityPolicy::Paranoid,
+        surface,
+    )
+    .with_shared_namespace(storage.namespace.clone())
+    .with_space_key(context.space_binding().map(|binding| binding.key));
+    let host = broker.registry.storage_host().expect("storage");
+    let mut handle = host
+        .begin(host.grant(request).expect("released grant"))
+        .expect("released transaction");
+    handle
+        .jsonl_append("turns.jsonl", 0, line)
+        .expect("released append");
+    handle.commit().expect("released commit");
+}
+
+fn unproven(result: Result<u64, super::BrokerError>) -> dekopon_storage_host::ContinuityCheck {
+    match result {
+        Err(super::BrokerError::Storage {
+            source: dekopon_storage_host::StorageHostError::ContinuityUnproven { check },
+        }) => check,
+        other => panic!("expected an unproven continuity refusal, got {other:?}"),
+    }
+}
+
+fn migration(
+    authority: &super::ContinuityDigest,
+    resolved: &super::ContinuityDigest,
+    overrides: super::OperationalOverrides,
+) -> super::ContinuityMigration {
+    super::ContinuityMigration {
+        authority_digest: Some(authority.clone()),
+        candidates: vec![super::ContinuityCandidate {
+            resolved_digest: resolved.clone(),
+            overrides,
+        }],
+        ..super::ContinuityMigration::default()
+    }
+}
+
+fn report(broker: &Broker) -> super::ContinuityReport {
+    broker.continuity_report().expect("memory report").clone()
+}
+
+#[tokio::test]
+async fn the_paranoid_fingerprint_ignores_operational_artifact_and_unrelated_changes() {
+    let dirs = [(); 6].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let base = |index: usize| {
+        SurfaceBroker::new(dirs[index].path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")])
+            .with_secret(true, Some("revision-a"))
+    };
+    let baseline = paranoid_surface(&base(0).build().await);
+
+    let operational = base(1)
+        .with_storage_limits(dekopon_storage_host::StorageLimits {
+            max_namespaces: 500,
+            max_root_bytes: 1 << 28,
+            ..dekopon_storage_host::StorageLimits::default()
+        })
+        .with_memory_config(ChatMemoryConfig {
+            max_recent_turns: 10,
+            ..valid_memory_config()
+        })
+        .build()
+        .await;
+    let unrelated_policy = base(2)
+        .with_policy(
+            r#"@id("other-agent") forbid(principal, action, resource)
+            when { context has agent && context.agent == "someone-else" };"#,
+        )
+        .build()
+        .await;
+    let reordered = base(3)
+        .with_binding(super::SecretUseBinding {
+            binding_id: "renamed-binding".to_owned(),
+            ..http_probe_binding()
+        })
+        .with_secret(false, Some("revision-b"))
+        .build()
+        .await;
+    for (change, broker) in [
+        ("storage, memory and namespace tuning", operational),
+        ("another principal's policy", unrelated_policy),
+        ("binding label and map revision", reordered),
+    ] {
+        assert_eq!(
+            paranoid_surface(&broker),
+            baseline,
+            "{change} rotated memory"
+        );
+    }
+    let mut timeouts = base(4);
+    for (_, set) in &mut timeouts.constraints {
+        set.constraints.timeout_ms -= 1;
+        if let Some(http) = set.constraints.http.as_mut() {
+            http.max_response_bytes -= 1;
+            http.allowed_hosts.reverse();
+        }
+    }
+    assert_eq!(paranoid_surface(&timeouts.build().await), baseline);
+}
+
+#[tokio::test]
+async fn the_paranoid_fingerprint_follows_effective_authority() {
+    let dirs = [(); 7].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let base = |index: usize| {
+        SurfaceBroker::new(dirs[index].path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")])
+            .with_secret(true, None)
+    };
+    let baseline = paranoid_surface(&base(0).build().await);
+
+    let removed = SurfaceBroker::new(dirs[1].path(), &memory_policy())
+        .with_memory()
+        .with_identities([(MEMBER, "maintainer")])
+        .with_secret(true, None)
+        .build()
+        .await;
+    let mut narrowed = base(2);
+    for (_, set) in &mut narrowed.constraints {
+        if let Some(http) = set.constraints.http.as_mut() {
+            http.allow_plaintext_loopback = false;
+        }
+    }
+    let rebound = base(3)
+        .with_binding(super::SecretUseBinding {
+            allowed_paths: vec![dekopon_capability::HttpPathRule::Exact {
+                path: "/api/v1/other".to_owned(),
+            }],
+            ..http_probe_binding()
+        })
+        .build()
+        .await;
+    let path_fence = base(4)
+        .with_policy(
+            r#"@id("path-fence") forbid(principal, action, resource)
+            when { context has request }
+            when { context.request.url.path == "/api/v1/thing" };"#,
+        )
+        .build()
+        .await;
+    let risk_fence = |index: usize, risk: &str| {
+        base(index).with_policy(&format!(
+            r#"@id("risk-fence") forbid(principal, action, resource)
+            when {{ context has request }}
+            when {{ context.risk == "{risk}" }};"#
+        ))
+    };
+    let inapplicable = risk_fence(5, "High").build().await;
+    let applicable = risk_fence(6, "Low").build().await;
+    for (change, broker) in [
+        ("a removed capability", &removed),
+        ("plaintext loopback withdrawn", &narrowed.build().await),
+        ("a changed secret path", &rebound),
+        ("a request-only path forbid", &path_fence),
+    ] {
+        assert_ne!(
+            paranoid_surface(broker),
+            baseline,
+            "{change} did not rotate"
+        );
+    }
+    assert_eq!(
+        paranoid_surface(&inapplicable),
+        baseline,
+        "a risk fence that cannot apply"
+    );
+    assert_ne!(paranoid_surface(&applicable), baseline);
+}
+
+#[tokio::test]
+async fn a_released_memory_pointer_migrates_under_unchanged_authority_in_both_legacy_states() {
+    use dekopon_storage_host::StorageLimits;
+
+    let raised = StorageLimits {
+        max_namespaces: 500,
+        ..StorageLimits::default()
+    };
+    for (written_under, overrides) in [
+        (raised.clone(), super::OperationalOverrides::default()),
+        (
+            StorageLimits {
+                max_namespaces: 64,
+                ..raised.clone()
+            },
+            super::OperationalOverrides {
+                storage: super::StorageOverrides {
+                    max_namespaces: Some(64),
+                    ..super::StorageOverrides::default()
+                },
+                ..super::OperationalOverrides::default()
+            },
+        ),
+    ] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let released = memory_broker(root.path())
+            .with_storage_limits(written_under)
+            .build()
+            .await;
+        remember_as_released_broker(&released, br#"{"turn":"released"}"#);
+        drop(released);
+
+        let probe = memory_broker(root.path())
+            .with_storage_limits(raised.clone())
+            .with_memory_config(ChatMemoryConfig {
+                continuity_migration: Some(migration(
+                    &report(
+                        &memory_broker(tempfile::tempdir().expect("t").path())
+                            .build()
+                            .await,
+                    )
+                    .legacy_authority_digest,
+                    &report(
+                        &memory_broker(tempfile::tempdir().expect("t").path())
+                            .build()
+                            .await,
+                    )
+                    .current_resolved_digest,
+                    overrides.clone(),
+                )),
+                ..valid_memory_config()
+            })
+            .build()
+            .await;
+        let attested = report(&probe);
+        drop(probe);
+        let fixed = memory_broker(root.path())
+            .with_storage_limits(raised.clone())
+            .with_memory_config(ChatMemoryConfig {
+                continuity_migration: Some(migration(
+                    &attested.legacy_authority_digest,
+                    &attested.candidates[0].resolved,
+                    overrides,
+                )),
+                ..valid_memory_config()
+            })
+            .build()
+            .await;
+        assert_eq!(remembered_bytes(&fixed).expect("migrated"), 20);
+        drop(fixed);
+        let restarted = memory_broker(root.path())
+            .with_storage_limits(raised.clone())
+            .build()
+            .await;
+        assert_eq!(
+            remembered_bytes(&restarted).expect("migrated pointer needs no key"),
+            20
+        );
+    }
+}
+
+#[tokio::test]
+async fn migration_never_launders_an_authority_change_and_refuses_without_proof() {
+    use dekopon_storage_host::ContinuityCheck;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let fetching = || {
+        SurfaceBroker::new(root.path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")])
+    };
+    let released = fetching().build().await;
+    remember_as_released_broker(&released, br#"{"turn":"released"}"#);
+    let attested = report(&released);
+    drop(released);
+    let current = migration(
+        &attested.legacy_authority_digest,
+        &attested.current_resolved_digest,
+        super::OperationalOverrides::default(),
+    );
+    let with = |migration: Option<super::ContinuityMigration>| ChatMemoryConfig {
+        continuity_migration: migration,
+        ..valid_memory_config()
+    };
+
+    let absent = fetching().build().await;
+    assert_eq!(unproven(remembered_bytes(&absent)), ContinuityCheck::Absent);
+    drop(absent);
+    let mut narrowed = fetching().with_memory_config(with(Some(current.clone())));
+    for (_, set) in &mut narrowed.constraints {
+        if let Some(http) = set.constraints.http.as_mut() {
+            http.allowed_methods = vec!["HEAD".to_owned()];
+        }
+    }
+    let narrowed = narrowed.build().await;
+    assert_eq!(
+        unproven(remembered_bytes(&narrowed)),
+        ContinuityCheck::NoCandidate
+    );
+    drop(narrowed);
+    let fenced = fetching()
+        .with_policy(
+            r#"@id("late-fence") forbid(principal, action, resource)
+            when { context has request }
+            when { context.request.method == "POST" };"#,
+        )
+        .with_memory_config(with(Some(current.clone())))
+        .build()
+        .await;
+    assert_eq!(
+        unproven(remembered_bytes(&fenced)),
+        ContinuityCheck::DigestMismatch
+    );
+    drop(fenced);
+    let accepted = fetching()
+        .with_memory_config(with(Some(current)))
+        .build()
+        .await;
+    assert_eq!(remembered_bytes(&accepted).expect("still provable"), 20);
+}
+
+#[tokio::test]
+async fn legacy_proof_refuses_space_routing_and_id_only_contexts() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+    use dekopon_storage_host::{ContinuityCheck, LegacyContinuity};
+
+    let digest = |broker: &Broker| {
+        let attested = report(broker);
+        migration(
+            &attested.legacy_authority_digest,
+            &attested.current_resolved_digest,
+            super::OperationalOverrides::default(),
+        )
+    };
+    let check = |broker: &Broker, context: &AuthenticatedContext| match broker
+        .legacy_continuity(context)
+        .expect("legacy proof")
+    {
+        LegacyContinuity::Unproven(check) => Some(check),
+        LegacyContinuity::Candidates(_) => None,
+    };
+    let attested = |root: &std::path::Path, build: fn(SurfaceBroker<'_>) -> SurfaceBroker<'_>| {
+        let root = root.to_path_buf();
+        async move {
+            let probe = build(memory_broker(&root)).build().await;
+            let migration = digest(&probe);
+            drop(probe);
+            build(memory_broker(&root))
+                .with_memory_config(ChatMemoryConfig {
+                    continuity_migration: Some(migration),
+                    ..valid_memory_config()
+                })
+                .build()
+                .await
+        }
+    };
+    let dirs = [(); 4].map(|()| tempfile::tempdir().expect("tempdir"));
+
+    let eligible = attested(dirs[0].path(), |broker| broker).await;
+    assert_eq!(check(&eligible, &member_context()), None);
+
+    let space = attested(dirs[1].path(), |broker| {
+        broker.with_identities([
+            (MEMBER, "maintainer"),
+            ("drn:slack:channel:t0123abc:c0123abc", "team-channel"),
+        ])
+    })
+    .await;
+    let as_direct_message = attested_agent_context(
+        MEMBER,
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::DirectMessage,
+            Trigger::Message,
+        ),
+    );
+    for context in [member_context(), as_direct_message] {
+        assert_eq!(check(&space, &context), Some(ContinuityCheck::SpaceBound));
+    }
+
+    let routing = attested(dirs[2].path(), |broker| {
+        broker.with_policy(
+            r#"@id("via-fence") forbid(principal, action, resource)
+            when { context has request }
+            when { context.request.method == "POST" && ({ routing: context }).routing.via == "other" };"#,
+        )
+    })
+    .await;
+    assert_eq!(
+        check(&routing, &member_context()),
+        Some(ContinuityCheck::RoutingDependent)
+    );
+
+    let id_only = attested(dirs[3].path(), |broker| broker.with_identities([])).await;
+    assert_eq!(
+        check(&id_only, &member_context()),
+        Some(ContinuityCheck::IdOnlySubject)
+    );
+}
+
+#[tokio::test]
+async fn an_unproven_pointer_starts_fresh_only_under_the_explicit_disposition() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let released = memory_broker(root.path()).build().await;
+    remember_as_released_broker(&released, br#"{"turn":"released"}"#);
+    drop(released);
+    let fresh = memory_broker(root.path())
+        .with_memory_config(ChatMemoryConfig {
+            continuity_migration: Some(super::ContinuityMigration {
+                on_unproven: dekopon_storage_host::UnprovenDisposition::FreshEpoch,
+                ..super::ContinuityMigration::default()
+            }),
+            ..valid_memory_config()
+        })
+        .build()
+        .await;
+    assert_eq!(remembered_bytes(&fresh).expect("fresh epoch"), 0);
+}
+
+#[tokio::test]
+async fn relaxed_memory_survives_authority_changes_and_paranoid_does_not() {
+    let relaxed = ChatMemoryConfig {
+        continuity_policy: dekopon_storage_host::ContinuityPolicy::Relaxed,
+        ..valid_memory_config()
+    };
+    for (config, expected) in [(relaxed, 22), (valid_memory_config(), 0)] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let before = memory_broker(root.path())
+            .with_memory_config(config.clone())
+            .build()
+            .await;
+        remember(&before, br#"{"turn":"remembered"}"#);
+        drop(before);
+        let widened = SurfaceBroker::new(
+            root.path(),
+            &[
+                memory_policy().as_slice(),
+                &[("cli-probe.upper", "cli-probe")],
+            ]
+            .concat(),
+        )
+        .with_memory()
+        .with_identities([(MEMBER, "maintainer")])
+        .with_memory_config(config)
+        .build()
+        .await;
+        assert_eq!(remembered_bytes(&widened).expect("read"), expected);
+    }
+}
+
+#[tokio::test]
+async fn the_legacy_surface_reproduces_the_released_bytes() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+    use sha2::Digest as _;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let permitted = [
+        memory_policy().as_slice(),
+        &[("http-probe.fetch", "http-probe")],
+    ]
+    .concat();
+    let broker = SurfaceBroker::new(root.path(), &permitted)
+        .with_memory()
+        .with_secret(true, Some("revision-a"))
+        .build()
+        .await;
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    // The golden pins every encoder byte except provider digests, which production takes from deployed artifacts.
+    for (memory_route, released) in [
+        (
+            false,
+            "770427d39dffba4caffd6c8bcfa5a8791751b154e0133bf0c77ab1f242cc32de",
+        ),
+        (
+            true,
+            "7a8325d3119fb0d1730ece3ff3835b084f885b27e99e938f13693d633a268246",
+        ),
+    ] {
+        let mut released_surface = surface(&broker, memory_route);
+        let effective = broker.effective_authority(&context, memory_route);
+        for (provider, released_digest) in [
+            (
+                "http-probe",
+                "3793561c425d317cf259a54555e4b85ec90f4464fd2edb0c5678c11fa8591eb1",
+            ),
+            (
+                "memory",
+                "c00baf58470ea726654e43a04d806760aa8f191d5c1c43839b9132eb10383422",
+            ),
+        ] {
+            let provider: ProviderId = provider.parse().expect("provider");
+            let current_digest = broker
+                .registry
+                .loaded_provider_metadata()
+                .find(|metadata| metadata.manifest.id == provider)
+                .map(|metadata| metadata.artifact_sha256)
+                .expect("the fixture artifact is loaded");
+            assert_eq!(current_digest.len(), released_digest.len());
+            let expected = effective
+                .iter()
+                .filter(|(_, set)| set.provider == provider)
+                .count();
+            let offsets = released_surface
+                .windows(current_digest.len())
+                .enumerate()
+                .filter_map(|(offset, bytes)| {
+                    (bytes == current_digest.as_bytes()).then_some(offset)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                offsets.len(),
+                expected,
+                "provider {provider}, memory route {memory_route}"
+            );
+            for offset in offsets {
+                released_surface[offset..offset + current_digest.len()]
+                    .copy_from_slice(released_digest.as_bytes());
+            }
+        }
+        let digest = sha2::Sha256::digest(released_surface);
+        let digest = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(digest, released, "memory route {memory_route}");
+    }
+}
+
+#[test]
+fn continuity_configuration_refuses_old_spellings_and_malformed_migrations() {
+    let parse = |extra: serde_json::Value| {
+        let mut config = serde_json::to_value(valid_memory_config()).expect("config");
+        config
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        serde_json::from_value::<ChatMemoryConfig>(config)
+    };
+    let digest = format!("sha256:{}", "0".repeat(64));
+    for spelling in ["relaxed", "paranoid"] {
+        parse(serde_json::json!({ "continuityPolicy": spelling })).expect(spelling);
+    }
+    for refused in [
+        serde_json::json!({ "continuityPolicy": "stable" }),
+        serde_json::json!({ "continuityPolicy": "authority-bound" }),
+        serde_json::json!({ "continuityMigration": { "authorityDigest": "sha256:ABC" } }),
+        serde_json::json!({ "continuityMigration": { "onUnproven": "reset" } }),
+        serde_json::json!({ "continuityMigration": { "candidates": [{
+            "resolvedDigest": digest, "overrides": { "storage": { "allowedHosts": ["x"] } }
+        }] } }),
+        serde_json::json!({ "continuityMigration": { "candidates": [{
+            "resolvedDigest": digest, "overrides": { "memory": { "enabledAgents": ["x"] } }
+        }] } }),
+        serde_json::json!({ "continuityMigration": { "candidates": [{
+            "resolvedDigest": digest, "overrides": { "hostLimits": { "allowedHosts": ["x"] } }
+        }] } }),
+    ] {
+        assert!(parse(refused.clone()).is_err(), "{refused}");
+    }
+    let unpaired = parse(serde_json::json!({
+        "continuityMigration": { "authorityDigest": digest }
+    }))
+    .expect("parses");
+    assert!(matches!(
+        unpaired.validate(&dekopon_storage_host::StorageLimits::default()),
+        Err(super::BrokerBuildError::InvalidChatMemory)
+    ));
+    let disposition = parse(serde_json::json!({
+        "continuityMigration": { "onUnproven": "fresh-epoch" }
+    }))
+    .expect("a disposition alone is valid");
+    disposition
+        .validate(&dekopon_storage_host::StorageLimits::default())
+        .expect("valid");
+}
+
+#[test]
+fn probe_admission_is_the_only_effect_authority_in_the_paranoid_fingerprint() {
+    let encode = |effect| {
+        let mut encoded = AuthorityEncoder::new();
+        super::continuity::encode_capability_identity(
+            &mut encoded,
+            &"cli-probe.upper".parse().expect("capability"),
+            &ConstraintSet {
+                egress_profile: None,
+                effect,
+                ..cli_probe_set(
+                    dekopon_capability::EffectKind::ReadOnly,
+                    dekopon_core::RiskLevel::Low,
+                )
+            },
+        );
+        encoded.finish()
+    };
+    use dekopon_capability::EffectKind;
+    assert_ne!(
+        encode(EffectKind::ReadOnly),
+        encode(EffectKind::ExternalWrite)
+    );
+    assert_eq!(
+        encode(EffectKind::LocalWrite),
+        encode(EffectKind::ExternalWrite)
+    );
+}
+
+#[tokio::test]
+async fn a_membership_a_request_selector_tests_rotates_paranoid_memory() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let fenced = |index: usize, member: &'static str, other: &'static str| {
+        SurfaceBroker::new(dirs[index].path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")])
+            .with_group_members([(member, "restricted"), (other, "elsewhere")])
+            .with_policy(
+                r#"@id("selected-fence") forbid(principal, action, resource)
+                when { context has request }
+                when {
+                    (if context.request.method == "POST" then principal
+                     else Dekopon::Principal::"someone") in Dekopon::Group::"restricted"
+                };"#,
+            )
+    };
+    let outside = paranoid_surface(&fenced(0, "someone", "maintainer").build().await);
+    let inside = paranoid_surface(&fenced(1, "maintainer", "someone").build().await);
+    assert_ne!(outside, inside);
+}
+
+#[tokio::test]
+async fn turns_that_alternate_a_fact_a_request_policy_reads_never_reuse_a_generation() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let broker = SurfaceBroker::new(root.path(), &permitted)
+        .with_memory()
+        .with_identities([(MEMBER, "maintainer")])
+        .with_policy(
+            r#"@id("wake-fence") forbid(principal, action, resource)
+            when { context has request }
+            when { context.trigger == "wake" && context.request.method == "POST" };"#,
+        )
+        .build()
+        .await;
+    let message = member_context();
+    let wake = attested_agent_context(
+        MEMBER,
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Wake,
+        ),
+    );
+    let bytes = |context: &AuthenticatedContext| {
+        let mut handle =
+            memory_handle_in(&broker, context, "memory.chat.recent").expect("read grant");
+        let size = handle.jsonl_size("turns.jsonl").unwrap_or(0);
+        handle.finish_read().expect("finish read");
+        size
+    };
+    let mut writer = memory_handle_in(&broker, &message, "memory.chat.record").expect("record");
+    writer
+        .jsonl_append("turns.jsonl", 0, br#"{"turn":"message"}"#)
+        .expect("append");
+    writer.commit().expect("commit");
+    assert_eq!(bytes(&message), 19);
+    assert_eq!(bytes(&wake), 0, "the wake turn's request authority differs");
+    assert_eq!(
+        bytes(&message),
+        0,
+        "returning never reopens the earlier generation"
+    );
+}
+
+#[tokio::test]
+async fn an_http_method_case_change_rotates_paranoid_memory() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().expect("tempdir"));
+    let fetch = [("http-probe.fetch", "http-probe")];
+    let permitted = [memory_policy().as_slice(), &fetch].concat();
+    let spelled = |index: usize, method: &str| {
+        let mut broker = SurfaceBroker::new(dirs[index].path(), &permitted)
+            .with_memory()
+            .with_identities([(MEMBER, "maintainer")]);
+        for (_, set) in &mut broker.constraints {
+            if let Some(http) = set.constraints.http.as_mut() {
+                http.allowed_methods = vec![method.to_owned()];
+            }
+        }
+        broker
+    };
+    let lowercase = paranoid_surface(&spelled(0, "get").build().await);
+    let uppercase = paranoid_surface(&spelled(1, "GET").build().await);
+    assert_ne!(lowercase, uppercase);
+}
+
+fn records(broker: &Broker) -> Vec<AuditEvent> {
+    match &*broker.audit {
+        AuditSink::InMemory(log) => log.records(),
+        AuditSink::TraceOnly(_) => Vec::new(),
+    }
 }

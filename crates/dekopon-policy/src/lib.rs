@@ -1,51 +1,3 @@
-//! Bounded, deterministic Cedar authorization adapter for the Dekopon broker.
-//!
-//! This crate is the only place Cedar appears in the workspace. It wraps `cedar-policy` behind an
-//! API with three properties the broker depends on:
-//!
-//! 1. **Startup-fixed policies.** A [`PolicyEngine`] parses policies once and strictly validates
-//!    ordinary policies against the declared world. Guarded HTTP request forbids bypass the
-//!    schema validator and evaluate schemaless at the per-request Cedar point.
-//! 2. **Deny-by-default at every layer.** Empty policy text is valid and permits nothing. A policy
-//!    naming an unknown action, entity type, principal, or provider refuses construction. An
-//!    evaluation error at decision time denies.
-//! 3. **Explainable without leaking.** A decision carries the identifiers of the policies that
-//!    determined it and a flag saying whether Cedar reported evaluation errors. Policy text
-//!    reaches a caller only through construction errors, never through a decision. The one
-//!    decision-time text is [`PolicyDecision::refusal`], which describes a request that never
-//!    reached a policy at all.
-//!
-//! Execution constraints deliberately live outside Cedar. Cedar answers "may this principal do
-//! this?"; how narrowly the broker then executes it — timeouts, output ceilings, HTTP destinations,
-//! credential binding — stays in owner-authored constraint sets validated against loaded provider
-//! manifests. Keeping them apart means a policy edit can never widen an execution bound.
-//!
-//! # Entity model
-//!
-//! Everything lives in the `Dekopon` namespace:
-//!
-//! - `Dekopon::Principal::"<principal-id>"` — enumerated from the deployment's peers and mapped
-//!   principals, each a member of its configured `Dekopon::Group::"<group-id>"` entities.
-//! - `Dekopon::Provider::"<provider-id>"` — enumerated from loaded manifests; the resource of every
-//!   capability action.
-//! - `Dekopon::Agent::"<agent-id>"` — the resource type of [`AGENT_PROMPT_ACTION`]. Instances are
-//!   matched by UID and are deliberately not enumerated, because the agent catalog belongs to the
-//!   gateway rather than the broker.
-//! - `Dekopon::Secret::"drn:..."` — canonical public DRNs from the owner-only private map; the
-//!   resource of [`SECRET_USE_ACTION`].
-//! - `Dekopon::Action::"<capability-id>"` — one action per loaded capability, plus fixed
-//!   `agent.prompt` and, when secrets exist, `secret.use` actions. Each capability is in the
-//!   `"<provider>:*"` action group, and read-only ones also in `"<provider>:read-only"`.
-//!
-//! # Context
-//!
-//! Capability actions carry `{ via, agent, subject?, effect, risk }`;
-//! `agent.prompt` carries routing fields only. `secret.use` adds exact capability/provider/sink
-//! fields beside the authenticated routing context. The public DRN is strongly typed untrusted
-//! proposal data and remains inert without an owner binding. Invocation policy excludes message
-//! content and arbitrary provider JSON; only bounded, representable outgoing HTTP facts enter
-//! `context.request` at the per-request decision point.
-//!
 //! ```
 //! use dekopon_core::{CapabilityId, PrincipalId, ProviderId};
 //! use dekopon_policy::{PolicyContext, PolicyEngine, PolicyRequest, PolicyTarget, PolicyWorld};
@@ -53,21 +5,21 @@
 //! use dekopon_core::RiskLevel;
 //!
 //! let world = PolicyWorld::new(
-//!     ["cpetersen".parse::<PrincipalId>()?],
+//!     ["alice".parse::<PrincipalId>()?],
 //!     [(
 //!         "cli-probe.upper".parse::<CapabilityId>()?,
 //!         "cli-probe".parse::<ProviderId>()?,
 //!     )],
 //! )?;
 //! let engine = PolicyEngine::new(
-//!     r#"@id("cpetersen-may-cli-probe-upper")
-//!        permit(principal == Dekopon::Principal::"cpetersen",
+//!     r#"@id("alice-may-cli-probe-upper")
+//!        permit(principal == Dekopon::Principal::"alice",
 //!               action == Dekopon::Action::"cli-probe.upper",
 //!               resource == Dekopon::Provider::"cli-probe");"#,
 //!     &world,
 //! )?;
 //! let decision = engine.authorize(PolicyRequest {
-//!     principal: "cpetersen".parse()?,
+//!     principal: "alice".parse()?,
 //!     target: PolicyTarget::Capability {
 //!         capability: "cli-probe.upper".parse()?,
 //!         provider: "cli-probe".parse()?,
@@ -101,20 +53,24 @@ use std::{
 };
 
 use cedar_policy::{
-    Authorizer, Context, Decision, Effect, Entities, Entity, EntityId, EntityTypeName, EntityUid,
-    PolicyId, PolicySet, RestrictedExpression, Schema, ValidationMode, Validator,
+    ActionConstraint, Authorizer, Context, Decision, Effect, Entities, Entity, EntityId,
+    EntityTypeName, EntityUid, PolicyId, PolicySet, RestrictedExpression, Schema, ValidationMode,
+    Validator,
 };
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    AgentId, CapabilityId, ExternalSubject, GroupId, IdentifierError, PrincipalId, PrincipalKind,
-    ProviderId, RiskLevel, SecretDrn, SecretSinkKind,
+    AgentId, CapabilityId, GroupId, IdentifierError, PrincipalId, PrincipalKind, ProviderId,
+    RiskLevel, SecretDrn, SecretSinkKind, Subject,
 };
+use miette::Diagnostic as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
+mod continuity;
 mod github;
 mod request;
+pub use continuity::RequestOutcome;
 pub use request::{HttpRequestFacts, OpaqueBody, RequestBody};
 
 pub const NAMESPACE: &str = "Dekopon";
@@ -123,6 +79,11 @@ pub const SECRET_USE_ACTION: &str = "secret.use";
 pub const MAX_POLICY_BYTES: usize = 1024 * 1024;
 pub const MAX_POLICIES: usize = 1_024;
 pub const MAX_POLICY_ID_BYTES: usize = 128;
+pub const RESERVED_POLICY_ID_PREFIX: &str = "dekopon-broker-";
+pub const DEFAULT_SECRET_USE_POLICY_ID: &str = "dekopon-broker-default-secret-use";
+const DEFAULT_SECRET_USE_POLICY: &str = r#"@id("dekopon-broker-default-secret-use")
+permit(principal, action == Dekopon::Action::"secret.use", resource)
+when { context.selection == "default" };"#;
 
 const PRINCIPAL_TYPE: &str = "Dekopon::Principal";
 const PROVIDER_TYPE: &str = "Dekopon::Provider";
@@ -138,7 +99,7 @@ const DIGEST_DOMAIN: &[u8] = b"dekopon-policy-v1\0";
 pub struct PolicyWorld {
     principals: BTreeSet<PrincipalId>,
     memberships: BTreeMap<PrincipalId, BTreeSet<GroupId>>,
-    subjects: BTreeMap<ExternalSubject, PrincipalId>,
+    subjects: BTreeMap<Subject, PrincipalId>,
     providers: BTreeSet<ProviderId>,
     capabilities: BTreeMap<CapabilityId, ProviderId>,
     read_only: BTreeSet<CapabilityId>,
@@ -246,9 +207,6 @@ impl PolicyWorld {
         groups
     }
 
-    /// An undeclared name is kept as a phantom rather than dropping its policy, since dropping it
-    /// would silently revoke the policy's other grants too; a phantom can never authorize
-    /// execution.
     #[must_use]
     fn with_phantoms(&self, unresolved: &[UnresolvedName]) -> Self {
         let mut world = self.clone();
@@ -275,7 +233,7 @@ impl PolicyWorld {
     #[must_use]
     pub fn with_subjects(
         mut self,
-        subjects: impl IntoIterator<Item = (ExternalSubject, PrincipalId)>,
+        subjects: impl IntoIterator<Item = (Subject, PrincipalId)>,
     ) -> Self {
         self.subjects.extend(subjects);
         self
@@ -285,7 +243,7 @@ impl PolicyWorld {
     pub fn principal_kind(&self, principal: &PrincipalId) -> PrincipalKind {
         self.subjects
             .iter()
-            .find_map(|(subject, mapped)| (mapped == principal).then(|| subject.kind()))
+            .find_map(|(subject, mapped)| (mapped == principal).then(|| subject.principal_kind()))
             .unwrap_or(PrincipalKind::Service)
     }
 
@@ -366,7 +324,7 @@ impl PolicyWorld {
         let prompt_context = context(&[]);
         // Capability, provider and sink are required together on secret.use so a request cannot
         // satisfy policy via a binding different from the one it is actually trusted for.
-        let secret_context = context(&["capability", "provider", "sink"]);
+        let secret_context = context(&["capability", "provider", "sink", "selection"]);
 
         let mut actions = serde_json::Map::new();
         for (capability, groups) in self
@@ -417,22 +375,20 @@ impl PolicyWorld {
             ("Provider".to_owned(), entity_shape.clone()),
             ("Agent".to_owned(), entity_shape),
         ]);
-        if !self.secrets.is_empty() {
-            actions.insert(
-                SECRET_USE_ACTION.to_owned(),
-                json!({
-                    "appliesTo": {
-                        "principalTypes": ["Principal"],
-                        "resourceTypes": ["Secret"],
-                        "context": secret_context,
-                    }
-                }),
-            );
-            entity_types.insert(
-                "Secret".to_owned(),
-                json!({ "shape": { "type": "Record", "attributes": {} } }),
-            );
-        }
+        actions.insert(
+            SECRET_USE_ACTION.to_owned(),
+            json!({
+                "appliesTo": {
+                    "principalTypes": ["Principal"],
+                    "resourceTypes": ["Secret"],
+                    "context": secret_context,
+                }
+            }),
+        );
+        entity_types.insert(
+            "Secret".to_owned(),
+            json!({ "shape": { "type": "Record", "attributes": {} } }),
+        );
 
         json!({
             NAMESPACE: {
@@ -459,7 +415,24 @@ pub enum PolicyTarget {
         capability: CapabilityId,
         provider: ProviderId,
         sink: SecretSinkKind,
+        selection: SecretSelection,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SecretSelection {
+    Default,
+    Proposed,
+}
+
+impl SecretSelection {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Proposed => "proposed",
+        }
+    }
 }
 
 impl PolicyTarget {
@@ -506,8 +479,6 @@ pub struct PolicyDecision {
     pub allowed: bool,
     pub determining_policy_ids: Vec<String>,
     pub erroring_policy_ids: Vec<String>,
-    /// A stable flag rather than the error text, since a denial explanation must not become a
-    /// channel for policy source or entity data on a per-request path.
     pub errors_present: bool,
     pub refusal: Option<String>,
     pub opaque_body: Option<OpaqueBody>,
@@ -564,8 +535,14 @@ pub struct PolicyEngine {
     entity_types: EntityTypes,
     authorizer: Authorizer,
     referenced_capabilities: BTreeSet<CapabilityId>,
+    permit_reach: PermitReach,
     policy_count: usize,
     digest: String,
+}
+
+enum PermitReach {
+    AnyAction,
+    Named(BTreeSet<CapabilityId>),
 }
 
 #[derive(Debug)]
@@ -603,6 +580,12 @@ impl fmt::Debug for PolicyEngine {
     }
 }
 
+struct PreparedPolicies {
+    policies: PolicySet,
+    ordinary_policies: PolicySet,
+    policy_count: usize,
+}
+
 impl PolicyEngine {
     pub fn new(policy_text: &str, world: &PolicyWorld) -> Result<Self, PolicyBuildError> {
         let (engine, unresolved) = Self::build(policy_text, world, Handling::Refuse)?;
@@ -620,11 +603,7 @@ impl PolicyEngine {
         Self::build(policy_text, world, Handling::Tolerate)
     }
 
-    fn build(
-        policy_text: &str,
-        world: &PolicyWorld,
-        handling: Handling,
-    ) -> Result<(Self, Vec<UnresolvedName>), PolicyBuildError> {
+    fn prepare_source(policy_text: &str) -> Result<PreparedPolicies, PolicyBuildError> {
         if policy_text.len() > MAX_POLICY_BYTES {
             return Err(PolicyBuildError::PolicyTooLarge {
                 length: policy_text.len(),
@@ -636,6 +615,10 @@ impl PolicyEngine {
         } else {
             PolicySet::from_str(policy_text).map_err(|source| PolicyBuildError::Parse {
                 messages: source.iter().map(ToString::to_string).collect(),
+                offsets: source
+                    .iter()
+                    .filter_map(|error| error.labels()?.next().map(|label| label.offset()))
+                    .collect(),
             })?
         };
         if policies.num_of_templates() > 0 {
@@ -647,17 +630,38 @@ impl PolicyEngine {
                 maximum: MAX_POLICIES,
             });
         }
-        let policies = apply_annotated_ids(&policies)?;
+        let mut policies = apply_annotated_ids(&policies)?;
+        refuse_non_canonical_literals(&policies)?;
+        let policy_count = policies.num_of_policies();
+        add_default_secret_use_permit(&mut policies)?;
         let (ordinary_policies, invalid_request_shapes) = inspect_request_shapes(&policies)?;
         if !invalid_request_shapes.is_empty() {
             return Err(PolicyBuildError::InvalidRequestShapes {
                 policies: invalid_request_shapes,
             });
         }
+        Ok(PreparedPolicies {
+            policies,
+            ordinary_policies,
+            policy_count,
+        })
+    }
+
+    fn build(
+        policy_text: &str,
+        world: &PolicyWorld,
+        handling: Handling,
+    ) -> Result<(Self, Vec<UnresolvedName>), PolicyBuildError> {
+        let PreparedPolicies {
+            policies,
+            ordinary_policies,
+            policy_count,
+        } = Self::prepare_source(policy_text)?;
 
         // Classification must run before schema generation; a tolerated name needs to already be in
         // the schema before Cedar's strict validator runs.
         let (referenced_capabilities, unresolved) = classify_policies(&policies, world, handling)?;
+        let permit_reach = permit_reach(&policies, world);
         let effective = world.with_phantoms(&unresolved);
 
         let schema = Schema::from_json_value(effective.schema_json()).map_err(|source| {
@@ -681,13 +685,14 @@ impl PolicyEngine {
 
         Ok((
             Self {
-                policy_count: policies.num_of_policies(),
+                policy_count,
                 policies,
                 schema,
                 entities,
                 entity_types: EntityTypes::parse()?,
                 authorizer: Authorizer::new(),
                 referenced_capabilities,
+                permit_reach,
                 digest,
             },
             unresolved,
@@ -713,6 +718,7 @@ impl PolicyEngine {
         request: PolicyRequest,
         facts: Option<HttpRequestFacts>,
     ) -> PolicyDecision {
+        let facts = facts.map_or(RequestFacts::Absent, RequestFacts::Known);
         let (cedar_request, opaque_body) = match self.build_request(request, facts) {
             Ok(built) => built,
             Err(error) => return PolicyDecision::refused(&error),
@@ -749,8 +755,34 @@ impl PolicyEngine {
         }
     }
 
+    #[must_use]
+    pub fn request_outcome(&self, request: PolicyRequest) -> RequestOutcome {
+        match self.build_request(request, RequestFacts::Unknown) {
+            Ok((request, _)) => RequestOutcome::from_partial(
+                &self
+                    .authorizer
+                    .is_authorized_partial(&request, &self.policies, &self.entities),
+                &self.entities,
+            ),
+            Err(_) => RequestOutcome::Denied,
+        }
+    }
+
+    #[must_use]
+    pub fn routing_dependent_policies(&self) -> Vec<String> {
+        continuity::routing_dependent_policies(&self.policies)
+    }
+
     pub fn referenced_capabilities(&self) -> impl Iterator<Item = &CapabilityId> {
         self.referenced_capabilities.iter()
+    }
+
+    #[must_use]
+    pub fn names_in_a_permit(&self, capability: &CapabilityId) -> bool {
+        match &self.permit_reach {
+            PermitReach::AnyAction => true,
+            PermitReach::Named(named) => named.contains(capability),
+        }
     }
 
     #[must_use]
@@ -766,14 +798,17 @@ impl PolicyEngine {
     fn build_request(
         &self,
         request: PolicyRequest,
-        request_facts: Option<HttpRequestFacts>,
+        request_facts: RequestFacts,
     ) -> Result<(cedar_policy::Request, Option<OpaqueBody>), RequestError> {
         let PolicyRequest {
             principal,
             target,
             context,
         } = request;
-        let has_request = request_facts.is_some();
+        let has_request = match request_facts {
+            RequestFacts::Absent => false,
+            RequestFacts::Known(_) | RequestFacts::Unknown => true,
+        };
         let action = entity_uid(&self.entity_types.action, target.action());
         let principal = entity_uid(&self.entity_types.principal, principal.as_str());
         let (resource, mut attributes) = match target {
@@ -798,12 +833,14 @@ impl PolicyEngine {
                 capability,
                 provider,
                 sink,
+                selection,
             } => (
                 entity_uid(&self.entity_types.secret, secret.as_str()),
                 serde_json::Map::from_iter([
                     ("capability".to_owned(), json!(capability.to_string())),
                     ("provider".to_owned(), json!(provider.to_string())),
                     ("sink".to_owned(), json!(sink.to_string())),
+                    ("selection".to_owned(), json!(selection.as_str())),
                 ]),
             ),
         };
@@ -845,16 +882,24 @@ impl PolicyEngine {
                     message: source.to_string(),
                 }
             })?;
-        let (context, opaque_body) = if let Some(facts) = request_facts {
-            let (request, opaque_body) = facts.context()?;
-            let context = context
-                .merge(request)
-                .map_err(|source| RequestError::Context {
-                    message: source.to_string(),
-                })?;
-            (context, opaque_body)
-        } else {
-            (context, None)
+        let merge_error = |source: cedar_policy::ContextCreationError| RequestError::Context {
+            message: source.to_string(),
+        };
+        let (context, opaque_body) = match request_facts {
+            RequestFacts::Known(facts) => {
+                let (request, opaque_body) = facts.context()?;
+                (context.merge(request).map_err(merge_error)?, opaque_body)
+            }
+            RequestFacts::Unknown => (
+                context
+                    .merge([(
+                        "request".to_owned(),
+                        RestrictedExpression::new_unknown("request"),
+                    )])
+                    .map_err(merge_error)?,
+                None,
+            ),
+            RequestFacts::Absent => (context, None),
         };
         let schema = if has_request {
             None
@@ -869,6 +914,12 @@ impl PolicyEngine {
     }
 }
 
+enum RequestFacts {
+    Absent,
+    Known(HttpRequestFacts),
+    Unknown,
+}
+
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 enum RequestError {
     #[error("trusted routing context could not be assembled: {message}")]
@@ -877,8 +928,6 @@ enum RequestError {
     Schema { message: String },
 }
 
-/// Cedar names policies positionally, which shifts as policies are added and is not stable for
-/// audit, so the @id annotation is used as the stable name instead.
 fn apply_annotated_ids(policies: &PolicySet) -> Result<PolicySet, PolicyBuildError> {
     let mut renamed = PolicySet::new();
     let mut seen = BTreeSet::new();
@@ -912,9 +961,35 @@ fn apply_annotated_ids(policies: &PolicySet) -> Result<PolicySet, PolicyBuildErr
             .add(policy.new_id(id))
             .map_err(|source| PolicyBuildError::Parse {
                 messages: vec![source.to_string()],
+                offsets: Vec::new(),
             })?;
     }
     Ok(renamed)
+}
+
+fn add_default_secret_use_permit(policies: &mut PolicySet) -> Result<(), PolicyBuildError> {
+    if let Some(policy) = policies.policies().find(|policy| {
+        policy
+            .id()
+            .to_string()
+            .starts_with(RESERVED_POLICY_ID_PREFIX)
+    }) {
+        return Err(PolicyBuildError::ReservedPolicyId {
+            policy: policy.id().to_string(),
+        });
+    }
+    let parse = |messages: Vec<String>| PolicyBuildError::Parse {
+        messages,
+        offsets: Vec::new(),
+    };
+    let builtin = PolicySet::from_str(DEFAULT_SECRET_USE_POLICY)
+        .map_err(|source| parse(source.iter().map(ToString::to_string).collect()))?;
+    for policy in apply_annotated_ids(&builtin)?.policies() {
+        policies
+            .add(policy.clone())
+            .map_err(|source| parse(vec![source.to_string()]))?;
+    }
+    Ok(())
 }
 
 fn inspect_request_shapes(
@@ -925,12 +1000,14 @@ fn inspect_request_shapes(
     for policy in policies.policies() {
         let est = policy.to_json().map_err(|source| PolicyBuildError::Parse {
             messages: vec![source.to_string()],
+            offsets: Vec::new(),
         })?;
         if !references_request(&est) {
             ordinary
                 .add(policy.clone())
                 .map_err(|source| PolicyBuildError::Parse {
                     messages: vec![source.to_string()],
+                    offsets: Vec::new(),
                 })?;
             continue;
         }
@@ -969,6 +1046,146 @@ fn references_request(value: &serde_json::Value) -> bool {
     }
 }
 
+fn refuse_non_canonical_literals(policies: &PolicySet) -> Result<(), PolicyBuildError> {
+    for policy in policies.policies() {
+        let est = policy.to_json().map_err(|source| PolicyBuildError::Parse {
+            messages: vec![source.to_string()],
+            offsets: Vec::new(),
+        })?;
+        let id = policy.id().to_string();
+        literal_walk(&est, &id)?;
+    }
+    Ok(())
+}
+
+fn literal_walk(value: &serde_json::Value, policy: &str) -> Result<(), PolicyBuildError> {
+    let serde_json::Value::Object(fields) = value else {
+        if let serde_json::Value::Array(values) = value {
+            for value in values {
+                literal_walk(value, policy)?;
+            }
+        }
+        return Ok(());
+    };
+    if let Some(serde_json::Value::String(literal)) = fields.get("Value")
+        && is_drn_text(literal)
+        && literal.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return Err(non_canonical_drn(policy, literal));
+    }
+    if let Some(like) = fields.get("like") {
+        // The EST may hold a literal run as one piece per character, so runs are rejoined.
+        let mut pieces = vec![String::new()];
+        for piece in like
+            .get("pattern")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match (
+                piece.get("Literal").and_then(serde_json::Value::as_str),
+                pieces.last_mut(),
+            ) {
+                (Some(literal), Some(run)) => run.push_str(literal),
+                (Some(_), None) | (None, _) => pieces.push(String::new()),
+            }
+        }
+        let checked = is_context_subject(like.get("left"))
+            || pieces.iter().any(|piece| is_drn_text_anywhere(piece));
+        if checked
+            && pieces
+                .iter()
+                .any(|piece| piece.bytes().any(|byte| byte.is_ascii_uppercase()))
+        {
+            return Err(PolicyBuildError::NonCanonicalPattern {
+                policy: policy.to_owned(),
+            });
+        }
+    }
+    for operator in ["==", "!=", "contains", "containsAny", "containsAll"] {
+        let Some(operands) = fields.get(operator) else {
+            continue;
+        };
+        let (left, right) = (operands.get("left"), operands.get("right"));
+        for (subject, other) in [(left, right), (right, left)] {
+            if mentions_context_subject(subject) {
+                subject_literals(other, policy)?;
+            }
+        }
+    }
+    for value in fields.values() {
+        literal_walk(value, policy)?;
+    }
+    Ok(())
+}
+
+fn is_drn_text(value: &str) -> bool {
+    value
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("drn:"))
+}
+
+fn is_drn_text_anywhere(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("drn:")
+}
+
+fn is_context_subject(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|value| {
+        value.get(".") == Some(&json!({"left": {"Var": "context"}, "attr": "subject"}))
+    })
+}
+
+fn mentions_context_subject(value: Option<&serde_json::Value>) -> bool {
+    is_context_subject(value)
+        || value
+            .and_then(|value| value.get("Set"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|elements| {
+                elements
+                    .iter()
+                    .any(|element| is_context_subject(Some(element)))
+            })
+}
+
+fn subject_literals(
+    value: Option<&serde_json::Value>,
+    policy: &str,
+) -> Result<(), PolicyBuildError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let elements = value
+        .get("Set")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+    for element in elements {
+        let Some(literal) = element.get("Value").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match literal.parse::<Subject>() {
+            Ok(subject) if subject.canonical() != literal => {
+                return Err(non_canonical_drn(policy, literal));
+            }
+            Ok(subject) if subject.kind().is_id_form() => {
+                return Err(PolicyBuildError::IdFormSubject {
+                    policy: policy.to_owned(),
+                    value: literal.to_owned(),
+                });
+            }
+            Ok(_) => {}
+            Err(_) => return Err(non_canonical_drn(policy, literal)),
+        }
+    }
+    Ok(())
+}
+
+fn non_canonical_drn(policy: &str, value: &str) -> PolicyBuildError {
+    PolicyBuildError::NonCanonicalDrn {
+        policy: policy.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
 fn entity_type_name(type_name: &str) -> Result<EntityTypeName, PolicyBuildError> {
     EntityTypeName::from_str(type_name).map_err(|source| PolicyBuildError::Entities {
         message: format!("could not parse entity type {type_name}: {source}"),
@@ -979,8 +1196,6 @@ fn entity_uid(type_name: &EntityTypeName, id: &str) -> EntityUid {
     EntityUid::from_type_name_and_id(type_name.clone(), EntityId::new(id))
 }
 
-/// Agent identifiers are not checked against a catalog; the broker matches by UID, so a typo'd
-/// agent name still validates and then simply matches nothing, denying every session.
 fn classify_policies(
     policies: &PolicySet,
     world: &PolicyWorld,
@@ -1055,6 +1270,12 @@ fn classify_policies(
                             source,
                         }
                     })?;
+                    if secret.as_str() != value {
+                        return Err(PolicyBuildError::NonCanonicalSecret {
+                            policy: id.clone(),
+                            secret: value,
+                        });
+                    }
                     if !world.secrets.contains(&secret) {
                         return Err(PolicyBuildError::UnknownSecret {
                             policy: id.clone(),
@@ -1117,6 +1338,35 @@ fn classify_policies(
         }
     }
     Ok((referenced_capabilities, unresolved))
+}
+
+fn permit_reach(policies: &PolicySet, world: &PolicyWorld) -> PermitReach {
+    let groups = world.action_groups();
+    let mut named = BTreeSet::new();
+    for policy in policies.policies() {
+        match policy.effect() {
+            Effect::Permit => {}
+            Effect::Forbid => continue,
+        }
+        match policy.action_constraint() {
+            ActionConstraint::Any => return PermitReach::AnyAction,
+            ActionConstraint::In(_) | ActionConstraint::Eq(_) => {}
+        }
+        for uid in policy.entity_literals() {
+            if uid.type_name().to_string() != ACTION_TYPE {
+                continue;
+            }
+            let value = uid.id().unescaped();
+            if let Some(members) = groups.get(value) {
+                named.extend(members.iter().map(|&capability| capability.clone()));
+            } else if let Ok(capability) = value.parse::<CapabilityId>()
+                && world.capabilities.contains_key(&capability)
+            {
+                named.insert(capability);
+            }
+        }
+    }
+    PermitReach::Named(named)
 }
 
 fn action_group_provider(value: &str) -> Option<ProviderId> {
@@ -1307,7 +1557,10 @@ pub enum PolicyBuildError {
     #[error("policy set contains {count} policies; maximum is {maximum}")]
     TooManyPolicies { count: usize, maximum: usize },
     #[error("policy source could not be parsed: {}", messages.join("; "))]
-    Parse { messages: Vec<String> },
+    Parse {
+        messages: Vec<String>,
+        offsets: Vec<usize>,
+    },
     #[error("policy templates are not supported; write static policies instead")]
     TemplateUnsupported,
     #[error("policy schema could not be generated: {message}")]
@@ -1347,6 +1600,19 @@ pub enum PolicyBuildError {
     UnknownProvider { policy: String, provider: String },
     #[error("policy {policy} names undeclared action {action:?}")]
     UnknownAction { policy: String, action: String },
+    #[error("policy {policy} compares a DRN that is not canonical lowercase: {value:?}")]
+    NonCanonicalDrn { policy: String, value: String },
+    #[error("policy {policy} has a DRN `like` pattern that is not canonical lowercase")]
+    NonCanonicalPattern { policy: String },
+    #[error("policy {policy} names secret {secret:?}, which is not canonical lowercase")]
+    NonCanonicalSecret { policy: String, secret: String },
+    #[error(
+        "policy {policy} compares context.subject with the id form {value:?}; context.subject is \
+         always the name form, so the comparison never matches"
+    )]
+    IdFormSubject { policy: String, value: String },
+    #[error("policy identifier {policy:?} uses the prefix reserved for the broker's own policies")]
+    ReservedPolicyId { policy: String },
     #[error("policy {policy} names unknown entity type {entity_type}")]
     UnknownEntityType { policy: String, entity_type: String },
     #[error("policy {policy} has an @id annotation that is not a bounded portable identifier")]
@@ -1367,8 +1633,6 @@ pub enum PolicyBuildError {
     },
     #[error("policy entity store could not be built: {message}")]
     Entities { message: String },
-    /// The digest hashes Cedar's structural JSON, not source text, so two spellings of one policy
-    /// fingerprint identically; falling back to source text would abandon that property silently.
     #[error("policy {policy} could not be canonicalized for the policy digest: {message}")]
     Digest { policy: String, message: String },
 }

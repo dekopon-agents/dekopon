@@ -1,4 +1,4 @@
-use super::{Evaluator, ShellOptions, telemetry};
+use super::{Evaluator, ShellOptions, StatusOrigin, telemetry};
 use crate::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal,
     limits::{Budget, OutputBuffer},
@@ -64,6 +64,8 @@ pub(super) fn evaluator_in(
         shared_charges: Vec::new(),
         options: ShellOptions::default(),
         testing_status: 0,
+        loop_depth: 0,
+        status_origin: StatusOrigin::Checked,
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,

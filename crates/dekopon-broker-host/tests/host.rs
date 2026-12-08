@@ -541,10 +541,16 @@ async fn enforces_response_bytes_while_streaming() {
         error.as_ref(),
         BrokerHostError::HostCallRejected {
             reason: dekopon_broker_host::HostCallRejection::Http(
-                dekopon_http_host::PolicyViolation::ByteLimit
+                dekopon_http_host::PolicyViolation::ByteLimit(Some(
+                    dekopon_http_host::ByteLimitExceeded {
+                        key: dekopon_http_host::ByteLimitKey::MaxResponseBytes,
+                        limit: 128,
+                        observed,
+                    }
+                ))
             ),
             ..
-        }
+        } if *observed > 128
     ));
     server.join();
 }
@@ -1158,6 +1164,42 @@ async fn a_hand_rolled_run_command_guest_renders_help_and_proposes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_real_component_names_a_null_input_field() {
+    let component = provider_fixture("cli-probe-provider.wasm");
+    std::fs::metadata(&component).expect("build the real cli-probe component before this test");
+    let registry = BrokerProviderRegistry::load([component], BrokerHostLimits::default())
+        .await
+        .expect("the real cli-probe component loads");
+    let (streams, stdout) = fixture::piped_stdout();
+    let failure = registry
+        .invoke(
+            authorized_for(
+                "cli-probe",
+                "cli-probe.count".parse().expect("valid capability"),
+                json!({"text": null}),
+                ExecutionConstraints {
+                    asset: None,
+                    timeout_ms: 5_000,
+                    http: None,
+                    storage: None,
+                    secret_use: None,
+                },
+            ),
+            None,
+            streams,
+        )
+        .await
+        .expect_err("a null string field is refused by the component SDK");
+    let BrokerHostError::ProviderFailure { status, stderr, .. } = failure.error.as_ref() else {
+        panic!("expected a typed provider failure, got {failure:?}");
+    };
+    assert_eq!(*status, 2);
+    assert_eq!(stderr, "invalid input: text: wrong type\n");
+    assert!(stdout.bytes().is_empty());
+    println!("cli-probe.count {{\"text\":null}}: status {status}, stderr {stderr:?}, stdout empty");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_run_command_provider_renders_help_reads_stdin_and_declines() {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
@@ -1242,6 +1284,19 @@ async fn a_run_command_provider_renders_help_reads_stdin_and_declines() {
         "{stderr:?}"
     );
     assert!(stderr.contains("\nUsage: probe <COMMAND>\n"), "{stderr:?}");
+
+    let outcome = registry
+        .run_command("probe", &["uper".to_owned()], false)
+        .await
+        .expect("a subcommand typo renders a usage error");
+    let CommandRunOutcome::Rendered { stderr, status, .. } = outcome else {
+        panic!("expected a rendered subcommand error, got {outcome:?}");
+    };
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("tip: a similar subcommand exists: 'upper'"),
+        "{stderr:?}"
+    );
 
     let outcome = registry
         .run_command("probe", &["count".to_owned(), "-".to_owned()], false)
@@ -1671,14 +1726,17 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
     };
     let storage = StorageHost::open(&root, limits).expect("storage host");
     let held = storage
-        .grant(probe_storage_grant("lease-held", "slack.t0123abc.uone"))
+        .grant(probe_storage_grant(
+            "lease-held",
+            "drn:slack:user:t0123abc:uone",
+        ))
         .expect("held grant");
 
     let competing_host = storage.clone();
     let mut competing = tokio::task::spawn_blocking(move || {
         competing_host.grant(probe_storage_grant(
             "lease-competing",
-            "slack.t0123abc.uone",
+            "drn:slack:user:t0123abc:uone",
         ))
     });
     tokio::time::timeout(
@@ -1690,7 +1748,10 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
 
     let distinct_host = storage.clone();
     let distinct = tokio::task::spawn_blocking(move || {
-        distinct_host.grant(probe_storage_grant("lease-distinct", "slack.t0123abc.utwo"))
+        distinct_host.grant(probe_storage_grant(
+            "lease-distinct",
+            "drn:slack:user:t0123abc:utwo",
+        ))
     });
     // Racing `distinct` against `competing` proves the invariant without an absolute wall-clock
     // cutoff that shrinks under CI scheduling noise; `competing` cannot hang past its own
@@ -1728,7 +1789,7 @@ fn probe_storage_grant(invocation: &str, subject: &str) -> StorageGrantRequest {
         "probe-transport",
         "c0123abc",
         "c0123abc:1712345678.000100",
-        ContinuityPolicy::Stable,
+        ContinuityPolicy::Relaxed,
         b"probe-authority".to_vec(),
     )
 }
@@ -1797,12 +1858,12 @@ async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
                     StorageAccess::ReadWrite,
                     StorageScope::Agent,
                     "provider-test".parse().expect("agent"),
-                    "slack.t0123abc.u9xyz".parse().expect("subject"),
+                    "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                     "slack",
                     "probe-transport",
                     "c0123abc",
                     "c0123abc:1712345678.000100",
-                    ContinuityPolicy::Stable,
+                    ContinuityPolicy::Relaxed,
                     b"probe-authority".to_vec(),
                 )
                 .with_shared_namespace(granted.map(|name| name.parse().expect("namespace"))),
@@ -1919,12 +1980,12 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
                 access,
                 StorageScope::PrivateConversation,
                 "provider-test".parse().expect("agent"),
-                "slack.t0123abc.u9xyz".parse().expect("subject"),
+                "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
                 "slack",
                 "probe-transport",
                 "c0123abc",
                 "c0123abc:1712345678.000100",
-                ContinuityPolicy::Stable,
+                ContinuityPolicy::Relaxed,
                 b"probe-authority".to_vec(),
             ))
             .expect("grant");
@@ -2296,6 +2357,7 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
                     bytes: Some(8 * 1024 * 1024),
                     origin: "chat".to_owned(),
                     sent: false,
+                    derived: None,
                 })
                 .collect(),
             descriptors: (1..=count)
@@ -2347,6 +2409,53 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
         assert!(server.recorded().is_empty());
         server.join();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caught_stream_transport_failure_is_the_guests_to_handle() {
+    use dekopon_capability::AssetConstraints;
+    use dekopon_http_host::asset::AssetDirectory;
+    let root = tempfile::tempdir().unwrap();
+    let mut registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .unwrap();
+    registry.set_assets(AssetDirectory::new(root.path().to_owned(), 64 * 1024));
+    let server = LoopbackServer::once(b"");
+    let mut constraints = http_constraints(server.authority().to_owned(), "POST");
+    constraints.asset = Some(AssetConstraints {
+        attach: true,
+        ..Default::default()
+    });
+    let (piped, stdout) = fixture::piped_stdout();
+    let output = registry
+        .invoke(
+            authorized(
+                "http-probe.fetch".parse().unwrap(),
+                json!({"assetMode": "stream", "references": [], "uri": format!("{}/upload?part=1", server.url()), "catch_stream_error": true}),
+                constraints,
+            ),
+            None,
+            piped,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stdout.json(), json!({"caught": true}));
+    assert_eq!(output.http_calls.len(), 1);
+    assert_eq!(output.http_calls[0].method, "POST");
+    assert_eq!(output.http_calls[0].authority, server.authority());
+    assert_eq!(output.http_calls[0].status, None);
+    assert!(!output.http_calls[0].credential_injected);
+    let request = server.request_text();
+    assert!(request.starts_with("POST /upload?part=1 HTTP/1.1\r\n"));
+    assert!(!request.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("authorization:") || line.starts_with("cookie:")
+    }));
+    assert!(server.recorded().is_empty());
+    server.join();
 }
 
 #[tokio::test(flavor = "multi_thread")]

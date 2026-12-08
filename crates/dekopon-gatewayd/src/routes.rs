@@ -7,7 +7,7 @@ use std::{
 use dekopon_agent::prompt::PromptLimits;
 use dekopon_broker_protocol::{Conversation, ConversationKind, ConversationMatch};
 use dekopon_config::{LocalCatalog, Skill};
-use dekopon_core::{AgentId, ExternalSubject};
+use dekopon_core::{AgentId, Subject};
 use thiserror::Error;
 
 use crate::{
@@ -20,48 +20,70 @@ use crate::{
     wake::Anchor,
 };
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "bound route carries independent validated route switches"
-)]
 #[derive(Clone, Debug)]
 pub(crate) struct BoundRoute {
     pub route_index: usize,
     pub transport: String,
     pub conversation: ConversationMatch,
-    pub subjects: Option<Vec<ExternalSubject>>,
+    pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
     pub agent: AgentId,
     pub description: String,
     pub model_class: Option<String>,
     pub instructions: Option<String>,
+    pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
-    pub inspect_agent_config: bool,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
-    pub job_timeout: Option<Duration>,
+    pub background_job_max_runtime: Duration,
     pub progress_detail: ProgressDetail,
     pub steering: Steering,
-    pub progress_notes: bool,
     pub memory: MemoryPolicy,
     pub memory_knobs: Option<MemoryKnobs>,
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
-    pub wakes: bool,
     pub follow: bool,
-    pub ambient: crate::config::AmbientConfig,
+    pub trigger: Option<crate::config::MessageTrigger>,
+}
+
+impl BoundRoute {
+    pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
+        self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
+    }
+
+    pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
+        let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
+            crate::transport::slack::group_scope(
+                conversation.container.as_deref().unwrap_or_default(),
+                &conversation.id,
+            )
+        } else {
+            conversation.key()
+        };
+        crate::follow::follow_key(
+            &self.transport,
+            self.agent.as_str(),
+            &self.conversation,
+            &scope,
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingTable {
     routes: Vec<BoundRoute>,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
+    guests: crate::proxy::Grants,
 }
 
 impl RoutingTable {
     pub(crate) fn routes(&self) -> &[BoundRoute] {
         &self.routes
+    }
+
+    pub(crate) const fn guests(&self) -> &crate::proxy::Grants {
+        &self.guests
     }
 
     pub(crate) fn follow_routes<'a>(
@@ -75,7 +97,7 @@ impl RoutingTable {
                 route.transport == transport && route.conversation.matches(conversation)
             })
             .take(1)
-            .filter(|route| route.follow)
+            .filter(move |route| route.supports_follow(conversation))
     }
 
     pub(crate) fn has_persistent_memory(&self) -> bool {
@@ -84,8 +106,6 @@ impl RoutingTable {
             .any(|route| route.memory.window().is_some())
     }
 
-    /// Every route is checked before any is refused, so a config with several broken routes gets
-    /// one error naming all of them instead of one restart per fix.
     pub fn bind(config: &ResolvedConfig, catalog: &LocalCatalog) -> Result<Self, RouteError> {
         let models = config
             .models
@@ -163,36 +183,44 @@ impl RoutingTable {
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
-                instructions: agent.spec.instructions.clone(),
+                instructions: match (&config.system_instructions, &agent.spec.instructions) {
+                    (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
+                    (Some(shared), None) => Some(shared.clone()),
+                    (None, agent) => agent.clone(),
+                },
+                private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
-                inspect_agent_config: route.inspect_agent_config,
                 limits: PromptLimits {
                     max_steps: route.limits.max_steps,
                     max_capability_calls: route.limits.max_capability_calls,
                 },
-                max_duration: route.limits.max_duration_ms.map(Duration::from_millis),
+                max_duration: Some(route.limits.max_duration()),
                 script_timeout: route.limits.script_timeout(),
-                job_timeout: route.limits.job_timeout_ms.map(Duration::from_millis),
+                background_job_max_runtime: route.limits.background_job_max_runtime(),
                 progress_detail: route.progress_detail,
                 steering: route.steering,
-                progress_notes: route.progress_notes,
                 memory: route.memory,
                 memory_knobs: route.memory_knobs.clone(),
                 indicators: route.indicators.clone(),
-                wakes: route.wakes,
                 follow: route.follow,
-                ambient: route.ambient,
+                trigger: route.trigger.clone(),
             });
         }
+        let mut table = Self {
+            routes,
+            models: models
+                .into_iter()
+                .map(|model| (model.name().to_owned(), model))
+                .collect(),
+            guests: crate::proxy::Grants::new(),
+        };
+        match crate::proxy::grants(config.proxy.as_ref(), &table) {
+            Ok(guests) => table.guests = guests,
+            Err(proxy) => problems.extend(proxy.into_iter().map(RouteProblem::Proxy)),
+        }
         if problems.is_empty() {
-            Ok(Self {
-                routes,
-                models: models
-                    .into_iter()
-                    .map(|model| (model.name().to_owned(), model))
-                    .collect(),
-            })
+            Ok(table)
         } else {
             Err(RouteError { problems })
         }
@@ -230,14 +258,11 @@ impl RoutingTable {
             .collect()
     }
 
-    /// Declaration order is the only precedence rule, with no specificity ranking, so an operator
-    /// reads top to bottom to see which route wins; a catch-all still needs dispatch's own
-    /// addressing check.
     pub(crate) fn github_route(
         &self,
         transport: &str,
         conversation: &Conversation,
-        subject: &ExternalSubject,
+        subject: &Subject,
         event: GithubEvent,
     ) -> Option<&BoundRoute> {
         self.find(transport, conversation, subject)
@@ -255,7 +280,11 @@ impl RoutingTable {
     }
 
     pub(crate) fn route_index(&self, message: &InboundMessage) -> Option<(usize, &BoundRoute)> {
-        self.find(&message.transport, &message.conversation, &message.subject)
+        self.find(
+            &message.transport,
+            &message.conversation,
+            message.subject.name(),
+        )
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {
@@ -265,14 +294,14 @@ impl RoutingTable {
             anchor.subject(),
         )
         .map(|(_, route)| route)
-        .filter(|route| route.wakes && &route.agent == anchor.agent())
+        .filter(|route| &route.agent == anchor.agent())
     }
 
     pub(crate) fn find(
         &self,
         transport: &str,
         conversation: &Conversation,
-        subject: &ExternalSubject,
+        subject: &Subject,
     ) -> Option<(usize, &BoundRoute)> {
         self.routes.iter().enumerate().find(|(_, route)| {
             route.transport == transport
@@ -302,6 +331,8 @@ pub enum RouteProblem {
         route: usize,
         problem: crate::config::memory::PolicyProblem,
     },
+    #[error(transparent)]
+    Proxy(crate::proxy::ProxyProblem),
     #[error("routes[{route}] names an agent which is not in the catalog")]
     UnknownAgent { route: usize },
     #[error("routes[{route}] names agent {agent:?}, which the catalog disables")]

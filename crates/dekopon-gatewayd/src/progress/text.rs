@@ -1,13 +1,12 @@
 use std::time::Duration;
 
 use dekopon_agent::ProgressNote;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::TemplateOverrides;
 
-/// This is a rendering bound, not a trust boundary: the word comes from a provider manifest, not a
-/// model, and the limit just stops it blowing a transport's message ceiling.
 const MAX_WORD_CHARS: usize = 32;
 const WORD_MARKER: char = '…';
 
@@ -35,7 +34,7 @@ impl ProgressText {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ProgressDetail {
     Off,

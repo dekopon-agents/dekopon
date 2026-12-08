@@ -38,8 +38,17 @@ pub struct MeteringConfig {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BudgetConfig {
     #[serde(default)]
+    #[serde(rename = "meteredModels")]
     pub models: Option<Vec<String>>,
+    #[serde(default, rename = "models", deserialize_with = "refuse_budget_models")]
+    _retired_models: (),
     pub meters: Vec<MeterConfig>,
+}
+
+fn refuse_budget_models<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "metering budget models was renamed to meteredModels",
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -183,7 +192,7 @@ impl RestoreConfig {
 pub enum MeteringProblem {
     #[error("metering.budgets entry #{entry} names an agent no route serves")]
     UnknownAgent { entry: usize },
-    #[error("metering.budgets entry #{entry}{} names an unknown model at models[{model}]", agent.as_ref().map_or_else(String::new, |agent| format!(" (agent {agent})")))]
+    #[error("metering.budgets entry #{entry}{} names an unknown model at meteredModels[{model}]", agent.as_ref().map_or_else(String::new, |agent| format!(" (agent {agent})")))]
     UnknownModel {
         entry: usize,
         agent: Option<AgentId>,
@@ -409,19 +418,16 @@ impl ModelConfig {
 
     pub(crate) fn output_reserve(&self) -> Tokens {
         let max_output = match self {
-            Self::Openrouter {
-                generation: Some(generation),
-                ..
-            } => generation
-                .max_output_tokens
-                .map(|tokens| u64::from(tokens.get())),
-            Self::Openrouter { .. }
-            | Self::OpenaiCompatible { .. }
-            | Self::ChatgptSubscription { .. }
-            | Self::Anthropic { .. } => None,
+            Self::Openrouter { generation, .. } => Some(
+                dekopon_model::openrouter::settings::Generation::output_limit(generation.as_ref()),
+            ),
+            Self::OpenaiCompatible { generation, .. } => {
+                Some(generation.unwrap_or_default().output_limit())
+            }
+            Self::ChatgptSubscription { .. } | Self::Anthropic { .. } => None,
         };
         Estimate::output_reserve(
-            max_output,
+            max_output.map(|tokens| u64::from(tokens.get())),
             self.classes().iter().any(|class| class == "reasoning"),
         )
     }
@@ -1014,7 +1020,7 @@ mod tests {
     #[test]
     fn every_meter_kind_parses() {
         let config = parse(
-            "budgets:\n  reviewer:\n    models: [local]\n    meters:\n    - {kind: rolling, limit: 200000, period: 5h}\n    - {kind: fixed, limit: 1000000, period: 1d}\n    - {kind: session, limit: 300000, length: 5h}\n    - {kind: credit, capacity: 2000000, refill: 500000, per: 1d, initial: full}\n    - {kind: credit, capacity: 20, refill: 5, per: 1h, initial: 3}\n",
+            "budgets:\n  reviewer:\n    meteredModels: [local]\n    meters:\n    - {kind: rolling, limit: 200000, period: 5h}\n    - {kind: fixed, limit: 1000000, period: 1d}\n    - {kind: session, limit: 300000, length: 5h}\n    - {kind: credit, capacity: 2000000, refill: 500000, per: 1d, initial: full}\n    - {kind: credit, capacity: 20, refill: 5, per: 1h, initial: 3}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
@@ -1062,7 +1068,7 @@ mod tests {
     #[test]
     fn every_metering_problem_is_reported_at_once() {
         let config = parse(
-            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    models: []\n    meters: []\n  reviewer:\n    models: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, timeout: 0s}\n",
+            "budgets:\n  ghost:\n    meters: [{kind: rolling, limit: 10, period: 5h}]\n  idle:\n    meteredModels: []\n    meters: []\n  reviewer:\n    meteredModels: [nope]\n    meters:\n    - {kind: fixed, limit: 0, period: 1d}\n    - {kind: rolling, limit: 10, period: 30s}\n    - {kind: credit, capacity: 10, refill: 1, per: 1h, initial: 11}\n    - {kind: session, limit: 10, length: 400d}\nrestore: {kind: quickwit, endpoint: 'http://quickwit:7280', index: otel-logs-v0_9, timeout: 0s}\n",
         )
         .unwrap();
         let mut problems = Vec::new();
