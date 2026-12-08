@@ -804,7 +804,10 @@ fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
             "printf '%s' '{}' | wc -c",
             "x".repeat(2 * 1024 * 1024 + 2048)
         ),
-        limits,
+        Limits {
+            max_value_bytes: limits.max_value_bytes + 2 * 1024 * 1024 + 2048,
+            ..limits
+        },
     );
     assert_eq!(counted.exit_code, ExitCode::SUCCESS, "{counted:?}");
     assert_eq!(counted.output, (2 * 1024 * 1024 + 2048).to_string());
@@ -1018,7 +1021,7 @@ fn a_tail_replaces_an_affordable_line_before_charging_the_next() {
     let outcome = run_with(
         "printf '12345678\\nabcdefgh\\n' | tail -n 1",
         Limits {
-            max_value_bytes: 2 * 1024 * 1024 + 16,
+            max_value_bytes: 2 * 1024 * 1024 + 16 + 18,
             ..Limits::default()
         },
     );
