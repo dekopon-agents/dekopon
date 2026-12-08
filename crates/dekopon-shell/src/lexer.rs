@@ -189,6 +189,7 @@ struct PendingHereDoc {
     strip_tabs: bool,
     expand: bool,
     line: usize,
+    depth: parser::depth::Depth,
     body: HereDocument,
 }
 
@@ -534,6 +535,7 @@ impl<'a> Lexer<'a> {
             strip_tabs,
             expand,
             line: self.line,
+            depth: self.depth,
             body: body.clone(),
         });
         self.push(TokenKind::HereDoc(body));
@@ -601,7 +603,7 @@ impl<'a> Lexer<'a> {
             // produce.
             body.pop();
             let parts = if specification.expand {
-                Self::interpolate_here_doc_body(&body, body_line, self.depth)?
+                Self::interpolate_here_doc_body(&body, body_line, specification.depth)?
             } else if body.is_empty() {
                 Vec::new()
             } else {

@@ -38,7 +38,7 @@ fn parse_nested(source: &str, depth: Depth, start_line: usize) -> Result<Program
     if let Some(error) = parser.lex_error.take() {
         return Err(error);
     }
-    let program = result?;
+    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
     if let Some(token) = parser.peek() {
         let line = token.line;
         let kind = token.kind.clone();
@@ -59,7 +59,7 @@ pub(crate) fn parse_substitution(
     if let Some(error) = parser.lex_error.take() {
         return Err(error);
     }
-    let program = result?;
+    let program = result.map_err(|refusal| parser.duplicate_here_doc.take().unwrap_or(refusal))?;
     let Some(token) = parser.peek() else {
         return Err(ParseError::refused(line, Refusal::UnterminatedSubstitution));
     };
@@ -129,6 +129,7 @@ struct Parser<'a> {
     depth: Depth,
     lexer: Lexer<'a>,
     lex_error: Option<ParseError>,
+    duplicate_here_doc: Option<ParseError>,
     substitution: bool,
 }
 
@@ -142,6 +143,7 @@ impl<'a> Parser<'a> {
             depth,
             lexer: Lexer::new(source, depth, start_line),
             lex_error: None,
+            duplicate_here_doc: None,
             substitution: false,
         }
     }
@@ -154,16 +156,15 @@ impl<'a> Parser<'a> {
                 Ok(None) => break,
                 Err(error) => self.lex_error = Some(error),
             }
+            if self.lex_error.is_none() && !self.lexer.bodies_pending() {
+                self.lex_error = self.duplicate_here_doc.take();
+            }
         }
         self.tokens.get(position)
     }
 
     fn peek(&mut self) -> Option<&Token> {
         self.token_at(self.position)
-    }
-
-    fn read_pending_bodies(&mut self) {
-        while self.lexer.bodies_pending() && self.token_at(self.tokens.len()).is_some() {}
     }
 
     fn peek_kind(&mut self) -> Option<&TokenKind> {
@@ -785,12 +786,13 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::HereDoc(body)) => {
                     let line = self.line();
                     self.position += 1;
-                    if here_doc.is_some() {
-                        self.read_pending_bodies();
-                        return Err(ParseError::refused(line, Refusal::MultipleHereDocuments));
-                    }
                     after_empty_assignment = false;
-                    here_doc = Some(body);
+                    if here_doc.is_none() {
+                        here_doc = Some(body);
+                    } else if self.duplicate_here_doc.is_none() {
+                        self.duplicate_here_doc =
+                            Some(ParseError::refused(line, Refusal::MultipleHereDocuments));
+                    }
                 }
                 Some(TokenKind::LessParen) => {
                     let line = self.line();
@@ -1253,7 +1255,7 @@ mod tests {
         Stream, Word, WordPart,
     };
 
-    use super::{Construct, ParseError, Refusal, TokenKind, parse};
+    use super::{Construct, ParseError, Refusal, TokenKind, TooDeep, parse};
     use crate::{builtins::RejectedCommand, lexer::LexError};
 
     fn assert_refusal(source: &str, refusal: Refusal) {
@@ -1284,6 +1286,47 @@ mod tests {
                     delimiter: "EOF".to_owned()
                 }
             )
+        );
+    }
+
+    #[test]
+    fn a_second_header_in_a_substitution_keeps_the_unterminated_body_refusal() {
+        for source in [
+            "echo \"$(cat <<A <<B)\"\na\nA\nb\nB\n",
+            "echo $(cat <<A <<B)`x`\na\nA\nb\nB\n",
+        ] {
+            assert_eq!(
+                parse(source).expect_err(source),
+                ParseError::lexical(
+                    1,
+                    LexError::UnterminatedHereDocument {
+                        delimiter: "A".to_owned()
+                    }
+                ),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_here_document_body_nests_at_its_headers_depth() {
+        let after = format!(
+            "cat <<E; {}\n$(echo ok)\nE\n:{}",
+            "{ ".repeat(31),
+            "; }".repeat(31)
+        );
+        parse(&after).expect("the body nests at the top-level header's depth");
+        let inside = format!(
+            "{}cat <<E{}\n$(echo ok)\nE\n",
+            "{ ".repeat(31),
+            "; }".repeat(31)
+        );
+        assert_eq!(
+            parse(&inside).expect_err("the body nests inside the groups"),
+            ParseError::TooDeep {
+                line: 2,
+                refusal: TooDeep::CommandSubstitution
+            }
         );
     }
 
