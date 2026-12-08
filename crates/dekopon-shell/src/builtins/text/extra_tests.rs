@@ -188,11 +188,32 @@ fn streaming_sort_reverse_and_unique_compose() {
 }
 
 #[test]
-fn streaming_sort_orders_nan_keys_as_text_before_numbers() {
+fn streaming_sort_keys_numeric_lines_by_their_leading_number() {
+    assert_eq!(sorted(&["-n"], "10 b\n9 a\n").expect("sort"), "9 a\n10 b\n");
     assert_eq!(
-        sorted(&["-n"], "5\nnan\n3\nNaN\n1\n").expect("sort"),
-        "NaN\nnan\n1\n3\n5\n"
+        sorted(&["-rn"], "3 b\n10 c\n1 a\n").expect("sort"),
+        "10 c\n3 b\n1 a\n"
     );
+    assert_eq!(
+        sorted(&["-n"], "  7 x\n-2.5 y\n.5 z\n").expect("sort"),
+        "-2.5 y\n.5 z\n  7 x\n"
+    );
+}
+
+#[test]
+fn streaming_sort_keys_lines_without_a_leading_number_as_zero() {
+    assert_eq!(
+        sorted(&["-n"], "5\nnan\n-3\nNaN\n1\n+9 apple\n").expect("sort"),
+        "-3\n+9 apple\nNaN\nnan\n1\n5\n"
+    );
+}
+
+#[test]
+fn streaming_sort_breaks_numeric_ties_on_whole_line_bytes_before_reversing() {
+    assert_eq!(sorted(&["-n"], "1\n01\n").expect("sort"), "01\n1\n");
+    assert_eq!(sorted(&["-n"], "01\n1\n").expect("sort"), "01\n1\n");
+    assert_eq!(sorted(&["-rn"], "1\n01\n").expect("sort"), "1\n01\n");
+    assert_eq!(sorted(&["-rn"], "01\n1\n").expect("sort"), "1\n01\n");
 }
 
 #[test]

@@ -392,12 +392,9 @@ impl State {
                     let left = left.strip_suffix(b"\n").unwrap_or(left);
                     let right = right.strip_suffix(b"\n").unwrap_or(right);
                     let compare = if numeric {
-                        match (number(left), number(right)) {
-                            (Some(a), Some(b)) => a.total_cmp(&b),
-                            (Some(_), None) => Ordering::Greater,
-                            (None, Some(_)) => Ordering::Less,
-                            (None, None) => left.cmp(right),
-                        }
+                        number(left)
+                            .total_cmp(&number(right))
+                            .then_with(|| left.cmp(right))
                     } else {
                         left.cmp(right)
                     };
@@ -511,13 +508,34 @@ fn emit_cut(
     Ok(true)
 }
 
-fn number(line: &[u8]) -> Option<f64> {
-    std::str::from_utf8(line.strip_suffix(b"\n").unwrap_or(line))
-        .ok()?
-        .trim()
-        .parse::<f64>()
+fn number(line: &[u8]) -> f64 {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let start = line
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t'))
+        .unwrap_or(line.len());
+    let rest = &line[start..];
+    let sign = usize::from(rest.first() == Some(&b'-'));
+    let digits = |from: usize| {
+        rest[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let whole = digits(sign);
+    let mut end = sign + whole;
+    let mut fraction = 0;
+    if rest.get(end) == Some(&b'.') {
+        fraction = digits(end + 1);
+        end += 1 + fraction;
+    }
+    if whole + fraction == 0 {
+        return 0.0;
+    }
+    std::str::from_utf8(&rest[..end])
         .ok()
-        .filter(|value| !value.is_nan())
+        .and_then(|text| text.parse::<f64>().ok())
+        .map_or(0.0, |value| value + 0.0)
 }
 
 #[cfg(test)]
