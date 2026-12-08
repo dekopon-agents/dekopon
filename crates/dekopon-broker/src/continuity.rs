@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use super::{
-    AuditLog, AuthenticatedContext, AuthorityEncoder, Broker, BrokerError, ChatMemoryConfig,
+    AuthenticatedContext, AuthorityEncoder, Broker, BrokerError, ChatMemoryConfig,
     ChatTransportKind, encode_asset_constraints, encode_host_limits, encode_memory_config,
     encode_request_templates, encode_storage_constraints, encode_storage_limits, policy_context,
     policy_contexts,
@@ -254,10 +254,7 @@ pub struct CandidateReport {
     pub resolved: ContinuityDigest,
 }
 
-impl<A> Broker<A>
-where
-    A: AuditLog,
-{
+impl Broker {
     pub(super) fn continuity_state(
         &self,
         current: &OperationalSnapshot,

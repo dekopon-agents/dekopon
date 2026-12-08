@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
-
 use dekopon_broker::{
     Attestation, AttestorGrant, AuthenticatedContext, Broker, ChatScopeClaim, ChatTransportKind,
-    Conversation, ConversationKind, IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
+    Conversation, ConversationKind, IdentityDirectory, PolicyEngine, PolicyWorld,
 };
 use dekopon_capability::InvocationOutcome;
 use dekopon_core::{Actor, AgentId, Subject, TransportId};
 use serde_json::json;
+
+use super::{audit_capture, audit_records};
 
 #[path = "../common/broker.rs"]
 mod broker_support;
@@ -52,7 +52,6 @@ async fn broker() -> Broker {
     configured_broker(
         policy_engine(),
         IdentityDirectory::new([(subject(), principal("cpetersen"))]).expect("directory"),
-        Arc::new(InMemoryAuditLog::new(8).expect("audit")),
     )
     .await
 }
@@ -255,10 +254,7 @@ async fn a_conversation_the_senders_service_cannot_produce_is_refused() {
     );
 }
 
-async fn space_broker(
-    space_prompt: &str,
-    space_capability: &str,
-) -> (Broker, Arc<InMemoryAuditLog>) {
+async fn space_broker(space_prompt: &str, space_capability: &str) -> Broker {
     let mappings = [
         (SLACK_SUBJECT, "asker"),
         ("drn:discord:user::123", "asker"),
@@ -280,14 +276,11 @@ async fn space_broker(
         {space_capability}
     "#
     );
-    let audit = Arc::new(InMemoryAuditLog::new(64).expect("audit"));
-    let broker = configured_broker(
+    configured_broker(
         PolicyEngine::new(&policy, &world).expect("policy"),
         IdentityDirectory::new(mappings).expect("directory"),
-        Arc::clone(&audit),
     )
-    .await;
-    (broker, audit)
+    .await
 }
 
 fn channel_claim(
@@ -348,7 +341,7 @@ const SPACE_PROMPT: &str = r#"@id("space-prompt") permit(principal == Dekopon::P
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mapped_channels_and_their_threads_require_both_principals_and_list_the_intersection() {
-    let (broker, _) = space_broker(SPACE_PROMPT, "").await;
+    let broker = space_broker(SPACE_PROMPT, "").await;
     for (index, (kind, conversation_kind, id, denied)) in [
         (
             ChatTransportKind::Slack,
@@ -454,7 +447,8 @@ async fn mapped_channels_and_their_threads_require_both_principals_and_list_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_space_must_allow_the_session_gate() {
-    let (broker, audit) = space_broker("", "").await;
+    let (audit, _guard) = audit_capture();
+    let broker = space_broker("", "").await;
     let grant = AttestorGrant { namespaces: None };
     let claim = channel_claim(
         ChatTransportKind::Slack,
@@ -486,7 +480,11 @@ async fn a_space_must_allow_the_session_gate() {
         result.result.error.as_deref(),
         Some("chat-attestation-denied")
     );
-    assert!(audit.records().iter().any(|event| matches!(event, dekopon_broker::AuditEvent::Decision { reason: Some(reason), .. } if reason == "agent-denied")));
+    assert!(
+        audit_records(&audit, ("authorized.by", "broker-test"))
+            .iter()
+            .any(|record| record.field("decision.reason") == Some("agent-denied"))
+    );
     let dm = channel_claim(
         ChatTransportKind::Slack,
         ConversationKind::DirectMessage,
@@ -503,7 +501,7 @@ async fn a_space_must_allow_the_session_gate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_space_can_distinguish_a_persons_message_from_a_wake() {
     let grant = AttestorGrant { namespaces: None };
-    let (broker, _) = space_broker(SPACE_PROMPT, r#"@id("person-turn") permit(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource) when { context has startedBy && context.startedBy == "person" };"#).await;
+    let broker = space_broker(SPACE_PROMPT, r#"@id("person-turn") permit(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource) when { context has startedBy && context.startedBy == "person" };"#).await;
     for (trigger, allowed) in [
         (dekopon_broker::Trigger::Message, true),
         (dekopon_broker::Trigger::Wake, false),
@@ -527,7 +525,7 @@ async fn a_space_can_distinguish_a_persons_message_from_a_wake() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn allowed_space_decisions_commit_to_the_invocation_input() {
-    let (broker, audit) = space_broker(SPACE_PROMPT,
+    let broker = space_broker(SPACE_PROMPT,
         r#"@id("space-capability") permit(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource);"#).await;
     let grant = AttestorGrant { namespaces: None };
     let claim = channel_claim(
@@ -536,10 +534,11 @@ async fn allowed_space_decisions_commit_to_the_invocation_input() {
         "c0123abc",
         dekopon_broker::Trigger::Message,
     );
+    let mut digests = Vec::new();
     for text in ["first", "second"] {
         let mut proposal = request(400, "cli-probe.reverse");
         proposal.input = json!({"text": text});
-        broker
+        let result = broker
             .invoke(
                 &gateway(),
                 Some(&grant),
@@ -549,20 +548,8 @@ async fn allowed_space_decisions_commit_to_the_invocation_input() {
             )
             .await
             .expect("accounted invocation");
+        digests.push(result.result.evidence[0].digest.clone());
     }
-    let digests = audit
-        .records()
-        .into_iter()
-        .filter_map(|event| match event {
-            dekopon_broker::AuditEvent::Decision {
-                allowed: true,
-                decision_digest,
-                ..
-            } => Some(decision_digest),
-            dekopon_broker::AuditEvent::Decision { allowed: false, .. }
-            | dekopon_broker::AuditEvent::Execution { .. } => None,
-        })
-        .collect::<Vec<_>>();
     assert_eq!(digests.len(), 2);
     assert_ne!(digests[0], digests[1]);
 }
@@ -590,7 +577,7 @@ async fn a_permit_on_an_author_set_fact_never_allows() {
             false,
         ),
     ] {
-        let (broker, _) = github::broker(policies).await;
+        let broker = github::broker(policies).await;
         let (context, refusal) = broker.resolve_context(
             &github::gateway(),
             Some(&AttestorGrant { namespaces: None }),
@@ -608,7 +595,7 @@ async fn a_permit_on_an_author_set_fact_never_allows() {
 
 #[tokio::test]
 async fn a_coalesced_turn_is_allowed_only_if_every_event_is() {
-    let (broker,_) = github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource) when { context has github && context.github.event == "issue_comment" };"#).await;
+    let broker = github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource) when { context has github && context.github.event == "issue_comment" };"#).await;
     for (second, expected) in [("pull_request", false), ("issue_comment", true)] {
         let (context, refusal) = broker.resolve_context(
             &github::gateway(),
@@ -630,7 +617,7 @@ async fn a_coalesced_turn_is_allowed_only_if_every_event_is() {
 
 #[tokio::test]
 async fn github_facts_must_match_the_attested_scope() {
-    let (broker, _) = github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource);"#).await;
+    let broker = github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource);"#).await;
     let good = github::claim(vec![github::event("issue_comment", "delivery-1")]);
     let mut foreign = github::event("issue_comment", "delivery-1");
     foreign["repository"]["fullName"] = json!("owner/foreign");
@@ -676,7 +663,7 @@ async fn github_facts_must_match_the_attested_scope() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_space_wake_or_probe_refuses_a_different_channel_a_dm_a_participant_or_a_message_trigger()
 {
-    let (broker, _) = space_broker(SPACE_PROMPT, "").await;
+    let broker = space_broker(SPACE_PROMPT, "").await;
     let mut original = channel_claim(
         ChatTransportKind::Slack,
         ConversationKind::Thread,

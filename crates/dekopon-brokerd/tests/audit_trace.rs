@@ -14,9 +14,8 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, AuditSink, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
-    ConstraintSet, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
-    TraceOnlyAuditLog,
+    AttestorGrant, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet,
+    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
@@ -360,7 +359,6 @@ async fn broker() -> Arc<Broker> {
                 principal("cpetersen"),
             )])
             .expect("one mapping builds a directory"),
-            Arc::new(AuditSink::TraceOnly(TraceOnlyAuditLog)),
             BrokerLimits::default(),
         )
         .expect("broker starts"),

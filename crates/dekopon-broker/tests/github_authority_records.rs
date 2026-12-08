@@ -39,7 +39,7 @@ async fn broker_decision_names_the_waking_events() {
         .with(arrays.clone())
         .with(captured.clone())
         .init();
-    let (broker,_)=github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource) when { context has github && context.github.event == "issue_comment" };"#).await;
+    let broker = github::broker(r#"@id("allow") permit(principal,action == Dekopon::Action::"cli-probe.reverse",resource) when { context has github && context.github.event == "issue_comment" };"#).await;
     let claim = github::claim(vec![
         github::event("issue_comment", "delivery-1"),
         github::event("pull_request", "delivery-2"),

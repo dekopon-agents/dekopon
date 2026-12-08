@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use dekopon_broker::{AttestorGrant, AuditLog, AuthenticatedContext, Broker, BrokerError};
+use dekopon_broker::{AttestorGrant, AuthenticatedContext, Broker, BrokerError};
 use dekopon_broker_host::{UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
@@ -78,29 +78,23 @@ impl ShutdownDeadline {
 
 type ConnectionTasks = JoinSet<Result<(), ConnectionError>>;
 
-pub struct BrokerServer<A>
-where
-    A: AuditLog,
-{
-    source: ServerSource<A>,
+pub struct BrokerServer {
+    source: ServerSource,
     limits: ServerLimits,
     deadline: ShutdownDeadline,
 }
 
-enum ServerSource<A: AuditLog> {
+enum ServerSource {
     Fixed {
-        broker: Arc<Broker<A>>,
+        broker: Arc<Broker>,
         identities: Arc<BTreeMap<u32, MappedPeer>>,
     },
     Generations(Arc<Coordination>),
 }
 
-impl<A> BrokerServer<A>
-where
-    A: AuditLog + 'static,
-{
+impl BrokerServer {
     pub fn new(
-        broker: Arc<Broker<A>>,
+        broker: Arc<Broker>,
         identities: BTreeMap<u32, MappedPeer>,
         limits: ServerLimits,
     ) -> Result<Self, ServerError> {
@@ -122,6 +116,20 @@ where
             limits,
             deadline: ShutdownDeadline::default(),
         })
+    }
+
+    pub(crate) fn for_generations(
+        coordination: Arc<Coordination>,
+        limits: ServerLimits,
+    ) -> Result<Self, ServerError> {
+        let active = coordination.active();
+        let mut server = Self::new(
+            Arc::clone(&active.ready.broker),
+            active.ready.identities.clone(),
+            limits,
+        )?;
+        server.source = ServerSource::Generations(coordination);
+        Ok(server)
     }
 
     #[must_use]
@@ -194,10 +202,7 @@ where
     }
 }
 
-impl<A> BrokerServer<A>
-where
-    A: AuditLog + 'static,
-{
+impl BrokerServer {
     fn admit(
         &self,
         stream: UnixStream,
@@ -266,22 +271,6 @@ where
     }
 }
 
-impl BrokerServer<dekopon_broker::AuditSink> {
-    pub(crate) fn for_generations(
-        coordination: Arc<Coordination>,
-        limits: ServerLimits,
-    ) -> Result<Self, ServerError> {
-        let active = coordination.active();
-        let mut server = Self::new(
-            Arc::clone(&active.ready.broker),
-            active.ready.identities.clone(),
-            limits,
-        )?;
-        server.source = ServerSource::Generations(coordination);
-        Ok(server)
-    }
-}
-
 async fn capacity_refusal(limits: FrameLimits) -> Result<Vec<u8>, ProtocolError> {
     let mut frame = Vec::new();
     write_frame(
@@ -318,12 +307,6 @@ fn observe_task(result: Result<Result<(), ConnectionError>, tokio::task::JoinErr
                     invocation.id = %invocation,
                     error = %cause,
                     "broker.outcome.unaudited"
-                ),
-                None if error.is_capacity_exhausted() => tracing::error!(
-                    event = "broker_capacity_exhausted",
-                    category = error.category(),
-                    error = %cause,
-                    "broker.capacity.exhausted"
                 ),
                 None => tracing::warn!(
                     event = "broker_connection_failed",
@@ -450,16 +433,13 @@ fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
     clippy::too_many_lines,
     reason = "reshaped by the unit that next rewrites this"
 )]
-async fn handle<A>(
+async fn handle(
     stream: UnixStream,
-    broker: &Broker<A>,
+    broker: &Broker,
     identities: &BTreeMap<u32, MappedPeer>,
     limits: FrameLimits,
     coordination: Option<&Coordination>,
-) -> Result<(), ConnectionError>
-where
-    A: AuditLog,
-{
+) -> Result<(), ConnectionError> {
     let credentials = stream
         .peer_cred()
         .map_err(|source| ConnectionError::PeerCredentials { source })?;
@@ -1055,12 +1035,6 @@ async fn write_broker_failure(
                 source: error,
             },
         )
-    } else if error.capacity_failure_code().is_some() {
-        (
-            ERROR_CAPACITY_EXHAUSTED,
-            "a bounded broker resource is exhausted and will not recover without operator action",
-            ConnectionError::CapacityExhausted { source: error },
-        )
     } else if let Some(code) = error.storage_failure_code() {
         (
             code,
@@ -1094,11 +1068,6 @@ enum ConnectionError {
     },
     #[error("invalid request")]
     InvalidRequest,
-    #[error("a bounded broker resource is exhausted")]
-    CapacityExhausted {
-        #[source]
-        source: BrokerError,
-    },
     #[error("broker could not audit the outcome of {invocation}")]
     OutcomeUnaudited {
         invocation: InvocationId,
@@ -1120,14 +1089,9 @@ impl ConnectionError {
             Self::OutcomeUnaudited { invocation, .. } => Some(invocation),
             Self::PeerCredentials { .. }
             | Self::InvalidRequest
-            | Self::CapacityExhausted { .. }
             | Self::Broker { .. }
             | Self::Write(_) => None,
         }
-    }
-
-    const fn is_capacity_exhausted(&self) -> bool {
-        matches!(self, Self::CapacityExhausted { .. })
     }
 
     const fn category(&self) -> &'static str {
@@ -1135,7 +1099,6 @@ impl ConnectionError {
             Self::PeerCredentials { .. } => "peer-credentials",
             Self::InvalidRequest => "invalid-request",
             Self::OutcomeUnaudited { .. } => "broker-outcome-unaudited",
-            Self::CapacityExhausted { .. } => "broker-capacity-exhausted",
             Self::Broker { .. } => "broker",
             Self::Write(_) => "response-write",
         }

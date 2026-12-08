@@ -11,30 +11,23 @@ use std::{
 };
 
 use dekopon_broker::{
-    AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog, InvocationRequest,
-    PolicyEngine, PolicyWorld,
+    AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog,
+    ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, BrokerResponse, ERROR_INVALID_REQUEST, FrameLimits,
-    ResponseEnvelope, read_frame,
+    BrokerResponse, ERROR_INVALID_REQUEST, FrameLimits, ResponseEnvelope, read_frame,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
 use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, Subject,
-};
+use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture, shutdown_on};
-use serde_json::json;
 use tokio::{
     io::AsyncWriteExt as _,
     net::{UnixListener, UnixStream},
     sync::oneshot,
 };
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
-
-const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
@@ -96,7 +89,7 @@ fn limits() -> ServerLimits {
     }
 }
 
-async fn broker(audit_bound: usize) -> Arc<Broker> {
+async fn broker() -> Arc<Broker> {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -142,9 +135,6 @@ async fn broker(audit_bound: usize) -> Arc<Broker> {
                 "cpetersen".parse::<PrincipalId>().expect("valid principal"),
             )])
             .expect("one mapping builds a directory"),
-            Arc::new(AuditSink::InMemory(Arc::new(
-                InMemoryAuditLog::new(audit_bound).expect("valid audit bound"),
-            ))),
             BrokerLimits::default(),
         )
         .expect("broker starts"),
@@ -181,7 +171,7 @@ async fn write_raw(socket: &Path, prefix: u32, body: &[u8], limits: FrameLimits)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn framing_audit_and_unmapped_peer_failures_name_their_cause() {
+async fn framing_and_unmapped_peer_failures_name_their_cause() {
     let captured = CaptureLayer::workspace();
     tracing_subscriber::registry().with(captured.clone()).init();
 
@@ -189,7 +179,7 @@ async fn framing_audit_and_unmapped_peer_failures_name_their_cause() {
     let directory = private_directory();
     let socket_path = directory.path().join("broker.sock");
     let listener = bind_fixture(&socket_path);
-    let shared = broker(1).await;
+    let shared = broker().await;
     let server = BrokerServer::new(Arc::clone(&shared), identities(uid), limits())
         .expect("server limits valid");
     let (shutdown_send, shutdown_receive) = oneshot::channel::<()>();
@@ -219,51 +209,6 @@ async fn framing_audit_and_unmapped_peer_failures_name_their_cause() {
     assert_eq!(
         oversized[0].field("error"),
         Some("broker frame is 131072 bytes; maximum is 65536")
-    );
-    captured.clear();
-
-    let client = BrokerClient::new(&socket_path, uid, limits().frame).expect("client starts");
-    let request = InvocationRequest {
-        id: "invoke-unaudited"
-            .parse::<InvocationId>()
-            .expect("valid invocation"),
-        capability: "cli-probe.upper"
-            .parse::<CapabilityId>()
-            .expect("capability"),
-        trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
-        secret_use: None,
-        input: json!({"text": "hello through broker"}),
-    };
-    client
-        .invoke(
-            Some(Attestation::for_subject(
-                dekopon_core::AttestedSubject::one(
-                    SUBJECT.parse::<Subject>().expect("canonical subject"),
-                )
-                .expect("one-form subject"),
-                "chat-agent".parse::<AgentId>().expect("valid agent"),
-            )),
-            request,
-            Default::default(),
-            async |_upcall| unreachable!(),
-        )
-        .await
-        .expect_err("a terminal audit failure is not a successful invocation");
-    let unaudited = events_after(&captured, "broker_outcome_unaudited").await;
-    assert_eq!(unaudited.len(), 1, "{unaudited:?}");
-    assert_eq!(
-        unaudited[0].field("invocation.id"),
-        Some("invoke-unaudited")
-    );
-    let failed =
-        captured.events_where("dekopon_broker", &[("event", "broker_audit_append_failed")]);
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].field("category"), Some("full"));
-    assert_eq!(failed[0].field("audit.stage"), Some("outcome"));
-    assert_eq!(failed[0].field("invocation"), Some("invoke-unaudited"));
-    assert_eq!(
-        failed[0].field("error"),
-        Some("audit log reached its 1-record bound")
     );
     captured.clear();
 

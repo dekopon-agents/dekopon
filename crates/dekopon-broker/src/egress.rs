@@ -3,8 +3,7 @@ use std::collections::BTreeSet;
 use dekopon_broker_host::{BoundCredential, EgressPushHeaders};
 use dekopon_broker_protocol::{Grant, Tally};
 use dekopon_core::{
-    CapabilityId, InvocationId, PrincipalId, ProviderId, Redacted, SecretBytes, SecretDrn,
-    SecretSinkKind, TraceId,
+    CapabilityId, InvocationId, ProviderId, Redacted, SecretBytes, SecretDrn, SecretSinkKind,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use dekopon_policy::SecretSelection;
@@ -235,29 +234,7 @@ impl EgressDecision<'_> {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EgressDecisionMaterial<'a> {
-    invocation: &'a InvocationId,
-    trace: TraceId,
-    principal: &'a PrincipalId,
-    capability: &'a CapabilityId,
-    provider: &'a ProviderId,
-    profile: &'a SecretDrn,
-    sink: SecretSinkKind,
-    policy_ids: &'a [String],
-    policy_digest: &'a str,
-    allowed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    space: Option<&'a crate::SpaceDecision>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    github_denial: Option<&'a crate::GithubDenial>,
-}
-
-impl<A> crate::Broker<A>
-where
-    A: crate::AuditLog,
-{
+impl crate::Broker {
     pub(crate) fn egress_decision<'a>(
         &'a self,
         context: &crate::AuthenticatedContext,
@@ -281,42 +258,23 @@ where
         })
     }
 
-    pub(crate) async fn record_egress_decision(
+    pub(crate) fn record_egress_decision(
         &self,
         context: &crate::AuthenticatedContext,
         invocation: &InvocationId,
-        trace: TraceId,
         capability: &CapabilityId,
         egress: &EgressDecision<'_>,
-    ) -> Result<(), crate::BrokerError> {
+    ) {
         let decision = &egress.decision;
-        let decision_digest = crate::decision_evidence_digest(
-            "policy-decision",
-            &EgressDecisionMaterial {
-                invocation,
-                trace,
-                principal: context.principal(),
-                capability,
-                provider: egress.provider,
-                profile: egress.profile,
-                sink: SecretSinkKind::VmEgressProfile,
-                policy_ids: &decision.determining_policy_ids,
-                policy_digest: &self.policy_digest,
-                allowed: decision.allowed,
-                space: decision.space.as_ref(),
-                github_denial: decision.github_denial.as_ref(),
-            },
-        )?;
         let mut authority = crate::decision_authority(
             context,
             self.identities.principal_kind(context.principal()),
             decision.space.clone(),
         );
         authority.github_denial = decision.github_denial.clone();
-        self.record_audit(crate::AuditEvent::Decision {
+        crate::emit_audit_event(&crate::AuditEvent::Decision {
             authority,
             invocation: invocation.clone(),
-            trace,
             principal: Some(context.principal().clone()),
             actor: Some(context.actor().clone()),
             via: context.via().cloned(),
@@ -334,17 +292,9 @@ where
             policy_digest: Some(self.policy_digest.clone()),
             allowed: decision.allowed,
             reason: (!decision.allowed).then(|| egress.denial().to_owned()),
-            decision_digest,
             storage_scope_commitment: None,
             storage: None,
-        })
-        .await
-        .map_err(|source| {
-            tracing::Span::current().record("outcome", "decision-unaudited");
-            tracing::Span::current().record("error", source.category());
-            crate::report_audit_failure("decision", invocation, &source);
-            crate::BrokerError::DecisionAudit { source }
-        })
+        });
     }
 
     pub(crate) async fn egress_push(

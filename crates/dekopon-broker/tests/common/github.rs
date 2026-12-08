@@ -1,9 +1,8 @@
 use dekopon_broker::*;
 use dekopon_core::{Actor, PrincipalId};
 use serde_json::{Value, json};
-use std::sync::Arc;
 
-pub async fn broker(policies: &str) -> (Broker, Arc<InMemoryAuditLog>) {
+pub async fn broker(policies: &str) -> Broker {
     let principal = |name: &str| name.parse::<PrincipalId>().unwrap();
     let mappings = [
         (
@@ -28,14 +27,11 @@ pub async fn broker(policies: &str) -> (Broker, Arc<InMemoryAuditLog>) {
         r#"@id("fixture-prompt") permit(principal,action == Dekopon::Action::"agent.prompt",resource);
 {policies}"#
     );
-    let audit = Arc::new(InMemoryAuditLog::new(32).unwrap());
-    let broker = super::broker_support::configured_broker(
+    super::broker_support::configured_broker(
         PolicyEngine::new(&policies, &world).unwrap(),
         IdentityDirectory::new(mappings).unwrap(),
-        Arc::clone(&audit),
     )
-    .await;
-    (broker, audit)
+    .await
 }
 
 pub fn event(name: &str, delivery: &str) -> Value {

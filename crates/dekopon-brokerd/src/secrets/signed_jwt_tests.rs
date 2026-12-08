@@ -1,10 +1,9 @@
-use std::{io::Read as _, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
+use std::{io::Read as _, os::unix::fs::PermissionsExt as _, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, IdentityDirectory, InMemoryAuditLog,
-    PolicyEngine, PolicyWorld,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
+    ConstraintCatalog, ConstraintSet, IdentityDirectory, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome, Streams, asset::AssetInputs,
@@ -718,9 +717,6 @@ async fn signed_jwt_refuses_unattested_runner_before_jwks_or_exec() {
             policy,
             constraints,
             IdentityDirectory::new([(subject.clone(), caller)]).unwrap(),
-            Arc::new(AuditSink::InMemory(Arc::new(
-                InMemoryAuditLog::new(32).unwrap(),
-            ))),
             BrokerLimits::default(),
         )
         .unwrap();

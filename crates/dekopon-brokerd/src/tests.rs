@@ -1525,11 +1525,9 @@ fn mapped_slack_channel_claim() -> dekopon_broker_protocol::Attestation {
 #[tokio::test]
 async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
     dekopon_broker_host::enable_test_component_memoization();
-    use std::sync::Arc;
-
     use dekopon_broker::{
-        AuditSink, AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog,
-        IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
+        AuthenticatedContext, Broker, BrokerLimits, ConstraintCatalog, IdentityDirectory,
+        PolicyEngine, PolicyWorld,
     };
     use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
     use dekopon_broker_protocol::ResponseEnvelope;
@@ -1589,7 +1587,6 @@ async fn the_startup_frame_check_covers_more_than_the_direct_peers() {
             ),
         ])
         .expect("mappings build a directory"),
-        Arc::new(AuditSink::InMemory(Arc::new(InMemoryAuditLog::new(8).expect("valid audit bound")))),
         BrokerLimits::default(),
     )
     .expect("broker starts");

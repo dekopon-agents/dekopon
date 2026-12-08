@@ -81,8 +81,8 @@ message's W3C trace beside the prompt and script that caused it, and each per-re
 is a record too. One correlation id answers "why did this happen" without a second store holding
 another copy of sensitive data.
 
-`dekopon-brokerd` runs `TraceOnlyAuditLog`, which keeps nothing: the record goes to the console log
-and, when telemetry is configured, to OTLP. Both queues are bounded, and nothing in a serving path
+The broker keeps no audit copy: each record goes to the console log and, when telemetry is
+configured, to OTLP. Both queues are bounded, and nothing in a serving path
 waits on them. A full console queue drops lines and later logs how many it dropped
 (`crates/dekopon-telemetry/src/install.rs`); a full OTLP batch queue drops records
 (`crates/dekopon-telemetry/src/exporter.rs`). Lose the exporter, or overflow it, and those audit

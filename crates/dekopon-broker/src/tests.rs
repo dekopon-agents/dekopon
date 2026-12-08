@@ -8,16 +8,15 @@ use dekopon_capability::{
 };
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, MAX_FAILURE_MESSAGE_BYTES, PrincipalId,
-    ProviderFailureDetail, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal, TraceId,
+    ProviderFailureDetail, ProviderId, SecretDrn, SecretSinkKind, SecretUseProposal,
 };
 
 use super::{
-    AuditConfigurationError, AuditError, AuditEvent, AuditLog, AuditSink, AuthenticatedContext,
-    AuthorityEncoder, Broker, BrokerLimits, CapabilityRoute, ChatMemoryConfig, ConstraintCatalog,
-    ConstraintSet, ContextError, IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
-    encode_capability_authority, encode_execution_constraints, encode_host_limits,
-    encode_memory_config, encode_storage_limits, provider_exit_status, provider_failure_detail,
-    public_host_error, render_chat_slots,
+    AuthenticatedContext, AuthorityEncoder, Broker, BrokerLimits, CapabilityRoute,
+    ChatMemoryConfig, ConstraintCatalog, ConstraintSet, ContextError, IdentityDirectory,
+    PolicyEngine, PolicyWorld, encode_capability_authority, encode_execution_constraints,
+    encode_host_limits, encode_memory_config, encode_storage_limits, provider_exit_status,
+    provider_failure_detail, public_host_error, render_chat_slots,
 };
 
 #[tokio::test]
@@ -83,7 +82,6 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     super::emit_audit_event(&super::execution_event(
         &context,
         &"invoke-unloaded".parse().expect("invocation"),
-        "0000000000000000000000000000f1c7".parse().expect("trace"),
         &capability,
         "decision-unloaded",
         &[],
@@ -140,9 +138,6 @@ async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
             PolicyEngine::new("", &world).expect("policy"),
             ConstraintCatalog::new([]).expect("constraints"),
             IdentityDirectory::empty(),
-            Arc::new(AuditSink::InMemory(Arc::new(
-                InMemoryAuditLog::new(4).expect("audit"),
-            ))),
             BrokerLimits::default(),
         )
         .expect("broker")
@@ -178,57 +173,6 @@ async fn smoke_digest_is_boot_via_subject_and_agent_bound() {
         digest,
         first.console_smoke_conversation(&via, &subject, &"other".parse().expect("agent"))
     );
-}
-
-fn decision(invocation: &str, allowed: bool) -> AuditEvent {
-    AuditEvent::Decision {
-        authority: Box::new(super::DecisionAuthority {
-            github_denial: None,
-            principal_kind: dekopon_core::PrincipalKind::Service,
-            started_by: None,
-            chat: None,
-            space: None,
-        }),
-        invocation: invocation
-            .parse::<InvocationId>()
-            .expect("valid invocation fixture"),
-        trace: "0000000000000000000000000000f1c7"
-            .parse::<TraceId>()
-            .expect("valid trace fixture"),
-        principal: Some(
-            "caller"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-        ),
-        actor: Some(Actor::Agent {
-            agent: "reviewer".parse::<AgentId>().expect("valid agent fixture"),
-        }),
-        via: None,
-        attested_subject: None,
-        capability: "cli-probe.upper"
-            .parse::<CapabilityId>()
-            .expect("valid capability fixture"),
-        secret: None,
-        secret_sink: None,
-        provider: None,
-        authorized_by: Some(
-            "broker"
-                .parse::<PrincipalId>()
-                .expect("valid principal fixture"),
-        ),
-        decision_id: format!("decision-{invocation}"),
-
-        policy_ids: Vec::new(),
-        policy_error_ids: Vec::new(),
-        policy_errors_present: None,
-        decision_point: "invocation".to_owned(),
-        policy_digest: None,
-        allowed,
-        reason: (!allowed).then(|| "policy-denied".to_owned()),
-        decision_digest: format!("sha256:{}", "a".repeat(64)),
-        storage_scope_commitment: None,
-        storage: None,
-    }
 }
 
 #[test]
@@ -895,36 +839,6 @@ fn pre_execution_storage_failures_keep_their_public_category() {
     assert!(reset.storage_namespace_reset());
 }
 
-#[test]
-fn exhausted_bounds_are_terminal_rather_than_retriable() {
-    for error in [
-        super::BrokerError::DecisionAudit {
-            source: super::AuditError::Full { maximum: 200_000 },
-        },
-        super::BrokerError::AuthorizedFailureAudit {
-            source: super::AuditError::Full { maximum: 200_000 },
-        },
-    ] {
-        assert_eq!(error.capacity_failure_code(), Some("capacity-exhausted"));
-        assert_eq!(
-            error.unaudited_outcome(),
-            None,
-            "an exhaustion refuses before execution"
-        );
-        assert_eq!(error.storage_failure_code(), None);
-    }
-
-    let invocation = "invoke-terminal"
-        .parse::<InvocationId>()
-        .expect("valid invocation fixture");
-    let terminal = super::BrokerError::OutcomeAudit {
-        invocation: invocation.clone(),
-        source: super::AuditError::Full { maximum: 200_000 },
-    };
-    assert_eq!(terminal.capacity_failure_code(), None);
-    assert_eq!(terminal.unaudited_outcome(), Some(&invocation));
-}
-
 #[tokio::test]
 async fn a_panicking_storage_materialization_keeps_only_its_class_and_public_category() {
     let source = tokio::task::spawn_blocking(|| panic!("namespace generation pointer is missing"))
@@ -954,24 +868,6 @@ fn authenticated_human_identity_must_match_transport_principal() {
     )
     .expect_err("payload identity cannot override transport identity");
     assert_eq!(error, ContextError::PrincipalMismatch);
-}
-
-#[tokio::test]
-async fn in_memory_audit_fails_closed_at_its_bound() {
-    assert!(matches!(
-        InMemoryAuditLog::new(0),
-        Err(AuditConfigurationError::ZeroMaximum)
-    ));
-    let audit = InMemoryAuditLog::new(1).expect("valid audit bound");
-    audit
-        .append(decision("invoke-one", true))
-        .await
-        .expect("first append succeeds");
-    let error = audit
-        .append(decision("invoke-two", true))
-        .await
-        .expect_err("second append exceeds bound");
-    assert!(matches!(error, AuditError::Full { maximum: 1 }));
 }
 
 #[test]
@@ -1349,9 +1245,6 @@ async fn a_provider_exit_status_is_recorded_on_the_execution_record() {
         )])
         .unwrap(),
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(4).unwrap(),
-        ))),
         BrokerLimits::default(),
     )
     .unwrap();
@@ -1961,7 +1854,6 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
     super::emit_audit_event(&super::execution_event(
         &context,
         &"invoke-redirect-refused".parse().unwrap(),
-        "0000000000000000000000000000f1c7".parse().unwrap(),
         &"gh.actions.logs.read".parse().unwrap(),
         "decision-redirect-refused",
         &[],
@@ -2438,11 +2330,6 @@ fn an_attestor_grant_is_bounded() {
 }
 
 #[test]
-fn an_audit_error_names_its_category() {
-    assert_eq!(AuditError::Full { maximum: 1 }.category(), "full");
-}
-
-#[test]
 fn each_storage_host_error_maps_to_its_public_category() {
     use dekopon_storage_host::StorageHostError;
 
@@ -2772,9 +2659,6 @@ impl<'a> SurfaceBroker<'a> {
                 )
             }))
             .expect("identities"),
-            Arc::new(AuditSink::InMemory(Arc::new(
-                InMemoryAuditLog::new(8).expect("audit"),
-            ))),
             BrokerLimits::default(),
         )?;
         if self.memory {
@@ -3786,7 +3670,6 @@ async fn a_denial_digests_the_same_with_or_without_a_storage_host_unless_the_cap
                 &request,
                 super::unevaluated_refusal("policy-denied"),
             )
-            .await
             .expect("a denial is recorded");
         assert_eq!(
             result.outcome,
@@ -3800,6 +3683,8 @@ async fn a_denial_digests_the_same_with_or_without_a_storage_host_unless_the_cap
 #[tokio::test]
 async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
     use dekopon_capability::{Evidence, InvocationOutcome};
+    use dekopon_test_support::CaptureLayer;
+    use tracing_subscriber::prelude::*;
 
     let root = tempfile::tempdir().expect("tempdir");
     let broker = only_cli_probe(SurfaceBroker::new(
@@ -3823,19 +3708,10 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
         .find(|metadata| metadata.manifest.id == provider)
         .map(|metadata| metadata.artifact_sha256)
         .expect("the cli-probe artifact is loaded");
-    let artifacts = |broker: &Broker| {
-        records(broker)
-            .into_iter()
-            .filter_map(|event| match event {
-                AuditEvent::Execution {
-                    provider_artifact_sha256,
-                    outcome,
-                    ..
-                } => Some((outcome, provider_artifact_sha256)),
-                AuditEvent::Decision { .. } => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    let captured = CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(captured.clone())
+        .set_default();
 
     let capability: CapabilityId = "cli-probe.upper".parse().expect("capability");
     let set = broker
@@ -3844,30 +3720,39 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
         .expect("constrained")
         .clone();
     let invocation: InvocationId = "invoke-failed-early".parse().expect("invocation");
-    broker
-        .fail_authorized_before_provider(
-            &context,
-            &invocation,
-            "0000000000000000000000000000f1c7".parse().expect("trace"),
-            &capability,
-            "decision-early",
-            broker.decision_reference("decision-early"),
-            &set,
-            &[],
-            Evidence {
-                kind: "policy-decision".to_owned(),
-                digest: "sha256:early".to_owned(),
-                media_type: "application/json".to_owned(),
-                uri: None,
-            },
-            "storage-io",
-            None,
-        )
-        .await
-        .expect("the failure is recorded");
+    let result = broker.fail_authorized_before_provider(
+        &context,
+        &invocation,
+        &capability,
+        "decision-early",
+        broker.decision_reference("decision-early"),
+        &set,
+        &[],
+        Evidence {
+            kind: "policy-decision".to_owned(),
+            digest: "sha256:early".to_owned(),
+            media_type: "application/json".to_owned(),
+            uri: None,
+        },
+        "storage-io",
+        None,
+    );
+    assert_eq!(result.outcome, InvocationOutcome::Failed);
+    let executions = captured.events_where(
+        "dekopon_broker::audit",
+        &[
+            ("audit.event", "broker.execution"),
+            ("invocation.id", "invoke-failed-early"),
+        ],
+    );
+    assert_eq!(executions.len(), 1);
     assert_eq!(
-        artifacts(&broker),
-        [(InvocationOutcome::Failed, Some(artifact))]
+        executions[0].field("outcome"),
+        Some(format!("{:?}", InvocationOutcome::Failed).as_str())
+    );
+    assert_eq!(
+        executions[0].field("provider.artifact_sha256"),
+        Some(artifact.as_str())
     );
 }
 
@@ -3911,9 +3796,6 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         )])
         .unwrap(),
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(4).unwrap(),
-        ))),
         BrokerLimits::default(),
     )
     .unwrap();
@@ -3977,130 +3859,6 @@ fn stdout_assets() -> (
 }
 
 #[tokio::test]
-async fn an_http_request_decision_digests_its_own_verdict_and_denial_reason() {
-    use super::{AuditEvent, DecisionMaterial};
-    use dekopon_test_support::LoopbackServer;
-
-    let server = LoopbackServer::once(
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
-    );
-    let authority = server.authority().to_owned();
-    let root = tempfile::tempdir().expect("tempdir");
-    let mut builder = SurfaceBroker::new(root.path(), &[("http-probe.fetch", "http-probe")]);
-    builder.policy.push_str(
-        r#"@id("only-ok-path") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
-            when { context has request } unless { context.request.url.path == "/ok" };"#,
-    );
-    builder
-        .constraints
-        .iter_mut()
-        .find(|(capability, _)| capability.as_str() == "http-probe.fetch")
-        .expect("http route")
-        .1
-        .constraints
-        .http
-        .as_mut()
-        .expect("http constraints")
-        .allowed_hosts = vec![authority.clone(), "127.0.0.1:1".to_owned()];
-    let broker = builder.build().await;
-    let context = attested_agent_context(
-        "drn:slack:user:t0123abc:u9xyz",
-        chat_scope(
-            dekopon_broker_protocol::ChatTransportKind::Slack,
-            dekopon_broker_protocol::ConversationKind::Channel,
-            dekopon_broker_protocol::Trigger::Message,
-        ),
-    );
-    for (id, uri) in [
-        ("invoke-http-ok", format!("http://{authority}/ok")),
-        ("invoke-http-denied", "http://127.0.0.1:1/denied".to_owned()),
-    ] {
-        let (assets, captured) = stdout_assets();
-        broker
-            .invoke(
-                &context,
-                None,
-                None,
-                dekopon_broker_protocol::InvocationRequest {
-                    input: serde_json::json!({"uri": uri, "method": "GET"}),
-                    ..invocation_with_capability(
-                        id,
-                        "http-probe.fetch".parse().expect("capability"),
-                    )
-                },
-                assets,
-            )
-            .await
-            .expect("the invocation is accounted");
-        captured.join().expect("stdout reader");
-    }
-
-    let decisions = records(&broker)
-        .into_iter()
-        .filter_map(|event| match event {
-            AuditEvent::Decision {
-                invocation,
-                trace,
-                principal: Some(principal),
-                actor: Some(actor),
-                via,
-                attested_subject,
-                capability,
-                provider,
-                authorized_by: Some(authorized_by),
-                policy_ids,
-                decision_point,
-                policy_digest: Some(policy_digest),
-                allowed,
-                reason,
-                decision_digest,
-                ..
-            } if decision_point == "http.request" => {
-                let material = DecisionMaterial {
-                    invocation: &invocation,
-                    trace,
-                    principal: &principal,
-                    actor: &actor,
-                    via: via.as_ref(),
-                    attested_subject: attested_subject.as_ref(),
-                    capability: &capability,
-                    secret_use: None,
-                    provider: provider.as_ref(),
-                    authorized_by: &authorized_by,
-                    policy_ids: &policy_ids,
-                    policy_digest: &policy_digest,
-                    constraints: None,
-                    allowed,
-                    reason: reason.as_deref(),
-                    space: None,
-                };
-                let expected =
-                    super::decision_evidence_digest("policy-decision", &material).expect("digest");
-                Some((
-                    invocation.to_string(),
-                    allowed,
-                    reason,
-                    decision_digest == expected,
-                ))
-            }
-            AuditEvent::Decision { .. } | AuditEvent::Execution { .. } => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        decisions,
-        [
-            ("invoke-http-ok".to_owned(), true, None, true),
-            (
-                "invoke-http-denied".to_owned(),
-                false,
-                Some("policy-denied".to_owned()),
-                true
-            ),
-        ]
-    );
-}
-
-#[tokio::test]
 async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_risk() {
     use super::BrokerBuildError;
     use dekopon_capability::EffectKind;
@@ -4160,9 +3918,6 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
         PolicyEngine::new("", &world).expect("policy"),
         ConstraintCatalog::new(routes).expect("constraints"),
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(4).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("constraints that match the declared risk start");
@@ -4977,13 +4732,6 @@ async fn an_http_method_case_change_rotates_paranoid_memory() {
     let lowercase = paranoid_surface(&spelled(0, "get").build().await);
     let uppercase = paranoid_surface(&spelled(1, "GET").build().await);
     assert_ne!(lowercase, uppercase);
-}
-
-fn records(broker: &Broker) -> Vec<AuditEvent> {
-    match &*broker.audit {
-        AuditSink::InMemory(log) => log.records(),
-        AuditSink::TraceOnly(_) => Vec::new(),
-    }
 }
 
 #[tokio::test]

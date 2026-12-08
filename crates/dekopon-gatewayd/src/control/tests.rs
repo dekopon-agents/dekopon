@@ -6,10 +6,10 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditSink, AuthenticatedContext, Broker, BrokerLimits,
-    CapabilityRoute, ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse,
-    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding, TraceOnlyAuditLog,
+    Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
+    ConstraintCatalog, ConstraintSet, DefaultSecretSink, DefaultSecretUse, IdentityDirectory,
+    InvocationRequest, PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial,
+    SecretResolutionError, SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry, Streams, asset::AssetInputs,
@@ -679,7 +679,6 @@ async fn mounted_broker(
         PolicyEngine::new(&cedar, &world).unwrap(),
         constraints,
         IdentityDirectory::new([(SUBJECT.parse().unwrap(), actor)]).unwrap(),
-        Arc::new(AuditSink::TraceOnly(TraceOnlyAuditLog)),
         BrokerLimits::default(),
     )
     .unwrap()

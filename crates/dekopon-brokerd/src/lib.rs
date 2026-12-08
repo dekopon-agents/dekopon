@@ -42,8 +42,8 @@ use std::{
 
 use config::{DiffSnapshot, LoadMode, Resident};
 use dekopon_broker::{
-    AuditLog, AuditSink, Broker, ConstraintCatalog, IdentityDirectory, Leniency, PolicyBuildError,
-    PolicyEngine, PolicyWorld, TraceOnlyAuditLog,
+    Broker, ConstraintCatalog, IdentityDirectory, Leniency, PolicyBuildError, PolicyEngine,
+    PolicyWorld,
 };
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
@@ -1855,7 +1855,6 @@ async fn prepare(
         policy,
         constraints,
         identity_directory,
-        Arc::new(AuditSink::TraceOnly(TraceOnlyAuditLog)),
         config.broker_limits,
         leniency,
     )
@@ -2077,8 +2076,8 @@ impl StartupWarning {
     }
 }
 
-fn validate_capability_responses<A: AuditLog>(
-    broker: &Broker<A>,
+fn validate_capability_responses(
+    broker: &Broker,
     identities: &BTreeMap<u32, MappedPeer>,
     maximum: usize,
 ) -> Result<(), BrokerdError> {

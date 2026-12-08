@@ -18,19 +18,32 @@ use dekopon_core::{
     SecretSinkKind, Subject,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
-use dekopon_test_support::{LoopbackServer, provider_fixture};
+use dekopon_test_support::{CaptureLayer, LoopbackServer, Record, provider_fixture};
 use serde_json::{Value, json};
+use tracing_subscriber::prelude::*;
 
 use crate::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuditEvent, AuditSink, AuthenticatedContext,
-    Broker, BrokerLimits, CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet,
-    DefaultSecretSink, DefaultSecretUse, EgressError, EgressProfile, EgressProfileMaterial,
-    EgressPush, EgressReturn, IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
-    PolicyWorld, PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, TokenTarget, TraceOnlyAuditLog,
+    AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
+    CapabilityRoute, ConstraintCatalog, ConstraintSet, CookieSet, DefaultSecretSink,
+    DefaultSecretUse, EgressError, EgressProfile, EgressProfileMaterial, EgressPush, EgressReturn,
+    IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, PushedToken, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, TokenTarget,
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+
+fn audit_records(captured: &CaptureLayer, invocation: &str) -> Vec<Record> {
+    captured
+        .events_where("dekopon_broker::audit", &[("invocation.id", invocation)])
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.field("audit.event"),
+                Some("broker.decision" | "broker.execution")
+            )
+        })
+        .collect()
+}
 const SPACE_SUBJECT: &str = "drn:slack:channel:t0123abc:c0123abc";
 const AGENT: &str = "provider-test";
 const CAPABILITY: &str = "http-probe.fetch";
@@ -188,15 +201,7 @@ async fn vm_broker(
     forbidden_profiles: &[&str],
     swaps: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
 ) -> Broker {
-    let audit = AuditSink::TraceOnly(TraceOnlyAuditLog);
-    audited_vm_broker(
-        authority,
-        resolver,
-        &policy(forbidden_profiles),
-        swaps,
-        audit,
-    )
-    .await
+    audited_vm_broker(authority, resolver, &policy(forbidden_profiles), swaps).await
 }
 
 async fn audited_vm_broker(
@@ -204,7 +209,6 @@ async fn audited_vm_broker(
     resolver: Arc<ProfileResolver>,
     policy: &str,
     swaps: BTreeMap<AgentId, BTreeMap<SecretDrn, SecretDrn>>,
-    audit: AuditSink,
 ) -> Broker {
     let _memoization = dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
@@ -234,7 +238,6 @@ async fn audited_vm_broker(
             ),
         ])
         .expect("directory"),
-        Arc::new(audit),
         BrokerLimits::default(),
     )
     .expect("broker")
@@ -492,13 +495,15 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
     let runner = LoopbackServer::stalled();
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, default_token), (AGENT_PROFILE, agent_token)]);
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("audit bound"));
+    let captured = CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(captured.clone())
+        .set_default();
     let broker = audited_vm_broker(
         &authority,
         Arc::clone(&resolver),
         &policy(&[AGENT_PROFILE]),
         swaps,
-        AuditSink::InMemory(Arc::clone(&audit)),
     )
     .await;
     let (result, _) = invoke(
@@ -521,35 +526,24 @@ async fn cedar_secret_use_chooses_the_pushed_set() {
         runner.recorded().is_empty(),
         "no request reached the runner"
     );
-    let records = audit.records();
-    let [
-        AuditEvent::Decision {
-            decision_point: invocation_point,
-            allowed: true,
-            ..
-        },
-        AuditEvent::Decision {
-            decision_point,
-            secret,
-            secret_sink,
-            policy_ids,
-            allowed: false,
-            ..
-        },
-        AuditEvent::Execution {
-            policy_ids: failure_policy_ids,
-            ..
-        },
-    ] = &records[..]
-    else {
+    let records = audit_records(&captured, "vm-denied");
+    let [invocation, egress, failure] = &records[..] else {
         panic!("an invocation decision, a denied egress decision and a failure: {records:?}");
     };
-    assert_eq!(invocation_point, "invocation");
-    assert_eq!(decision_point, "egress-profile");
-    assert_eq!(secret.as_ref().map(SecretDrn::as_str), Some(AGENT_PROFILE));
-    assert_eq!(*secret_sink, Some(SecretSinkKind::VmEgressProfile));
-    assert_eq!(policy_ids, &["profile-0"]);
-    assert_eq!(failure_policy_ids, &["profile-0"]);
+    assert_eq!(invocation.field("audit.event"), Some("broker.decision"));
+    assert_eq!(invocation.field("decision.allowed"), Some("true"));
+    assert_eq!(invocation.field("decision.point"), Some("invocation"));
+    assert_eq!(egress.field("audit.event"), Some("broker.decision"));
+    assert_eq!(egress.field("decision.allowed"), Some("false"));
+    assert_eq!(egress.field("decision.point"), Some("egress-profile"));
+    assert_eq!(egress.field("secret"), Some(AGENT_PROFILE));
+    assert_eq!(
+        egress.field("secret.sink"),
+        Some(SecretSinkKind::VmEgressProfile.to_string().as_str())
+    );
+    assert_eq!(egress.field("policy.ids"), Some("profile-0"));
+    assert_eq!(failure.field("audit.event"), Some("broker.execution"));
+    assert_eq!(failure.field("policy.ids"), Some("profile-0"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -557,7 +551,10 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     let runner = LoopbackServer::stalled();
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, generated_token("vm-access"))]);
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("audit bound"));
+    let captured = CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(captured.clone())
+        .set_default();
     let space_forbid = format!(
         r#"@id("space-forbid") forbid(principal == Dekopon::Principal::"space",
             action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PROFILE}")
@@ -568,7 +565,6 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
         Arc::clone(&resolver),
         &(policy(&[]) + &space_forbid),
         BTreeMap::new(),
-        AuditSink::InMemory(Arc::clone(&audit)),
     )
     .await;
     let scope = dekopon_broker_protocol::ChatScopeClaim {
@@ -604,32 +600,21 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
         runner.recorded().is_empty(),
         "no request reached the runner"
     );
-    let records = audit.records();
-    let Some(AuditEvent::Decision {
-        authority,
-        provider,
-        allowed: false,
-        reason,
-        ..
-    }) = records.iter().find(|record| {
-        matches!(record, AuditEvent::Decision { decision_point, .. } if decision_point == "egress-profile")
-    })
+    let records = audit_records(&captured, "vm-space-denied");
+    let Some(decision) = records
+        .iter()
+        .find(|record| record.field("decision.point") == Some("egress-profile"))
     else {
         panic!("a denied egress decision: {records:?}");
     };
-    let space = authority
-        .space
-        .as_ref()
-        .expect("the space decision is kept");
-    assert_eq!(space.id.as_str(), "space");
-    assert_eq!(space.asker_allowed, Some(true));
-    assert_eq!(space.allowed, Some(false));
-    assert_eq!(space.policy_ids, ["space-forbid"]);
-    assert_eq!(
-        provider.as_ref().map(dekopon_core::ProviderId::as_str),
-        Some("http-probe")
-    );
-    assert_eq!(reason.as_deref(), Some("egress-denied"));
+    assert_eq!(decision.field("audit.event"), Some("broker.decision"));
+    assert_eq!(decision.field("decision.allowed"), Some("false"));
+    assert_eq!(decision.field("space.id"), Some("space"));
+    assert_eq!(decision.field("asker.allowed"), Some("true"));
+    assert_eq!(decision.field("space.allowed"), Some("false"));
+    assert_eq!(decision.field("space.policy.ids"), Some("space-forbid"));
+    assert_eq!(decision.field("provider"), Some("http-probe"));
+    assert_eq!(decision.field("decision.reason"), Some("egress-denied"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

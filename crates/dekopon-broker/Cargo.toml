@@ -14,7 +14,6 @@ categories = ["authentication", "development-tools"]
 include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
-parking_lot.workspace = true
 async-trait.workspace = true
 dekopon-broker-host.workspace = true
 dekopon-broker-protocol.workspace = true
@@ -39,6 +38,7 @@ dekopon-model-token-governor.workspace = true
 dekopon-telemetry = { workspace = true, features = ["exporter"] }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
+parking_lot.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }
 reqwest.workspace = true
 tempfile.workspace = true

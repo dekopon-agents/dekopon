@@ -5,21 +5,17 @@
 )]
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
-
 use dekopon_broker::{
-    AuditError, AuditEvent, AuditLog, AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute,
-    ChatScopeClaim, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
-    ConversationKind, IdentityDirectory, InMemoryAuditLog, InvocationRequest, PolicyEngine,
-    PolicyWorld, Trigger,
+    AuthenticatedContext, Broker, BrokerLimits, CapabilityRoute, ChatScopeClaim, ChatTransportKind,
+    ConstraintCatalog, ConstraintSet, Conversation, ConversationKind, IdentityDirectory,
+    InvocationRequest, PolicyEngine, PolicyWorld, Trigger,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
+use dekopon_capability::{EffectKind, ExecutionConstraints};
 use dekopon_core::{Actor, CapabilityId, PrincipalId, ProviderId, RiskLevel};
 use dekopon_test_support::{CaptureLayer, provider_fixture};
-use tokio::sync::{Notify, mpsc};
 use tracing::instrument::WithSubscriber as _;
-use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
@@ -29,25 +25,6 @@ permit(principal == Dekopon::Principal::"caller",
        action == Dekopon::Action::"cli-probe.reverse",
        resource == Dekopon::Provider::"cli-probe");
 "#;
-
-struct GatedAudit {
-    inner: InMemoryAuditLog,
-    entered: mpsc::UnboundedSender<()>,
-    release: Arc<Notify>,
-}
-
-impl AuditLog for GatedAudit {
-    async fn append(&self, event: AuditEvent) -> Result<(), AuditError> {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "the gate announces that it was entered; a test that has stopped listening \
-                      has already made its assertion, and this append must still proceed"
-        )]
-        let _ = self.entered.send(());
-        self.release.notified().await;
-        self.inner.append(event).await
-    }
-}
 
 fn principal(name: &str) -> PrincipalId {
     name.parse().expect("valid principal fixture")
@@ -72,7 +49,7 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
     )
 }
 
-async fn broker(audit: Arc<GatedAudit>) -> Broker<GatedAudit> {
+async fn broker() -> Broker {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),
@@ -95,34 +72,16 @@ async fn broker(audit: Arc<GatedAudit>) -> Broker<GatedAudit> {
         PolicyEngine::new(POLICIES, &world).expect("the policy set validates"),
         ConstraintCatalog::new([constraint_set()]).expect("one capability builds a catalog"),
         IdentityDirectory::empty(),
-        audit,
         BrokerLimits::default(),
     )
     .expect("the broker starts")
-}
-
-fn caller() -> AuthenticatedContext {
-    AuthenticatedContext::new(
-        principal("caller"),
-        Actor::Service {
-            principal: principal("caller"),
-        },
-    )
-    .expect("caller context binds")
 }
 
 #[tokio::test]
 async fn a_job_leg_authorization_records_its_trigger() {
     let captured = CaptureLayer::workspace();
     let subscriber = tracing_subscriber::registry().with(captured.clone());
-    let (entered, _receiver) = mpsc::unbounded_channel();
-    let release = Arc::new(Notify::new());
-    let broker = broker(Arc::new(GatedAudit {
-        inner: InMemoryAuditLog::new(8).expect("audit bound"),
-        entered,
-        release: Arc::clone(&release),
-    }))
-    .await;
+    let broker = broker().await;
     let scope = ChatScopeClaim {
         level: None,
         participant: None,
@@ -148,7 +107,6 @@ async fn a_job_leg_authorization_records_its_trigger() {
         scope,
     )
     .expect("job context");
-    release.notify_one();
     broker
         .invoke(
             &context,
@@ -173,84 +131,4 @@ async fn a_job_leg_authorization_records_its_trigger() {
         .expect("authorization span with job trigger")
         .1;
     assert!(authorize.contains("trigger=\"job\""), "{authorize}");
-}
-
-#[tokio::test]
-async fn a_suspended_authorization_does_not_parent_another_task_s_events() {
-    let captured = CaptureLayer::workspace();
-    tracing_subscriber::registry().with(captured.clone()).init();
-
-    let (entered, mut entered_rx) = mpsc::unbounded_channel();
-    let release = Arc::new(Notify::new());
-    let broker = Arc::new(
-        broker(Arc::new(GatedAudit {
-            inner: InMemoryAuditLog::new(8).expect("valid audit bound"),
-            entered,
-            release: Arc::clone(&release),
-        }))
-        .await,
-    );
-
-    let denial = tokio::spawn({
-        let broker = Arc::clone(&broker);
-        async move {
-            broker
-                .invoke(
-                    &caller(),
-                    None,
-                    None,
-                    InvocationRequest {
-                        id: "invoke-suspended"
-                            .parse()
-                            .expect("valid invocation fixture"),
-                        capability: "cli-probe.upper".parse().expect("valid capability fixture"),
-                        trace_parent: TRACE_PARENT.parse().expect("valid traceparent fixture"),
-                        input: serde_json::json!({"text": "denied"}),
-                        secret_use: None,
-                    },
-                    Default::default(),
-                )
-                .await
-                .expect("an unconstrained capability is still an accounted decision")
-        }
-    });
-
-    entered_rx
-        .recv()
-        .await
-        .expect("the denial reached its audit");
-    tracing::info!(target: "dekopon_span_probe", event = "unrelated_task");
-    release.notify_one();
-
-    let result = denial.await.expect("the denial task completes");
-    assert_eq!(result.result.outcome, InvocationOutcome::Denied);
-    assert_eq!(
-        result.result.error.as_deref(),
-        Some("unconstrained-capability")
-    );
-
-    let unrelated = captured
-        .events()
-        .into_iter()
-        .find(|(fields, _)| fields.contains("unrelated_task"))
-        .expect("the probe event was captured");
-    assert_eq!(
-        unrelated.1, None,
-        "an event from another task was parented under {:?}",
-        unrelated.1
-    );
-
-    let authorize = captured
-        .spans()
-        .into_iter()
-        .filter(|(name, _)| *name == "broker.authorize")
-        .map(|(_, fields)| fields)
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(authorize.contains("invoke-suspended"), "{authorize}");
-    assert!(authorize.contains("cli-probe.upper"), "{authorize}");
-    assert!(
-        authorize.contains("outcome=\"unconstrained-capability\""),
-        "{authorize}"
-    );
 }

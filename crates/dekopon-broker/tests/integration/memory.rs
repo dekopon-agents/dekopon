@@ -1,15 +1,13 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use std::sync::Arc;
-
 use dekopon_broker::{
-    Attestation, AttestorGrant, AuditEvent, AuditSink, Broker, BrokerBuildError, BrokerLimits,
-    CapabilityRoute, ChatMemoryConfig, ChatTransportKind, ConstraintCatalog, ConstraintSet,
-    Conversation, ConversationKind, IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
-    RouteConflict,
+    Attestation, AttestorGrant, Broker, BrokerBuildError, BrokerLimits, CapabilityRoute,
+    ChatMemoryConfig, ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation,
+    ConversationKind, IdentityDirectory, PolicyEngine, PolicyWorld, RouteConflict,
 };
 
+use super::{audit_capture, audit_records};
 use dekopon_broker_host::{BrokerHostError, BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{
     ChatScopeClaim, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, InvocationRequest,
@@ -292,9 +290,6 @@ async fn smoke_memory_broker_with(
             "maintainer".parse().expect("principal"),
         )])
         .expect("directory"),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(64).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("broker")
@@ -689,7 +684,7 @@ async fn a_watch_probe_is_neither_shown_nor_granted_a_write() {
         },
     )])
     .expect("catalog");
-    let audit = Arc::new(InMemoryAuditLog::new(8).expect("audit"));
+    let (audit, _guard) = audit_capture();
     let broker = Broker::new(
         registry,
         "broker".parse().expect("broker"),
@@ -700,7 +695,6 @@ async fn a_watch_probe_is_neither_shown_nor_granted_a_write() {
             "maintainer".parse().expect("principal"),
         )])
         .expect("identities"),
-        Arc::clone(&audit),
         BrokerLimits::default(),
     )
     .expect("broker");
@@ -737,11 +731,13 @@ async fn a_watch_probe_is_neither_shown_nor_granted_a_write() {
     assert_eq!(result.result.outcome, InvocationOutcome::Denied);
     assert_eq!(result.result.error.as_deref(), Some("probe-write"));
     assert!(
-        audit.records().iter().any(|event| matches!(
-            event,
-            AuditEvent::Decision { invocation, allowed: false, reason: Some(reason), .. }
-                if invocation == &id && reason == "probe-write"
-        )),
+        audit_records(&audit, ("invocation.id", "probe-write"))
+            .iter()
+            .any(
+                |record| record.field("audit.event") == Some("broker.decision")
+                    && record.field("decision.allowed") == Some("false")
+                    && record.field("decision.reason") == Some("probe-write")
+            ),
         "the exact probe-write refusal must be audited"
     );
 }
@@ -801,9 +797,6 @@ async fn reserved_looking_names_without_a_declared_route_are_ordinary_capabiliti
             "maintainer".parse().expect("principal"),
         )])
         .expect("identities"),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(32).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("broker");
@@ -936,9 +929,6 @@ async fn reserved_looking_names_without_a_declared_route_are_ordinary_capabiliti
         policy,
         constraints,
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(8).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("broker without chat memory");
@@ -1035,9 +1025,6 @@ async fn a_declared_memory_route_is_hidden_and_denied_regardless_of_provider_nam
                 "maintainer".parse().expect("principal"),
             )])
             .expect("identities"),
-            Arc::new(AuditSink::InMemory(Arc::new(
-                InMemoryAuditLog::new(32).expect("audit"),
-            ))),
             BrokerLimits::default(),
         )
         .expect("broker");
@@ -1252,9 +1239,6 @@ async fn chat_memory_without_routes_names_every_missing_role() {
         PolicyEngine::new("", &world).expect("empty policy"),
         constraints,
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(8).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect("a deployment with no complete chat memory route still starts");
@@ -1351,9 +1335,6 @@ async fn every_declared_route_conflict_is_reported_at_startup() {
         PolicyEngine::new("", &world).expect("empty policy"),
         constraints,
         IdentityDirectory::empty(),
-        Arc::new(AuditSink::InMemory(Arc::new(
-            InMemoryAuditLog::new(8).expect("audit"),
-        ))),
         BrokerLimits::default(),
     )
     .expect_err("conflicting routes refuse startup");
