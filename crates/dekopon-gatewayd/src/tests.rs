@@ -2659,6 +2659,10 @@ async fn invalid_configurations_fail_closed_at_startup() {
             matches!(problem, ConfigProblem::InvalidSessionLimits)
         }),
         (
+            json!({"/sessions": {"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1}}),
+            |problem| matches!(problem, ConfigProblem::MaxConcurrentTooLarge),
+        ),
+        (
             json!({"/routes/0/conversation": {"kind": ["channel"]},
             "/routes/0/subjects": ["drn:tel:number::16034700182"]}),
             |problem| matches!(problem, ConfigProblem::SubjectsOnNonDmRoute { .. }),
@@ -21889,15 +21893,29 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
         admit("second"),
         crate::session::Admit::Saturated(..)
     ));
-    drop(probe);
+    let refusal = runner.gate.refusal();
+    assert!(refusal.is_some());
     assert!(
-        matches!(admit("second"), crate::session::Admit::Saturated(..)),
-        "a probe permit released after the decrease still counts against the new limit"
+        runner.gate.refusal().is_none(),
+        "the refusal budget follows the lowered limit"
     );
+    drop(refusal);
+
+    let digest = gateway.digest_for_test();
+    document["sessions"] = json!({"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1});
+    write_config(root.path(), &document);
+    gateway.reconcile().await;
+    assert_eq!(gateway.digest_for_test(), digest);
+    assert_eq!(runner.gate.max_concurrent(), 1);
 
     document["sessions"] = json!({"maxConcurrent": 2});
     write_config(root.path(), &document);
     reconcile_to_prepare(&mut gateway, &mut broker).await;
+    assert!(
+        matches!(admit("second"), crate::session::Admit::Saturated(..)),
+        "the first session and the probe still hold both permits of the raised limit"
+    );
+    drop(probe);
     let crate::session::Admit::Admitted(second, _, _) = admit("second") else {
         panic!("the raised limit admits a distinct conversation while the first is held");
     };
@@ -21916,6 +21934,68 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
     let crate::session::Admit::Admitted(..) = admit("third") else {
         panic!("released sessions return their permits under the reloaded limit");
     };
+}
+
+#[tokio::test]
+async fn a_max_concurrent_reload_resizes_media_collection() {
+    use dekopon_broker_protocol::{
+        BrokerResponse, GenerationOutcome, ProtocolVersion, ResponseEnvelope,
+    };
+    use dekopon_test_support::BrokerFixture;
+    let root = catalog_root();
+    let mut document = document(root.path());
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    document["sessions"] = json!({"maxConcurrent": 1});
+    let path = write_config(root.path(), &document);
+    let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        [ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Generation {
+                digest: "b".repeat(64),
+                outcome: GenerationOutcome::Active,
+            },
+        }],
+    );
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 1);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let transport: crate::TransportConfig = serde_json::from_value(json!({
+        "kind": "whatsappCloudApi", "name": "dev", "appSecretEnv": "APP_SECRET",
+        "verifyTokenEnv": "VERIFY_TOKEN", "accessTokenEnv": "ACCESS_TOKEN",
+        "bind": "127.0.0.1:9080", "callbackPath": "/webhooks/whatsapp", "wabaId": "123",
+        "phoneNumberId": "456", "graphApiVersion": "v25.0"
+    }))
+    .unwrap();
+    let mut collector = crate::collection::Collector::new(&[transport], 1);
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut follow_pending = crate::follow::Debounce::default();
+    let photo = |conversation: &str| InboundMessage {
+        transport_kind: dekopon_broker_protocol::ChatTransportKind::Whatsapp,
+        assets: vec![pending("photo.png", "image/png", 12)],
+        ..message_in(conversation, "")
+    };
+    let mut offer = |gateway: &crate::gateway::Gateway, conversation: &str| {
+        gateway.dispatch(
+            &mut sessions,
+            &mut collector,
+            &mut follow_pending,
+            photo(conversation),
+        );
+        collector.pending_for_test()
+    };
+    assert_eq!(offer(&gateway, "first"), 1);
+    assert_eq!(
+        offer(&gateway, "second"),
+        1,
+        "collection is full at the boot limit"
+    );
+
+    document["sessions"] = json!({"maxConcurrent": 2});
+    write_config(root.path(), &document);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    assert_eq!(offer(&gateway, "second"), 2);
+    assert_eq!(offer(&gateway, "third"), 2);
 }
 
 #[tokio::test]

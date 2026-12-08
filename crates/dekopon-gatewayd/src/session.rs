@@ -459,6 +459,9 @@ impl Capacity {
     fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
         let mut ledger = self.ledger.lock();
         ledger.owed -= self.permits.forget_permits(ledger.owed);
+        if ledger.owed > 0 {
+            return None;
+        }
         Arc::clone(&self.permits).try_acquire_owned().ok()
     }
 
@@ -775,6 +778,10 @@ impl SessionGate {
             refusals: Arc::new(Capacity::new(max_concurrent)),
             in_flight: Arc::default(),
         }
+    }
+
+    pub(crate) fn max_concurrent(&self) -> usize {
+        self.permits.ledger.lock().limit
     }
 
     pub(crate) fn resize(&self, max_concurrent: usize) {

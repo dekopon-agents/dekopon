@@ -3074,6 +3074,9 @@ fn resolve_with_service(
     if config.sessions.max_concurrent == 0 {
         problems.push(ConfigProblem::InvalidSessionLimits);
     }
+    if config.sessions.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
+        problems.push(ConfigProblem::MaxConcurrentTooLarge);
+    }
     if config.sessions.max_conversations == 0 {
         problems.push(ConfigProblem::InvalidMaxConversations);
     }
@@ -3782,6 +3785,11 @@ pub enum ConfigProblem {
     InvalidRouteLimits { agent: String },
     #[error("session bounds must be greater than zero")]
     InvalidSessionLimits,
+    #[error(
+        "sessions.maxConcurrent must be at most {}",
+        tokio::sync::Semaphore::MAX_PERMITS
+    )]
+    MaxConcurrentTooLarge,
     #[error(
         "sessions.maxJobs is 0, which refuses every job; omit it for the {DEFAULT_MAX_JOBS} default"
     )]

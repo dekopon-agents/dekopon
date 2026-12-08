@@ -966,6 +966,7 @@ impl Gateway {
                 return;
             }
         }
+        collector.resize(self.runner.gate.max_concurrent());
         match collector.offer(RouteIdentity::of(route, &message), message) {
             collection::Offered::Pending => {}
             collection::Offered::Immediate(message) => {

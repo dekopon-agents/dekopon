@@ -84,6 +84,15 @@ impl Collector {
         }
     }
 
+    pub(crate) fn resize(&mut self, capacity: usize) {
+        self.capacity = capacity;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> usize {
+        self.pending.len()
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.pending.iter().map(|batch| batch.deadline).min()
     }
@@ -166,7 +175,7 @@ impl Collector {
         if message.text.len() > MAX_INBOUND_TEXT_BYTES {
             return Offered::Refused(message, "input-limit");
         }
-        if self.pending.len() == self.capacity {
+        if self.pending.len() >= self.capacity {
             return Offered::Refused(message, "collection-full");
         }
         let Some(deadline) = message.received_at.checked_add(window.quiet) else {
