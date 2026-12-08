@@ -1,0 +1,37 @@
+# WhatsApp Cloud API. The listener stays on loopback; point Meta's webhook at it through HTTPS
+# forwarding you run yourself (a reverse proxy or tunnel), never an all-interface bind. Meta signs
+# each delivery with the app secret, and unsigned ones are refused.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: whatsapp
+    kind: whatsappCloudApi
+    appSecretEnv: WHATSAPP_APP_SECRET
+    verifyTokenEnv: WHATSAPP_VERIFY_TOKEN
+    accessTokenEnv: WHATSAPP_ACCESS_TOKEN
+    bind: 127.0.0.1:9080
+    callbackPath: /webhooks/whatsapp
+    wabaId: "123456789012345"
+    phoneNumberId: "109876543210987"
+    graphApiVersion: v25.0
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: whatsapp
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000

@@ -1,0 +1,29 @@
+# Discord. Create a bot in the developer portal, enable its Message Content intent for any route
+# beyond direct messages, and export its token under this name.
+apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: catalog.yaml
+broker:
+  socketPath: /home/you/dekopon/broker.sock
+  serverUid: 501
+transports:
+  - name: discord
+    kind: discordGateway
+    botTokenEnv: DISCORD_BOT_TOKEN
+models:
+  - name: openrouter
+    kind: openrouter
+    model: openai/gpt-4o-mini
+    apiKeyEnv: OPENROUTER_API_KEY
+    timeoutMs: 120000
+    classes: [reasoning]
+routes:
+  - transport: discord
+    conversation: {kind: [directMessage]}
+    agent: starter
+    memory: {mode: persistent, recall: journal}
+sessions:
+  maxConcurrent: 1
+  journal: {path: /home/you/dekopon/journal}
+  assets: {path: /home/you/dekopon/assets}
+  durable: {path: /home/you/dekopon/state/state.sqlite}
+shutdownGraceMs: 15000
