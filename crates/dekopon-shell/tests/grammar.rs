@@ -673,6 +673,157 @@ fn xargs_refuses_expanded_argv_before_allocating_it() {
 }
 
 #[test]
+fn a_pattern_replacement_is_refused_when_its_result_would_exceed_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxx; t=${s//x/$s}; echo reached",
+        Limits {
+            max_value_bytes: 200,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
+fn a_pattern_replacement_within_the_value_budget_matches_bash() {
+    let limits = || Limits {
+        max_value_bytes: 512,
+        ..Limits::default()
+    };
+    for (script, expected) in [
+        ("s=xxxx; t=${s//x/ab}; echo \"$t\"", "abababab"),
+        ("s=a-b-c; t=${s/-/+}; echo \"$t\"", "a+b-c"),
+        ("s=abcabc; t=${s//abc}; echo \"[$t]\"", "[]"),
+        ("s=abcabc; t=${s//bc/}; echo \"$t\"", "aa"),
+        ("s=a-b; echo \"${s//-/$s}$s\"", "aa-bba-b"),
+    ] {
+        let outcome = run_with(script, limits());
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_word_of_repeated_references_is_refused_once_it_passes_the_value_budget() {
+    let outcome = run_with(
+        "s=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; y=\"$s$s$s$s$s$s$s$s$s$s$s$s\"; echo reached",
+        Limits {
+            max_value_bytes: 256,
+            ..Limits::default()
+        },
+    );
+    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(!outcome.output.contains("reached"), "{outcome:?}");
+}
+
+#[test]
+fn discarded_replacements_and_index_keys_release_their_charge_before_the_next_expansion() {
+    let s =
+        "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done; a=$(printf '[\"x\"]')";
+    let replaced = "${s//x/x}".repeat(8);
+    let keyed = "${a[\"$s\"]}".repeat(16);
+    let empty = "${a[${s//x/x}][@]}".repeat(16);
+    for script in [
+        format!("{s}; true \"{replaced}\"; echo done"),
+        format!("{s}; true {keyed}; echo done"),
+        format!("{s}; y=\"{empty}\"; echo done"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
+fn discarded_default_words_case_patterns_and_alternates_release_their_charge() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    let replaced = "${s//x/x}".repeat(5);
+    let nested = format!("{}x{}", "${a[*]:+".repeat(4), "}".repeat(4));
+    let wide = "x".repeat(18_200);
+    for script in [
+        format!("{doubled}; true ${{unset:-{replaced}}}; echo done"),
+        format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); true {nested}; echo done"),
+        format!("s={wide}; case z in ${{s//x/x}}) echo hit;; *) echo done;; esac"),
+    ] {
+        let outcome = run_with(
+            &script,
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "done");
+    }
+}
+
+#[test]
+fn a_quoted_case_pattern_releases_each_discarded_replacement() {
+    let pattern = "${s//x/}".repeat(9);
+    let outcome = run_with(
+        &format!("s=xxxxxxxxxxxxxxxx; case \"\" in \"{pattern}\") echo done;; esac"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "done");
+}
+
+#[test]
+fn strip_and_replace_reuse_the_charge_of_a_joined_source() {
+    let doubled = "s=x; i=0; while [ \"$i\" -lt 16 ]; do s=\"$s$s\"; i=$((i+1)); done";
+    for expansion in [
+        "${a[*]#${a[*]}}",
+        "${a[*]%${a[*]}}",
+        "${a[*]/${a[*]}/x}",
+        "${a[*]//${a[*]}/x}",
+    ] {
+        let outcome = run_with(
+            &format!("{doubled}; a=$(printf '[\"%s\"]' \"$s\"); y={expansion}; echo done"),
+            Limits {
+                max_value_bytes: 1024 * 1024,
+                ..Limits::default()
+            },
+        );
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{expansion}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, "done", "{expansion}");
+    }
+}
+
+#[test]
+fn unset_references_in_a_local_word_charge_nothing() {
+    let references = "$u".repeat(48);
+    let outcome = run_with(
+        &format!("f() {{ local y={references}; echo \"[$y]\"; }}; f"),
+        Limits {
+            max_value_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "[]");
+}
+
+#[test]
 fn a_discarded_function_does_not_retain_its_output() {
     let outcome = run_with(
         "f() { i=0; while [ $i -lt 200 ]; do printf abcdefgh; i=$((i+1)); done; }; f > /dev/null; echo done",
