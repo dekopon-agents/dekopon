@@ -373,7 +373,7 @@ pub(crate) struct MessageRef {
     pub id: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct StreamedText {
     pub generation: u64,
     pub text: ModelText,
