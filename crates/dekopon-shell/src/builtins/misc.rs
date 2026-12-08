@@ -60,19 +60,32 @@ fn interpret_escapes(text: &str) -> Result<(String, bool), CommandFailure> {
     let mut at = 0;
     while let Some(offset) = text[at..].find('\\') {
         decoded.push(&text[at..at + offset]);
-        let Some(next) = escape(text, at + offset + 1, Escapes::Echo, &mut decoded) else {
-            return Ok((decoded.finish("echo")?, true));
+        let Some(next) = escape(text, at + offset + 1, Escapes::Echo, &mut decoded)? else {
+            return Ok((decoded.finish(Escapes::Echo)?, true));
         };
         at = next;
     }
     decoded.push(&text[at..]);
-    Ok((decoded.finish("echo")?, false))
+    Ok((decoded.finish(Escapes::Echo)?, false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Escapes {
     Format,
     Echo,
+}
+
+impl Escapes {
+    fn not_utf8(self, escape: &str) -> CommandFailure {
+        let command = match self {
+            Self::Format => "printf",
+            Self::Echo => "echo",
+        };
+        CommandFailure::usage(format!(
+            "{command}: the escape `{escape}` decodes to bytes that are not UTF-8; {command} \
+             prints UTF-8 text"
+        ))
+    }
 }
 
 // Bytes, not chars: `\302\240` is one character.
@@ -87,7 +100,7 @@ impl Decoded<'_> {
         self.bytes.extend_from_slice(text.as_bytes());
     }
 
-    fn finish(self, command: &str) -> Result<String, CommandFailure> {
+    fn finish(self, dialect: Escapes) -> Result<String, CommandFailure> {
         String::from_utf8(self.bytes).map_err(|error| {
             let at = error.utf8_error().valid_up_to();
             let escape = self
@@ -96,10 +109,7 @@ impl Decoded<'_> {
                 .rev()
                 .find(|(start, _)| *start <= at)
                 .map_or("", |(_, escape)| *escape);
-            CommandFailure::usage(format!(
-                "{command}: the escape `{escape}` decodes to bytes that are not UTF-8; {command} \
-                 prints UTF-8 text"
-            ))
+            dialect.not_utf8(escape)
         })
     }
 }
@@ -109,11 +119,11 @@ fn escape<'a>(
     at: usize,
     dialect: Escapes,
     decoded: &mut Decoded<'a>,
-) -> Option<usize> {
+) -> Result<Option<usize>, CommandFailure> {
     let bytes = source.as_bytes();
     let Some(&letter) = bytes.get(at) else {
         decoded.bytes.push(b'\\');
-        return Some(at);
+        return Ok(Some(at));
     };
     let control = match letter {
         b'n' => Some(b'\n'),
@@ -130,18 +140,18 @@ fn escape<'a>(
     };
     if let Some(byte) = control {
         decoded.bytes.push(byte);
-        return Some(at + 1);
+        return Ok(Some(at + 1));
     }
     let (start, digits, radix, byte) = match (letter, dialect) {
-        (b'c', Escapes::Echo) => return None,
+        (b'c', Escapes::Echo) => return Ok(None),
         (b'0'..=b'7', Escapes::Format) => (at, 3, 8, true),
         (b'0', Escapes::Echo) => (at + 1, 3, 8, true),
-        (b'x', _) => (at + 1, 2, 16, true),
-        (b'u', _) => (at + 1, 4, 16, false),
-        (b'U', _) => (at + 1, 8, 16, false),
-        _ => {
+        (b'x', Escapes::Format | Escapes::Echo) => (at + 1, 2, 16, true),
+        (b'u', Escapes::Format | Escapes::Echo) => (at + 1, 4, 16, false),
+        (b'U', Escapes::Format | Escapes::Echo) => (at + 1, 8, 16, false),
+        (_, Escapes::Format | Escapes::Echo) => {
             decoded.bytes.push(b'\\');
-            return Some(at);
+            return Ok(Some(at));
         }
     };
     let end = bytes[start..]
@@ -150,24 +160,20 @@ fn escape<'a>(
         .take_while(|digit| char::from(**digit).is_digit(radix))
         .count()
         + start;
+    if end == start && radix == 16 {
+        decoded.bytes.push(b'\\');
+        return Ok(Some(at));
+    }
     let value = u32::from_str_radix(&source[start..end], radix).unwrap_or_default();
-    if byte && (end > start || radix == 8) {
-        decoded
-            .raw
-            .push((decoded.bytes.len(), &source[at - 1..end]));
+    let text = &source[at - 1..end];
+    if byte {
+        decoded.raw.push((decoded.bytes.len(), text));
         decoded.bytes.push(value.to_le_bytes()[0]);
-        return Some(end);
+    } else {
+        let character = char::from_u32(value).ok_or_else(|| dialect.not_utf8(text))?;
+        decoded.push(character.encode_utf8(&mut [0; 4]));
     }
-    match char::from_u32(value) {
-        Some(character) if !byte && end > start => {
-            decoded.push(character.encode_utf8(&mut [0; 4]));
-            Some(end)
-        }
-        _ => {
-            decoded.bytes.push(b'\\');
-            Some(at)
-        }
-    }
+    Ok(Some(end))
 }
 
 pub(crate) fn printf(
@@ -217,7 +223,7 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
         output.push(&format[at..at + offset]);
         at += offset;
         if format.as_bytes()[at] == b'\\' {
-            let Some(resume) = escape(format, at + 1, Escapes::Format, &mut output) else {
+            let Some(resume) = escape(format, at + 1, Escapes::Format, &mut output)? else {
                 break;
             };
             at = resume;
@@ -255,7 +261,7 @@ fn format_pass(format: &str, values: &[String]) -> Result<(String, usize), Comma
         }
     }
     output.push(&format[at..]);
-    Ok((output.finish("printf")?, values.len() - next.len()))
+    Ok((output.finish(Escapes::Format)?, values.len() - next.len()))
 }
 
 pub(super) const TEST_HELP: &str = "! -z -n = == != < > -eq -ne -lt -le -gt -ge";
@@ -693,6 +699,17 @@ mod tests {
         let echoed = run_builtin(Echo, &["-e", "a\\x41\\0101\\cb"], None).expect("echo runs");
         assert_eq!(echoed.value, json!("aAA"));
         assert!(echoed.suppress_newline);
+        for escape in ["\\uD800", "\\U00110000"] {
+            let printed = run_builtin(Printf, &[escape], None).expect_err("not a Unicode scalar");
+            let echoed =
+                run_builtin(Echo, &["-e", escape], None).expect_err("not a Unicode scalar");
+            for failure in [printed, echoed] {
+                assert!(
+                    matches!(failure, CommandFailure::Status { ref message, .. } if message.contains(&format!("`{escape}`"))),
+                    "{failure:?}"
+                );
+            }
+        }
         let failure = run_builtin(Printf, &["ok\\377"], None).expect_err("\\377 is not UTF-8");
         assert!(
             matches!(failure, CommandFailure::Status { ref message, .. } if message.contains("`\\377`")),
