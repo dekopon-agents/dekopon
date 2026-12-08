@@ -75,25 +75,29 @@ pub fn scan_directory(
     expected_uid: u32,
     extension: &str,
 ) -> Result<Vec<PathBuf>, FragmentError> {
-    scan_entries(directory, expected_uid, &[extension], false)
+    scan_entries(directory, expected_uid, &[extension], Unmatched::Skip)
         .map(|mut groups| groups.swap_remove(0))
 }
 
-/// Scans `directory` once and returns the entries for each extension, in the order given. Any
-/// entry matching none of them is refused, so a misnamed file cannot sit unread.
 pub fn scan_recognised(
     directory: &Path,
     expected_uid: u32,
     extensions: &[&str],
 ) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
-    scan_entries(directory, expected_uid, extensions, true)
+    scan_entries(directory, expected_uid, extensions, Unmatched::Refuse)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Unmatched {
+    Skip,
+    Refuse,
 }
 
 fn scan_entries(
     directory: &Path,
     expected_uid: u32,
     extensions: &[&str],
-    strict: bool,
+    unmatched: Unmatched,
 ) -> Result<Vec<Vec<PathBuf>>, FragmentError> {
     let read = |source| FragmentError::Read {
         path: directory.to_path_buf(),
@@ -119,7 +123,7 @@ fn scan_entries(
             None => unrecognised.push(path),
         }
     }
-    if strict && !unrecognised.is_empty() {
+    if unmatched == Unmatched::Refuse && !unrecognised.is_empty() {
         unrecognised.sort();
         return Err(FragmentError::Unrecognised {
             directory: directory.to_path_buf(),
