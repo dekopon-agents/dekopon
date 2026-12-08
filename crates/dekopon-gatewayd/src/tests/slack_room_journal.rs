@@ -52,7 +52,7 @@ fn room_route() -> crate::routes::BoundRoute {
         MemoryWindow {
             recall: RecallSource::Journal,
             level: MemoryLevel::Channel,
-            ..shared_window()
+            ..window()
         },
     );
     route.conversation.kind =
@@ -1809,4 +1809,98 @@ async fn a_moved_reply_over_the_budget_keeps_the_oldest_moved_rows_and_logs_the_
     }
     let recorded = format!("{:?}", events[0]);
     assert!(!recorded.contains("OLDEST"), "{recorded}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_followed() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["transport"] = json!("scientist-slack");
+    doc["routes"][0]["conversation"] = json!({"kind": ["thread"]});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+        "assets": {"path": directory.path().join("assets")}});
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let invited_root = "1700000000.000002";
+    let invited_thread = Conversation {
+        kind: ConversationKind::Thread,
+        container: Some(TEAM.to_owned()),
+        id: "g0123abc".to_owned(),
+        thread: Some(invited_root.to_owned()),
+    };
+    table
+        .stay_and_write(
+            &routes.routes()[0].follow_key(&invited_thread),
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    generation.set_follow(Some(table));
+    let event = |ts: &str, root: &str| {
+        let mut event = channel_message("u9xyz", ts, Some(root), "<@u0botbot> hello");
+        event["channel"] = json!("g0123abc");
+        event["channel_type"] = json!("group");
+        event
+    };
+    let socket = spawn_socket_mock(vec![
+        events_envelope("uninvited", event("1700000000.000011", "1700000000.000001")),
+        events_envelope("invited", event("1700000000.000012", invited_root)),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base).with_generation(generation);
+    transport.connect().await.unwrap();
+    let uninvited = next_message(&mut transport).await;
+    let invited = next_message(&mut transport).await;
+    assert!(!uninvited.slack_private_follow);
+    assert!(uninvited.slack_room_text.is_none());
+    assert!(invited.slack_private_follow);
+    assert!(invited.slack_room_text.is_some());
+
+    let broker_directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        broker_directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = ModelScript::new((0..2).map(|_| answer("ok")));
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    route.transport = "scientist-slack".to_owned();
+    let shared = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &uninvited.conversation,
+        None,
+    )
+    .journal_stem();
+    for inbound in [uninvited, invited] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::new(RoomDriver::default()) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let files = journal_files(journal.path(), &route);
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(files.contains(&format!("{}.jsonl", shared.split_once('/').unwrap().1)));
+    assert_eq!(
+        files
+            .iter()
+            .filter(|name| name.starts_with(crate::conversation::ROOM_JOURNAL_PREFIX))
+            .count(),
+        1,
+        "{files:?}"
+    );
 }

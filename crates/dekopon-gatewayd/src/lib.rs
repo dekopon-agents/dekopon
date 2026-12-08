@@ -59,9 +59,9 @@ pub use config::{
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
     HARD_MAX_CONFIG_BYTES, IndicatorSurface, JournalConfig, KeepAliveConfig, LivenessConfig,
     LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy,
-    MemoryScope, MemoryWindow, ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig,
-    ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience,
-    TelemetryConfig, TemplateOverrides, TransportConfig, WorkingReaction,
+    MemoryWindow, ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig, ResolvedJournal,
+    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
+    TemplateOverrides, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};

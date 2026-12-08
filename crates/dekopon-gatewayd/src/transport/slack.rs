@@ -853,19 +853,7 @@ impl SlackTransport {
             (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
             _ => Some(root_ts.clone()),
         };
-        let slack_private_follow = private_thread
-            && (followed
-                || previous_private_invitation
-                || generation.as_ref().is_some_and(|active| {
-                    active
-                        .routes
-                        .find(&self.name, &conversation, &subject)
-                        .is_some_and(|(_, route)| {
-                            matches!(route.memory, crate::config::MemoryPolicy::Persistent(window)
-                        if window.scope == crate::config::MemoryScope::SharedConversation
-                            && window.recall == crate::config::RecallSource::Journal)
-                        })
-                }));
+        let slack_private_follow = private_thread && (followed || previous_private_invitation);
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);

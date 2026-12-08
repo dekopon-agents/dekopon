@@ -61,7 +61,6 @@ async fn boot_fauxlack(chat: &Fauxlack, responses: Vec<Value>, servers: &[&str])
     boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         false,
         &Timing {
@@ -459,7 +458,6 @@ async fn check_and_service_boot_report_transport_conflicts_together() {
         directory.path(),
         uid,
         "http://127.0.0.1:1/v1",
-        None,
         "plain",
         false,
     );
@@ -623,7 +621,6 @@ async fn an_answer_names_its_models_and_the_next_prompt_has_no_footer() {
             final_answer("First answer."),
             final_answer("Second answer."),
         ],
-        None,
         "plain",
         false,
         &Timing {

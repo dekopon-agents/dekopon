@@ -48,7 +48,6 @@ async fn boot_digests(
     boot_with(
         directory,
         responses,
-        None,
         "plain",
         false,
         &Timing {
@@ -429,7 +428,6 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     let fixture = boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         false,
         &Timing {
@@ -752,7 +750,6 @@ async fn a_queued_digest_is_dropped_when_a_reload_disables_wakes_or_changes_its_
                 final_answer("Participant finished."),
                 final_answer("Unexpected digest."),
             ],
-            None,
             "plain",
             false,
             &Timing {

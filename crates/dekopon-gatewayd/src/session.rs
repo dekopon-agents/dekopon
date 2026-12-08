@@ -13,7 +13,7 @@ use dekopon_agent::{
     ShellRuntime,
     attachment::{AssetDeliveryDisposition, ChatAssetInputs, ReplyAttachments},
     meta::{
-        Admission as TurnAdmission, AgentConfigView, MemoryConfigView, MemoryScopeView,
+        Admission as TurnAdmission, AgentConfigView, MemoryConfigView, MemoryLevelView,
         SessionConfigView, SkillView, WakeReasonView, WebhookSource,
     },
     prompt::{
@@ -51,8 +51,8 @@ use crate::{
     asset::{self, AssetAccess, AssetStore, RecalledAsset, SessionAssets},
     collection::Dispositions,
     config::{
-        MemoryLevel, MemoryPolicy, MemoryScope, MemoryWindow, ModelConfig, RecallSource,
-        ResolvedBroker, SeenReaction, Steering, StrangerReply, memory::JournalProjection,
+        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
+        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency,
@@ -628,7 +628,7 @@ impl Running {
             steering: route.steering,
             aborts: 0,
             received_at: message.received_at,
-            mapping: participants::Mapping::for_turn(route, message),
+            mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
             authorizing: 0,
             steers: VecDeque::new(),
@@ -1311,7 +1311,7 @@ impl SessionAdmission {
                 running.cancellation = SessionCancellation::new();
                 running.steering = next.route.steering;
                 running.aborts = 0;
-                running.mapping = participants::Mapping::for_turn(&next.route, &next.message);
+                running.mapping = participants::Mapping::for_turn(&next.message);
                 running.participation = TurnParticipation::of(&next.message);
                 running.authorizing = 0;
                 running.received_at = next.message.received_at;
@@ -1564,20 +1564,16 @@ struct Delta {
 struct Names {
     unregistered: BTreeSet<Subject>,
     principals: HashMap<Subject, PrincipalId>,
-    scope: MemoryScope,
+    shared: bool,
 }
 
 impl Names {
     // Authors come from the chat service, not the broker, so the label does not claim authentication.
     fn label(&self, message: &PastMessage) -> String {
-        match (self.principals.get(&message.subject), self.scope) {
+        match (self.principals.get(&message.subject), self.shared) {
             (Some(principal), _) => format!("[gateway: chat history, from {principal}]"),
-            (None, MemoryScope::SharedConversation) => {
-                "[gateway: chat history, from unmapped participant]".to_owned()
-            }
-            (None, MemoryScope::PrivateConversation) => {
-                format!("[gateway: chat history, from {}]", message.author)
-            }
+            (None, true) => "[gateway: chat history, from unmapped participant]".to_owned(),
+            (None, false) => format!("[gateway: chat history, from {}]", message.author),
         }
     }
 }
@@ -1752,7 +1748,7 @@ impl Recall<'_> {
         let reason = match read {
             Ok(Ok(mut messages)) => {
                 messages.retain(seeds);
-                let names = self.names(&messages, window.scope, deadline).await;
+                let names = self.names(&messages, deadline).await;
                 return Some((messages, names));
             }
             Ok(Err(error)) => error.category(),
@@ -1767,12 +1763,7 @@ impl Recall<'_> {
         None
     }
 
-    async fn names(
-        &self,
-        messages: &[PastMessage],
-        scope: MemoryScope,
-        deadline: tokio::time::Instant,
-    ) -> Names {
+    async fn names(&self, messages: &[PastMessage], deadline: tokio::time::Instant) -> Names {
         let mut unregistered = BTreeSet::new();
         let mut principals = HashMap::new();
         if let Some(sender) = self.sender {
@@ -1824,7 +1815,7 @@ impl Recall<'_> {
         Names {
             principals,
             unregistered,
-            scope,
+            shared: self.message.conversation.kind != ConversationKind::DirectMessage,
         }
     }
 }
@@ -2579,13 +2570,9 @@ async fn session_turn(
         }
     };
     let room_journal = slack_history::enabled(route, message);
-    let shared_state = matches!(
-        route.memory,
-        MemoryPolicy::Persistent(MemoryWindow {
-            scope: MemoryScope::SharedConversation,
-            ..
-        })
-    ) && !room_journal;
+    let shared_state = route.memory.window().is_some()
+        && message.conversation.kind != ConversationKind::DirectMessage
+        && !room_journal;
     let mut key = ConversationKey::of(
         &route.agent,
         &route.transport,
@@ -2891,7 +2878,7 @@ async fn session_turn(
         return MessageOutcome::ContextOnly.into();
     }
     let mapped_participants = !room_journal
-        && participants::Mapping::for_turn(route, message) == participants::Mapping::Pending
+        && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
     runner
@@ -4665,9 +4652,9 @@ fn agent_config_view(
     let memory = match memory {
         MemoryPolicy::OneShot => MemoryConfigView::OneShot,
         MemoryPolicy::Persistent(window) => MemoryConfigView::Persistent {
-            scope: match window.scope {
-                MemoryScope::PrivateConversation => MemoryScopeView::PrivateConversation,
-                MemoryScope::SharedConversation => MemoryScopeView::SharedConversation,
+            level: match window.level {
+                MemoryLevel::Thread => MemoryLevelView::Thread,
+                MemoryLevel::Channel => MemoryLevelView::Channel,
             },
             idle_timeout_ms: u64::try_from(window.idle_timeout.as_millis()).unwrap_or(u64::MAX),
             max_turns: window.limits.max_turns,

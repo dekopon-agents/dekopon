@@ -396,7 +396,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
 fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
     for resolved_first in [false, true] {
         let gate = SessionGate::new(1);
-        let route = persistent_route(model_config(), shared_window());
+        let route = persistent_route(model_config(), window());
         let mut first = owned_slack_message(PR, false);
         first.trigger_instructions = Some("trigger".to_owned());
         let key = (first.transport.clone(), first.conversation.key());

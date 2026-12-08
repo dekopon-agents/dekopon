@@ -157,8 +157,6 @@ gateway:
           agent: pr-summarizer-linter
           memory:
             mode: persistent
-            # Never broaden the deployment example's replay audience implicitly.
-            scope: privateConversation
             idleTimeoutMs: 900000
             maxTurns: 12
             maxBytes: 65536

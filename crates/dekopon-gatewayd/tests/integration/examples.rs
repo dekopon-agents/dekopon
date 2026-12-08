@@ -65,7 +65,6 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
     assert!(matches!(
         &route.memory,
         dekopon_gatewayd::MemoryConfig::Persistent {
-            scope: dekopon_gatewayd::MemoryScope::PrivateConversation,
             level: dekopon_gatewayd::MemoryLevel::Thread,
             idle_timeout_ms: 900_000,
             max_turns: 12,
@@ -76,6 +75,7 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
             summaries: None,
             capture: None,
             selection: None,
+            ..
         }
     ));
     assert_eq!(config.sessions.max_conversations, 1024);
