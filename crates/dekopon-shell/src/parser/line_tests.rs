@@ -214,6 +214,32 @@ fn an_unclosed_subscript_is_refused_at_its_opening_line_in_one_pass() {
 }
 
 #[test]
+fn a_long_assignment_name_is_read_in_one_pass() {
+    let name = "x".repeat(200_000);
+    assert_eq!(first_assignment(&format!("{name}=1")).name, name);
+}
+
+#[test]
+fn a_subscripts_expansions_are_checked_only_when_it_is_not_assigned() {
+    for script in ["a[$((1<<2))]=x", "a[${i:-1<<2}]=x", "a[\"$((1<<2))\"]+=x"] {
+        assert_refusal_line(script, 1, ELEMENT);
+    }
+    for script in ["a[$((1<<2))] x", "a[\"$((1<<2))\"] x"] {
+        assert_refusal_line(script, 1, Refusal::ArithmeticBitwise);
+    }
+    assert_eq!(
+        parse("a[${i:-1<<2}] x").expect_err("an ordinary word's expansion is checked"),
+        ParseError::lexical(1, LexError::InputDuplication)
+    );
+}
+
+#[test]
+fn a_substitution_in_a_subscript_is_parsed_once() {
+    let nested = (0..24).fold(":".to_owned(), |inner, _| format!("a[$({inner})]"));
+    parse(&nested).expect("nested subscripts that assign nothing are command words");
+}
+
+#[test]
 fn brackets_outside_assignment_position_keep_their_meaning() {
     for script in [
         "echo out+\\\n=x a[0]\\\n=x",

@@ -3,7 +3,7 @@ use super::{MAX_NESTING_DEPTH, ParseError, Program, too_deep};
 
 pub(super) const MAX_PARAMETER_NESTING: u32 = 32;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Depth {
     lexer: u32,
     block: u32,
