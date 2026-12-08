@@ -50,6 +50,7 @@ pub(crate) struct EntryMetadata {
 pub(crate) struct Layout {
     pub(crate) root: Directory,
     namespaces: Directory,
+    lost_and_found: bool,
     _writer_lock: File,
 }
 
@@ -77,6 +78,8 @@ pub(crate) fn usage_with_directory_entry(mut usage: Usage) -> Result<Usage, Stor
         .ok_or(StorageHostError::Arithmetic)?;
     Ok(usage)
 }
+
+const LOST_AND_FOUND: &str = "lost+found";
 
 fn is_temporary_name(name: &str) -> bool {
     name.strip_prefix("tmp-").is_some_and(|suffix| {
@@ -135,7 +138,17 @@ impl Layout {
         ensure_root_directory(root)?;
         let root = Directory::open_path(root, true)?;
         let corrupt_layout = |path: PathBuf| StorageHostError::CorruptLayout { path };
-        let mut initial_entries = root.entries_prefix(5)?;
+        let lost_and_found = root
+            .metadata(LOST_AND_FOUND)?
+            .is_some_and(|metadata| matches!(metadata.kind, EntryKind::Directory));
+        let storage_entries = |maximum: u64| -> Result<Vec<String>, StorageHostError> {
+            let mut entries = root.entries_prefix(maximum + u64::from(lost_and_found))?;
+            if lost_and_found {
+                entries.retain(|name| name != LOST_AND_FOUND);
+            }
+            Ok(entries)
+        };
+        let mut initial_entries = storage_entries(5)?;
         let upgrade_temporaries = initial_entries
             .iter()
             .filter(|name| is_temporary_name(name))
@@ -193,7 +206,7 @@ impl Layout {
                 _ => return Err(corrupt_layout(root.diagnostic_child("layout"))),
             };
             let expected = ["layout", "namespaces", "writer.lock"];
-            let retained = root.entries_prefix(expected.len() as u64 + 1)?;
+            let retained = storage_entries(expected.len() as u64 + 1)?;
             if retained.len() != expected.len() || retained.iter().map(String::as_str).ne(expected)
             {
                 return Err(corrupt_layout(root.path().to_path_buf()));
@@ -217,6 +230,7 @@ impl Layout {
         Ok(Self {
             root,
             namespaces,
+            lost_and_found,
             _writer_lock: writer,
         })
     }
@@ -772,7 +786,13 @@ pub(crate) fn scan_root_usage(
 ) -> Result<(Usage, usize), StorageHostError> {
     let mut usage = Usage::default();
     let mut namespace_count = 0;
-    for name in layout.root.entries_bounded(maximum_entries)? {
+    let root_entries = layout
+        .root
+        .entries_bounded(maximum_entries.saturating_add(u64::from(layout.lost_and_found)))?;
+    for name in root_entries {
+        if layout.lost_and_found && name == LOST_AND_FOUND {
+            continue;
+        }
         if name != "namespaces" {
             scan_entry(&layout.root, &name, maximum_entries, &mut usage)?;
             continue;
