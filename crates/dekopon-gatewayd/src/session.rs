@@ -3809,6 +3809,7 @@ async fn session_turn(
                         &mut progress,
                         StoppedTurn {
                             cancellation: &cancellation,
+                            principal: principal.as_ref(),
                             deferred,
                         },
                     )
@@ -3836,6 +3837,18 @@ async fn session_turn(
             if replied {
                 reply_delivered(MessageOutcome::Failed);
             }
+            slack_history::keep_reply(
+                runner,
+                route,
+                slack_history::Room {
+                    key: &key,
+                    message,
+                    principal: principal.as_ref(),
+                },
+                &mut deferred,
+                progress.accepted_text(),
+            )
+            .await;
             return Ended {
                 outcome: if replied {
                     MessageOutcome::Failed
@@ -3944,6 +3957,7 @@ async fn session_turn(
             &mut progress,
             StoppedTurn {
                 cancellation: &cancellation,
+                principal: principal.as_ref(),
                 deferred,
             },
         )
@@ -4129,31 +4143,23 @@ async fn session_turn(
         // mention. Revoke their claim before exposing an answer they can reply to.
         revoke_thread_ownership(runner, message).await;
     }
-    let delivered_failure = match &terminal {
-        Terminal::Failed(line) if room_follow => Some(line.clone()),
-        Terminal::Answered(_) | Terminal::Failed(_) | Terminal::Stopped(_) | Terminal::Silent => {
-            None
-        }
-    };
     let delivery = progress.terminal(terminal).await;
     let delivered = delivery.accepted();
     if delivered {
-        if let Some(answer) = delivered_answer.as_deref().or(delivered_failure.as_deref())
-            && let Some(PostReply {
-                keep:
-                    journal::Keep::SlackRoom {
-                        delivered_reply, ..
-                    },
-                ..
-            }) = deferred.record.as_mut()
-        {
-            *delivered_reply = Some(dekopon_agent::memory::Kept::new(
-                answer,
-                capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
-            ));
-        }
         reply_delivered(completed_outcome);
     }
+    slack_history::keep_reply(
+        runner,
+        route,
+        slack_history::Room {
+            key: &key,
+            message,
+            principal: principal.as_ref(),
+        },
+        &mut deferred,
+        progress.accepted_text(),
+    )
+    .await;
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
         (Ok(_), Delivery::MissingAttachments(failed))
@@ -4412,6 +4418,7 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
 
 struct StoppedTurn<'a> {
     cancellation: &'a SessionCancellation,
+    principal: Option<&'a PrincipalId>,
     deferred: Deferred,
 }
 
@@ -4425,7 +4432,8 @@ async fn stopped(
 ) -> MessageOutcome {
     let StoppedTurn {
         cancellation,
-        deferred,
+        principal,
+        mut deferred,
     } = turn;
     tracing::info!(
         event = "gateway_session_cancelled",
@@ -4447,6 +4455,18 @@ async fn stopped(
     if progress.terminal(terminal).await.accepted() {
         reply_delivered(MessageOutcome::Cancelled);
     }
+    slack_history::keep_reply(
+        runner,
+        route,
+        slack_history::Room {
+            key,
+            message,
+            principal,
+        },
+        &mut deferred,
+        progress.accepted_text(),
+    )
+    .await;
     crate::memory::generation::drain(runner, deferred).await;
     if seals {
         if !seal_conversation(runner, route, message, key).await {

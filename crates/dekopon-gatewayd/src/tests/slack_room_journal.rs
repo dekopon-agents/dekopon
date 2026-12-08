@@ -389,10 +389,17 @@ async fn a_stopped_room_turn_preserves_its_completed_exchange_across_restart() {
     turn.await.unwrap();
     assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
     drop(runner);
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "one stop notice: {replies:?}");
+    assert!(
+        replies[0].1.contains(crate::session::STOPPED_REPLY),
+        "{replies:?}"
+    );
     let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
     assert_eq!(records.len(), 1);
     let items = records[0].1.as_array().unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2]["assistant"]["text"], replies[0].1);
     let exchange = &items[1]["exchange"];
     assert!(
         exchange["call"]["arguments"]["text"]
@@ -435,15 +442,25 @@ async fn a_room_turn_at_its_step_limit_keeps_the_completed_exchange() {
     let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
         .slack_room(None)
         .journal_stem();
-    run_session(runner, route, msg, Arc::new(RoomDriver::default())).await;
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        runner,
+        route,
+        msg,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "{replies:?}");
     let records = journal_records(&journal.path().join(stem).with_extension("jsonl"));
     assert_eq!(records.len(), 1);
     let items = records[0].1.as_array().unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert_eq!(
         items[1]["exchange"]["result"]["text"]["text"],
         "kumquat\n[exit code: 0]"
     );
+    assert_eq!(items[2]["assistant"]["text"], replies[0].1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -959,4 +976,112 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
     assert_eq!(failed[3]["assistant"]["text"], replies[0].1);
     assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
     assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
+}
+
+fn followed_room(
+    runner: &mut Arc<SessionRunner>,
+    text: &str,
+) -> (crate::routes::BoundRoute, InboundMessage) {
+    let follow = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    Arc::get_mut(runner).unwrap().follow = Some(Arc::clone(&follow));
+    let mut route = room_route();
+    route.follow = true;
+    let root = "1700000000.000001";
+    let mut msg = room_message("u1", root, root, text);
+    msg.addressed = Some(false);
+    msg.assets.clear();
+    let key = route.follow_key(&msg.conversation);
+    follow
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    let invitation = follow.ticket(&key, SystemTime::now()).invitation().unwrap();
+    msg.message_id = MessageId::Follow(root.into(), invitation);
+    (route, msg)
+}
+
+fn room_rows(
+    journal: &Path,
+    route: &crate::routes::BoundRoute,
+    msg: &InboundMessage,
+) -> Vec<(Value, Value)> {
+    let stem = ConversationKey::of(&route.agent, &route.transport, &msg.conversation, None)
+        .slack_room(None)
+        .journal_stem();
+    journal_records(&journal.join(stem).with_extension("jsonl"))
+}
+
+fn assert_kept_reply(rows: &[(Value, Value)], msg: &InboundMessage, text: &str, reply: &str) {
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].0["roomMessage"]["messageId"],
+        json!(msg.message_id.to_string())
+    );
+    let items = rows[0].1.as_array().unwrap();
+    assert!(
+        items[0]["user"]["text"].as_str().unwrap().ends_with(text),
+        "{items:?}"
+    );
+    assert_eq!(
+        items.last().unwrap()["assistant"]["text"],
+        reply,
+        "{items:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let mut runner = journaled_runner(broker, Arc::new(UnbuildableModel), journal.path());
+    let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        runner,
+        route.clone(),
+        msg.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(replies[0].1.contains(FAILURE_REPLY), "{replies:?}");
+    let rows = room_rows(journal.path(), &route, &msg);
+    assert_kept_reply(&rows, &msg, "Anyone know the answer?", &replies[0].1);
+    assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_turn_refused_at_the_thread_budget_keeps_its_notice_once() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let models = ModelScript::new([answer("must not run")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let mut runner = Arc::into_inner(runner).expect("fresh runner");
+    runner.shell_threads = dekopon_process::ShellThreads::new(1, tokio::runtime::Handle::current());
+    runner.thread_owner = crate::threads::Owner::new(1);
+    let runner = Arc::new(runner);
+    let held = runner.shell_threads.reserve::<1>().unwrap();
+    let route = room_route();
+    let msg = room_message("u1", "1.000001", "1.000001", "first question");
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        msg.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    drop(held);
+    assert_eq!(models.requests(), 0);
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    let rows = room_rows(journal.path(), &route, &msg);
+    assert_kept_reply(&rows, &msg, "first question", &replies[0].1);
+    runner.thread_owner.shutdown().await;
 }

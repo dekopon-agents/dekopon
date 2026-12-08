@@ -104,6 +104,7 @@ struct TerminalRequest {
 struct Coordination {
     state: AtomicU8,
     changed: Notify,
+    accepted: parking_lot::Mutex<Option<String>>,
 }
 
 impl Coordination {
@@ -122,6 +123,12 @@ impl Coordination {
     fn finish(&self) {
         self.state.store(FINISHED, Ordering::Release);
         self.changed.notify_waiters();
+    }
+
+    fn accept(&self, delivery: &Delivery, text: Option<String>) {
+        if delivery.accepted() {
+            *self.accepted.lock() = text;
+        }
     }
 
     fn running(&self) -> bool {
@@ -222,6 +229,12 @@ impl ProgressPolicy {
             );
         }
         delivered
+    }
+
+    /// The text of the terminal reply the worker delivered, whether requested or sent on its own
+    /// at cancellation. Read it after `terminal` has joined the worker.
+    pub(crate) fn accepted_text(&self) -> Option<String> {
+        self.coordination.accepted.lock().clone()
     }
 }
 
@@ -469,10 +482,12 @@ impl Pending {
             Terminal::Failed(line) => Some(OutboundReply::text(line)),
             Terminal::Silent => None,
         };
+        let text = reply.as_ref().map(|reply| reply.text.clone());
         let delivered = match reply {
             Some(reply) => Delivery::of(self.inputs.driver.reply(&self.inputs.reply, reply).await),
             None => Delivery::NotDelivered,
         };
+        self.coordination.accept(&delivered, text);
         self.coordination.finish();
         delivered
     }
@@ -516,6 +531,7 @@ struct Live {
     status_active: bool,
     status_text: StatusTextState,
     reaction_attempted: bool,
+    sent: Option<String>,
 }
 
 impl Live {
@@ -565,6 +581,7 @@ impl Live {
             status_active: false,
             status_text: StatusTextState::Waiting,
             reaction_attempted: false,
+            sent: None,
         }
     }
 
@@ -1132,6 +1149,7 @@ impl Live {
                 Delivery::NotDelivered
             }
         };
+        self.coordination.accept(&delivered, self.sent.take());
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
@@ -1177,6 +1195,7 @@ impl Live {
             match finalized {
                 Some(Ok(())) => {
                     self.message = None;
+                    self.sent = Some(reply.text);
                     tracing::debug!(
                         event = "gateway_progress_rendered",
                         transport = %self.transport,
@@ -1228,6 +1247,7 @@ impl Live {
 
     async fn deliver(&mut self, reply: OutboundReply) -> Delivery {
         let driver = Arc::clone(&self.driver);
+        self.sent = Some(reply.text.clone());
         Delivery::of(driver.reply(&self.reply, reply).await)
     }
 

@@ -35,7 +35,57 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) {
-    record_message(runner, route, key, message, principal, "").await;
+    let room = Room {
+        key,
+        message,
+        principal,
+    };
+    record_message(runner, route, room, "", None).await;
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Room<'a> {
+    pub(super) key: &'a ConversationKey,
+    pub(super) message: &'a InboundMessage,
+    pub(super) principal: Option<&'a PrincipalId>,
+}
+
+/// Shares a delivered terminal reply with the room: on the turn's own record when it has one,
+/// otherwise on a minimal record of the attributed input, so a reply sent before capture is kept.
+pub(super) async fn keep_reply(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    room: Room<'_>,
+    deferred: &mut Deferred,
+    reply: Option<String>,
+) {
+    let Some(reply) = reply else {
+        return;
+    };
+    match deferred.record.as_mut() {
+        Some(PostReply {
+            keep: journal::Keep::SlackRoom {
+                delivered_reply, ..
+            },
+            ..
+        }) => {
+            *delivered_reply = Some(dekopon_agent::memory::Kept::new(&reply, capture_cap(route)));
+        }
+        Some(_) => {}
+        None if enabled(route, room.message) && room.principal.is_some() => {
+            record_message(runner, route, room, "", Some(&reply)).await;
+        }
+        None => {}
+    }
+}
+
+fn capture_cap(route: &BoundRoute) -> usize {
+    route
+        .memory_knobs
+        .as_ref()
+        .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
+            knobs.capture_max_item_bytes.get() as usize
+        })
 }
 
 pub(super) async fn record_context(
@@ -45,13 +95,17 @@ pub(super) async fn record_context(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) -> bool {
-    record_message(
-        runner,
-        route,
+    let room = Room {
         key,
         message,
         principal,
+    };
+    record_message(
+        runner,
+        route,
+        room,
         "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
+        None,
     )
     .await
 }
@@ -59,11 +113,15 @@ pub(super) async fn record_context(
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
-    key: &ConversationKey,
-    message: &InboundMessage,
-    principal: Option<&PrincipalId>,
+    room: Room<'_>,
     prefix: &str,
+    delivered_reply: Option<&str>,
 ) -> bool {
+    let Room {
+        key,
+        message,
+        principal,
+    } = room;
     use dekopon_model::model::{Backend, ModelKey};
     let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
@@ -97,12 +155,8 @@ async fn record_message(
                 .filter(|_| !message.is_slack_group_dm()),
         )
         .journal_stem();
-    let cap = route
-        .memory_knobs
-        .as_ref()
-        .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
-            knobs.capture_max_item_bytes.get() as usize
-        });
+    let cap = capture_cap(route);
+    let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
     let result = offload(move || {
         let at = SystemTime::now();
         let prior = journal
@@ -131,7 +185,7 @@ async fn record_message(
                         message: source,
                         text: dekopon_agent::memory::Kept::new(&text, cap),
                         steers: Vec::new(),
-                        delivered_reply: None,
+                        delivered_reply,
                     },
                     plan: None,
                     attachments: Default::default(),

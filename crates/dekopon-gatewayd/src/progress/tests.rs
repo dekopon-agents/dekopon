@@ -2706,6 +2706,10 @@ async fn slow_follow_declines_clear_activity_and_visible_stops_end_it() {
             Terminal::Silent
         };
         assert_eq!(policy.terminal(terminal).await.accepted(), stop);
+        assert_eq!(
+            policy.accepted_text().as_deref(),
+            stop.then_some(STOPPED_REPLY)
+        );
         let expected = if stop {
             Call::Finalize(STOPPED_REPLY.into())
         } else {
@@ -2713,4 +2717,41 @@ async fn slow_follow_declines_clear_activity_and_visible_stops_end_it() {
         };
         assert_eq!(recorder.writes().last(), Some(&expected));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
+    let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.visibility = crate::progress::Visibility::FollowActivity;
+    let cancellation = input.cancellation.clone();
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    settle().await;
+    advance(Duration::from_millis(3_001)).await;
+    assert_eq!(recorder.texts(), ["Working on it…"]);
+    assert!(cancellation.cancel(CancelSource::User {
+        via: CancelVia::NativeStop,
+    }));
+    settle().await;
+    let requested = policy
+        .terminal(Terminal::Stopped(StopCause::Cancelled(
+            CancelSource::User {
+                via: CancelVia::NativeStop,
+            },
+        )))
+        .await;
+    assert!(!requested.accepted(), "the worker already sent the stop");
+    assert_eq!(policy.accepted_text().as_deref(), Some(STOPPED_REPLY));
+    assert_eq!(
+        recorder.writes().last(),
+        Some(&Call::Finalize(STOPPED_REPLY.into()))
+    );
+    assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
 }
