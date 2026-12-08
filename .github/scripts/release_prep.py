@@ -83,12 +83,20 @@ def edit_chart(text, version, chart_version):
 
 def parse_trailers(messages):
     entries = {category: [] for category in CATEGORIES}
-    for line in messages.splitlines():
+    lines = messages.splitlines()
+    for index, line in enumerate(lines):
         if not line.startswith("Changelog: "):
             continue
         category, separator, entry = line.removeprefix("Changelog: ").partition(": ")
         if not separator or category not in entries or not entry.strip():
             raise ValueError(f"expected Changelog: <category>: <text>, got {line!r}")
+        following = lines[index + 1] if index + 1 < len(lines) else ""
+        if following.strip() and not (
+            re.match(r"[A-Za-z0-9-]+(?:[ \t]+:|:(?!//))", following)
+            or following.startswith("* ")
+            or following.lstrip().startswith("Changelog: ")
+        ):
+            raise ValueError(f"expected Changelog: <category>: <text> on one line, got {line!r} then {following!r}")
         entries[category].append(entry.strip())
     return entries
 

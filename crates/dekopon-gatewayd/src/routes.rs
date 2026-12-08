@@ -20,10 +20,6 @@ use crate::{
     wake::Anchor,
 };
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "bound route carries independent validated route switches"
-)]
 #[derive(Clone, Debug)]
 pub(crate) struct BoundRoute {
     pub route_index: usize,
@@ -37,23 +33,24 @@ pub(crate) struct BoundRoute {
     pub instructions: Option<String>,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
-    pub inspect_agent_config: bool,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
-    pub job_timeout: Option<Duration>,
+    pub background_job_max_runtime: Duration,
     pub progress_detail: ProgressDetail,
     pub steering: Steering,
-    pub progress_notes: bool,
     pub memory: MemoryPolicy,
     pub memory_knobs: Option<MemoryKnobs>,
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
-    pub wakes: bool,
     pub follow: bool,
-    pub ambient: crate::config::AmbientConfig,
+    pub trigger: Option<crate::config::MessageTrigger>,
 }
 
 impl BoundRoute {
+    pub(crate) fn supports_follow(&self, conversation: &Conversation) -> bool {
+        self.follow && conversation.kind != dekopon_broker_protocol::ConversationKind::DirectMessage
+    }
+
     pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
         let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
             crate::transport::slack::group_scope(
@@ -99,7 +96,7 @@ impl RoutingTable {
                 route.transport == transport && route.conversation.matches(conversation)
             })
             .take(1)
-            .filter(|route| route.follow)
+            .filter(move |route| route.supports_follow(conversation))
     }
 
     pub(crate) fn has_persistent_memory(&self) -> bool {
@@ -185,26 +182,27 @@ impl RoutingTable {
                 agent: route.agent.clone(),
                 description: agent.spec.description.clone(),
                 model_class: agent.spec.model_class.clone(),
-                instructions: agent.spec.instructions.clone(),
+                instructions: match (&config.system_instructions, &agent.spec.instructions) {
+                    (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
+                    (Some(shared), None) => Some(shared.clone()),
+                    (None, agent) => agent.clone(),
+                },
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
-                inspect_agent_config: route.inspect_agent_config,
                 limits: PromptLimits {
                     max_steps: route.limits.max_steps,
                     max_capability_calls: route.limits.max_capability_calls,
                 },
                 max_duration: Some(route.limits.max_duration()),
                 script_timeout: route.limits.script_timeout(),
-                job_timeout: route.limits.job_timeout_ms.map(Duration::from_millis),
+                background_job_max_runtime: route.limits.background_job_max_runtime(),
                 progress_detail: route.progress_detail,
                 steering: route.steering,
-                progress_notes: route.progress_notes,
                 memory: route.memory,
                 memory_knobs: route.memory_knobs.clone(),
                 indicators: route.indicators.clone(),
-                wakes: route.wakes,
                 follow: route.follow,
-                ambient: route.ambient,
+                trigger: route.trigger.clone(),
             });
         }
         let mut table = Self {
@@ -294,7 +292,7 @@ impl RoutingTable {
             anchor.subject(),
         )
         .map(|(_, route)| route)
-        .filter(|route| route.wakes && &route.agent == anchor.agent())
+        .filter(|route| &route.agent == anchor.agent())
     }
 
     pub(crate) fn find(

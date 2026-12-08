@@ -28,7 +28,7 @@ mod probe;
 mod progress;
 mod proxy;
 pub use control::openapi as control_openapi;
-mod pull_request_links;
+mod pr_subscription;
 mod routes;
 mod session;
 mod settings;
@@ -1208,19 +1208,19 @@ fn spawn_tick(
         dekopon_shell::Interpreter::new(
             dekopon_process::Limits {
                 max_capability_calls: route.limits.max_capability_calls,
-                timeout: route.script_timeout,
+                timeout: store.bounds().watch_probe_max_runtime,
                 ..dekopon_process::Limits::default()
             },
             runner.shell_threads.clone(),
         )
     });
-    let job_limits = routes.route_for_anchor(tick.anchor()).and_then(|route| {
-        route.job_timeout.map(|timeout| dekopon_process::Limits {
+    let job_limits = routes
+        .route_for_anchor(tick.anchor())
+        .map(|route| dekopon_process::Limits {
             max_capability_calls: route.limits.max_capability_calls,
-            timeout,
+            timeout: route.background_job_max_runtime,
             ..dekopon_process::Limits::default()
-        })
-    });
+        });
     let jobs = Arc::clone(&runner.jobs);
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();

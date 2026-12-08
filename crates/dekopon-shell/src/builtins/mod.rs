@@ -766,6 +766,14 @@ pub(crate) fn resolve(
     if functions.contains(word) {
         return Resolution::Function;
     }
+    if word == "progress" {
+        if invoker.has_command_word(word) {
+            return Resolution::ProviderCommand;
+        }
+        if !invoker.has_local_progress() {
+            return Resolution::NotFound;
+        }
+    }
     if let Some(builtin) = lookup(word) {
         return Resolution::Builtin(builtin);
     }

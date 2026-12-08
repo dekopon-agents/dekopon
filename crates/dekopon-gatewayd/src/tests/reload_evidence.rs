@@ -1,5 +1,39 @@
 use super::*;
 
+#[tokio::test]
+async fn shared_system_instructions_reload_with_the_route_table() {
+    let root = catalog_root();
+    let mut edited = document(root.path());
+    edited["broker"]["serverUid"] = json!(crate::current_uid());
+    edited["systemInstructions"] = json!("Prior instruction.");
+    let path = write_config(root.path(), &edited);
+    let (before, _) = crate::boot_candidate(&path).await.unwrap();
+
+    edited["systemInstructions"] = json!("Batch commands.");
+    write_config(root.path(), &edited);
+    let (after, report) = crate::load_candidate_against(
+        &path,
+        None,
+        config::LoadMode::Check,
+        None,
+        Some((&before.config, &before.sources, &before.routes)),
+    )
+    .await;
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let after = after.expect("new instructions bind without restarting");
+    assert_eq!(
+        before.sources.changes(&after.sources).unwrap().swap,
+        ["routes"]
+    );
+    assert!(
+        after.routes.routes()[0]
+            .instructions
+            .as_deref()
+            .unwrap()
+            .starts_with("Batch commands.\n\n")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_configuration_emits_no_indicator_records_on_reload_ticks() {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
@@ -302,7 +336,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     const ROUTINE: &str = "untrusted-routine-model-sentinel";
     let meter = json!({"meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]});
     config["metering"] = json!({"budgets": {
-        "reviewer": {"models": [MODEL], "meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]}
+        "reviewer": {"meteredModels": [MODEL], "meters": [{"kind": "fixed", "limit": 10, "period": "1d"}]}
     }});
     config["metering"]["budgets"][KEY] = meter;
     config["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
@@ -330,14 +364,14 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     );
 
     assert!(
-        reason.contains("(agent reviewer) names an unknown model at models[0]"),
+        reason.contains("(agent reviewer) names an unknown model at meteredModels[0]"),
         "{reason}"
     );
 
     const VALID_UNSERVED: &str = "unserved-agent-sentinel";
     config["metering"] = json!({"budgets": {}});
-    config["metering"]["budgets"][KEY] = json!({"models": [], "meters": []});
-    config["metering"]["budgets"][VALID_UNSERVED] = json!({"models": ["missing-model"], "meters": [
+    config["metering"]["budgets"][KEY] = json!({"meteredModels": [], "meters": []});
+    config["metering"]["budgets"][VALID_UNSERVED] = json!({"meteredModels": ["missing-model"], "meters": [
         {"kind": "credit", "capacity": 10, "refill": 10, "per": "30s", "initial": 11}
     ]});
     config["routes"][0]
@@ -352,7 +386,7 @@ async fn rejected_budget_and_summary_model_values_stay_out_of_reload_and_boot_di
     assert_eq!(refused.len(), 2);
     let reason = refused[1].field("error").unwrap();
     assert!(
-        reason.contains("entry #1 names an unknown model at models[0]"),
+        reason.contains("entry #1 names an unknown model at meteredModels[0]"),
         "{reason}"
     );
     assert!(reason.contains("entry #2\" lists no meters"), "{reason}");

@@ -578,15 +578,19 @@ impl Live {
 
     fn writes_progress(&self) -> bool {
         self.native()
-            && self.detail != ProgressDetail::Off
-            && match self.settings.progress {
-                ProgressSurface::Off => false,
-                ProgressSurface::Message => true,
-                ProgressSurface::Auto => {
-                    !self.indicator_active || self.message.is_some() || self.cancel_control()
-                }
-            }
             && !self.streams()
+            && ((self.state.note.is_some()
+                && (!self.settings.status_text || self.detail == ProgressDetail::Off))
+                || (self.detail != ProgressDetail::Off
+                    && match self.settings.progress {
+                        ProgressSurface::Off => false,
+                        ProgressSurface::Message => true,
+                        ProgressSurface::Auto => {
+                            !self.indicator_active
+                                || self.message.is_some()
+                                || self.cancel_control()
+                        }
+                    }))
     }
 
     fn cancel_control(&self) -> bool {

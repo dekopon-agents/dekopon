@@ -767,17 +767,19 @@ impl SlackTransport {
             .as_ref()
             .map(crate::gateway::CurrentGeneration::load);
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
-        let pull_request_links = (!explicitly_addressed && kind == ConversationKind::Channel)
+        let trigger_instructions = (!explicitly_addressed && kind == ConversationKind::Channel)
             .then(|| {
-                generation
-                    .as_ref()?
-                    .routes
-                    .find(&self.name, &conversation, &subject)
-                    .filter(|(_, route)| route.ambient.pull_request_links)?;
-                crate::pull_request_links::PullRequestLinkContext::parse(top_text)
+                let (_, route) = generation.as_ref()?.routes.find(&self.name, &conversation, &subject)?;
+                let trigger = route.trigger.as_ref()?;
+                trigger.pattern.is_match(&bound_inbound(top_text)).then(|| {
+                    let frame = "[gateway: message matched a route trigger. Use only the poster's authority.]";
+                    trigger.instructions.as_ref().map_or_else(|| frame.to_owned(), |instructions| {
+                        format!("{frame}\n\n{instructions}")
+                    })
+                })
             })
             .flatten();
-        let ambient = pull_request_links.is_some();
+        let ambient = trigger_instructions.is_some();
         let follow_route = generation.as_ref().and_then(|active| {
             active
                 .routes
@@ -788,14 +790,19 @@ impl SlackTransport {
             self.follow_ticket(route, &conversation)
         });
         let followed = ticket != crate::follow::FollowTicket::Absent;
+        let private_thread =
+            posted_in == SlackChannelKind::PrivateChannel && kind == ConversationKind::Thread;
+        let previous_private_invitation = private_thread
+            && observed
+                .as_ref()
+                .is_some_and(|receipt| receipt.thread_invitation.is_some());
         let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
         let mut room_received_at = None;
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
-                    || (posted_in == SlackChannelKind::PrivateChannel
-                        && kind == ConversationKind::Thread))
+                    || (private_thread && (followed || previous_private_invitation)))
                     && follow_route.is_some() =>
             {
                 // Use the original receipt so a redelivered stop cannot cancel newer explicit work.
@@ -845,9 +852,19 @@ impl SlackTransport {
             (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
             _ => Some(root_ts.clone()),
         };
-        let slack_private_follow = posted_in == SlackChannelKind::PrivateChannel
-            && kind == ConversationKind::Thread
-            && follow_route.is_some();
+        let slack_private_follow = private_thread
+            && (followed
+                || previous_private_invitation
+                || generation.as_ref().is_some_and(|active| {
+                    active
+                        .routes
+                        .find(&self.name, &conversation, &subject)
+                        .is_some_and(|(_, route)| {
+                            matches!(route.memory, crate::config::MemoryPolicy::Persistent(window)
+                        if window.scope == crate::config::MemoryScope::SharedConversation
+                            && window.recall == crate::config::RecallSource::Journal)
+                        })
+                }));
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);
@@ -858,7 +875,7 @@ impl SlackTransport {
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
         Ok(Some(InboundMessage {
-            pull_request_links,
+            trigger_instructions,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject,
@@ -908,7 +925,9 @@ impl SlackTransport {
         ) else {
             return;
         };
-        if requested && message.pull_request_links.is_none() && forward_attachment(event).is_none()
+        if requested
+            && message.trigger_instructions.is_none()
+            && forward_attachment(event).is_none()
         {
             self.late_forwards.insert(
                 format!("{team}:{channel}:{ts}"),
@@ -955,7 +974,7 @@ impl SlackTransport {
         record_conversation(received, &late.conversation);
         received.record("message.id", ts);
         LateEvent::Forward(Box::new(InboundMessage {
-            pull_request_links: None,
+            trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject: late.subject,

@@ -23,6 +23,26 @@ fn control<'a>(
         .ok_or_else(|| CommandFailure::failed(JOBS_OFF))
 }
 
+fn authorize(
+    control: &dyn crate::JobControl,
+    context: &BuiltinContext<'_>,
+    capability: &str,
+) -> Result<(), CommandFailure> {
+    if control.requires_authorization()
+        && !crate::authorize_host_action(
+            context.invoker,
+            capability,
+            serde_json::json!({}),
+            context.budget.tree(),
+        )
+    {
+        return Err(CommandFailure::failed(
+            "That background job action is not authorized.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn jobs(
     context: &mut BuiltinContext<'_>,
     arguments: &[String],
@@ -34,7 +54,9 @@ pub(crate) fn jobs(
         [one] if one == "-p" => true,
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p]")),
     };
-    let lines = control(context)?
+    let control = control(context)?;
+    authorize(control, context, crate::job::LIST_JOBS_CAPABILITY)?;
+    let lines = control
         .list()
         .into_iter()
         .map(|row| {
@@ -87,6 +109,7 @@ pub(crate) fn wait(
             .map(|word| id(word))
             .collect::<Result<Vec<_>, _>>()?
     };
+    authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
     let mut status = ExitCode::SUCCESS;
     let mut refusal = None;
     let answers = control.wait(&ids, &|| {
@@ -136,6 +159,7 @@ pub(crate) fn kill(
     if ids.is_empty() {
         return Err(CommandFailure::usage("usage: kill [-s SIG | -SIG] job ..."));
     }
+    authorize(control, context, crate::job::CANCEL_JOB_CAPABILITY)?;
     let mut refusal = None;
     for id in ids {
         if let Err(error) = control.kill(id) {

@@ -1,21 +1,13 @@
 # The conditional writer
 
-A Slack DM asks an agent to update a shared record. [Cedar](policies.cedar) lets the mapped sender,
-`alice`, reach two `http-probe` capabilities, only via the gateway, only for this agent. The
-write refuses if the record moved. The broker adds the API token; the model, shell and component
-never see it.
+This Slack DM example writes only if the record is unchanged. Cedar ties the two
+capabilities to the sender and agent. The broker injects the API token outside
+the model and provider.
 
-## Run it
-
-1. Create a Slack app from [`manifest.yaml`](../slack/manifest.yaml). Note both
-   tokens, the team ID and your member ID.
-2. Copy `secret-map.yaml.example` to `secret-map.yaml`, `chmod 600` it, and write your API's bearer
-   token to the `0600` file its `path` names.
-3. In `broker.yaml` and `gatewayd.yaml`, set your socket path, your UID for `501`, and your
-   lowercased team and member IDs for `t0123abcd` and `u0123abcd`. Set your API's host for
-   `api.example.com` in `broker.yaml` and the secret map.
-4. Make the socket directory `0700`, and both configurations and `policies.cedar` `0600`.
-5. Serve the model `gatewayd.yaml` names; start each daemon in its own terminal:
+1. Create an app from the [Slack manifest](../slack/manifest.yaml).
+2. Copy `secret-map.yaml.example` and add a token file. Set the map and token to `0600`.
+3. Replace the UID, socket, Slack IDs and API host in both configs. Use a `0700` socket directory and `0600` config and policy files.
+4. Start the model endpoint, then run:
 
    ```console
    dekopon-brokerd --config broker.yaml
@@ -23,15 +15,7 @@ never see it.
      dekopon-gatewayd --config gatewayd.yaml
    ```
 
-6. DM the bot a record URL and the state to set.
+5. DM a record URL and the requested state. Check broker logs for the decision, not for the token.
 
-## What the run shows
-
-- At startup the gateway, acting for itself, reports `capability.count: 0`.
-- Any other sender is refused before a model call.
-- `http-probe.purge` has no constraint set, so it never runs.
-- The broker's stdout records each execution with the principal, the policy and
-  `credentialInjected: true`, never the token.
-
-Both daemons run as your UID here, so any process of yours can act as the gateway. The chart
-separates them.
+Use the chart for separate UIDs. For conversation follow on supported surfaces,
+[register and grant stay and leave](../slack/follow.md) explicitly.

@@ -46,7 +46,8 @@ async fn a_third_start_at_the_default_limit_is_refused_across_two_people_and_suc
  {
     let directory = temporary();
     let (broker, _observed) =
-        stub_broker(directory.path(), listings(6, &["cli-probe.upper"])).await;
+        super::jobs_e2e::host_stub_broker(directory.path(), listings(6, &["cli-probe.upper"]))
+            .await;
     let models = ModelScript::new([
         script_call("sleep 30 &\nsleep 30 &"),
         answer("A"),
@@ -104,7 +105,7 @@ async fn a_job_past_its_deadline_ends_deadline_with_exit_124_and_sends_one_notic
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        let (broker, _) = super::jobs_e2e::host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
         let models = ModelScript::new([script_call("sleep 10 &"), answer("started")]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
         let mut notices = runner.jobs.take_notices();
@@ -129,7 +130,9 @@ async fn a_job_that_exits_nonzero_ends_failed_with_its_code_in_record_and_notice
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        let (broker, _) =
+            super::jobs_e2e::host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"]))
+                .await;
         let models = ModelScript::new([
             script_call("f() { sleep 1; return 3; }\nf &"),
             answer("started"),
@@ -171,7 +174,7 @@ async fn each_jobs_output_reaches_only_its_own_notice_in_its_own_conversation() 
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(6, &["cli-probe.upper"])).await;
+        let (broker, _) = super::jobs_e2e::host_stub_broker(directory.path(), listings(6, &["cli-probe.upper"])).await;
         let models = ModelScript::new([script_call("a() { sleep 1; echo alpha-only; }\na &"), answer("A"), script_call("b() { echo bravo-only; return 5; }\nb &"), answer("B"), answer("noticed B"), answer("noticed A")]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 2, 2);
         let mut notices = runner.jobs.take_notices();
@@ -232,7 +235,8 @@ async fn a_jobs_write_is_proposed_on_a_leg_attested_as_job_and_its_notice_turn_t
         ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
     ]);
     responses.push(listing());
-    let (broker, mut observed) = stub_broker(directory.path(), responses).await;
+    let (broker, mut observed) =
+        super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call("probe write x &"),
         answer("started"),
@@ -317,10 +321,11 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         upper_proposal("e"),
         ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
     ]);
-    let (broker, mut observed) = stub_broker(directory.path(), responses).await;
+    let (broker, mut observed) =
+        super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call(
-            "h() { probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
+            "h() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
         ),
         answer("started"),
         script_call("probe upper --text e &"),
@@ -331,7 +336,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
     let inbound = message("start");
     let owner = JobOwner::of(&inbound);
     let mut route = job_route(Duration::from_secs(5), Duration::from_secs(10));
-    route.limits.max_capability_calls = 3;
+    route.limits.max_capability_calls = 6;
     tool_output_of(&runner, &models, route.clone(), inbound.clone()).await;
     notices_until(&mut notices, 1, Duration::from_secs(3)).await;
     let rows = settled(&runner.jobs, &owner, Duration::from_secs(3)).await;
@@ -384,7 +389,9 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
 async fn the_same_person_in_two_conversations_sees_and_stops_only_that_conversations_jobs() {
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(30_000)).await;
-    let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let (broker, _) =
+        super::jobs_e2e::host_stub_broker(directory.path(), listings(3, &["cli-probe.upper"]))
+            .await;
     let models = ModelScript::new([
         script_call("sleep 30 &"),
         answer("started"),
@@ -438,7 +445,9 @@ async fn an_hour_job_timeout_is_the_deadline_a_turns_job_records() {
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+        let (broker, _) =
+            super::jobs_e2e::host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"]))
+                .await;
         let models = ModelScript::new([script_call("sleep 60 &"), answer("started")]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
         let mut notices = runner.jobs.take_notices();
@@ -471,7 +480,7 @@ async fn an_hour_job_timeout_is_the_deadline_a_turns_job_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn job_words_on_a_route_without_jobs_report_off_while_foreign_job_words_are_refused() {
+async fn job_words_without_cedar_grants_are_denied_and_foreign_commands_are_refused() {
     let (capture, dispatch) = capture_job_records();
     async {
         let directory = temporary();

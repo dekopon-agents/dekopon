@@ -52,7 +52,7 @@ use crate::{
     collection::Dispositions,
     config::{
         MemoryPolicy, MemoryScope, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply,
+        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency,
@@ -66,10 +66,9 @@ use crate::{
         record::{GrantDigest, RoomMessage},
     },
     metering::ChatProviderGovernor,
-    progress::{
-        Delivery, ProgressDetail, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
-    },
+    progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
+    settings::Overrides,
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         PastMessage, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -452,7 +451,7 @@ enum TurnParticipation {
 
 impl TurnParticipation {
     fn of(message: &InboundMessage) -> Self {
-        if message.pull_request_links.is_some() {
+        if message.trigger_instructions.is_some() {
             Self::PosterOnly
         } else {
             Self::Ordinary
@@ -544,7 +543,7 @@ fn superseded_follow(route: &BoundRoute, message: &InboundMessage, successor: &F
             && !item.asset_overflow
             && item.input_refusal.is_none()
     };
-    route.follow
+    route.supports_follow(&message.conversation)
         && slack_history::enabled(route, message)
         && ambient_text(message)
         && ambient_text(&successor.message)
@@ -559,8 +558,8 @@ fn superseded_follow(route: &BoundRoute, message: &InboundMessage, successor: &F
         )
 }
 
-fn independent_follow_thread(route: &BoundRoute, message: &InboundMessage) -> bool {
-    route.follow && message.slack_private_follow
+fn independent_follow_thread(_route: &BoundRoute, message: &InboundMessage) -> bool {
+    message.slack_private_follow
 }
 
 impl Running {
@@ -707,7 +706,7 @@ pub(crate) fn record_admission(
             { audit.event = "gateway.admission", outcome, busy.cause = cause,
               transport = %message.transport, conversation.id = %message.conversation.key(),
               queue.depth = depth,
-              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.pull_request_links.as_ref().map(|_| "pull-request-link") }) },
+              admission.trigger = message.message_id.wake_origin().and_then(crate::wake::WakeOrigin::admission_trigger).or_else(|| if crate::wake::space_wake(message) { Some("space-wake") } else { message.trigger_instructions.as_ref().map(|_| "message-trigger") }) },
             "gateway.admission"
         )
     };
@@ -715,10 +714,7 @@ pub(crate) fn record_admission(
         Some(deliveries) => {
             dekopon_telemetry::with_event_string_array("github.deliveries", &deliveries, emit)
         }
-        None => match &message.pull_request_links {
-            Some(links) => links.record(emit),
-            None => emit(),
-        },
+        None => emit(),
     }
 }
 
@@ -1236,10 +1232,8 @@ impl SessionAdmission {
                     continue;
                 };
                 let eligible = match &next.message.message_id {
-                    MessageId::Wake { .. } => route.wakes && route.agent == next.route.agent,
-                    MessageId::Job { agent, .. } => {
-                        route.job_timeout.is_some() && route.agent == *agent
-                    }
+                    MessageId::Wake { .. } => route.agent == next.route.agent,
+                    MessageId::Job { agent, .. } => route.agent == *agent,
                     MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
                 };
                 if !eligible {
@@ -2248,7 +2242,7 @@ async fn run_admitted(
         message.text = batch.note();
     }
     if matches!(message.message_id, MessageId::Github(_))
-        || message.pull_request_links.is_some()
+        || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
     {
         record_admission(&message, "started", 0, None);
@@ -2606,7 +2600,7 @@ async fn session_turn(
             refusal,
         )))) => {
             revoke_thread_ownership(runner, message).await;
-            let quiet = message.pull_request_links.is_some()
+            let quiet = message.trigger_instructions.is_some()
                 && match &refusal {
                     SessionRefusal::UnmappedSubject | SessionRefusal::AgentDenied { .. } => true,
                     SessionRefusal::Other => false,
@@ -2629,7 +2623,7 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "unmapped-subject",
-                        admission.trigger = quiet.then_some("pull-request-link"),
+                        admission.trigger = quiet.then_some("message-trigger"),
                         "gateway.session.rejected"
                     );
                     if room_journal {
@@ -2673,7 +2667,7 @@ async fn session_turn(
                             message.conversation.thread.as_deref().unwrap_or_default(),
                         subject = message.subject.name().canonical(),
                         reason = "agent-denied",
-                        admission.trigger = quiet.then_some("pull-request-link"),
+                        admission.trigger = quiet.then_some("message-trigger"),
                         "gateway.session.rejected"
                     );
                     UNAUTHORIZED_REPLY.to_owned()
@@ -2721,6 +2715,52 @@ async fn session_turn(
     };
     let identifiers = IdSequence::for_session();
     let leg = leg.with_identifiers(identifiers.clone());
+    let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
+        let threads = runner.shell_threads.clone();
+        let leg = leg.with_cancel_signal(cancellation.signal());
+        let authorize = move || {
+            let tree = dekopon_process::TreeContext::new(
+                ShellLimits::default(),
+                CallBudget::new(1),
+                threads,
+            )
+            .with_cancel(leg.cancel_signals());
+            let allowed = dekopon_shell::authorize_host_action(
+                &leg,
+                crate::wake::DELIVER_WAKE_CAPABILITY,
+                serde_json::json!({}),
+                &tree,
+            );
+            allowed.then_some(leg)
+        };
+        match runner
+            .thread_owner
+            .run(&runner.shell_threads, crate::threads::Work::Turn, authorize)
+            .await
+        {
+            Ok(Some(leg)) => leg,
+            Ok(None) => {
+                tracing::info!(
+                    event = "gateway_session_rejected",
+                    reason = "wake-delivery-not-authorized",
+                    "gateway.session.rejected"
+                );
+                return MessageOutcome::Unauthorized.into();
+            }
+            Err(error) => {
+                tracing::error!(
+                    event = "gateway_session_failed",
+                    category = "wake-delivery-authorization-task",
+                    error = %error,
+                    "gateway.session.failed"
+                );
+                return MessageOutcome::Failed.into();
+            }
+        }
+    } else {
+        leg
+    };
+
     let space_grants = if shared_state {
         leg.space_grants()
     } else {
@@ -2829,6 +2869,7 @@ async fn session_turn(
 
     let mut memory_facts = Vec::new();
     let principal = leg.principal().cloned();
+    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
     let room_message = slack_history::source(message)
         .zip(message.slack_room_text.as_deref())
         .filter(|_| room_journal && principal.is_some());
@@ -3024,19 +3065,20 @@ async fn session_turn(
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
     };
+    let authored_instructions = match personalization.prompt_instructions() {
+        Some("") => None,
+        Some(prompt) => Some(prompt),
+        None => route.instructions.as_deref(),
+    };
     let instructions = [
-        route.instructions.as_deref(),
+        authored_instructions,
         memory_surface
             .as_ref()
             .map(|memory| memory.prompt_note.as_str()),
         assets_note,
-        (mapped_participants && message.pull_request_links.is_none())
+        (mapped_participants && message.trigger_instructions.is_none())
             .then_some(participants::FRAME),
-        message
-            .pull_request_links
-            .as_ref()
-            .map(|links| links.prompt())
-            .as_deref(),
+        message.trigger_instructions.as_deref(),
         Some(limits_line(limits, route.max_duration).as_str()),
     ]
     .into_iter()
@@ -3126,7 +3168,7 @@ async fn session_turn(
     };
     let text = format!("{current}{text}{chronology}\n\n{time_reference}");
     let (participant_drain, participant_requests) = participants::channel(
-        mapped_participants && message.pull_request_links.is_none(),
+        mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
     );
     let frame = |text: String| {
@@ -3212,7 +3254,9 @@ async fn session_turn(
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ));
-    let detail = personal_progress_detail(runner, route, message, principal.as_ref()).await;
+    let detail = personalization
+        .progress_detail()
+        .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
     let visibility = if room_follow {
         // Optional ambient replies must never expose speculative model deltas.
@@ -3257,8 +3301,8 @@ async fn session_turn(
     let agent = route.agent.to_string();
     let agent_id = route.agent.clone();
     let metering = Arc::clone(&runner.metering);
-    let progress_notes = route.progress_notes;
-    let inspect_agent_config = route.inspect_agent_config;
+    let inspect_agent_config =
+        leg.is_granted(dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY);
     let session_attachments = Arc::clone(&attachments);
     let progress_sink = Arc::clone(&sink) as Arc<dyn ProgressSink>;
     let calls = CallBudget::new(limits.max_capability_calls);
@@ -3269,10 +3313,7 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if progress_notes {
-        leg = leg.with_progress_notes();
-    }
-    if let Some((timeout, anchor)) = route.job_timeout.zip(Anchor::for_job(message, route)) {
+    if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(
                 Arc::clone(&runner.jobs),
@@ -3281,7 +3322,7 @@ async fn session_turn(
                 runner.broker.clone(),
                 ShellLimits {
                     max_capability_calls: limits.max_capability_calls,
-                    timeout,
+                    timeout: route.background_job_max_runtime,
                     ..ShellLimits::default()
                 },
             )
@@ -3311,24 +3352,12 @@ async fn session_turn(
             target: target.clone(),
             progress: Arc::clone(progress),
         })
-    } else if route.wakes && space_access && !is_space_wake {
-        message
-            .pull_request_links
-            .as_ref()
-            .zip(runner.wakes.as_ref())
-            .zip(Anchor::from_inbound(message, route).and_then(|anchor| anchor.as_space()))
-            .map(
-                |((links, store), anchor)| crate::wake::ReviewSubscriptions::Subscribe {
-                    anchor: Box::new(anchor),
-                    store: Arc::clone(store),
-                    links: links.clone(),
-                },
-            )
     } else {
         None
     };
-    let wakes = route
-        .wakes
+    let wakes = dekopon_agent::wake::WAKE_CAPABILITIES
+        .iter()
+        .any(|capability| leg.is_granted(capability))
         .then_some(runner.wakes.as_ref())
         .flatten()
         .zip(Anchor::from_inbound(message, route))
@@ -3338,23 +3367,26 @@ async fn session_turn(
                 Arc::clone(store),
                 runner.broker.clone(),
                 tokio::runtime::Handle::current(),
-                dekopon_shell::Interpreter::new(shell, runner.shell_threads.clone()),
-                route.job_timeout.map(|timeout| {
-                    (
-                        Arc::clone(&runner.jobs),
-                        ShellLimits {
-                            max_capability_calls: limits.max_capability_calls,
-                            timeout,
-                            ..ShellLimits::default()
-                        },
-                    )
-                }),
+                dekopon_shell::Interpreter::new(
+                    ShellLimits {
+                        timeout: store.bounds().watch_probe_max_runtime,
+                        ..shell
+                    },
+                    runner.shell_threads.clone(),
+                ),
+                Some((
+                    Arc::clone(&runner.jobs),
+                    ShellLimits {
+                        max_capability_calls: limits.max_capability_calls,
+                        timeout: route.background_job_max_runtime,
+                        ..ShellLimits::default()
+                    },
+                )),
             )
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
         });
-    let follow_ticket = route
-        .follow
+    let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
             runner.follow.as_ref().map(|table| {
                 (
@@ -3486,7 +3518,8 @@ async fn session_turn(
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), memory_window) =>
                 {
-                    if let crate::config::memory::Selection::Decider(decider) = &knobs.selection
+                    if knobs.journal_projection == JournalProjection::Ladder
+                        && let crate::config::memory::Selection::Decider(decider) = &knobs.selection
                         && let Some(record) = crate::memory::project::decider_candidate(
                             &snapshot.records,
                             knobs.hot_turns.get(),
@@ -3504,6 +3537,7 @@ async fn session_turn(
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {
+                            projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,
                             prior,
@@ -3575,6 +3609,8 @@ async fn session_turn(
                                         memory.omitted = projected.omitted.len() as u64,
                                         memory.opaque.dropped = projected.opaque_dropped,
                                         memory.repacked = projected.repacked,
+                                        memory.journal_projection =
+                                            knobs.journal_projection.as_str(),
                                         memory.bytes = projected.bytes,
                                         memory.body.chunks = slices.count,
                                         memory.body.file_bytes = slices.bytes,
@@ -3706,10 +3742,7 @@ async fn session_turn(
                 inputs = inputs.with_capture_cap(cap);
             }
             if inspect_agent_config {
-                inputs = inputs.with_agent_config(&agent_config);
-            }
-            if progress_notes {
-                inputs = inputs.with_progress_notes();
+                inputs = inputs.with_authorized_agent_config(&agent_config);
             }
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
@@ -3719,7 +3752,7 @@ async fn session_turn(
                 inputs = inputs.with_optional_reply();
             }
             if let Some(wakes) = wakes.as_ref() {
-                inputs = inputs.with_wakes(wakes);
+                inputs = inputs.with_authorized_wakes(wakes);
             }
             let (outcome, captured) = run_prompt_session(model.as_ref(), &runtime, inputs, &prior);
             let outcome = outcome.map_err(SessionError::from);
@@ -3751,6 +3784,10 @@ async fn session_turn(
     participant_worker.finish().await;
     grants.release_all();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
+    if message.slack_private_follow && !deferred.follows.is_empty() {
+        // A private thread's invitation takes over from sender-owned continuation.
+        release_thread_ownership(runner, message).await;
+    }
     let Turn {
         outcome,
         captured,
@@ -4081,6 +4118,17 @@ async fn session_turn(
     } else {
         None
     };
+    if matches!(completed_outcome, MessageOutcome::Answered)
+        && message.slack_private_follow
+        && matches!(
+            leave_request,
+            Some(crate::follow::LeaveTarget::Invitation(None))
+        )
+    {
+        // There is no invitation to retire, but this sender can still continue without a
+        // mention. Revoke their claim before exposing an answer they can reply to.
+        revoke_thread_ownership(runner, message).await;
+    }
     let delivered_failure = match &terminal {
         Terminal::Failed(line) if room_follow => Some(line.clone()),
         Terminal::Answered(_) | Terminal::Failed(_) | Terminal::Stopped(_) | Terminal::Silent => {
@@ -4431,35 +4479,34 @@ pub(crate) fn durable_home(
     }
 }
 
-async fn personal_progress_detail(
+async fn personal_settings(
     runner: &SessionRunner,
     route: &BoundRoute,
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
-) -> ProgressDetail {
-    let default = route.progress_detail;
+) -> Overrides {
     if message.transport_kind != ChatTransportKind::Slack
         || message.conversation.kind != ConversationKind::DirectMessage
         || !matches!(message.message_id, MessageId::Native(_))
     {
-        return default;
+        return Overrides::default();
     }
     let (Some(store), Some(principal)) = (&runner.durable, principal) else {
-        return default;
+        return Overrides::default();
     };
     let store = Arc::clone(store);
     let principal = principal.clone();
     let agent = route.agent.clone();
     match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(overrides)) => overrides.progress_detail().unwrap_or(default),
-        Ok(Err(crate::store::StoreFailed)) => default,
+        Ok(Ok(overrides)) => overrides,
+        Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
         Err(error) => {
             tracing::warn!(
                 event = "personal_settings_read_task_failed",
                 error = %error,
                 "personal.settings.read.task.failed"
             );
-            default
+            Overrides::default()
         }
     }
 }

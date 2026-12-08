@@ -53,7 +53,7 @@ pub(crate) struct InboundMessage {
     pub control_text: Option<String>,
     pub slack_private_follow: bool,
     pub slack_room_text: Option<String>,
-    pub pull_request_links: Option<crate::pull_request_links::PullRequestLinkContext>,
+    pub trigger_instructions: Option<String>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
     pub input_refusal: Option<InputRefusal>,

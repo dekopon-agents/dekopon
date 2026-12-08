@@ -91,6 +91,19 @@ fn due(row: &mut Value) {
     }
 }
 
+fn wake_diagnostics(audit: &Audit) -> Vec<String> {
+    audit
+        .records()
+        .into_iter()
+        .filter(|event| {
+            event.contains("gateway.session.failed")
+                || event.contains("gateway.session.rejected")
+                || event.contains("gateway.wake.tick.failed")
+                || (event.contains("broker.decision") && event.contains("gateway-actions"))
+        })
+        .collect()
+}
+
 fn assert_space_read(audit: &Audit, capability: &str, trigger: &str, root: &str) {
     let decisions = audit.capture.events_where(
         "dekopon_broker",
@@ -231,7 +244,13 @@ async fn a_channel_digest_stores_space_ownership_and_fires_in_its_thread_with_no
     )
     .await;
     assert_eq!(
-        root.thread().next_from("udekopon", WAIT).await.text,
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            root.thread().next_from("udekopon", WAIT)
+        )
+        .await
+        .unwrap_or_else(|_| panic!("missing digest delivery: {:?}", wake_diagnostics(&audit)))
+        .text,
         "Unowned issue #17 waits for an owner; octocat can help."
     );
     assert_space_read(&audit, "gh.issue.list", "probe", root.id());
@@ -299,7 +318,12 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             .post(container, "<@udekopon> remind this conversation")
             .await
             .unwrap();
-        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, "Set.");
+        assert_eq!(
+            root.thread().next_from("udekopon", WAIT).await.text,
+            "Set.",
+            "{action} in {container}: {:?}",
+            wake_diagnostics(&audit)
+        );
         let personal = (container != "cteam").then(|| fixture.tool_result("personal-list"));
         let directory = fixture.shutdown().await;
         let mut rows = stored(directory.path());
@@ -324,7 +348,16 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
         )
         .await;
         assert_eq!(
-            root.thread().next_from("udekopon", WAIT).await.text,
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                root.thread().next_from("udekopon", WAIT)
+            )
+            .await
+            .unwrap_or_else(|_| panic!(
+                "missing {action} delivery in {container}: {:?}",
+                wake_diagnostics(&audit)
+            ))
+            .text,
             "Fresh."
         );
         if container == "cteam" {
@@ -393,7 +426,22 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
         cancels,
         final_answer("Cancelled."),
     ]);
-    let fixture = boot_digests(&chat, temporary(), responses, vec![], None).await;
+    let fixture = boot_with(
+        temporary(),
+        responses,
+        None,
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            wakes: Some(vec![]),
+            // Each of the four turns can still hold its session permit after its reply is visible.
+            max_concurrent_sessions: Some(4),
+            ..Timing::default()
+        },
+    )
+    .await;
     let server = chat.server("acme");
     let root = server
         .user("ualice")
@@ -619,18 +667,25 @@ async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon()
         root.thread().next_from("udekopon", WAIT).await.text,
         "The horizon remains fixed."
     );
-    for reason in ["not-found", "mapped-channel-required"] {
+    for call in ["cancel-self", "renew-self"] {
         assert_eq!(
-            audit
-                .capture
-                .events_where(
-                    "dekopon_agent",
-                    &[("audit.event", "agent.wake.refused"), ("reason", reason)]
-                )
-                .len(),
-            1
+            fixture.tool_result(call),
+            "That wake action is not authorized."
         );
     }
+    assert_eq!(
+        audit
+            .capture
+            .events_where(
+                "dekopon_agent",
+                &[
+                    ("audit.event", "agent.wake.refused"),
+                    ("reason", "not-authorized")
+                ]
+            )
+            .len(),
+        2
+    );
     let directory = fixture.shutdown().await;
     let rows = stored(directory.path());
     assert_eq!(rows.len(), 1);
@@ -726,7 +781,16 @@ async fn a_queued_digest_is_dropped_when_a_reload_disables_wakes_or_changes_its_
         let path = fixture.directory.path().join("dekopon-gatewayd.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         match change {
-            QueuedDigestReload::WakesDisabled => config["routes"][0]["wakes"] = json!(false),
+            QueuedDigestReload::WakesDisabled => {
+                let policies = fixture.directory.path().join("policies.cedar");
+                let mut text = fs::read_to_string(&policies).unwrap();
+                text.push_str(
+                    r#"
+@id("revoke-wake-delivery")
+forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource);"#,
+                );
+                write_owner_only(&policies, text.as_bytes());
+            }
             QueuedDigestReload::AgentChanged => {
                 let agent = "replacement-agent";
                 write_owner_only(

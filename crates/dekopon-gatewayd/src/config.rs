@@ -356,6 +356,7 @@ impl Default for ResolvedLiveness {
 pub struct GatewaydConfig {
     pub api_version: ConfigApiVersion,
     pub catalog_path: PathBuf,
+    pub system_instructions: Option<String>,
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
@@ -762,7 +763,13 @@ pub struct RouteLimits {
     #[serde(default)]
     pub script_timeout_ms: Option<u64>,
     #[serde(default)]
-    pub job_timeout_ms: Option<u64>,
+    pub background_job_max_runtime_ms: Option<u64>,
+    #[serde(
+        default,
+        rename = "jobTimeoutMs",
+        deserialize_with = "refuse_job_timeout"
+    )]
+    _retired_job_timeout: (),
 }
 
 impl Default for RouteLimits {
@@ -772,7 +779,8 @@ impl Default for RouteLimits {
             max_capability_calls: DEFAULT_MAX_CAPABILITY_CALLS,
             max_duration_ms: None,
             script_timeout_ms: None,
-            job_timeout_ms: None,
+            background_job_max_runtime_ms: None,
+            _retired_job_timeout: (),
         }
     }
 }
@@ -783,6 +791,13 @@ impl RouteLimits {
             Some(milliseconds) => Duration::from_millis(milliseconds),
             None => DEFAULT_MAX_DURATION,
         }
+    }
+
+    pub(crate) const fn background_job_max_runtime(self) -> Duration {
+        Duration::from_millis(match self.background_job_max_runtime_ms {
+            Some(milliseconds) => milliseconds,
+            None => 300_000,
+        })
     }
 
     #[must_use]
@@ -879,22 +894,28 @@ const fn default_conversation_max_turns() -> usize {
 // One week matches how long WhatsApp keeps an inbound media id, so recalled photos stay fetchable.
 pub const DEFAULT_FORGET_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct AmbientConfig {
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MessageTriggerConfig {
+    #[serde(rename = "match")]
+    pattern: String,
     #[serde(default)]
-    pub(crate) pull_request_links: bool,
+    instructions: Option<String>,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent authored route switches are optional and retain their wire booleans"
-)]
+#[derive(Clone, Debug)]
+pub(crate) struct MessageTrigger {
+    pub(crate) pattern: regex::Regex,
+    pub(crate) instructions: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
     #[serde(default)]
-    pub(crate) ambient: AmbientConfig,
+    pub(crate) trigger: Option<MessageTriggerConfig>,
+    #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
+    _retired_ambient: (),
     pub transport: String,
     pub conversation: ConversationMatchConfig,
     #[serde(default, deserialize_with = "github_events_present")]
@@ -916,24 +937,32 @@ pub struct RouteConfig {
         deserialize_with = "refuse_chat_asset_inputs"
     )]
     _retired_chat_asset_inputs: (),
-    #[serde(default)]
-    pub inspect_agent_config: bool,
+    #[serde(
+        default,
+        rename = "inspectAgentConfig",
+        deserialize_with = "refuse_inspection"
+    )]
+    _retired_inspection: (),
     #[serde(default)]
     pub limits: RouteLimits,
     #[serde(default)]
     pub(crate) progress_detail: ProgressDetail,
     #[serde(default)]
     pub(crate) steering: Steering,
-    #[serde(default)]
-    pub(crate) progress_notes: bool,
+    #[serde(
+        default,
+        rename = "progressNotes",
+        deserialize_with = "refuse_progress_notes"
+    )]
+    _retired_progress_notes: (),
     #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default, deserialize_with = "null_as_default")]
     pub indicators: LivenessOverride,
-    #[serde(default)]
-    pub wakes: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub follow: bool,
+    #[serde(default, rename = "wakes", deserialize_with = "refuse_route_wakes")]
+    _retired_wakes: (),
+    #[serde(default, rename = "follow", deserialize_with = "refuse_follow")]
+    _retired_follow: (),
 }
 
 pub use dekopon_core::github::GithubEventName as GithubEvent;
@@ -969,28 +998,21 @@ impl MemoryPolicy {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "resolved route preserves independent authored switches"
-)]
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
-    pub(crate) ambient: AmbientConfig,
+    pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
     pub conversation: ConversationMatch,
     pub subjects: Option<Vec<Subject>>,
     pub agent: AgentId,
     pub model: Option<String>,
-    pub inspect_agent_config: bool,
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
-    pub(crate) progress_notes: bool,
     pub memory: MemoryPolicy,
     pub memory_knobs: Option<MemoryKnobs>,
     pub(crate) indicators: BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
-    pub wakes: bool,
     pub follow: bool,
 }
 
@@ -1000,9 +1022,18 @@ pub struct WakesConfig {
     #[serde(default = "default_wake_max_per_subject")]
     pub max_per_subject: usize,
     #[serde(default = "default_wake_min_interval_ms")]
+    #[serde(rename = "minWatchIntervalMs")]
     pub min_interval_ms: u64,
+    #[serde(
+        default,
+        rename = "minIntervalMs",
+        deserialize_with = "refuse_wake_interval"
+    )]
+    _retired_wake_interval: (),
     #[serde(default = "default_wake_max_horizon_ms")]
     pub max_horizon_ms: u64,
+    #[serde(default)]
+    pub watch_probe_max_runtime_ms: Option<u64>,
     #[serde(default = "default_max_subscriptions_per_agent")]
     pub max_subscriptions_per_agent: usize,
     #[serde(default = "default_subscription_expiry_ms")]
@@ -1033,6 +1064,7 @@ const fn default_wake_max_horizon_ms() -> u64 {
 pub struct WakeBounds {
     pub max_per_subject: usize,
     pub min_interval: Duration,
+    pub watch_probe_max_runtime: Duration,
     pub max_horizon: Duration,
     pub max_subscriptions_per_agent: usize,
     pub subscription_expiry: Duration,
@@ -1043,6 +1075,9 @@ impl Default for WakeBounds {
         Self {
             max_per_subject: default_wake_max_per_subject(),
             min_interval: Duration::from_millis(default_wake_min_interval_ms()),
+            watch_probe_max_runtime: Duration::from_millis(
+                DEFAULT_SCRIPT_TIMEOUT_MS.min(default_wake_min_interval_ms()),
+            ),
             max_horizon: Duration::from_millis(default_wake_max_horizon_ms()),
             max_subscriptions_per_agent: default_max_subscriptions_per_agent(),
             subscription_expiry: Duration::from_millis(default_subscription_expiry_ms()),
@@ -1217,6 +1252,7 @@ pub struct ResolvedConfig {
     pub(crate) service: InProcess,
     pub source: PathBuf,
     pub catalog_path: PathBuf,
+    pub system_instructions: Option<String>,
     pub broker: ResolvedBroker,
     pub transports: Vec<TransportConfig>,
     pub models: Vec<ModelConfig>,
@@ -1641,6 +1677,7 @@ impl GatewaySources {
             ("models", "models"),
             ("extraCABundles", "extraCABundles"),
             ("routes", "routes"),
+            ("systemInstructions", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -1681,16 +1718,21 @@ impl GatewaySources {
             }
             match category {
                 "models" | "routes" | "stopWords" | "catalog" | "extraCABundles" | "probe" => {
-                    changes.swap.push(category)
+                    if !changes.swap.contains(&category) {
+                        changes.swap.push(category);
+                    }
                 }
                 "transports" | "sessions" => {
-                    let (resident_before, indicators_before) = split_indicators(before, category);
-                    let (resident_after, indicators_after) = split_indicators(after, category);
-                    if resident_before != resident_after {
+                    let before = split_reload_fields(before, category);
+                    let after = split_reload_fields(after, category);
+                    if before.resident != after.resident {
                         changes.restart_required.push(category);
                     }
-                    if indicators_before != indicators_after {
+                    if before.indicators != after.indicators {
                         changes.swap.push("indicators");
+                    }
+                    if before.journal_projection != after.journal_projection {
+                        changes.swap.push("journalProjection");
                     }
                 }
                 "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
@@ -1711,6 +1753,39 @@ impl GatewaySources {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn journal_projection_changes_reload_without_restarting_session_infrastructure() {
+    let snapshot = |yaml: &str| GatewaySources {
+        config: SourceSnapshot(BTreeMap::from([(
+            PathBuf::from("gateway.yaml"),
+            yaml.as_bytes().to_owned(),
+        )])),
+        catalog: SourceSnapshot(BTreeMap::new()),
+        ca_bundles: BTreeMap::new(),
+    };
+    let default = snapshot("sessions: {maxJobs: 2}");
+    let native = snapshot("sessions: {maxJobs: 2, memory: {journalProjection: nativeOnly}}");
+    let ladder = snapshot("sessions: {maxJobs: 2, memory: {journalProjection: ladder}}");
+    let other = snapshot("sessions: {maxJobs: 3, memory: {journalProjection: nativeOnly}}");
+    assert_eq!(
+        default.changes(&native).unwrap().swap,
+        ["journalProjection"]
+    );
+    assert!(
+        default
+            .changes(&native)
+            .unwrap()
+            .restart_required
+            .is_empty()
+    );
+    assert!(default.changes(&ladder).unwrap().swap.is_empty());
+    assert_eq!(
+        native.changes(&other).unwrap().restart_required,
+        ["sessions"]
+    );
+}
+
 fn effective_value<'a>(
     mapping: &'a serde_yaml::Mapping,
     key: &str,
@@ -1718,23 +1793,27 @@ fn effective_value<'a>(
     mapping.get(key).filter(|value| !value.is_null())
 }
 
-fn split_indicators(
-    value: Option<&serde_yaml::Value>,
-    category: &str,
-) -> (Option<serde_yaml::Value>, Option<serde_yaml::Value>) {
+#[derive(Default)]
+struct ReloadFields {
+    resident: Option<serde_yaml::Value>,
+    indicators: Option<serde_yaml::Value>,
+    journal_projection: Option<serde_yaml::Value>,
+}
+
+fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> ReloadFields {
     let Some(value) = value else {
-        return if category == "sessions" {
-            (
-                Some(serde_yaml::Value::Mapping(serde_yaml::Mapping::new())),
-                None,
-            )
-        } else {
-            (None, None)
+        return ReloadFields {
+            resident: (category == "sessions")
+                .then(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new())),
+            ..ReloadFields::default()
         };
     };
     if category == "sessions" {
         let Some(mapping) = value.as_mapping() else {
-            return (Some(value.clone()), None);
+            return ReloadFields {
+                resident: Some(value.clone()),
+                ..ReloadFields::default()
+            };
         };
         let mut resident = mapping.clone();
         let indicators = resident
@@ -1747,10 +1826,30 @@ fn split_indicators(
         {
             resident.remove("maxConcurrent");
         }
-        return (Some(serde_yaml::Value::Mapping(resident)), indicators);
+        let mut projection = None;
+        if let Some(memory) = resident
+            .get_mut("memory")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+        {
+            projection = memory.remove("journalProjection").filter(|value| {
+                !value.is_null()
+                    && value.as_str() != Some(memory::JournalProjection::default().as_str())
+            });
+            if memory.is_empty() {
+                resident.remove("memory");
+            }
+        }
+        return ReloadFields {
+            resident: Some(serde_yaml::Value::Mapping(resident)),
+            indicators,
+            journal_projection: projection,
+        };
     }
     let Some(items) = value.as_sequence() else {
-        return (Some(value.clone()), None);
+        return ReloadFields {
+            resident: Some(value.clone()),
+            ..ReloadFields::default()
+        };
     };
     let mut resident = items.clone();
     let mut indicators = Vec::new();
@@ -1763,10 +1862,11 @@ fn split_indicators(
             );
         }
     }
-    (
-        Some(serde_yaml::Value::Sequence(resident)),
-        Some(serde_yaml::Value::Sequence(indicators)),
-    )
+    ReloadFields {
+        resident: Some(serde_yaml::Value::Sequence(resident)),
+        indicators: Some(serde_yaml::Value::Sequence(indicators)),
+        ..ReloadFields::default()
+    }
 }
 
 pub(crate) fn merged_mapping(
@@ -2604,9 +2704,6 @@ fn resolve_with_service(
         if github_route && !matches!(route.memory, MemoryConfig::OneShot { .. }) {
             problems.push(ConfigProblem::GithubRequiresOneShot { route: index });
         }
-        if route.progress_notes && route.progress_detail == ProgressDetail::Off {
-            problems.push(ConfigProblem::ProgressNotesWithoutDetail { route: index });
-        }
         let mut indicators = BTreeMap::new();
         if let Some(transport) = transports.iter().find(|t| t.name() == route.transport) {
             for kind in [
@@ -2640,36 +2737,36 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
-        if route.ambient.pull_request_links {
+        let trigger = route.trigger.and_then(|trigger| {
             let slack = transports.iter().any(|transport| {
                 matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
             });
             if !slack
-                || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
+                || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
+                    if kinds.contains(&ConversationKind::Channel)
+                        && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
             {
-                problems.push(ConfigProblem::UnsupportedPullRequestLinksRoute { route: index });
+                problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            if !route.follow {
-                problems.push(ConfigProblem::PullRequestLinksWithoutFollow { route: index });
+            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+                Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
+                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                }
+                Ok(_) => {
+                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    None
+                }
+                Err(error) => {
+                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    None
+                }
             }
-        }
-        if route.follow {
-            if config.sessions.journal.is_none() {
-                problems.push(ConfigProblem::FollowWithoutJournal { route: index });
-            }
-            let supported = transports.iter().any(|transport| {
-                let slack = matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport);
-                let discord = matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport);
-                (slack || discord) && matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds) if !kinds.is_empty() && kinds.iter().all(|kind| match kind {
-                    ConversationKind::Channel | ConversationKind::Thread => true,
-                    ConversationKind::GroupDirectMessage => slack,
-                    ConversationKind::DirectMessage => false,
-                }))
-            });
-            if !supported {
-                problems.push(ConfigProblem::UnsupportedFollowRoute { route: index });
-            }
-        }
+        });
+        // This is a transport precondition, not agent authorization.
+        let follow = config.sessions.journal.is_some() && transports.iter().any(|transport| {
+            matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
+                || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
+        });
         let direct_message_only = conversation.kind
             == ConversationKindMatch::Kinds(vec![ConversationKind::DirectMessage]);
         if route.subjects.is_some() && !direct_message_only {
@@ -2729,7 +2826,7 @@ fn resolve_with_service(
                 agent: route.agent.to_string(),
             });
         }
-        match route.limits.job_timeout_ms {
+        match route.limits.background_job_max_runtime_ms {
             Some(0) => problems.push(ConfigProblem::InvalidJobTimeout {
                 agent: route.agent.to_string(),
             }),
@@ -2785,6 +2882,7 @@ fn resolve_with_service(
                 });
                 if journaled && max_turns > 0 {
                     match resolve_knobs(&KnobInputs {
+                        journal_projection: config.sessions.memory.journal_projection,
                         route: &KnobOverrides {
                             hot_turns,
                             summaries,
@@ -2871,22 +2969,6 @@ fn resolve_with_service(
                 })
             }
         };
-        if route.wakes {
-            match &config.sessions.wakes {
-                None => problems.push(ConfigProblem::WakesWithoutStore { route: index }),
-                Some(wakes) => {
-                    if let Some(script_timeout_ms) = route.limits.script_timeout_ms
-                        && script_timeout_ms >= wakes.min_interval_ms
-                    {
-                        problems.push(ConfigProblem::WakeIntervalWithinScriptTimeout {
-                            route: index,
-                            min_interval_ms: wakes.min_interval_ms,
-                            script_timeout_ms,
-                        });
-                    }
-                }
-            }
-        }
         routes.push(ResolvedRoute {
             transport: route.transport,
             github_events: route.github_events,
@@ -2894,17 +2976,14 @@ fn resolve_with_service(
             subjects: route.subjects,
             agent: route.agent,
             model: route.model,
-            inspect_agent_config: route.inspect_agent_config,
             limits: route.limits,
             progress_detail: route.progress_detail,
             steering: route.steering,
-            progress_notes: route.progress_notes,
             memory,
             memory_knobs,
             indicators,
-            wakes: route.wakes,
-            follow: route.follow,
-            ambient: route.ambient,
+            follow,
+            trigger,
         });
     }
 
@@ -2935,6 +3014,7 @@ fn resolve_with_service(
     let wakes = config.sessions.wakes.as_ref().map(|wakes| {
         if wakes.max_per_subject == 0
             || wakes.min_interval_ms == 0
+            || wakes.watch_probe_max_runtime_ms == Some(0)
             || wakes.max_horizon_ms == 0
             || wakes.max_subscriptions_per_agent == 0
             || wakes.subscription_expiry_ms == 0
@@ -2945,6 +3025,12 @@ fn resolve_with_service(
             bounds: WakeBounds {
                 max_per_subject: wakes.max_per_subject,
                 min_interval: Duration::from_millis(wakes.min_interval_ms),
+                watch_probe_max_runtime: Duration::from_millis(
+                    wakes
+                        .watch_probe_max_runtime_ms
+                        .unwrap_or(DEFAULT_SCRIPT_TIMEOUT_MS)
+                        .min(wakes.min_interval_ms),
+                ),
                 max_horizon: Duration::from_millis(wakes.max_horizon_ms),
                 max_subscriptions_per_agent: wakes.max_subscriptions_per_agent,
                 subscription_expiry: Duration::from_millis(wakes.subscription_expiry_ms),
@@ -3055,6 +3141,7 @@ fn resolve_with_service(
                     .collect(),
                 source,
                 catalog_path: resolve_path(config.catalog_path),
+                system_instructions: config.system_instructions,
                 broker: ResolvedBroker {
                     socket_path,
                     server_uid: config.broker.server_uid.unwrap_or(current_uid),
@@ -3558,24 +3645,16 @@ pub enum ConfigProblem {
         field: &'static str,
         placeholder: String,
     },
-    #[error("routes[{route}]: follow needs sessions.journal")]
-    FollowWithoutJournal { route: usize },
     #[error(
-        "routes[{route}]: follow requires a Slack channel, thread, or group DM route or a Discord channel/thread route with messageContent enabled"
+        "routes[{route}]: trigger requires a Slack route that matches top-level channel messages"
     )]
-    UnsupportedFollowRoute { route: usize },
-    #[error("routes[{route}]: ambient.pullRequestLinks requires a Slack channel/thread route")]
-    UnsupportedPullRequestLinksRoute { route: usize },
-    #[error("routes[{route}]: ambient.pullRequestLinks requires follow: true and its journal")]
-    PullRequestLinksWithoutFollow { route: usize },
+    UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: invalid trigger.match: {reason}")]
+    InvalidMessageTrigger { route: usize, reason: String },
     #[error(
         "stopWords must not be empty and no word may be blank; omit the key to keep the default list"
     )]
     InvalidStopWords,
-    #[error(
-        "routes[{route}]: `progressNotes: true` needs a progress line, and `progressDetail: off` has none"
-    )]
-    ProgressNotesWithoutDetail { route: usize },
     #[error(
         "route for agent {agent:?} sets limits.maxDurationMs to 0, which cancels every session the instant it starts; omit it for no wall-clock bound"
     )]
@@ -3638,11 +3717,11 @@ pub enum ConfigProblem {
     )]
     InvalidMaxJobs,
     #[error(
-        "route for agent {agent:?} sets limits.jobTimeoutMs to 0, which ends every job the instant it starts; omit it to turn jobs off"
+        "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to 0, which ends every job the instant it starts"
     )]
     InvalidJobTimeout { agent: String },
     #[error(
-        "route for agent {agent:?} sets limits.jobTimeoutMs to {job_timeout_ms}, a deadline this host or its job records cannot represent"
+        "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to {job_timeout_ms}, a deadline this host or its job records cannot represent"
     )]
     UnrepresentableJobTimeout { agent: String, job_timeout_ms: u64 },
     #[error(
@@ -3681,20 +3760,10 @@ pub enum ConfigProblem {
         "sessions.maxConversations must be greater than zero; a zero ceiling evicts every conversation immediately and turns a persistent route into an expensive one-shot one"
     )]
     InvalidMaxConversations,
-    #[error("routes[{route}]: `wakes: true` needs `sessions.wakes`")]
-    WakesWithoutStore { route: usize },
     #[error(
-        "sessions.wakes.maxPerSubject, minIntervalMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
+        "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
-    #[error(
-        "routes[{route}]: sessions.wakes.minIntervalMs ({min_interval_ms}) must exceed the route's script timeout ({script_timeout_ms} ms), or one watch's checks could overlap"
-    )]
-    WakeIntervalWithinScriptTimeout {
-        route: usize,
-        min_interval_ms: u64,
-        script_timeout_ms: u64,
-    },
     #[error("routes[{route}]: `memory.recall: journal` needs `sessions.journal`")]
     JournalRecallWithoutJournal { route: usize },
     #[error(
@@ -3747,6 +3816,48 @@ pub(crate) fn render_problems<P: std::error::Error>(problems: &[P]) -> String {
         }
     }
     rendered
+}
+
+fn refuse_route_wakes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route wakes was removed; configure sessions.wakes and grant the required gateway-actions wake capabilities in Cedar",
+    ))
+}
+
+fn refuse_job_timeout<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "limits.jobTimeoutMs was renamed to backgroundJobMaxRuntimeMs; register and grant gateway-actions job capabilities in Cedar to enable jobs",
+    ))
+}
+
+fn refuse_inspection<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route inspectAgentConfig was removed; register and grant gateway-actions.inspect-agent-config in Cedar",
+    ))
+}
+
+fn refuse_progress_notes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route progressNotes was removed; register and grant gateway-actions.progress in Cedar",
+    ))
+}
+
+fn refuse_follow<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "route follow was removed; register the follow provider and grant stay and leave in Cedar",
+    ))
+}
+
+fn refuse_wake_interval<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "sessions.wakes.minIntervalMs was renamed to minWatchIntervalMs",
+    ))
+}
+
+fn refuse_ambient<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "ambient.pullRequestLinks was removed; use trigger.match and optional trigger.instructions",
+    ))
 }
 
 fn refuse_provider_attachments<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -4451,124 +4562,48 @@ routes:
     }
 
     #[test]
-    fn pull_request_links_require_slack_channel_kinds_and_existing_follow() {
+    fn message_trigger_compiles_without_follow_and_rejects_invalid_patterns() {
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let local = "transports:\n  - name: chat\n    kind: local\n    socketPath: dev.sock\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    follow: true\n    ambient: { pullRequestLinks: true }\n";
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
+        let config = resolved(&format!("{slack}{route}")).unwrap();
+        let trigger = config.routes[0].trigger.as_ref().unwrap();
+        assert!(trigger.pattern.is_match("please review-me"));
+        assert!(!trigger.pattern.is_match("ordinary chat"));
+        for invalid in ["(", ".*"] {
+            assert!(matches!(
+                resolved(&format!("{slack}{}", route.replace("review-me", invalid))),
+                Err(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p|
+                    matches!(p, super::ConfigProblem::InvalidMessageTrigger { route: 0, .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
         let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
+        let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n";
         assert!(
-            resolved(&format!("{journal}{slack}{route}"))
+            resolved(&format!("{journal}{discord}{route}"))
                 .unwrap()
                 .routes[0]
-                .ambient
-                .pull_request_links
+                .follow
         );
-        for (transport, route) in [
-            (local, route.to_owned()),
-            (slack, route.replace("channel, thread", "directMessage")),
-            (
-                slack,
-                route.replace("channel, thread", "groupDirectMessage"),
-            ),
-        ] {
-            assert!(
-                matches!(resolved(&format!("{journal}{transport}{route}")), Err(ConfigError::Invalid { problems, .. })
-                if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedPullRequestLinksRoute { route: 0 })))
-            );
-        }
-        assert!(
-            matches!(resolved(&format!("{slack}{}", route.replace("follow: true", "follow: false"))), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::PullRequestLinksWithoutFollow { route: 0 })))
-        );
-        assert!(
-            matches!(resolved(&format!("{slack}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 })))
-        );
+        assert!(!resolved(&format!("{discord}{route}")).unwrap().routes[0].follow);
         assert!(
             !resolved(&format!(
-                "{journal}{slack}{}",
-                route.replace("    ambient: { pullRequestLinks: true }\n", "")
-            ))
-            .unwrap()
-            .routes[0]
-                .ambient
-                .pull_request_links
-        );
-        assert!(matches!(
-            super::decode(
-                format!(
-                    "{PREAMBLE}{journal}{slack}{}",
-                    route.replace("pullRequestLinks: true", "pullRequestLinks: yes")
-                )
-                .as_bytes()
-            ),
-            Err(ConfigError::Decode { .. })
-        ));
-    }
-
-    #[test]
-    fn slack_follow_accepts_channels_threads_and_group_dms() {
-        let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
-        let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    follow: true\n";
-        assert!(
-            resolved(&format!("{journal}{slack}{route}"))
-                .unwrap()
-                .routes[0]
-                .follow
-        );
-        assert!(
-            resolved(&format!(
-                "{journal}{slack}{}",
-                route.replace("channel, thread", "groupDirectMessage")
+                "{journal}{}{route}",
+                discord.replace("true", "false")
             ))
             .unwrap()
             .routes[0]
                 .follow
         );
-        let error = resolved(&format!(
-            "{slack}{}",
-            route.replace("channel, thread", "directMessage")
-        ))
+        let error = super::decode(
+            format!("{PREAMBLE}{journal}{discord}{route}    follow: true\n").as_bytes(),
+        )
         .unwrap_err();
-        assert!(matches!(error, ConfigError::Invalid { problems, .. }
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 }))
-            && problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 }))));
-        let local = "transports:\n  - name: chat\n    kind: local\n    socketPath: dev.sock\n";
-        assert!(
-            matches!(resolved(&format!("{journal}{local}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
-        let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: false\n";
-        assert!(
-            matches!(resolved(&format!("{journal}{discord}{route}")), Err(ConfigError::Invalid { problems, .. })
-            if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
-    }
-
-    #[test]
-    fn follow_requires_a_durable_discord_channel_with_message_content() {
-        let route = "routes:\n  - transport: discord\n    conversation: { kind: [channel] }\n    agent: reviewer\n    follow: true\n";
-        let discord = "transports:\n  - name: discord\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
-        let error = resolved(&format!("{discord}{route}")).unwrap_err();
-        assert!(
-            matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::FollowWithoutJournal { route: 0 })))
-        );
-        let with_journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
-        let config = resolved(&format!("{with_journal}{discord}{route}")).unwrap();
-        assert!(config.routes[0].follow);
-        let disabled = route.replace("follow: true", "follow: null");
-        assert!(
-            !resolved(&format!("{with_journal}{discord}{disabled}"))
-                .unwrap()
-                .routes[0]
-                .follow
-        );
-        let dm = route.replace("channel", "directMessage");
-        let error = resolved(&format!("{with_journal}{discord}{dm}")).unwrap_err();
-        assert!(
-            matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-        );
+        assert!(dekopon_core::error_chain(&error).contains("grant stay and leave in Cedar"));
     }
 
     #[test]
@@ -5135,9 +5170,8 @@ routes:
     }
 
     #[test]
-    fn agent_config_inspection_is_offered_only_where_a_route_writes_true() {
-        let config = resolved(
-            "transports:\n\
+    fn retired_inspection_points_to_explicit_cedar_authorization() {
+        let document = "transports:\n\
              \x20 - name: dev\n\
              \x20   kind: local\n\
              \x20   socketPath: dev.sock\n\
@@ -5148,12 +5182,13 @@ routes:
              \x20 - transport: dev\n\
              \x20   conversation: { kind: [channel, thread] }\n\
              \x20   agent: reviewer\n\
-             \x20   inspectAgentConfig: true\n",
-        )
-        .expect("a well-formed configuration resolves");
-
-        assert!(!config.routes[0].inspect_agent_config);
-        assert!(config.routes[1].inspect_agent_config);
+             \x20   inspectAgentConfig: true\n";
+        let config = super::decode(format!("{PREAMBLE}{document}").as_bytes())
+            .expect_err("the retired setting must be migrated");
+        assert!(
+            dekopon_core::error_chain(&config)
+                .contains("grant gateway-actions.inspect-agent-config in Cedar")
+        );
     }
 
     #[test]

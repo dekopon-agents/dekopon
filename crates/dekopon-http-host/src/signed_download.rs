@@ -142,16 +142,10 @@ impl Destination {
                 Request {
                     method: "GET".to_owned(),
                     uri: uri.as_str().to_owned(),
-                    headers: vec![
-                        Header {
-                            name: "accept-encoding".to_owned(),
-                            value: b"identity".to_vec(),
-                        },
-                        Header {
-                            name: "user-agent".to_owned(),
-                            value: b"dekopon".to_vec(),
-                        },
-                    ],
+                    headers: vec![Header {
+                        name: "accept-encoding".to_owned(),
+                        value: b"identity".to_vec(),
+                    }],
                     body: vec![],
                 },
                 &grant,
@@ -397,10 +391,7 @@ impl BufferedHttpClient {
                 Request {
                     method: "GET".to_owned(),
                     uri: api_uri,
-                    headers: vec![Header {
-                        name: "user-agent".to_owned(),
-                        value: b"dekopon".to_vec(),
-                    }],
+                    headers: vec![],
                     body: vec![],
                 },
                 super::ResponseMetadata::SignedDownload,
@@ -1211,6 +1202,8 @@ mod tests {
             assert!(!request.contains(secret));
             assert!(!request.contains("cookie:"));
             assert!(!request.contains("traceparent:"));
+            assert!(request.contains(&format!("\r\nuser-agent: {}\r\n", crate::USER_AGENT_SUFFIX)));
+            assert_eq!(request.matches("user-agent:").count(), 1);
         }
         assert_eq!(
             parent.storage_get(&mut target, 0, 0).await.err(),
@@ -1412,7 +1405,8 @@ mod tests {
             assert_eq!(parent.evidence.len(), 1);
             let request = String::from_utf8(server.await.unwrap()).unwrap();
             assert!(request.contains(secret));
-            assert!(request.to_ascii_lowercase().contains("user-agent: dekopon"));
+            assert!(request.contains(&format!("\r\nuser-agent: {}\r\n", crate::USER_AGENT_SUFFIX)));
+            assert_eq!(request.matches("user-agent:").count(), 1);
             assert!(request.starts_with("GET /repos/owner/repo/actions/jobs/1/logs HTTP/1.1"));
         }
         for status in [403, 404, 410] {
@@ -1849,7 +1843,7 @@ mod tests {
         );
         headers.insert(
             "user-agent",
-            reqwest::header::HeaderValue::from_static("dekopon"),
+            reqwest::header::HeaderValue::from_static(crate::USER_AGENT_SUFFIX),
         );
         (
             Destination {

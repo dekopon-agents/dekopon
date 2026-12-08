@@ -938,45 +938,12 @@ async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
 }
 
 #[tokio::test]
-async fn progress_notes_default_off_and_bind_only_when_enabled() {
+async fn obsolete_progress_notes_points_to_cedar() {
     let directory = temporary();
-    for enabled in [false, true] {
-        let mut document = document(directory.path());
-        if enabled {
-            document["routes"][0]["progressNotes"] = json!(true);
-        }
-        let resolved = load(directory.path(), &document).await.unwrap();
-        assert_eq!(resolved.routes[0].progress_notes, enabled);
-        let routes = RoutingTable::bind(&resolved, &catalog(true, Some("reasoning"))).unwrap();
-        assert_eq!(
-            routes.route(&message("hello")).unwrap().progress_notes,
-            enabled
-        );
-    }
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!("yes");
-    assert!(matches!(
-        load(directory.path(), &document).await,
-        Err(ConfigError::Decode { .. })
-    ));
-}
-
-#[tokio::test]
-async fn progress_notes_without_detail_reports_every_conflicting_route() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["progressNotes"] = json!(true);
-    document["routes"][0]["progressDetail"] = json!("off");
-    let route = document["routes"][0].clone();
-    document["routes"].as_array_mut().unwrap().push(route);
-    let Err(ConfigError::Invalid { problems, .. }) = load(directory.path(), &document).await else {
-        panic!("both note/detail conflicts must be refused");
-    };
-    for index in 0..2 {
-        assert!(problems.iter().any(|problem| matches!(
-            problem, crate::config::ConfigProblem::ProgressNotesWithoutDetail { route } if *route == index
-        )));
-    }
+    let mut doc = document(directory.path());
+    doc["routes"][0]["progressNotes"] = json!(true);
+    let error = load(directory.path(), &doc).await.unwrap_err();
+    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
 }
 
 #[tokio::test]
@@ -2471,54 +2438,40 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
 }
 
 #[tokio::test]
-async fn a_wake_interval_can_be_shorter_than_the_default_script_timeout() {
+async fn foreground_script_and_job_deadlines_do_not_set_the_watch_probe_deadline() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 1000});
-    load(directory.path(), &config).await.unwrap();
+    config["routes"][0]["limits"] = json!({
+        "scriptTimeoutMs": 330_000,
+        "backgroundJobMaxRuntimeMs": 600_000
+    });
+    config["sessions"]["wakes"] = json!({
+        "minWatchIntervalMs": 1000,
+        "watchProbeMaxRuntimeMs": 800
+    });
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(800)
+    );
+
+    config["sessions"]["wakes"]["watchProbeMaxRuntimeMs"] = json!(2000);
+    let loaded = load(directory.path(), &config).await.unwrap();
+    assert_eq!(
+        loaded.wakes.unwrap().bounds.watch_probe_max_runtime,
+        Duration::from_millis(1000)
+    );
 }
 
 #[tokio::test]
-async fn a_wake_interval_shorter_than_an_explicit_script_timeout_is_refused() {
+async fn the_retired_wake_flag_points_operators_to_cedar() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["routes"][0]["limits"] = json!({"scriptTimeoutMs": 330_000});
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 300_000});
+    config["routes"][0]["wakes"] = json!(false);
     let error = load(directory.path(), &config).await.unwrap_err();
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::WakeIntervalWithinScriptTimeout {
-            route: 0,
-            min_interval_ms: 300_000,
-            script_timeout_ms: 330_000
-        }
-    )));
-}
-
-#[tokio::test]
-async fn a_wake_store_interval_must_exceed_the_routed_script_timeout() {
-    let directory = temporary();
-    let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(true);
-    config["routes"][0]["limits"]["scriptTimeoutMs"] = json!(300_000);
-    config["sessions"]["wakes"] = json!({"minIntervalMs": 300_000});
-    let error = load(directory.path(), &config)
-        .await
-        .expect_err("equal intervals overlap");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::WakeIntervalWithinScriptTimeout {
-            route: 0,
-            min_interval_ms: 300_000,
-            script_timeout_ms: 300_000
-        }
-    )));
-    config["sessions"]["wakes"]["minIntervalMs"] = json!(360_000);
-    load(directory.path(), &config)
-        .await
-        .expect("longer interval loads");
+    assert!(
+        dekopon_core::error_chain(&error).contains("gateway-actions wake capabilities in Cedar")
+    );
 }
 
 #[tokio::test]
@@ -2687,9 +2640,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
             "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
-        (json!({"/routes/0/wakes": true}), |problem| {
-            matches!(problem, ConfigProblem::WakesWithoutStore { .. })
-        }),
         (
             json!({"/sessions": {"wakes": {"maxPerSubject": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
@@ -2697,16 +2647,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         (
             json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
-        ),
-        (
-            json!({"/sessions": {"wakes": {"minIntervalMs": 1000}},
-            "/routes/0/wakes": true, "/routes/0/limits": {"scriptTimeoutMs": 30_000}}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::WakeIntervalWithinScriptTimeout { .. }
-                )
-            },
         ),
         (
             json!({"/routes/0/memory": {"mode": "persistent", "idleTimeoutMs": 0}}),
@@ -2810,8 +2750,8 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     let mut document = document(directory.path());
     let mut second = document["routes"][0].clone();
     second["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 0});
-    second["limits"] = json!({"jobTimeoutMs": u64::MAX});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 0});
+    second["limits"] = json!({"backgroundJobMaxRuntimeMs": u64::MAX});
     document["routes"]
         .as_array_mut()
         .expect("routes")
@@ -2840,15 +2780,18 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
     assert!(
         error
             .to_string()
-            .contains("limits.jobTimeoutMs to 18446744073709551615")
+            .contains("limits.backgroundJobMaxRuntimeMs to 18446744073709551615")
     );
 
     let mut document = self::document(directory.path());
-    document["routes"][0]["limits"] = json!({"jobTimeoutMs": 21_600_000});
+    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 21_600_000});
     let config = load(directory.path(), &document)
         .await
         .expect("a six-hour job deadline loads");
-    assert_eq!(config.routes[0].limits.job_timeout_ms, Some(21_600_000));
+    assert_eq!(
+        config.routes[0].limits.background_job_max_runtime_ms,
+        Some(21_600_000)
+    );
     assert_eq!(config.sessions.max_jobs, crate::config::DEFAULT_MAX_JOBS);
 }
 
@@ -3502,6 +3445,24 @@ async fn resolved(directory: &Path, document: &Value) -> crate::ResolvedConfig {
     load(directory, document)
         .await
         .expect("configuration resolves")
+}
+
+#[tokio::test]
+async fn gateway_instructions_precede_agent_instructions() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    for (shared, expected) in [
+        (Value::Null, "Answer briefly and never claim authority."),
+        (
+            json!("Batch commands."),
+            "Batch commands.\n\nAnswer briefly and never claim authority.",
+        ),
+    ] {
+        doc["systemInstructions"] = shared;
+        let config = resolved(directory.path(), &doc).await;
+        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        assert_eq!(routes.routes()[0].instructions.as_deref(), Some(expected));
+    }
 }
 
 #[tokio::test]
@@ -4579,13 +4540,61 @@ async fn stub_broker_assets(
     directory: &Path,
     responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
 ) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(directory, responses, &[]).await
+}
+
+pub(super) const FIXTURE_JOB_ACTIONS: &[&str] = &[
+    "gateway-actions.start-job",
+    "gateway-actions.start-read-only-probe-job",
+    "gateway-actions.list-jobs",
+    "gateway-actions.wait-jobs",
+    "gateway-actions.cancel-job",
+];
+pub(super) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
+    "gateway-actions.schedule-wake",
+    "gateway-actions.watch",
+    "gateway-actions.schedule-digest",
+    "gateway-actions.list-wakes",
+    "gateway-actions.cancel-wake",
+    "gateway-actions.list-subscriptions",
+    "gateway-actions.cancel-subscription",
+    "gateway-actions.check-watch",
+    "gateway-actions.deliver-wake",
+];
+
+#[allow(
+    clippy::let_underscore_must_use,
+    reason = "closed test sockets signal failure to the caller"
+)]
+pub(super) async fn host_action_responses(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    stub_with_host_actions(
+        directory,
+        responses
+            .into_iter()
+            .map(|response| (response, vec![]))
+            .collect(),
+        actions,
+    )
+    .await
+}
+
+pub(super) async fn stub_with_host_actions(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure stub socket");
     let (observed, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut responses = responses.into_iter().collect();
-        while !VecDeque::is_empty(&responses) {
+        while !VecDeque::is_empty(&responses) || !actions.is_empty() {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
@@ -4596,14 +4605,33 @@ async fn stub_broker_assets(
             else {
                 return;
             };
-            let (response, descriptors) =
-                dekopon_test_support::next_broker_reply(&request, &mut responses).unwrap();
-            let _ = observed.send(request);
+            let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
+                if actions.iter().any(|action| action == invocation.capability.as_str()));
+            let (mut response, descriptors) = if authorization {
+                (
+                    ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+                    vec![],
+                )
+            } else {
+                let reply = dekopon_test_support::next_broker_reply(&request, &mut responses);
+                drop(observed.send(request));
+                let Some(reply) = reply else {
+                    return;
+                };
+                reply
+            };
+            if let dekopon_broker_protocol::BrokerResponse::Capabilities { capabilities, .. } =
+                &mut response.response
+            {
+                capabilities.extend(actions.iter().map(|action| capability(action)));
+            }
             use std::os::fd::AsFd;
             let passed: Vec<_> = descriptors.iter().map(AsFd::as_fd).collect();
-            let _ = stream
-                .write_frame(&response, &passed, FrameLimits::default())
-                .await;
+            drop(
+                stream
+                    .write_frame(&response, &passed, FrameLimits::default())
+                    .await,
+            );
         }
     });
     (
@@ -4685,23 +4713,20 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         instructions: Some("Answer briefly.".to_owned()),
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
-        inspect_agent_config: true,
         limits: PromptLimits {
             max_steps: 4,
             max_capability_calls: 8,
         },
         max_duration: None,
         script_timeout: Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS),
-        job_timeout: None,
+        background_job_max_runtime: Duration::from_secs(300),
         progress_detail: ProgressDetail::Plain,
         steering: crate::config::Steering::Abort,
-        progress_notes: false,
         memory: MemoryPolicy::OneShot,
         memory_knobs: None,
         indicators: fixture_liveness(),
-        wakes: false,
         follow: false,
-        ambient: crate::config::AmbientConfig::default(),
+        trigger: None,
     }
 }
 
@@ -4722,6 +4747,7 @@ fn persistent_route(model: ModelConfig, window: MemoryWindow) -> crate::routes::
 
 pub(crate) fn knobs(window: MemoryWindow) -> crate::config::MemoryKnobs {
     crate::config::MemoryKnobs {
+        journal_projection: crate::config::memory::JournalProjection::Ladder,
         hot_turns: std::num::NonZeroUsize::new(window.limits.max_turns.clamp(1, 10))
             .expect("positive hot window"),
         summaries: None,
@@ -4869,7 +4895,7 @@ fn message(text: &str) -> InboundMessage {
         control_text: None,
         slack_private_follow: false,
         slack_room_text: None,
-        pull_request_links: None,
+        trigger_instructions: None,
         transport: "dev".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Local,
         subject: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
@@ -4958,7 +4984,7 @@ fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
         control_text: None,
         slack_private_follow: false,
         slack_room_text: None,
-        pull_request_links: None,
+        trigger_instructions: None,
         transport: "scientist-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
         subject: dekopon_core::AttestedSubject::one(
@@ -6827,8 +6853,11 @@ async fn a_bound_route_carries_the_skills_its_agent_mounts() {
 async fn a_session_lists_mounted_skills_by_summary_and_reads_one_on_demand() {
     let directory = temporary();
     let skill = mounted_skill(directory.path(), "counting");
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([
         read_skill("counting"),
         inspect_agent_config(),
@@ -6987,11 +7016,53 @@ async fn a_session_with_no_assets_keeps_the_fetch_tool_on_every_turn_and_refuses
     assert_eq!(driver.replies(), ["There is nothing to look at."]);
 }
 
+fn inspection_responses(outcome: InvocationOutcome) -> Vec<ResponseEnvelope> {
+    let mut responses = listings(
+        1,
+        &[
+            "cli-probe.upper",
+            dekopon_agent::prompt::INSPECT_AGENT_CONFIG_CAPABILITY,
+        ],
+    );
+    responses.push(ResponseEnvelope::invocation(
+        record_result(outcome, None),
+        vec![],
+        vec![],
+        vec![],
+    ));
+    responses
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broker_refusal_prevents_config_disclosure_even_after_a_positive_listing() {
+    let directory = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Denied),
+    )
+    .await;
+    let models = ModelScript::new([inspect_agent_config(), answer("Unavailable.")]);
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route(model_config()),
+        message("inspect"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        "Configuration inspection is not authorized."
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_authorized_agent_can_inspect_its_credential_free_effective_configuration() {
     let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([
         inspect_agent_config(),
         answer("I have prepared the configuration table."),
@@ -7066,17 +7137,22 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
             attestation: Some(Attestation { scope: Some(_), .. })
         }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "meta inspection makes no broker call"
-    );
+    let request = observed
+        .recv()
+        .await
+        .expect("fresh broker invocation for inspection");
+    assert!(matches!(request.request, BrokerRequest::Invoke { .. }));
+    assert!(observed.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_scope_is_visible_in_effective_configuration_without_identity() {
     let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        inspection_responses(InvocationOutcome::Succeeded),
+    )
+    .await;
     let models = ModelScript::new([inspect_agent_config(), answer("Configured.")]);
     let driver = Arc::new(RecordingDriver::default());
 
@@ -7646,8 +7722,7 @@ fn group_turn(user: &str, ts: &str) -> InboundMessage {
 #[test]
 fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
     let gate = SessionGate::new(2);
-    let mut route = route(model_config());
-    route.job_timeout = Some(Duration::from_secs(60));
+    let route = route(model_config());
     let admit = |msg| {
         gate.admit(
             &route,
@@ -7674,8 +7749,7 @@ fn a_group_job_completion_from_another_root_queues_with_its_native_target() {
 #[test]
 fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
     let gate = SessionGate::new(1);
-    let mut owner = route(model_config());
-    owner.job_timeout = Some(Duration::from_secs(60));
+    let owner = route(model_config());
     let mut other = owner.clone();
     other.agent = "replacement".parse().unwrap();
     let admit =
@@ -7699,15 +7773,10 @@ fn a_job_completion_on_the_same_root_waits_for_its_own_agent() {
 
 #[test]
 fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
-    let mut original = route(model_config());
-    original.wakes = true;
-    original.job_timeout = Some(Duration::from_secs(60));
+    let original = route(model_config());
     let mut changed = original.clone();
     changed.agent = "replacement".parse().unwrap();
-    let mut disabled = original.clone();
-    disabled.wakes = false;
-    disabled.job_timeout = None;
-    for resolved in [changed, disabled] {
+    for resolved in [Some(changed), None] {
         let gate = SessionGate::new(1);
         let admit = |message| {
             gate.admit(
@@ -7734,7 +7803,7 @@ fn a_queued_group_job_or_wake_cannot_be_rebound_by_a_reload() {
         assert!(matches!(admit(wake), crate::session::Admit::Queued));
         assert!(
             holder
-                .next_or_release_resolving(|_, _| Some(resolved.clone()))
+                .next_or_release_resolving(|_, _| resolved.clone())
                 .is_none()
         );
     }
@@ -9903,7 +9972,6 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     document["routes"][0]["transport"] = json!("discord");
     document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["follow"] = json!(true);
     document["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -10003,7 +10071,6 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     config["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     config["routes"][0]["transport"] = json!("discord");
     config["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    config["routes"][0]["follow"] = json!(true);
     config["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &config).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -11239,6 +11306,140 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
             assert_eq!(posts.len(), 1);
             assert_eq!(posts[0]["text"], answer);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
+    const AUTHORED: &str = "Use the authored instructions.";
+    const UPDATED: &str = "Use the current authored instructions.";
+    const PRIVATE: &str = "Use this private instruction.";
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let open_store = || {
+        crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+            .unwrap()
+            .store
+    };
+    let owner = "alice".parse().unwrap();
+    let agent = "reviewer".parse().unwrap();
+    let patch = |store: &crate::store::DurableStore, value| {
+        store
+            .patch_settings(&owner, &agent, serde_json::from_value(value).unwrap())
+            .unwrap()
+    };
+    {
+        let store = open_store();
+        patch(&store, json!({"set": {"promptInstructions": PRIVATE}}));
+    }
+    let store = open_store();
+
+    let (broker, _) = stub_broker(
+        directory.path(),
+        principal_listings(&[
+            "alice", "bob", "alice", "alice", "alice", "alice", "alice", "alice", "alice",
+        ]),
+    )
+    .await;
+    let models = ModelScript::new((0..9).map(|_| answer("Done.")));
+    let driver = Arc::new(RecordingDriver::default());
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    runner.durable = Some(Arc::clone(&store));
+    let runner = Arc::new(runner);
+    let mut route = route(model_config());
+    route.instructions = Some(AUTHORED.to_owned());
+
+    let (dm, group, thread) = (
+        Some(ConversationKind::DirectMessage),
+        Some(ConversationKind::GroupDirectMessage),
+        None,
+    );
+    let cases = [
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u7abc", dm, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", thread, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", group, "reviewer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "writer", Some(AUTHORED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(PRIVATE), AUTHORED),
+        ("u9xyz", dm, "reviewer", None, AUTHORED),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
+        ("u9xyz", dm, "reviewer", Some(UPDATED), PRIVATE),
+    ];
+    for (index, (user, kind, bound, expected, excluded)) in cases.into_iter().enumerate() {
+        match index {
+            5 => {
+                let value = json!({"set":{"promptInstructions":false,"progressDetail":"off"}});
+                assert!(serde_json::from_value::<crate::settings::Patch>(value).is_err());
+                assert!(
+                    store
+                        .settings(&owner, &agent)
+                        .unwrap()
+                        .progress_detail()
+                        .is_none()
+                );
+            }
+            6 => {
+                patch(&store, json!({"set": {"promptInstructions":""}}));
+            }
+            7 => {
+                route.instructions = Some(UPDATED.to_owned());
+                patch(&store, json!({"reset": ["promptInstructions"]}));
+            }
+            8 => {
+                store
+                    .hold_for_test()
+                    .execute(
+                        "INSERT INTO personal_settings VALUES ('alice','reviewer',?1)",
+                        [r#"{"promptInstructions":true}"#],
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut message = owned_slack_message("Handle this.", false);
+        message.subject = dekopon_core::AttestedSubject::one(
+            format!("drn:slack:user:t0123abc:{user}").parse().unwrap(),
+        )
+        .unwrap();
+        if let Some(kind) = kind {
+            message.conversation.kind = kind;
+            message.conversation.id = format!(
+                "{}0123abc",
+                if kind == ConversationKind::DirectMessage {
+                    "d"
+                } else {
+                    "g"
+                }
+            );
+            message.reply = ReplyTarget::Slack {
+                channel: message.conversation.id.clone(),
+                thread_ts: message.conversation.thread.clone(),
+            };
+            message.thread_continuation = None;
+        }
+        let mut bound_route = route.clone();
+        bound_route.agent = bound.parse().unwrap();
+        run_session(
+            Arc::clone(&runner),
+            bound_route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let prompt = models.prompt(index);
+        let (role, content) = &prompt[0];
+        assert_eq!(role, "system");
+        if let Some(expected) = expected {
+            assert!(content.contains(expected), "request {index}: {content}");
+        }
+        assert!(!content.contains(excluded), "request {index}: {content}");
+        assert!(
+            content.contains("[gateway: 4 steps and 8 capability calls per message.]"),
+            "runtime guidance missing from {content}"
+        );
     }
 }
 
@@ -15933,7 +16134,25 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     let directory = temporary();
     let (broker, reached, release) = parked_broker(
         directory.path(),
-        vec![probe_listing(), upper_proposal("hi")],
+        vec![
+            ResponseEnvelope::capabilities(
+                vec![
+                    capability("gateway-actions.progress"),
+                    capability("probe.upper"),
+                ],
+                vec!["chat-progress".into(), "probe".into()],
+                BTreeMap::new(),
+            ),
+            ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed", "capability": "gateway-actions.progress",
+                    "input": {"text": "rendering the image", "eta": 40},
+                }))
+                .unwrap(),
+            ),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            upper_proposal("hi"),
+        ],
         ResponseEnvelope::invocation(
             record_result(InvocationOutcome::Succeeded, None),
             Vec::new(),
@@ -15943,16 +16162,17 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     )
     .await;
     let models = ModelScript::new([
-        script_call("progress \"rendering the image\" --eta 40; probe upper --text hi"),
+        script_call("chat-progress \"rendering the image\" --eta 40; probe upper --text hi"),
         answer("done"),
     ]);
     let runner = runner(broker, models, 4);
     let settings = LivenessSettings {
         mode: LivenessMode::Native,
-        progress: ProgressSurface::Message,
+        progress: ProgressSurface::Off,
         ..LivenessSettings::default()
     };
     let mut route = route(model_config());
+    route.progress_detail = ProgressDetail::Off;
     route.indicators.insert(
         ConversationKind::DirectMessage,
         Arc::new(ResolvedLiveness {
@@ -15960,7 +16180,6 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
             ..ResolvedLiveness::default()
         }),
     );
-    route.progress_notes = true;
     let socket_path = directory.path().join("notes.sock");
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
@@ -17003,7 +17222,6 @@ async fn a_route_that_withholds_self_inspection_offers_no_such_tool() {
     let models = ModelScript::new([answer("Nothing to show.")]);
     let driver = Arc::new(RecordingDriver::default());
     let route = crate::routes::BoundRoute {
-        inspect_agent_config: false,
         ..route(model_config())
     };
 
@@ -20426,7 +20644,7 @@ async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
 }
 
 #[tokio::test]
-async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
+async fn obsolete_route_follow_refuses_check_and_boot() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("chat.yaml");
@@ -20441,11 +20659,7 @@ async fn unsupported_and_non_durable_follow_refuses_check_and_boot() {
     let [problem] = report.problems.as_slice() else {
         panic!("expected one config refusal: {:?}", report.problems);
     };
-    assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })
-        if problems.iter().any(|p| matches!(p, ConfigProblem::FollowWithoutJournal { route: 0 }))
-        && problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedFollowRoute { route: 0 })))
-    );
+    assert!(dekopon_core::error_chain(problem).contains("grant stay and leave in Cedar"));
     assert_eq!(
         dekopon_core::error_chain(&boot),
         dekopon_core::error_chain(problem)
@@ -21095,8 +21309,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let mut document = document(root.path());
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["sessions"]["wakes"] = json!({"minIntervalMs":300_000});
-    document["routes"][0]["wakes"] = json!(true);
+    document["sessions"]["wakes"] = json!({"minWatchIntervalMs":300_000});
     let mut other_route = document["routes"][0].clone();
     other_route["agent"] = json!("other");
     other_route["conversation"]["ids"] = json!(["other"]);
@@ -23726,9 +23939,8 @@ impl SlackFollowFixture {
         let mut doc = document(directory.path());
         doc["routes"][0]["transport"] = json!("scientist-slack");
         doc["routes"][0]["conversation"] = json!({"kind": ["channel", "thread"]});
-        doc["routes"][0]["follow"] = json!(true);
         if enabled {
-            doc["routes"][0]["ambient"] = json!({"pullRequestLinks": true});
+            doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }
         doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
@@ -24352,6 +24564,83 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
     assert_eq!(driver.replies(), ["Bye."]);
     assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
     assert_eq!(*ownership.released.lock(), [claim]);
+    assert_eq!(
+        table.ticket(&key, SystemTime::now()),
+        crate::follow::FollowTicket::Absent
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim() {
+    let directory = temporary();
+    let leaving: AvailableCapability = serde_json::from_value(json!({
+        "provider": "dekopon-provider-follow",
+        "capability": {
+            "id": "dekopon-provider-follow.leave",
+            "description": "Leave the followed conversation",
+            "effect": "local-write", "risk": "Low",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }
+    }))
+    .expect("test-only provider declaration");
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::capabilities(vec![leaving], vec!["follow".into()], BTreeMap::new()),
+            ResponseEnvelope::command_run(serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "dekopon-provider-follow.leave", "input": {}
+            })).unwrap()),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([script_call("follow leave"), answer("Bye.")]);
+    let mut runner = Arc::into_inner(runner(broker, Arc::clone(&models), 4)).unwrap();
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut message = owned_slack_message("<@u0botbot> answer once and leave", false);
+    message.slack_private_follow = true;
+    let claim = message
+        .thread_continuation
+        .as_ref()
+        .expect("Agent claim")
+        .claim
+        .clone();
+    let key = crate::follow::follow_key(
+        &route.transport,
+        route.agent.as_str(),
+        &route.conversation,
+        &message.conversation.key(),
+    );
+    runner.follow = Some(Arc::clone(&table));
+    let ownership = Arc::new(RecordingThreadOwnership::default());
+    runner.thread_ownership.insert(
+        "scientist-slack".to_owned(),
+        Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
+    );
+    let driver = Arc::new(RecordingDriver::default());
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_session(
+            Arc::new(runner),
+            route,
+            message,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ),
+    )
+    .await
+    .expect("leave session completes");
+
+    assert_eq!(driver.replies(), ["Bye."]);
+    assert_eq!(*ownership.claimed.lock(), std::slice::from_ref(&claim));
+    assert_eq!(*ownership.revoked.lock(), [claim]);
+    assert!(ownership.released.lock().is_empty());
     assert_eq!(
         table.ticket(&key, SystemTime::now()),
         crate::follow::FollowTicket::Absent
