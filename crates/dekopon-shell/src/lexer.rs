@@ -10,6 +10,27 @@ pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
     pub offset: usize,
+    pub(crate) assignment: Option<UnsupportedAssignment>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnsupportedAssignment {
+    Append,
+    Element,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Position {
+    Command,
+    Argument,
+}
+
+#[derive(Clone, Copy)]
+enum Subscript {
+    None,
+    Closed,
+    Plus,
+    Assigned,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -135,6 +156,7 @@ pub(crate) enum LexError {
     CaseFallthrough,
     UnterminatedDoubleQuoted,
     UnterminatedHereBody,
+    UnterminatedSubscript,
 }
 
 impl std::fmt::Display for LexError {
@@ -180,6 +202,7 @@ impl std::fmt::Display for LexError {
             Self::CaseFallthrough => formatter.write_str("`;&` and `;;&` are not supported: a `case` clause here runs alone and never falls through to the next; end every clause with `;;`"),
             Self::UnterminatedDoubleQuoted => formatter.write_str("unterminated double-quoted string"),
             Self::UnterminatedHereBody => formatter.write_str("unterminated here-document"),
+            Self::UnterminatedSubscript => formatter.write_str("unterminated subscript: the script ended before the `]` that closes `name[`"),
         }
     }
 }
@@ -208,6 +231,26 @@ impl Enclosure {
     }
 }
 
+const COMMAND_PREFIX_WORDS: &[&str] = &["if", "then", "elif", "else", "do", "while", "until", "!"];
+
+fn assignment_word(parts: &[WordPart]) -> bool {
+    let Some(WordPart::Literal(first)) = parts.first() else {
+        return false;
+    };
+    first
+        .find('=')
+        .is_some_and(|equals| parser::is_valid_name(&first[..equals]))
+}
+
+fn append_assignment(parts: &[WordPart]) -> bool {
+    let Some(WordPart::Literal(first)) = parts.first() else {
+        return false;
+    };
+    first
+        .find("+=")
+        .is_some_and(|plus| parser::is_valid_name(&first[..plus]))
+}
+
 #[cfg(test)]
 pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     Lexer::new(source, crate::parser::depth::test_depth(), 1).run()
@@ -227,6 +270,11 @@ pub(crate) struct Lexer<'a> {
     pending_here_docs: Vec<PendingHereDoc>,
     pending_here_doc_close: Option<usize>,
     depth: parser::depth::Depth,
+    assignments: bool,
+    next_word: Position,
+    word_position: Position,
+    subscript_depth: usize,
+    subscript: Subscript,
 }
 
 impl<'a> Lexer<'a> {
@@ -245,6 +293,11 @@ impl<'a> Lexer<'a> {
             pending_here_docs: Vec::new(),
             pending_here_doc_close: None,
             depth,
+            assignments: true,
+            next_word: Position::Command,
+            word_position: Position::Argument,
+            subscript_depth: 0,
+            subscript: Subscript::None,
         }
     }
 
@@ -277,6 +330,25 @@ impl<'a> Lexer<'a> {
         while let Some((index, character)) = self.chars.next() {
             self.token_offset = index;
             match character {
+                ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '<' | '>' | '(' | ')'
+                    if self.subscript_depth > 0 =>
+                {
+                    if character == '\n' {
+                        self.line += 1;
+                    }
+                    self.push_literal(character);
+                }
+                '[' if self.subscript_depth > 0 || self.opens_subscript() => {
+                    self.subscript_depth += 1;
+                    self.push_literal(character);
+                }
+                ']' if self.subscript_depth > 0 => {
+                    self.push_literal(character);
+                    self.subscript_depth -= 1;
+                    if self.subscript_depth == 0 {
+                        self.subscript = Subscript::Closed;
+                    }
+                }
                 '\n' => {
                     self.finish_word();
                     self.push(TokenKind::Newline);
@@ -307,6 +379,12 @@ impl<'a> Lexer<'a> {
                 return Ok(self.tokens.pop_front());
             }
         }
+        if self.subscript_depth > 0 {
+            return Err(ParseError::lexical(
+                self.word_line,
+                LexError::UnterminatedSubscript,
+            ));
+        }
         self.finish_word();
         if let Some(pending) = self.pending_here_docs.first() {
             return Err(ParseError::lexical(
@@ -322,12 +400,45 @@ impl<'a> Lexer<'a> {
     fn push(&mut self, kind: TokenKind) {
         let line = self.line;
         let offset = self.token_offset;
-        self.tokens.push_back(Token { kind, line, offset });
+        self.next_word = match kind {
+            TokenKind::Pipe
+            | TokenKind::Semicolon
+            | TokenKind::DoubleSemicolon
+            | TokenKind::Newline
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Ampersand
+            | TokenKind::LeftParen
+            | TokenKind::RightParen
+            | TokenKind::LeftBrace => Position::Command,
+            TokenKind::Word(_)
+            | TokenKind::RightBrace
+            | TokenKind::Redirect { .. }
+            | TokenKind::Duplicate { .. }
+            | TokenKind::Less
+            | TokenKind::HereDoc(_)
+            | TokenKind::LessParen => Position::Argument,
+        };
+        self.tokens.push_back(Token {
+            kind,
+            line,
+            offset,
+            assignment: None,
+        });
     }
 
     fn push_literal(&mut self, character: char) {
         self.begin_word();
         self.literal.push(character);
+        if self.subscript_depth == 0 {
+            self.subscript = match (self.subscript, character) {
+                (Subscript::Closed | Subscript::Plus, '=') | (Subscript::Assigned, _) => {
+                    Subscript::Assigned
+                }
+                (Subscript::Closed, '+') => Subscript::Plus,
+                (Subscript::None | Subscript::Closed | Subscript::Plus, _) => Subscript::None,
+            };
+        }
     }
 
     fn begin_word(&mut self) {
@@ -335,7 +446,21 @@ impl<'a> Lexer<'a> {
             self.word_started = true;
             self.word_line = self.line;
             self.word_offset = self.token_offset;
+            self.word_position = if self.assignments {
+                self.next_word
+            } else {
+                Position::Argument
+            };
+            self.subscript = Subscript::None;
         }
+    }
+
+    // In command position bash reads `name[` through its matching `]` as one piece of the word,
+    // so a subscript's spaces, operators and newlines never become command syntax.
+    fn opens_subscript(&self) -> bool {
+        self.word_position == Position::Command
+            && self.parts.is_empty()
+            && parser::is_valid_name(&self.literal)
     }
 
     fn flush_literal(&mut self) {
@@ -349,6 +474,12 @@ impl<'a> Lexer<'a> {
         self.begin_word();
         self.flush_literal();
         self.parts.push(part);
+        if self.subscript_depth == 0 {
+            self.subscript = match self.subscript {
+                Subscript::Assigned => Subscript::Assigned,
+                Subscript::None | Subscript::Closed | Subscript::Plus => Subscript::None,
+            };
+        }
     }
 
     fn finish_word(&mut self) {
@@ -364,10 +495,30 @@ impl<'a> Lexer<'a> {
         }
         let line = self.word_line;
         self.word_started = false;
+        let assignment = match self.subscript {
+            Subscript::Assigned => Some(UnsupportedAssignment::Element),
+            Subscript::None | Subscript::Closed | Subscript::Plus => {
+                append_assignment(&parts).then_some(UnsupportedAssignment::Append)
+            }
+        }
+        .filter(|_| self.word_position == Position::Command);
+        let prefixes_command = match self.word_position {
+            Position::Command => assignment.is_some() || assignment_word(&parts),
+            Position::Argument => false,
+        } || matches!(
+            parts.as_slice(),
+            [WordPart::Literal(text)] if COMMAND_PREFIX_WORDS.contains(&text.as_str())
+        );
+        self.next_word = if prefixes_command {
+            Position::Command
+        } else {
+            Position::Argument
+        };
         self.tokens.push_back(Token {
             kind: TokenKind::Word(Word { parts }),
             line,
             offset: self.word_offset,
+            assignment,
         });
     }
 
@@ -523,10 +674,12 @@ impl<'a> Lexer<'a> {
         let (delimiter, expand) = self.read_here_doc_delimiter()?;
         let line = self.line;
         let token = self.tokens.len();
+        self.next_word = Position::Argument;
         self.tokens.push_back(Token {
             kind: TokenKind::HereDoc(Word { parts: Vec::new() }),
             line,
             offset: self.token_offset,
+            assignment: None,
         });
         self.pending_here_docs.push(PendingHereDoc {
             delimiter,
@@ -1024,7 +1177,8 @@ impl<'a> Lexer<'a> {
     }
 
     fn parameter_lexer<'b>(&self, source: &'b str, line: usize) -> Result<Lexer<'b>, ParseError> {
-        let lexer = Lexer::new(source, self.depth.parameter(line)?, self.line);
+        let mut lexer = Lexer::new(source, self.depth.parameter(line)?, self.line);
+        lexer.assignments = false;
         Ok(lexer)
     }
 

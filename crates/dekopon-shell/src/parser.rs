@@ -16,7 +16,7 @@ use crate::{
         FunctionDefinition, IfStatement, Pattern, Pipeline, Program, Redirect, RedirectTarget,
         SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
-    lexer::{Lexer, Token, TokenKind},
+    lexer::{Lexer, Token, TokenKind, UnsupportedAssignment},
 };
 
 const MAX_NESTING_DEPTH: u32 = 64;
@@ -740,34 +740,10 @@ impl<'a> Parser<'a> {
     }
 
     fn unsupported_assignment(&mut self) -> Option<Refusal> {
-        let offset = match self.peek()? {
-            Token {
-                kind: TokenKind::Word(_),
-                offset,
-                ..
-            } => *offset,
-            Token {
-                kind:
-                    TokenKind::Pipe
-                    | TokenKind::Semicolon
-                    | TokenKind::DoubleSemicolon
-                    | TokenKind::Newline
-                    | TokenKind::AndAnd
-                    | TokenKind::OrOr
-                    | TokenKind::Ampersand
-                    | TokenKind::LeftParen
-                    | TokenKind::RightParen
-                    | TokenKind::LeftBrace
-                    | TokenKind::RightBrace
-                    | TokenKind::Redirect { .. }
-                    | TokenKind::Duplicate { .. }
-                    | TokenKind::Less
-                    | TokenKind::HereDoc(_)
-                    | TokenKind::LessParen,
-                ..
-            } => return None,
-        };
-        unsupported_assignment(self.source.get(offset..)?)
+        self.peek()?.assignment.map(|assignment| match assignment {
+            UnsupportedAssignment::Append => Refusal::AppendAssignment,
+            UnsupportedAssignment::Element => Refusal::ElementAssignment,
+        })
     }
 
     fn parse_simple_command(&mut self) -> Result<SimpleCommand, ParseError> {
@@ -907,7 +883,7 @@ fn literal_pattern_metacharacter(word: &Word) -> Option<char> {
     })
 }
 
-fn is_valid_name(name: &str) -> bool {
+pub(crate) fn is_valid_name(name: &str) -> bool {
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
         return false;
@@ -916,57 +892,6 @@ fn is_valid_name(name: &str) -> bool {
         return false;
     }
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-}
-
-fn unsupported_assignment(text: &str) -> Option<Refusal> {
-    let name_end = text
-        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
-        .unwrap_or(text.len());
-    if !is_valid_name(&text[..name_end]) {
-        return None;
-    }
-    let rest = &text[name_end..];
-    if rest.starts_with("+=") {
-        return Some(Refusal::AppendAssignment);
-    }
-    let subscript = rest.strip_prefix('[')?;
-    let after = &subscript[subscript_end(subscript)?..];
-    (after.starts_with('=') || after.starts_with("+=")).then_some(Refusal::ElementAssignment)
-}
-
-fn subscript_end(subscript: &str) -> Option<usize> {
-    let mut depth = 1_usize;
-    let mut characters = subscript.char_indices();
-    while let Some((index, character)) = characters.next() {
-        match character {
-            '\\' => {
-                characters.next();
-            }
-            '\'' => {
-                characters.find(|(_, quoted)| *quoted == '\'');
-            }
-            '"' => {
-                while let Some((_, quoted)) = characters.next() {
-                    match quoted {
-                        '\\' => {
-                            characters.next();
-                        }
-                        '"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn split_assignment(word: &Word) -> Option<(String, Word)> {
