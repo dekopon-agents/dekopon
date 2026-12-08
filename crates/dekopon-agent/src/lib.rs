@@ -867,6 +867,7 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
+                    candidate_pins: Vec::new(),
                     derivation_guard: None,
                 })
             }
@@ -911,6 +912,7 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
+                candidate_pins,
                 derivation_guard: _derivation_guard,
             },
             output,
@@ -955,6 +957,8 @@ impl BrokerLeg {
                 }
             })
         });
+        // Unused candidates must not hold retention space the outputs about to register need.
+        drop(candidate_pins);
         match submitted {
             None => RunResult::Uncertain(CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),

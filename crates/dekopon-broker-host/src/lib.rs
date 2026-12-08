@@ -1406,7 +1406,7 @@ impl BrokerWasmProvider {
                     .is_err()
                 {
                     stdio.append_stderr("output-closed: stdout's reader has gone\n");
-                    return Ok(Err(1));
+                    return Ok(Err(141));
                 }
                 stdio.append_stderr(&format!(
                     "chat-asset:{} reused from an earlier identical call, not sent\n",

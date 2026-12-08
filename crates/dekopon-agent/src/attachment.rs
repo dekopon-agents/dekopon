@@ -519,6 +519,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
+    pub(crate) candidate_pins: Vec<DiskBlob>,
     pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -557,6 +558,7 @@ impl ChatAssetInputs {
             Reuse::Never => false,
         };
         let mut derivation_guard = None;
+        let mut candidate_pins = Vec::new();
         for id in ids {
             let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
@@ -566,15 +568,19 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
-            if offering && let Some(lock) = self.source.derivation_lock(id) {
-                // Hold through registration so the next call can see the finished asset.
-                derivation_guard = Some(lock.lock_owned().await);
+            // A held lock means another stage, perhaps of this very pipeline, is deriving from
+            // the same bytes; waiting could deadlock, so this call runs without reuse.
+            if offering
+                && let Some(lock) = self.source.derivation_lock(id)
+                && let Ok(guard) = lock.try_lock_owned()
+            {
+                derivation_guard = Some(guard);
                 let candidates =
                     self.source
                         .derived_assets(id)
                         .into_iter()
                         .map(|(candidate, retained)| {
-                            pins.push(retained);
+                            candidate_pins.push(retained);
                             candidate
                         });
                 row.derived = Some(candidates.collect());
@@ -586,6 +592,7 @@ impl ChatAssetInputs {
             argv,
             assets,
             pins,
+            candidate_pins,
             derivation_guard,
         })
     }
@@ -729,6 +736,68 @@ mod tests {
                 rustix::fs::OFlags::RDONLY
             );
         }
+    }
+
+    struct Deriving {
+        source: Source,
+        lock: Arc<tokio::sync::Mutex<()>>,
+        candidate: DiskBlob,
+    }
+    impl ChatAssetSource for Deriving {
+        fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
+            self.source.resolve_input(id)
+        }
+        fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+            Some(Arc::clone(&self.lock))
+        }
+        fn derived_assets(
+            &self,
+            source: u64,
+        ) -> Vec<(dekopon_broker_protocol::DerivedAsset, DiskBlob)> {
+            let derivation = dekopon_broker_protocol::Derivation {
+                source,
+                key: "a".repeat(64),
+                stdout: String::new(),
+            };
+            vec![(
+                dekopon_broker_protocol::DerivedAsset { id: 9, derivation },
+                self.candidate.clone(),
+            )]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_derivation_already_in_progress_runs_the_next_stage_without_reuse() {
+        let inputs = ChatAssetInputs::new(Arc::new(Deriving {
+            source: Source {
+                blobs: vec![DiskBlob::from_bytes(b"photo").unwrap()],
+            },
+            lock: Arc::default(),
+            candidate: DiskBlob::from_bytes(b"converted").unwrap(),
+        }));
+        let first = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(first.derivation_guard.is_some());
+        assert_eq!(first.assets.rows[0].derived.as_ref().map(Vec::len), Some(1));
+        assert_eq!((first.pins.len(), first.candidate_pins.len()), (1, 1));
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            inputs.prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived),
+        )
+        .await
+        .expect("a pipeline's second stage must not wait for the first")
+        .unwrap();
+        assert!(second.derivation_guard.is_none());
+        assert_eq!(second.assets.rows[0].derived, None);
+        assert!(second.candidate_pins.is_empty());
+        drop(first);
+        let third = inputs
+            .prepare_run_offering(&arguments(&[1]), 4, Reuse::Derived)
+            .await
+            .unwrap();
+        assert!(third.derivation_guard.is_some());
     }
 
     #[test]
