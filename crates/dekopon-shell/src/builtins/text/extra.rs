@@ -358,6 +358,9 @@ impl State {
         else {
             return Ok(true);
         };
+        if self.run == 0 {
+            return Ok(true);
+        }
         if (!duplicates || self.run > 1) && (!unique || self.run == 1) {
             if count && !super::sed::emit_chunks(format!("{} ", self.run).as_bytes(), budget, emit)?
             {
@@ -392,9 +395,12 @@ impl State {
                     let left = left.strip_suffix(b"\n").unwrap_or(left);
                     let right = right.strip_suffix(b"\n").unwrap_or(right);
                     let compare = if numeric {
-                        number(left)
-                            .cmp(&number(right))
-                            .then_with(|| left.cmp(right))
+                        let key = number(left).cmp(&number(right));
+                        if unique {
+                            key
+                        } else {
+                            key.then_with(|| left.cmp(right))
+                        }
                     } else {
                         left.cmp(right)
                     };
@@ -404,7 +410,15 @@ impl State {
                 for (line, _charge) in &self.sorted {
                     budget.charge_step()?;
                     let line = line.strip_suffix(b"\n").unwrap_or(line);
-                    if unique && last == Some(line) {
+                    if unique
+                        && last.is_some_and(|last| {
+                            if numeric {
+                                number(last) == number(line)
+                            } else {
+                                last == line
+                            }
+                        })
+                    {
                         continue;
                     }
                     if last.is_some() && !super::sed::emit_chunks(b"\n", budget, emit)? {

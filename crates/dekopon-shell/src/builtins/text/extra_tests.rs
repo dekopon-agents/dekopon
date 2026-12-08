@@ -188,6 +188,19 @@ fn streaming_sort_reverse_and_unique_compose() {
 }
 
 #[test]
+fn streaming_sort_unique_keeps_the_first_line_of_each_equal_key() {
+    assert_eq!(
+        sorted(&["-nu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "3 pears\n10 figs\n"
+    );
+    assert_eq!(sorted(&["-nu"], "1\n01\n").expect("sort"), "1\n");
+    assert_eq!(
+        sorted(&["-rnu"], "3 pears\n3 apples\n10 figs\n").expect("sort"),
+        "10 figs\n3 pears\n"
+    );
+}
+
+#[test]
 fn streaming_sort_keys_numeric_lines_by_their_leading_number() {
     assert_eq!(sorted(&["-n"], "10 b\n9 a\n").expect("sort"), "9 a\n10 b\n");
     assert_eq!(
@@ -287,4 +300,19 @@ fn sorted_lines_hold_their_charges_until_the_command_finishes() {
             crate::interp::telemetry::stage_read,
         );
     }
+}
+
+#[test]
+fn uniq_count_of_empty_input_prints_nothing() {
+    let mut reader = PipeReader::from_bytes(Vec::new(), None, crate::interp::telemetry::stage_read);
+    let mut budget = Budget::start(Limits::default());
+    let mut output = Vec::new();
+    let status = Builtin::Uniq
+        .run_text(&["-c".to_owned()], &mut reader, &mut budget, |part| {
+            output.extend_from_slice(part);
+            Ok(true)
+        })
+        .expect("uniq runs");
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert!(output.is_empty(), "{output:?}");
 }

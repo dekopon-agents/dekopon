@@ -298,6 +298,7 @@ impl Fed {
 
 struct StageSetup {
     position: StagePosition,
+    negated: bool,
     meter: Arc<telemetry::StageMeter>,
     permit: ThreadPermit,
 }
@@ -1604,6 +1605,7 @@ impl<'a> Evaluator<'a> {
                             pipeline: pipeline_id,
                             index,
                         },
+                        negated: pipeline.negated,
                         meter: Arc::clone(&meters[index]),
                         permit,
                     },
@@ -1718,6 +1720,7 @@ impl<'a> Evaluator<'a> {
     {
         let StageSetup {
             position,
+            negated,
             meter,
             permit,
         } = setup;
@@ -1761,7 +1764,7 @@ impl<'a> Evaluator<'a> {
                 }
                 let status = (|| {
                     let executed =
-                        stage.tested(true, |stage| stage.execute_command(command, input));
+                        stage.tested(negated, |stage| stage.execute_command(command, input));
                     record_compound_outcome(compound_span.as_ref(), &executed);
                     let executed = executed?;
                     match executed {
@@ -1856,7 +1859,7 @@ impl<'a> Evaluator<'a> {
             diagnostics_depth: None,
             expansion_charges: Vec::new(),
             options: self.options,
-            testing_status: 0,
+            testing_status: self.testing_status,
             loop_depth: 0,
             status_origin: StatusOrigin::Checked,
             script_stdin: false,
@@ -2080,7 +2083,7 @@ impl<'a> Evaluator<'a> {
         let status = match flow {
             Flow::Normal => self.last_status,
             Flow::Break(_) | Flow::Continue(_) | Flow::Return(_) | Flow::Exit(_) => {
-                self.route_diagnostics(diagnostics, &stderr)?;
+                self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
                 return Ok(Executed::Flow(flow));
             }
         };
@@ -2260,7 +2263,7 @@ impl<'a> Evaluator<'a> {
         drop(here_doc_charges);
         let executed = executed?;
         let Executed::Result(mut result) = executed else {
-            self.route_diagnostics(diagnostics, &stderr)?;
+            self.route_flow_diagnostics(diagnostics, &stdout, &stderr)?;
             return Ok(executed);
         };
 
@@ -2327,13 +2330,14 @@ impl<'a> Evaluator<'a> {
                             "dekopon-shell: a redirection target must expand to exactly one buffer name",
                         ));
                     };
-                    if name == DEV_NULL {
-                        Sink::Discard
-                    } else {
-                        Sink::Buffer {
+                    match name.as_str() {
+                        DEV_NULL => Sink::Discard,
+                        "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
+                        "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
+                        _ => Sink::Buffer {
                             name: name.clone(),
                             append: *append,
-                        }
+                        },
                     }
                 }
             };
@@ -2347,6 +2351,25 @@ impl<'a> Evaluator<'a> {
             }
         }
         Ok((stdout, stderr))
+    }
+
+    fn route_flow_diagnostics(
+        &mut self,
+        diagnostics: Vec<Diagnostic>,
+        stdout: &Sink,
+        stderr: &Sink,
+    ) -> Result<(), FatalError> {
+        if *stderr != Sink::Value || diagnostics.is_empty() {
+            return self.route_diagnostics(diagnostics, stderr);
+        }
+        if *stdout != Sink::Value {
+            return self.route_diagnostics(diagnostics, stdout);
+        }
+        let mut result = CommandResult::status(ExitCode::SUCCESS);
+        merge_diagnostics(&mut result, diagnostics);
+        retain_value(&self.budget, &result.value, &mut result.retained)?;
+        self.emit(result)?;
+        Ok(())
     }
 
     fn route_diagnostics(
@@ -4259,6 +4282,11 @@ impl<'a> Evaluator<'a> {
                 modifier,
                 length,
             } => {
+                let output = if *length {
+                    ExpansionOutput::Fields
+                } else {
+                    output
+                };
                 let value = self.nested(|this| {
                     this.named_parameter_value(name, indices, modifier, None, output)
                 })?;
@@ -4560,8 +4588,16 @@ impl<'a> Evaluator<'a> {
             let functions = this.functions.clone();
             let function_names = this.function_names.clone();
             let options = this.options;
+            this.options.errexit = false;
             this.captures.push(Vec::new());
             let flow = this.execute_program(program);
+            let flow = match flow {
+                Ok(Flow::Exit(status)) if this.options.errexit => {
+                    this.last_status = status;
+                    Ok(Flow::Normal)
+                }
+                flow => flow,
+            };
             let captured = this.captures.pop().unwrap_or_default();
             let status = this.last_status;
             this.frames = saved_frames;
@@ -4616,7 +4652,23 @@ impl<'a> Evaluator<'a> {
                     Ok(position) => self.parameter_value(&Parameter::Positional(position))?,
                     Err(_) => self.lookup(name).cloned().unwrap_or(Value::Null),
                 };
-                to_number(&value)
+                let mut operand = to_number(name, &value)?;
+                let mut hops = 0;
+                loop {
+                    match operand {
+                        Operand::Number(number) => break number,
+                        Operand::Name(next) => {
+                            hops += 1;
+                            if hops > ARITHMETIC_NAME_HOPS {
+                                return Err(CommandFailure::failed(format!(
+                                    "dekopon-shell: arithmetic: {name}: expression recursion level exceeded"
+                                )));
+                            }
+                            let value = self.lookup(&next).cloned().unwrap_or(Value::Null);
+                            operand = to_number(&next, &value)?;
+                        }
+                    }
+                }
             }
             crate::ast::ArithNode::Unary(operator, operand) => {
                 let operand = self.evaluate_arithmetic(operand)?;
@@ -5273,8 +5325,8 @@ fn render_number(number: Number) -> String {
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
-fn to_number(value: &Value) -> Number {
-    match value {
+fn to_number(name: &str, value: &Value) -> Result<Operand, CommandFailure> {
+    Ok(Operand::Number(match value {
         Value::Number(number) => number.as_i64().map_or_else(
             || Number::Float(number.as_f64().unwrap_or_default()),
             Number::Integer,
@@ -5282,14 +5334,30 @@ fn to_number(value: &Value) -> Number {
         Value::Bool(flag) => Number::Integer(i64::from(*flag)),
         Value::String(text) => {
             let text = text.trim();
-            text.parse::<i64>().map_or_else(
-                |_| Number::Float(text.parse::<f64>().unwrap_or_default()),
-                Number::Integer,
-            )
+            if text.is_empty() {
+                Number::Integer(0)
+            } else if let Ok(integer) = text.parse::<i64>() {
+                Number::Integer(integer)
+            } else if let Some(float) = text.parse::<f64>().ok().filter(|float| float.is_finite()) {
+                Number::Float(float)
+            } else if is_variable_name(text) {
+                return Ok(Operand::Name(text.to_owned()));
+            } else {
+                return Err(CommandFailure::failed(format!(
+                    "dekopon-shell: arithmetic: {name}: `{text}` is not a number"
+                )));
+            }
         }
         _ => Number::Integer(0),
-    }
+    }))
 }
+
+enum Operand {
+    Number(Number),
+    Name(String),
+}
+
+const ARITHMETIC_NAME_HOPS: usize = 1024;
 
 #[expect(
     clippy::wildcard_enum_match_arm,
