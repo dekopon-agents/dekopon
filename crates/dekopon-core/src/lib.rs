@@ -44,6 +44,8 @@ mod trace;
 #[cfg(unix)]
 mod trusted_file;
 mod vm;
+#[cfg(unix)]
+pub mod yaml;
 
 use std::{fmt, str::FromStr};
 

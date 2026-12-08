@@ -24,6 +24,7 @@ use dekopon_core::{
     offload,
     projection::{Projection, ProjectionError},
     read_trusted_file,
+    yaml::{self, YamlError},
 };
 use dekopon_storage_host::StorageLimits;
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
@@ -319,9 +320,9 @@ const PROVIDER_LOCK_DIGEST: &str = "providerLockDigest";
 pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Value)>);
 
 impl ConfigSnapshot {
-    fn from_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
-        let mapping =
-            serde_yaml::from_slice::<serde_yaml::Mapping>(bytes).map_err(ConfigError::decode)?;
+    fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
+        let mapping = yaml::from_slice::<serde_yaml::Mapping>(bytes)
+            .map_err(|error| ConfigError::yaml(path, error))?;
         Ok(Self::from_mapping(&mapping))
     }
 
@@ -430,8 +431,9 @@ impl ConfigSnapshot {
         secret_map: Option<&[u8]>,
     ) -> Result<(), ConfigError> {
         if let Some(bytes) = secret_map {
-            let value = serde_yaml::from_slice(bytes).map_err(|source: serde_yaml::Error| {
-                ConfigError::SecretMapDecode {
+            let value = yaml::from_slice(bytes).map_err(|error| match error {
+                YamlError::Expansion { budget } => ConfigError::SecretMapExpansion { budget },
+                YamlError::Syntax(source) => ConfigError::SecretMapDecode {
                     diagnostic: format!(
                         "invalid YAML/JSON at {}",
                         source.location().map_or_else(
@@ -443,7 +445,7 @@ impl ConfigSnapshot {
                             )
                         )
                     ),
-                }
+                },
             })?;
             self.0
                 .insert("secretMapReferences".to_owned(), (Disposition::Swap, value));
@@ -714,11 +716,12 @@ pub async fn load_in(
         return load_directory(path, expected_uid, mode).await;
     }
     let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-    let config = serde_yaml::from_slice::<BrokerdConfig>(&bytes).map_err(ConfigError::decode)?;
+    let config = yaml::from_slice::<BrokerdConfig>(&bytes)
+        .map_err(|error| ConfigError::yaml(&path, error))?;
     if !config.capabilities.is_empty() && config.policies_path.is_none() {
         return Err(ConfigError::MissingPoliciesPath);
     }
-    let snapshot = ConfigSnapshot::from_bytes(&bytes)?;
+    let snapshot = ConfigSnapshot::from_bytes(&path, &bytes)?;
     let mut resolved = resolve(config, path, expected_uid, mode).await?;
     resolved.snapshot = snapshot;
     if let Some(policies_path) = resolved.policies_path.clone() {
@@ -774,13 +777,19 @@ async fn load_directory(
     let mut parsed = Vec::with_capacity(fragments.len());
     for path in fragments {
         let bytes = read_owner_only(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
-        let mapping = serde_yaml::from_slice::<serde_yaml::Mapping>(&bytes).map_err(|source| {
-            let location = source.location();
-            ConfigError::DecodeFragment {
-                line: location.as_ref().map(serde_yaml::Location::line),
-                column: location.as_ref().map(serde_yaml::Location::column),
+        let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+            Ok(mapping) => mapping,
+            Err(YamlError::Expansion { budget }) => {
+                return Err(ConfigError::Expansion { path, budget });
             }
-        })?;
+            Err(YamlError::Syntax(source)) => {
+                let location = source.location();
+                return Err(ConfigError::DecodeFragment {
+                    line: location.as_ref().map(serde_yaml::Location::line),
+                    column: location.as_ref().map(serde_yaml::Location::column),
+                });
+            }
+        };
         parsed.push((path, mapping));
     }
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
@@ -1562,6 +1571,12 @@ pub enum ConfigError {
     },
     #[error("secret map references could not be decoded: {diagnostic}")]
     SecretMapDecode { diagnostic: String },
+    #[error("secret map YAML aliases expand past the {budget}-byte decode budget")]
+    SecretMapExpansion { budget: usize },
+    #[error(
+        "broker configuration {path} has YAML aliases that expand past the {budget}-byte decode budget"
+    )]
+    Expansion { path: PathBuf, budget: usize },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("configured socket path has no file name")]
@@ -1698,6 +1713,16 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
+    fn yaml(path: &Path, error: YamlError) -> Self {
+        match error {
+            YamlError::Syntax(source) => Self::decode(source),
+            YamlError::Expansion { budget } => Self::Expansion {
+                path: path.to_path_buf(),
+                budget,
+            },
+        }
+    }
+
     fn decode(source: serde_yaml::Error) -> Self {
         let location = source.location();
         Self::Decode {
@@ -1787,6 +1812,20 @@ mod decode_diagnostic_tests {
                 line: None,
                 column: None
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_alias_bomb_fragment_is_refused_before_it_expands() {
+        let base = "apiVersion: dekopon.dev/brokerd/v1alpha1\nsocketPath: /run/broker.sock\n";
+        let bomb = format!(
+            "anchor: &a {}\ncopies: [{}*a]\n",
+            "x".repeat(300 * 1024),
+            "*a,".repeat(230_000)
+        );
+        assert!(matches!(
+            directory(&[("00-base.yaml", base), ("10-bomb.yaml", &bomb)]).await,
+            ConfigError::Expansion { path, .. } if path.ends_with("10-bomb.yaml")
         ));
     }
 }
