@@ -261,28 +261,28 @@ mod tests {
     use dekopon_process::{LimitExceeded, Limits};
 
     #[test]
-    fn case_insensitive_sed_charges_unicode_fold_before_allocation() {
+    fn case_insensitive_sed_charges_unicode_fold_and_offset_map_before_allocation() {
         let arguments = ["s/i/y/i".to_owned()];
         let input = "İ\n".as_bytes().to_vec();
         let mut reader =
             PipeReader::from_bytes(input.clone(), None, crate::interp::telemetry::stage_read);
         let mut budget = Budget::start(Limits {
-            max_value_bytes: 5,
+            max_value_bytes: 37,
             ..Limits::default()
         });
         let error = Builtin::Sed
             .run_text(&arguments, &mut reader, &mut budget, |_| Ok(true))
-            .expect_err("folded scratch exceeds retention after pending input");
+            .expect_err("offset map exceeds retention after pending input and folded scratch");
         assert!(matches!(
             error,
             CommandFailure::Fatal(crate::builtins::FatalError::Limit(
-                LimitExceeded::ValueBytes { maximum: 5 }
+                LimitExceeded::ValueBytes { maximum: 37 }
             ))
         ));
 
         let mut reader = PipeReader::from_bytes(input, None, crate::interp::telemetry::stage_read);
         let mut budget = Budget::start(Limits {
-            max_value_bytes: 6,
+            max_value_bytes: 38,
             ..Limits::default()
         });
         let mut output = Vec::new();
@@ -291,7 +291,7 @@ mod tests {
                 output.extend_from_slice(chunk);
                 Ok(true)
             })
-            .expect("pending input and folded scratch fit");
+            .expect("pending input, folded scratch and offset map fit");
         assert_eq!(status, ExitCode::SUCCESS);
         assert_eq!(output, "İ\n".as_bytes());
     }
