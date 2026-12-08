@@ -48,7 +48,6 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
-    /// The attested `memory.level`, which picks a `workspace` pool's span; `None` off a window.
     pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
         self.memory.window().map(|window| match window.level {
             crate::config::MemoryLevel::Thread => {

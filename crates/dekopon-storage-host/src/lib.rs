@@ -276,8 +276,6 @@ impl StorageGrantRequest {
         }
     }
 
-    /// A `workspace` pool's level, from the attested claim, its isolation and the attested
-    /// thread.
     #[must_use]
     pub fn with_workspace(
         mut self,
@@ -836,7 +834,6 @@ impl StorageHost {
         StorageHandle::begin(grant, Arc::clone(&self.inner.ledger))
     }
 
-    /// Opens a `workspace` grant's pool for one invocation and marks the pool used.
     pub fn begin_workspace(
         &self,
         grant: StorageGrant,
@@ -858,19 +855,16 @@ impl StorageHost {
         ))
     }
 
-    /// Every `workspace` pool's bytes together.
     #[must_use]
     pub fn workspace_used_bytes(&self) -> u64 {
         self.inner.workspace.used_bytes()
     }
 
-    /// The per-path lock's counters, for proving nothing waited.
     #[must_use]
     pub fn workspace_lock_stats(&self) -> LockSnapshot {
         self.inner.workspace.lock_stats()
     }
 
-    /// Best-effort flush of the `workspace` pools at shutdown, with a usage log line.
     pub fn flush_workspace(&self) {
         self.inner.workspace.flush();
     }

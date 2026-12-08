@@ -482,8 +482,6 @@ pub enum StorageInterface {
     Workspace,
 }
 
-/// Which conversation a `workspace` pool spans: the route's `memory.level`, attested by the
-/// gateway, never a storage setting.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]
@@ -494,8 +492,6 @@ pub enum ConversationLevel {
     Channel,
 }
 
-/// Whether a `workspace` pool is shared by every provider in the conversation or keyed by
-/// provider too.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]

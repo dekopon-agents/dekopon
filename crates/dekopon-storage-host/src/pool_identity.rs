@@ -5,21 +5,18 @@ use dekopon_core::ProviderId;
 
 use crate::workspace_path::{decode_component, encode_component};
 
-/// The provider exists only inside `Provider`, so a provider-isolated pool can't be built
-/// without one and a shared pool can't carry one. Retention policies key workspace pools by it.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PoolIsolation {
     Shared,
     Provider(ProviderId),
 }
 
-/// What the gateway attested for the conversation; guests never supply any of it.
+// The gateway attests every field; guests never supply any of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttestedConversation {
     pub transport_kind: String,
     pub transport: String,
     pub channel: String,
-    /// `None` outside a thread, such as a DM, whose whole conversation is one thread.
     pub thread: Option<String>,
 }
 
@@ -28,7 +25,6 @@ struct ConversationKey {
     transport_kind: String,
     transport: String,
     channel: String,
-    /// Present only at `Thread` level.
     thread: Option<Option<String>>,
 }
 
@@ -40,10 +36,9 @@ pub struct PoolIdentity {
     conversation: ConversationKey,
 }
 
-/// "No thread" at thread level. `%` alone is no valid encoding, so no attested id produces it.
+// `%` alone is no valid encoding, so no attested thread id produces it.
 const NO_THREAD: &str = "%";
-/// A whole component of `.`, `..` or nothing has meaning to the host, so these spell it out.
-/// `encode_component` never writes `%2E` (a dot passes through), so they can't collide.
+// `encode_component` never writes `%2E` or `%%`, so these can't collide with an encoded id.
 const DOT: &str = "%2E";
 const DOT_DOT: &str = "%2E%2E";
 const EMPTY: &str = "%%";
@@ -105,8 +100,7 @@ impl PoolIdentity {
         &self.isolation
     }
 
-    /// Level and isolation come first and fix the depth, so the path parses back without a
-    /// separator convention.
+    // Level and isolation come first and fix the depth, so the path parses back unambiguously.
     pub(crate) fn components(&self) -> Vec<String> {
         let mut parts = vec![
             encode_key(&self.agent),
@@ -180,7 +174,6 @@ impl PoolIdentity {
         })
     }
 
-    /// The key path's depth, read from its second and third components.
     pub(crate) fn depth(level: &str, isolation: &str) -> Option<usize> {
         let level = match level {
             CHANNEL => 0,

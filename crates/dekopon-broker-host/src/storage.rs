@@ -27,14 +27,12 @@ pub struct WorkspaceFileResource {
     file: Arc<WorkspaceFile>,
 }
 
-/// `None` once committed, published or discarded, and while a call holds it.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct StagedFileResource {
     staged: Option<StagedFile>,
 }
 
-/// The storage an invocation was granted: a namespace transaction, or a workspace pool.
 #[derive(Debug)]
 pub(crate) enum Transaction {
     Namespace(Box<StorageHandle>),
@@ -227,9 +225,6 @@ impl StorageState {
         }
     }
 
-    /// Charges one workspace call against the invocation's budget and returns the pool and, for
-    /// a read, the bytes it may take. Without a workspace grant, or past the budget, the
-    /// invocation fails, as with the other storage interfaces.
     fn charge(&mut self, path: &str, charge: Charge) -> Result<(Arc<Pool>, u32), ws::StorageError> {
         let (session, violation) = match self {
             Self::Workspace {
@@ -335,7 +330,6 @@ fn ws_stat(stat: dekopon_storage_host::EntryStat) -> ws::EntryStat {
     }
 }
 
-/// Runs blocking pool I/O off the async runtime; a worker panic reads as `io`.
 async fn blocking<T: Send + 'static>(
     path: &str,
     work: impl FnOnce() -> Result<T, WorkspaceError> + Send + 'static,
@@ -401,7 +395,6 @@ impl StoreState {
         Ok(())
     }
 
-    /// `work` gets the bytes a read may take; `read` counts the bytes it took.
     async fn with_staged<T: Send + 'static>(
         &mut self,
         resource: &Resource<StagedFileResource>,

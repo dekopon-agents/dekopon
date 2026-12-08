@@ -28,7 +28,6 @@ pub struct StorageLimits {
     pub finalization_budget_ms: u64,
     pub max_active_invocations: u64,
     pub startup_max_entries: u64,
-    /// The `workspace` pools' quota.
     #[serde(default)]
     pub fs: FsConfig,
 }

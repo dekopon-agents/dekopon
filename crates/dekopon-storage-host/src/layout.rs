@@ -80,7 +80,6 @@ pub(crate) fn usage_with_directory_entry(mut usage: Usage) -> Result<Usage, Stor
 }
 
 const LOST_AND_FOUND: &str = "lost+found";
-/// The `workspace` pools' root, which keeps its own quota and is not a namespace.
 pub(crate) const WORKSPACE: &str = "workspace";
 
 fn is_temporary_name(name: &str) -> bool {

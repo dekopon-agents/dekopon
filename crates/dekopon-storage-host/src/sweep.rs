@@ -9,8 +9,6 @@ use crate::{
     namespace::{is_token, marker_time, read_identity},
 };
 
-/// Namespaces are kept by `(provider or shared namespace, scope)`; `workspace` pools by their
-/// isolation, the one part of a pool identity a capability declares.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RetentionPolicies {
     pub namespaces: BTreeMap<(ProviderId, StorageScope), StorageRetention>,

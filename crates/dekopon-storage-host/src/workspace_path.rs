@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use crate::workspace::Failure;
 
-/// The host's `NAME_MAX`.
 const MAX_ENCODED_COMPONENT: usize = 255;
 const MAX_PATH_BYTES: usize = 4096;
 
@@ -46,8 +45,8 @@ impl WsPath {
             .collect()
     }
 
-    /// The path and every ancestor, root excluded: the per-path lock covers all of them, so a
-    /// rename of a directory and a commit beneath it serialize.
+    // The per-path lock covers every ancestor, so a directory rename and a commit beneath it
+    // serialize.
     pub(crate) fn with_ancestors(&self) -> impl Iterator<Item = Self> + '_ {
         (1..=self.components.len()).map(|len| Self {
             components: self.components[..len].to_vec(),
@@ -89,7 +88,7 @@ pub(crate) fn encode_component(part: &str) -> String {
     out
 }
 
-/// `None` for a host name this encoding could not have produced; listings skip it.
+// Listings skip host names this encoding could not have produced.
 pub(crate) fn decode_component(encoded: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(encoded.len());
     let mut input = encoded.bytes();

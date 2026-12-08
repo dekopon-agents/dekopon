@@ -17,7 +17,6 @@ pub(crate) struct LockStats {
     wait_ns_max: AtomicU64,
 }
 
-/// Every acquisition is counted, so a test can prove nothing waited.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LockSnapshot {
     pub acquisitions: u64,

@@ -315,8 +315,7 @@ pub struct ChatScopeClaim {
     pub participant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<dekopon_core::github::GithubBatch>,
-    /// The route's `memory.level`; a `workspace` pool spans this much of the conversation.
-    /// Absent means `thread`, the gateway's default.
+    // Absent means `thread`, so claims from an older gateway keep their meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<ConversationLevel>,
 }
