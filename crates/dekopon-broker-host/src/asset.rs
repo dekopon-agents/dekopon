@@ -787,7 +787,7 @@ impl wit::Host for StoreState {
             encoding: wire_encoding(writer.encoding),
             bytes,
             sha256: digest,
-            heic_derivation: None,
+            derivation: None,
         });
         Ok(Ok(self.table.push(handle)?))
     }
@@ -928,7 +928,7 @@ mod tests {
                 bytes: Some(bytes),
                 origin: "chat".to_owned(),
                 sent,
-                heic_conversions: None,
+                derived: None,
             }],
             descriptors: vec![file.into()],
             sends_remaining: 1,
@@ -976,7 +976,7 @@ mod tests {
                         bytes,
                         origin: "chat".into(),
                         sent: false,
-                        heic_conversions: None,
+                        derived: None,
                     })
                     .collect(),
                 ..Default::default()
@@ -1464,7 +1464,7 @@ mod tests {
                     bytes: Some(stored),
                     origin: "test".to_owned(),
                     sent: false,
-                    heic_conversions: None,
+                    derived: None,
                 });
                 inputs
                     .descriptors
@@ -1817,7 +1817,7 @@ mod tests {
                     bytes: Some(0),
                     origin: "chat".to_owned(),
                     sent: false,
-                    heic_conversions: None,
+                    derived: None,
                 })
                 .collect(),
             ..Default::default()

@@ -542,7 +542,7 @@ async fn no_summary_fetches_and_nothing_off_the_allowlist_is_read() {
             source: Some(AssetSourceRef::Generated {
                 capability: "image.generate".into(),
                 invocation: "synthetic".into(),
-                heic: None,
+                derivation: None,
             }),
         }],
         Some(b"pixels"),

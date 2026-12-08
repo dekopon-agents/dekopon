@@ -331,6 +331,7 @@ pub struct BrokerLeg {
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
     attachments: Option<Arc<ReplyAttachments>>,
     asset_inputs: Option<ChatAssetInputs>,
+    reuse: dekopon_broker_protocol::Reuse,
     thread_asset_import: Option<Arc<dyn ThreadAssetImport>>,
     progress: Option<Arc<dyn ProgressSink>>,
     notes_enabled: bool,
@@ -363,6 +364,11 @@ impl BrokerLeg {
             principal,
             space,
         } = surface;
+        let reuse = available
+            .iter()
+            .map(|available| available.capability.reuse)
+            .find(|reuse| !reuse.is_never())
+            .unwrap_or_default();
         let (capabilities, effective_capabilities) = snapshot(available)?;
         Ok(Self {
             client,
@@ -380,6 +386,7 @@ impl BrokerLeg {
             script_tree: parking_lot::Mutex::new(None),
             attachments: None,
             asset_inputs: None,
+            reuse,
             thread_asset_import: None,
             progress: None,
             notes_enabled: false,
@@ -839,17 +846,17 @@ impl BrokerLeg {
 
     async fn prepare_run_assets(
         &self,
-        call: &dekopon_shell::RunCall,
+        argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<attachment::PreparedRun, ChatAssetRefusal> {
         match &self.asset_inputs {
             Some(inputs) => {
                 inputs
-                    .prepare_run_with_heic(&call.argv, sends_remaining, call.word == "heic")
+                    .prepare_run_offering(argv, sends_remaining, self.reuse)
                     .await
             }
             None => {
-                let (argv, ids) = attachment::run_arguments(&call.argv)?;
+                let (argv, ids) = attachment::run_arguments(argv)?;
                 if !ids.is_empty() {
                     return Err(ChatAssetRefusal::UnknownAsset);
                 }
@@ -860,7 +867,7 @@ impl BrokerLeg {
                         ..Default::default()
                     },
                     pins: Vec::new(),
-                    heic_guard: None,
+                    derivation_guard: None,
                 })
             }
         }
@@ -891,7 +898,7 @@ impl BrokerLeg {
                 () = cancel.cancelled() => None,
                 () = tokio::time::sleep(tree.remaining()) => None,
                 result = async {
-                    let prepared = self.prepare_run_assets(&call, remaining).await?;
+                    let prepared = self.prepare_run_assets(&call.argv, remaining).await?;
                     let output = streams.stdout.try_clone().map_err(|error| {
                         ChatAssetRefusal::Storage(dekopon_model::asset::BlobError::from(error))
                     })?;
@@ -904,7 +911,7 @@ impl BrokerLeg {
                 argv,
                 mut assets,
                 pins: _pins,
-                heic_guard: _heic_guard,
+                derivation_guard: _derivation_guard,
             },
             output,
         ) = match prepared {
@@ -2271,6 +2278,7 @@ mod tests {
                 script_tree: parking_lot::Mutex::new(None),
                 attachments: None,
                 asset_inputs: None,
+                reuse: dekopon_broker_protocol::Reuse::Never,
                 thread_asset_import: None,
                 progress: None,
                 notes_enabled: false,
@@ -3117,7 +3125,7 @@ mod tests {
                         encoding: AssetEncoding::Identity,
                         bytes: 15,
                         sha256: "0".repeat(64),
-                        heic_derivation: None,
+                        derivation: None,
                     }],
                     vec![],
                     vec![],

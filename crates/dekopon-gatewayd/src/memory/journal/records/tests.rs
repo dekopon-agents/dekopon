@@ -1060,7 +1060,7 @@ fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
         source: Some(crate::asset::AssetSourceRef::Generated {
             capability: "fixture".to_owned(),
             invocation: "fixture".to_owned(),
-            heic: None,
+            derivation: None,
         }),
     });
     record.next_asset_id = 2;

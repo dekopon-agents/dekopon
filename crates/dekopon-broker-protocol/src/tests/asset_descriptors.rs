@@ -336,7 +336,7 @@ fn asset_row_roundtrip_distinguishes_unknown_zero_and_known_length() {
             bytes,
             origin: "chat".into(),
             sent: false,
-            heic_conversions: None,
+            derived: None,
         };
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["bytes"], serde_json::to_value(bytes).unwrap());
@@ -353,7 +353,7 @@ fn typed_rows_and_response_indexes_are_exact() {
         bytes: Some(0),
         origin: "chat".into(),
         sent: false,
-        heic_conversions: None,
+        derived: None,
     };
     let request = RequestEnvelope::invoke(
         None,
@@ -372,7 +372,7 @@ fn typed_rows_and_response_indexes_are_exact() {
         encoding: AssetEncoding::Identity,
         bytes: 0,
         sha256: "0".repeat(64),
-        heic_derivation: None,
+        derivation: None,
     };
     let response = ResponseEnvelope::invocation(
         super::failed_with_detail(),

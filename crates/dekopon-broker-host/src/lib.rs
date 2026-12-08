@@ -19,8 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dekopon_broker_protocol::DerivedAsset;
 use dekopon_capability::{AuthorizedInvocation, ChatSlotValues, ExecutionConstraints};
 use dekopon_core::{CapabilityId, ProviderId, offload};
+use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
 };
@@ -41,7 +43,7 @@ use wasmtime::{Engine, Store};
 pub mod asset;
 mod clock;
 mod cwasm;
-mod heic;
+mod derivation;
 pub mod host;
 mod http;
 mod memory;
@@ -1175,18 +1177,18 @@ impl BrokerWasmProvider {
         directory: Option<dekopon_http_host::asset::AssetDirectory>,
     ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
         validate_authorized_constraints(constraints, &self.runtime.limits)?;
-        if !self
+        let Some(declared) = self
             .manifest
             .capabilities
             .iter()
-            .any(|candidate| &candidate.id == capability)
-        {
+            .find(|candidate| &candidate.id == capability)
+        else {
             return Err(BrokerHostError::ProviderDoesNotImplement {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
             }
             .into());
-        }
+        };
         if !input.is_object() {
             return Err(BrokerHostError::InputNotObject {
                 capability: capability.clone(),
@@ -1204,15 +1206,29 @@ impl BrokerWasmProvider {
             .into());
         }
 
-        let conversion = (capability.as_str() == "heic.convert"
-            && self.manifest.id.as_str() == "heic")
-            .then(|| {
-                heic::Conversion::for_invocation(&self.artifact_sha256, input, constraints, &assets)
-            })
-            .flatten();
-        let reused = conversion
-            .as_ref()
-            .and_then(heic::Conversion::reuse_receipt);
+        let settings = test_imports
+            .and_then(|imports| imports.settings.clone())
+            .or_else(|| {
+                self.runtime
+                    .provider_settings
+                    .get(&self.manifest.id)
+                    .cloned()
+            });
+        let derivable = match declared.reuse {
+            Reuse::Derived => derivation::Derivable::for_invocation(
+                &derivation::Origin {
+                    provider: self.manifest.id.as_str(),
+                    capability: capability.as_str(),
+                    artifact_sha256: &self.artifact_sha256,
+                    settings: settings.as_deref(),
+                },
+                input,
+                constraints,
+                &assets,
+            ),
+            Reuse::Never => None,
+        };
+        let reused = derivable.as_ref().and_then(derivation::Derivable::retained);
 
         let operation_timeout = Duration::from_millis(constraints.timeout_ms);
         let mut ceilings = self.runtime.http_ceilings();
@@ -1258,16 +1274,7 @@ impl BrokerWasmProvider {
                     .and_then(|imports| imports.clock)
                     .or(self.runtime.test_clock),
             ),
-            SettingsState::invoke(
-                test_imports
-                    .and_then(|imports| imports.settings.clone())
-                    .or_else(|| {
-                        self.runtime
-                            .provider_settings
-                            .get(&self.manifest.id)
-                            .cloned()
-                    }),
-            ),
+            SettingsState::invoke(settings),
         )?;
         let cancel = assets.cancel.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
@@ -1296,7 +1303,7 @@ impl BrokerWasmProvider {
                 &mut store,
                 capability,
                 &input_json,
-                reused.as_deref(),
+                reused,
                 constraints,
                 operation_timeout,
                 cancel,
@@ -1316,7 +1323,7 @@ impl BrokerWasmProvider {
             executed = Err(BrokerHostError::AssetOverBudget);
         }
         record_stream_trace(&store.data().stdio);
-        if conversion.is_some() {
+        if derivable.is_some() {
             tracing::Span::current().record("asset.reused", reused.is_some());
         }
         let stderr = store.data_mut().stdio.take_stderr();
@@ -1352,11 +1359,11 @@ impl BrokerWasmProvider {
         match executed {
             Ok(_) => {
                 let mut assets = data.assets.finish();
-                if let Some(conversion) = conversion
-                    && reused.is_none()
+                if let Some(derivable) = derivable
+                    && derivable.retained().is_none()
                     && let Some(stdout) = data.stdio.stdout_trace.complete()
                 {
-                    conversion.mark_output(&mut assets, stdout);
+                    derivable.mark_output(&mut assets, stdout);
                 }
                 Ok(BrokerInvocationOutput {
                     provider: self.manifest.id.clone(),
@@ -1384,19 +1391,27 @@ impl BrokerWasmProvider {
         store: &mut Store<StoreState>,
         capability: &CapabilityId,
         input_json: &str,
-        reused: Option<&str>,
+        reused: Option<&DerivedAsset>,
         constraints: &ExecutionConstraints,
         operation_timeout: Duration,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<u8, BrokerHostError> {
         let clock = store.data().stdio.clock.clone();
         let operation = async {
-            if let Some(receipt) = reused {
+            if let Some(retained) = reused {
                 let stdio = &mut store.data_mut().stdio;
-                if stdio.write_stdout(receipt.as_bytes()).await.is_err() {
+                if stdio
+                    .write_stdout(retained.derivation.stdout.as_bytes())
+                    .await
+                    .is_err()
+                {
                     stdio.append_stderr("output-closed: stdout's reader has gone\n");
                     return Ok(Err(1));
                 }
+                stdio.append_stderr(&format!(
+                    "chat-asset:{} reused from an earlier identical call, not sent\n",
+                    retained.id
+                ));
                 return Ok(Ok(()));
             }
             let bindings = self

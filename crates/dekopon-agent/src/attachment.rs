@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset,
+    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
 use dekopon_core::base64::{DecoderReader, STANDARD};
 use dekopon_model::asset::{BlobError, DiskBlob};
@@ -493,14 +493,14 @@ pub type ResolveFuture<'a> =
 pub trait ChatAssetSource: Send + Sync {
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_>;
 
-    fn heic_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn derivation_lock(&self, _source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
         None
     }
 
-    fn retained_heic(
+    fn derived_assets(
         &self,
         _source: u64,
-    ) -> Vec<(dekopon_broker_protocol::RetainedHeic, DiskBlob)> {
+    ) -> Vec<(dekopon_broker_protocol::DerivedAsset, DiskBlob)> {
         Vec::new()
     }
 }
@@ -519,7 +519,7 @@ pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
     pub pins: Vec<DiskBlob>,
-    pub(crate) heic_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) derivation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub struct ChatAssetInputs {
@@ -535,15 +535,15 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
     ) -> Result<PreparedRun, ChatAssetRefusal> {
-        self.prepare_run_with_heic(argv, sends_remaining, false)
+        self.prepare_run_offering(argv, sends_remaining, Reuse::Never)
             .await
     }
 
-    pub(crate) async fn prepare_run_with_heic(
+    pub(crate) async fn prepare_run_offering(
         &self,
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
-        heic: bool,
+        reuse: Reuse,
     ) -> Result<PreparedRun, ChatAssetRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
@@ -552,8 +552,11 @@ impl ChatAssetInputs {
         };
         let mut pins = Vec::with_capacity(ids.len());
         let mut total = 0;
-        let with_heic = heic && ids.len() == 1;
-        let mut heic_guard = None;
+        let offering = match reuse {
+            Reuse::Derived => ids.len() == 1,
+            Reuse::Never => false,
+        };
+        let mut derivation_guard = None;
         for id in ids {
             let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
@@ -563,18 +566,18 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
-            if with_heic && let Some(lock) = self.source.heic_lock(id) {
+            if offering && let Some(lock) = self.source.derivation_lock(id) {
                 // Hold through registration so the next call can see the finished asset.
-                heic_guard = Some(lock.lock_owned().await);
+                derivation_guard = Some(lock.lock_owned().await);
                 let candidates =
                     self.source
-                        .retained_heic(id)
+                        .derived_assets(id)
                         .into_iter()
                         .map(|(candidate, retained)| {
                             pins.push(retained);
                             candidate
                         });
-                row.heic_conversions = Some(candidates.collect());
+                row.derived = Some(candidates.collect());
             }
             assets.rows.push(row);
             pins.push(blob);
@@ -583,7 +586,7 @@ impl ChatAssetInputs {
             argv,
             assets,
             pins,
-            heic_guard,
+            derivation_guard,
         })
     }
 }
@@ -666,7 +669,7 @@ mod tests {
             bytes: Some(blob.len() as u64),
             origin: "chat".to_owned(),
             sent: false,
-            heic_conversions: None,
+            derived: None,
         }
     }
     impl ChatAssetSource for Source {
@@ -856,7 +859,7 @@ mod tests {
                 encoding: AssetEncoding::Identity,
                 bytes: 10,
                 sha256: String::new(),
-                heic_derivation: None,
+                derivation: None,
             };
             assert!(
                 queue

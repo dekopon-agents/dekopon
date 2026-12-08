@@ -49,7 +49,7 @@ impl Fixtures {
                         bytes: Some(input.bytes.len() as u64),
                         origin: "testkit".to_owned(),
                         sent: false,
-                        heic_conversions: None,
+                        derived: None,
                     },
                     spool.finish().await?,
                 ));

@@ -47,7 +47,7 @@ use dekopon_core::{
     SecretUseProposal, TraceId, TraceIdError, TransportId,
 };
 use dekopon_provider_sdk::ProviderCapability;
-pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure};
+pub use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse};
 pub use grant::{Grant, GrantId, PlanReading, Tally, UsageClasses};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -1205,35 +1205,24 @@ pub struct AssetRow {
     pub bytes: Option<u64>,
     pub origin: String,
     pub sent: bool,
-    // Some (including an empty list) opts this asset in to derivation receipts.
+    // Some, even empty, says the gateway can retain a derivation of this asset's result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heic_conversions: Option<Vec<RetainedHeic>>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum HeicFormat {
-    Auto,
-    Png,
+    pub derived: Option<Vec<DerivedAsset>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct HeicDerivation {
+pub struct Derivation {
     pub source: u64,
-    pub format: HeicFormat,
-    pub artifact_sha256: String,
-    pub width: u32,
-    pub height: u32,
+    pub key: String,
+    pub stdout: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct RetainedHeic {
-    pub derivation: HeicDerivation,
+pub struct DerivedAsset {
     pub id: u64,
-    pub content_type: String,
-    pub bytes: u64,
+    pub derivation: Derivation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1252,7 +1241,7 @@ pub struct NewAsset {
     pub bytes: u64,
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub heic_derivation: Option<HeicDerivation>,
+    pub derivation: Option<Derivation>,
 }
 
 #[cfg(unix)]

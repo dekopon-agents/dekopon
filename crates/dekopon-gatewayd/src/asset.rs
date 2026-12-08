@@ -21,7 +21,7 @@ use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
     prompt::{AssetSource, FetchedAsset},
 };
-use dekopon_broker_protocol::{AssetEncoding, AssetRow, HeicDerivation, NewAsset, RetainedHeic};
+use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
 use dekopon_core::asset::AssetKind;
 use dekopon_core::offload;
@@ -88,7 +88,7 @@ pub(crate) enum AssetSourceRef {
         capability: String,
         invocation: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        heic: Option<DerivedHeic>,
+        derivation: Option<Derived>,
     },
     Slack {
         file_id: String,
@@ -111,8 +111,8 @@ pub(crate) enum AssetSourceRef {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct DerivedHeic {
-    conversion: HeicDerivation,
+pub(crate) struct Derived {
+    derivation: Derivation,
     source_sha256: String,
 }
 
@@ -268,7 +268,7 @@ pub(crate) struct AssetStore {
 
 struct ConversationAssets {
     assets: Vec<Row>,
-    heic_locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+    derivation_locks: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
     touched: Instant,
     fence: Option<Weak<AssetFence>>,
     delivery_failed: bool,
@@ -278,7 +278,7 @@ impl ConversationAssets {
     fn new(fence: Option<Weak<AssetFence>>, now: Instant) -> Self {
         Self {
             assets: Vec::new(),
-            heic_locks: HashMap::new(),
+            derivation_locks: HashMap::new(),
             touched: now,
             fence,
             delivery_failed: false,
@@ -762,12 +762,13 @@ impl NoteLine {
             ),
         };
         if let Some(AssetSourceRef::Generated {
-            heic: Some(heic), ..
+            derivation: Some(derived),
+            ..
         }) = &asset.source
         {
             line.push_str(&format!(
-                " — converted from chat-asset:{}",
-                heic.conversion.source
+                " — derived from chat-asset:{}",
+                derived.derivation.source
             ));
         }
         line
@@ -953,7 +954,7 @@ impl AssetRef {
                 | None => "chat".to_owned(),
             },
             sent: self.sent,
-            heic_conversions: None,
+            derived: None,
         }
     }
 }
@@ -1236,14 +1237,16 @@ impl AssetSource for SessionAssets {
 }
 
 impl ChatAssetSource for SessionAssets {
-    fn heic_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    fn derivation_lock(&self, source: u64) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
                 let entry = entries.get_mut(key)?;
                 let digest = resident_source_digest(entry, source)?.to_owned();
-                entry.heic_locks.retain(|_, lock| lock.strong_count() != 0);
-                let slot = entry.heic_locks.entry(digest).or_default();
+                entry
+                    .derivation_locks
+                    .retain(|_, lock| lock.strong_count() != 0);
+                let slot = entry.derivation_locks.entry(digest).or_default();
                 Some(slot.upgrade().unwrap_or_else(|| {
                     let lock = Arc::default();
                     *slot = Arc::downgrade(&lock);
@@ -1253,7 +1256,7 @@ impl ChatAssetSource for SessionAssets {
             .flatten()
     }
 
-    fn retained_heic(&self, source: u64) -> Vec<(RetainedHeic, DiskBlob)> {
+    fn derived_assets(&self, source: u64) -> Vec<(DerivedAsset, DiskBlob)> {
         self.access
             .with_active(|key| {
                 let entries = self.store.entries.lock();
@@ -1264,15 +1267,14 @@ impl ChatAssetSource for SessionAssets {
                 let Some(source_sha256) = resident_source_digest(entry, source) else {
                     return Vec::new();
                 };
-                // Offer a bounded set of recent versions. The broker knows which artifact
-                // parsed and will execute the command, and chooses an exact match.
+                // The broker knows which artifact, settings and input will run, and picks the match.
                 entry
                     .assets
                     .iter()
                     .rev()
                     .filter_map(|row| {
                         let AssetSourceRef::Generated {
-                            heic: Some(derived),
+                            derivation: Some(derived),
                             ..
                         } = row.asset.source.as_ref()?
                         else {
@@ -1287,11 +1289,9 @@ impl ChatAssetSource for SessionAssets {
                             return None;
                         }
                         let blob = retention.pin(digest, Recency::Keep).ok()?;
-                        let candidate = RetainedHeic {
-                            derivation: derived.conversion.clone(),
+                        let candidate = DerivedAsset {
                             id: row.asset.id,
-                            content_type: row.asset.mime.clone(),
-                            bytes: blob.len() as u64,
+                            derivation: derived.derivation.clone(),
                         };
                         Some((candidate, blob))
                     })
@@ -2222,10 +2222,10 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             let mut retention = self.store.retention.lock();
             let id = self.access.allocate_id(&self.store.next_one_shot_id);
             let now = Instant::now();
-            let heic = metadata.heic_derivation.as_ref().and_then(|conversion| {
+            let derived = metadata.derivation.as_ref().and_then(|derivation| {
                 let entry = entries.get(key)?;
-                let digest = resident_source_digest(entry, conversion.source)?;
-                Some(DerivedHeic { conversion: conversion.clone(), source_sha256: digest.to_owned() })
+                let digest = resident_source_digest(entry, derivation.source)?;
+                Some(Derived { derivation: derivation.clone(), source_sha256: digest.to_owned() })
             });
             let mut asset = AssetRef {
                 id,
@@ -2235,7 +2235,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 source: Some(AssetSourceRef::Generated {
                     capability: capability.to_owned(),
                     invocation: invocation.to_owned(),
-                    heic: None,
+                    derivation: None,
                 }),
                 arrived: SystemTime::now(),
                 encoding: metadata.encoding,
@@ -2255,8 +2255,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             });
             let state = match result {
                 Ok(digest) => {
-                    if let Some(AssetSourceRef::Generated { heic: provenance, .. }) = &mut asset.source {
-                        *provenance = heic;
+                    if let Some(AssetSourceRef::Generated { derivation, .. }) = &mut asset.source {
+                        *derivation = derived;
                     }
                     Attachment::Resident(digest)
                 }
@@ -2989,7 +2989,7 @@ pub(crate) mod retention_tests {
             .source = Some(AssetSourceRef::Generated {
             capability: "asset.attach".into(),
             invocation: "invocation".into(),
-            heic: None,
+            derivation: None,
         });
         id
     }
@@ -4684,7 +4684,7 @@ pub(crate) mod retention_tests {
                 encoding,
                 bytes: bytes.len() as u64,
                 sha256: "0".repeat(64),
-                heic_derivation: None,
+                derivation: None,
             },
         )
     }
@@ -4745,27 +4745,25 @@ pub(crate) mod retention_tests {
         assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
     }
     #[tokio::test]
-    async fn retained_heic_follows_the_bytes_across_turns_and_reimports_within_its_grant() {
+    async fn derived_assets_follow_the_source_bytes_across_turns_and_reimports_within_its_grant() {
         let store = store(256);
         let conversation = access("derived");
         let source = register(&store, &conversation);
-        let heic = b"\0\0\0\x18ftypheic original";
-        drop(store.admit(&conversation, source, heic).unwrap());
+        let original = b"original photo";
+        drop(store.admit(&conversation, source, original).unwrap());
         let first_turn = session(Arc::clone(&store), conversation.clone());
         let (fd, mut metadata) = received(
             b"\xff\xd8\xff transformed",
             "image/jpeg",
             AssetEncoding::Identity,
         );
-        metadata.heic_derivation = Some(HeicDerivation {
+        metadata.derivation = Some(Derivation {
             source,
-            format: dekopon_broker_protocol::HeicFormat::Auto,
-            artifact_sha256: "a".repeat(64),
-            width: 64,
-            height: 64,
+            key: "a".repeat(64),
+            stdout: "{\"width\":64}\n".to_owned(),
         });
         let output = first_turn
-            .register(fd, &metadata, "heic.convert", "convert")
+            .register(fd, &metadata, "image.convert", "convert")
             .unwrap();
         assert_eq!(output, source + 1);
 
@@ -4774,31 +4772,41 @@ pub(crate) mod retention_tests {
         let note = reference_note(&inventory, true, TextReader::Absent, 1024);
         assert!(
             note.text
-                .contains(&format!("converted from chat-asset:{source}"))
+                .contains(&format!("derived from chat-asset:{source}"))
         );
 
         let reimport = register(&store, &conversation);
         assert_ne!(reimport, source);
-        drop(store.admit(&conversation, reimport, heic).unwrap());
+        drop(store.admit(&conversation, reimport, original).unwrap());
         let different = register(&store, &conversation);
         drop(
             store
                 .admit(&conversation, different, b"different photo")
                 .unwrap(),
         );
-        let original_lock = first_turn.heic_lock(source).unwrap().lock_owned().await;
-        let reimport_lock = next_turn.heic_lock(reimport).unwrap();
+        let original_lock = first_turn
+            .derivation_lock(source)
+            .unwrap()
+            .lock_owned()
+            .await;
+        let reimport_lock = next_turn.derivation_lock(reimport).unwrap();
         assert!(reimport_lock.try_lock().is_err());
-        assert!(next_turn.heic_lock(different).unwrap().try_lock().is_ok());
+        assert!(
+            next_turn
+                .derivation_lock(different)
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
         drop(original_lock);
         assert!(reimport_lock.try_lock().is_ok());
         drop(first_turn);
 
-        assert!(next_turn.retained_heic(different).is_empty());
+        assert!(next_turn.derived_assets(different).is_empty());
         for input in [source, reimport] {
-            let candidates = next_turn.retained_heic(input);
+            let candidates = next_turn.derived_assets(input);
             let [(candidate, blob)] = candidates.as_slice() else {
-                panic!("expected one retained conversion, got {}", candidates.len());
+                panic!("expected one derived asset, got {}", candidates.len());
             };
             assert_eq!(candidate.id, output);
             assert_eq!(candidate.derivation.source, source);
@@ -4811,33 +4819,31 @@ pub(crate) mod retention_tests {
             Arc::new(AssetFence::new().with_grant("another grant".to_owned())),
         );
         let other_id = register(&store, &changed_grant);
-        drop(store.admit(&changed_grant, other_id, heic).unwrap());
+        drop(store.admit(&changed_grant, other_id, original).unwrap());
         assert!(
             session(Arc::clone(&store), changed_grant)
-                .retained_heic(other_id)
+                .derived_assets(other_id)
                 .is_empty()
         );
 
-        // A failed registration cannot replace the retained conversion, even when the
-        // normal asset inventory still shows the failed output's number.
         let (fd, _) = received(b"small", "image/jpeg", AssetEncoding::Identity);
         metadata.bytes = 512;
         let failed = next_turn
-            .register(fd, &metadata, "heic.convert", "failure")
+            .register(fd, &metadata, "image.convert", "failure")
             .unwrap();
         assert_ne!(failed, output);
-        assert_eq!(next_turn.retained_heic(source).len(), 1);
+        assert_eq!(next_turn.derived_assets(source).len(), 1);
         next_turn.remove(output).unwrap();
-        assert!(next_turn.retained_heic(reimport).is_empty());
+        assert!(next_turn.derived_assets(reimport).is_empty());
         let pixels = b"\xff\xd8\xff rebuilt";
         let (fd, _) = received(pixels, "image/jpeg", AssetEncoding::Identity);
         metadata.bytes = pixels.len() as u64;
         let rebuilt = next_turn
-            .register(fd, &metadata, "heic.convert", "rebuild")
+            .register(fd, &metadata, "image.convert", "rebuild")
             .unwrap();
-        assert_eq!(next_turn.retained_heic(reimport)[0].0.id, rebuilt);
+        assert_eq!(next_turn.derived_assets(reimport)[0].0.id, rebuilt);
         reclaim(&store, &conversation, rebuilt);
-        assert!(next_turn.retained_heic(reimport).is_empty());
+        assert!(next_turn.derived_assets(reimport).is_empty());
     }
 
     #[tokio::test]

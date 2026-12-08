@@ -39,7 +39,7 @@ use serde_json::Value;
 
 use crate::{
     CapabilityId, CommandRunOutcome, ComponentFailure, EffectKind, ProviderApiVersion,
-    ProviderCapability, ProviderId, ProviderManifest, RiskLevel, SecretUseProposal,
+    ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel, SecretUseProposal,
 };
 
 pub trait Provider: Sized + 'static {
@@ -58,6 +58,7 @@ pub trait Capability: Sized + 'static {
     const DESCRIPTION: &'static str;
     const EFFECT: EffectKind;
     const RISK: RiskLevel;
+    const REUSE: Reuse = Reuse::Never;
     type Input: DeserializeOwned + Serialize + JsonSchema;
     type Needs: Needs;
     type Error: Failure;
@@ -359,6 +360,7 @@ fn describe<C: Capability>(provider: &str) -> Result<ProviderCapability, Manifes
         effect: C::EFFECT,
         risk: C::RISK,
         input_schema,
+        reuse: C::REUSE,
     })
 }
 

@@ -2357,7 +2357,7 @@ async fn real_guest_streams_one_and_five_eight_mib_assets_and_attaches_a_read_on
                     bytes: Some(8 * 1024 * 1024),
                     origin: "chat".to_owned(),
                     sent: false,
-                    heic_conversions: None,
+                    derived: None,
                 })
                 .collect(),
             descriptors: (1..=count)

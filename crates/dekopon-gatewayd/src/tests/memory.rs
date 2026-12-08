@@ -106,7 +106,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
     generated.source = Some(AssetSourceRef::Generated {
         capability: "image.generate".into(),
         invocation: "synthetic".into(),
-        heic: None,
+        derivation: None,
     });
     let registered = store.assets_for(
         &key,
