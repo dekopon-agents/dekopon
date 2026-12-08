@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, fmt, iter::Peekable, str::CharIndices};
 
 use crate::{
-    ast::{HereDocument, Index, Modifier, Parameter, Stream, Word, WordPart},
+    ast::{Assignment, HereDocument, Index, Modifier, Parameter, Stream, Word, WordPart},
     parser::{self, ParseError},
 };
 
@@ -12,9 +12,75 @@ pub struct Token {
     pub offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Position {
+    Command,
+    Prefix,
+    Argument,
+    Keyword,
+    Pattern,
+    Conditional,
+}
+
+impl Position {
+    fn assigns(self) -> bool {
+        match self {
+            Self::Command | Self::Prefix => true,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => false,
+        }
+    }
+
+    pub(crate) fn after_redirect(self) -> Self {
+        match self {
+            Self::Command | Self::Prefix => Self::Prefix,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => self,
+        }
+    }
+
+    fn reserved(self, text: &str) -> Option<TokenKind> {
+        let reserved = || {
+            parser::RESERVED_WORDS
+                .iter()
+                .find(|reserved| **reserved == text)
+                .map(|reserved| TokenKind::Reserved(reserved))
+        };
+        match self {
+            Self::Command => match text {
+                "{" => Some(TokenKind::LeftBrace),
+                "}" => Some(TokenKind::RightBrace),
+                "!" => Some(TokenKind::Bang),
+                _ => reserved(),
+            },
+            Self::Keyword => reserved(),
+            Self::Pattern => (text == "esac").then_some(TokenKind::Reserved("esac")),
+            Self::Conditional => (text == "]]").then_some(TokenKind::Reserved("]]")),
+            Self::Prefix | Self::Argument => None,
+        }
+    }
+
+    fn word(self, word: Word) -> TokenKind {
+        if let Some(text) = word.as_literal() {
+            if let Some(kind) = self.reserved(text) {
+                return kind;
+            }
+            if let Some(number) = dekopon_core::AssetNumber::parse(text) {
+                return TokenKind::Word(Word {
+                    parts: vec![WordPart::Asset(number)],
+                });
+            }
+        }
+        TokenKind::Word(word)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TokenKind {
     Word(Word),
+    Reserved(&'static str),
+    Bang,
+    Assignment(Assignment),
+    ElementAssignment,
+    CompoundAssignment,
     Pipe,
     Semicolon,
     DoubleSemicolon,
@@ -37,6 +103,13 @@ impl fmt::Display for TokenKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rendered = match self {
             Self::Word(word) => return write!(formatter, "word {}", word.describe()),
+            Self::Reserved(word) => return write!(formatter, "`{word}`"),
+            Self::Assignment(assignment) => {
+                return write!(formatter, "assignment to {}", assignment.name);
+            }
+            Self::Bang => "!",
+            Self::ElementAssignment => "element assignment",
+            Self::CompoundAssignment => "array assignment",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
             Self::Semicolon => ";",
@@ -135,6 +208,7 @@ pub(crate) enum LexError {
     CaseFallthrough,
     UnterminatedDoubleQuoted,
     UnterminatedHereBody,
+    UnterminatedSubscript,
 }
 
 impl std::fmt::Display for LexError {
@@ -180,6 +254,7 @@ impl std::fmt::Display for LexError {
             Self::CaseFallthrough => formatter.write_str("`;&` and `;;&` are not supported: a `case` clause here runs alone and never falls through to the next; end every clause with `;;`"),
             Self::UnterminatedDoubleQuoted => formatter.write_str("unterminated double-quoted string"),
             Self::UnterminatedHereBody => formatter.write_str("unterminated here-document"),
+            Self::UnterminatedSubscript => formatter.write_str("unterminated subscript: `name[` has no matching `]`"),
         }
     }
 }
@@ -208,6 +283,11 @@ impl Enclosure {
     }
 }
 
+struct PendingAssignment {
+    name: String,
+    append: bool,
+}
+
 #[cfg(test)]
 pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     Lexer::new(source, crate::parser::depth::test_depth(), 1).run()
@@ -226,6 +306,8 @@ pub(crate) struct Lexer<'a> {
     token_offset: usize,
     pending_here_docs: Vec<PendingHereDoc>,
     depth: parser::depth::Depth,
+    position: Position,
+    assignment: Option<PendingAssignment>,
 }
 
 impl<'a> Lexer<'a> {
@@ -243,12 +325,14 @@ impl<'a> Lexer<'a> {
             token_offset: 0,
             pending_here_docs: Vec::new(),
             depth,
+            position: Position::Argument,
+            assignment: None,
         }
     }
 
     fn run(mut self) -> Result<Vec<Token>, ParseError> {
         let mut tokens = Vec::new();
-        while let Some(token) = self.next_token()? {
+        while let Some(token) = self.next_token(Position::Argument)? {
             tokens.push(token);
         }
         Ok(tokens)
@@ -280,7 +364,8 @@ impl<'a> Lexer<'a> {
             .map_or(self.source.len(), |(index, _)| *index)
     }
 
-    pub(crate) fn next_token(&mut self) -> Result<Option<Token>, ParseError> {
+    pub(crate) fn next_token(&mut self, position: Position) -> Result<Option<Token>, ParseError> {
+        self.position = position;
         loop {
             if let Some(token) = self.tokens.pop_front() {
                 return Ok(Some(token));
@@ -310,15 +395,7 @@ impl<'a> Lexer<'a> {
                 // silently treating them as text would make a script look like its command had run.
                 '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
                 '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.read_operator(character)?,
-                '{' | '}' if self.brace_is_reserved_word() => {
-                    self.finish_word();
-                    self.push(if character == '{' {
-                        TokenKind::LeftBrace
-                    } else {
-                        TokenKind::RightBrace
-                    });
-                }
-                other => self.push_literal(other),
+                other => self.read_word_character(other)?,
             }
         }
         self.finish_word();
@@ -363,29 +440,117 @@ impl<'a> Lexer<'a> {
             return;
         }
         self.flush_literal();
-        let mut parts = std::mem::take(&mut self.parts);
-        if let [WordPart::Literal(text)] = parts.as_slice()
-            && let Some(number) = dekopon_core::AssetNumber::parse(text)
-        {
-            parts = vec![WordPart::Asset(number)];
-        }
-        let line = self.word_line;
+        let value = Word {
+            parts: std::mem::take(&mut self.parts),
+        };
+        let kind = match self.assignment.take() {
+            Some(PendingAssignment { name, append }) => TokenKind::Assignment(Assignment {
+                name,
+                value,
+                append,
+            }),
+            None => self.position.word(value),
+        };
+        self.end_word(kind);
+    }
+
+    fn end_word(&mut self, kind: TokenKind) {
         self.word_started = false;
+        self.literal.clear();
+        self.parts.clear();
+        self.assignment = None;
         self.tokens.push_back(Token {
-            kind: TokenKind::Word(Word { parts }),
-            line,
+            kind,
+            line: self.word_line,
             offset: self.word_offset,
         });
     }
 
-    fn brace_is_reserved_word(&mut self) -> bool {
-        if self.word_started {
-            return false;
+    fn read_word_character(&mut self, character: char) -> Result<(), ParseError> {
+        let names = self.position.assigns()
+            && self.assignment.is_none()
+            && self.parts.is_empty()
+            && parser::is_valid_name(&self.literal);
+        if names {
+            match character {
+                '[' => return self.read_subscript(),
+                '=' => {
+                    self.read_assignment(false);
+                    return Ok(());
+                }
+                '+' if self.eat_joined("=") => {
+                    self.read_assignment(true);
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
-        matches!(
-            self.chars.peek().map(|(_, character)| *character),
-            None | Some(' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
-        )
+        self.push_literal(character);
+        Ok(())
+    }
+
+    fn eat_joined(&mut self, expected: &str) -> bool {
+        let mut ahead = self.chars.clone();
+        let mut lines = 0;
+        for wanted in expected.chars() {
+            loop {
+                match ahead.next() {
+                    Some((_, '\\')) if ahead.peek().is_some_and(|(_, next)| *next == '\n') => {
+                        ahead.next();
+                        lines += 1;
+                    }
+                    Some((_, character)) if character == wanted => break,
+                    Some(_) | None => return false,
+                }
+            }
+        }
+        self.chars = ahead;
+        self.line += lines;
+        true
+    }
+
+    fn read_assignment(&mut self, append: bool) {
+        if self.eat_joined("(") {
+            self.end_word(TokenKind::CompoundAssignment);
+            return;
+        }
+        let name = std::mem::take(&mut self.literal);
+        self.assignment = Some(PendingAssignment { name, append });
+    }
+
+    fn read_subscript(&mut self) -> Result<(), ParseError> {
+        let opened = self.line;
+        self.push_literal('[');
+        let mut depth = 0_usize;
+        loop {
+            let Some((index, character)) = self.chars.next() else {
+                return Err(ParseError::lexical(opened, LexError::UnterminatedSubscript));
+            };
+            match character {
+                ']' if depth == 0 => {
+                    self.push_literal(']');
+                    break;
+                }
+                '\\' => self.read_escape()?,
+                '\'' => self.read_single_quoted()?,
+                '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
+                '$' => self.read_dollar(index, Enclosure::Bare)?,
+                '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
+                other => {
+                    match other {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        '\n' => self.line += 1,
+                        _ => {}
+                    }
+                    self.push_literal(other);
+                }
+            }
+        }
+        if self.eat_joined("=") || self.eat_joined("+=") {
+            self.end_word(TokenKind::ElementAssignment);
+        }
+        Ok(())
     }
 
     fn skip_comment(&mut self) {
@@ -1305,12 +1470,12 @@ impl<'a> Lexer<'a> {
         // treating it as an ordinary word would redirect the command's own output where the script
         // never asked.
         let mut source = Stream::Stdout;
-        if character == '>'
-            && self.word_started
+        let descriptor = self.word_started
+            && self.assignment.is_none()
             && self.parts.is_empty()
             && !self.literal.is_empty()
-            && self.literal.chars().all(|digit| digit.is_ascii_digit())
-        {
+            && self.literal.chars().all(|digit| digit.is_ascii_digit());
+        if character == '>' && descriptor {
             source = match self.literal.as_str() {
                 "1" => Stream::Stdout,
                 "2" => Stream::Stderr,
@@ -1318,12 +1483,7 @@ impl<'a> Lexer<'a> {
             };
             self.literal.clear();
             self.word_started = false;
-        } else if character == '<'
-            && self.word_started
-            && self.parts.is_empty()
-            && !self.literal.is_empty()
-            && self.literal.chars().all(|digit| digit.is_ascii_digit())
-        {
+        } else if character == '<' && descriptor {
             return Err(ParseError::lexical(self.line, LexError::InputDuplication));
         }
         self.finish_word();
@@ -1403,8 +1563,8 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Index, LexError, Modifier, Parameter, ParseError, Stream, TokenKind, Word, WordPart,
-        tokenize,
+        Index, LexError, Modifier, Parameter, ParseError, Position, Stream, TokenKind, Word,
+        WordPart, tokenize,
     };
 
     fn kinds(source: &str) -> Vec<TokenKind> {
@@ -1528,7 +1688,13 @@ mod tests {
     fn the_word_after_a_here_document_header_arrives_before_the_body_is_read() {
         let source = "cat <<E x\nbody\nE\n";
         let mut lexer = super::Lexer::new(source, crate::parser::depth::test_depth(), 1);
-        let mut next = || lexer.next_token().expect("lexes").expect("a token").kind;
+        let mut next = || {
+            lexer
+                .next_token(super::Position::Argument)
+                .expect("lexes")
+                .expect("a token")
+                .kind
+        };
         assert!(matches!(next(), TokenKind::Word(_)));
         assert!(matches!(next(), TokenKind::HereDoc(_)));
         assert_eq!(
@@ -2169,31 +2335,75 @@ mod tests {
         }
     }
 
+    fn kind_at(source: &str, position: Position) -> TokenKind {
+        super::Lexer::new(source, crate::parser::depth::test_depth(), 1)
+            .next_token(position)
+            .expect("lexes")
+            .expect("a token")
+            .kind
+    }
+
     #[test]
-    fn braces_are_reserved_words_only_as_complete_words() {
+    fn braces_bang_and_reserved_words_are_read_only_in_command_position() {
+        for (source, command) in [
+            ("{", TokenKind::LeftBrace),
+            ("}", TokenKind::RightBrace),
+            ("!", TokenKind::Bang),
+            ("if", TokenKind::Reserved("if")),
+        ] {
+            assert_eq!(kind_at(source, Position::Command), command, "{source}");
+            for position in [Position::Prefix, Position::Argument, Position::Pattern] {
+                assert_eq!(
+                    kind_at(source, position),
+                    TokenKind::Word(Word {
+                        parts: vec![WordPart::Literal(source.to_owned())]
+                    }),
+                    "{source} at {position:?}"
+                );
+            }
+        }
         assert_eq!(
-            kinds("f() { echo hi; }"),
-            vec![
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("f".to_owned())]
-                }),
-                TokenKind::LeftParen,
-                TokenKind::RightParen,
-                TokenKind::LeftBrace,
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("echo".to_owned())]
-                }),
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("hi".to_owned())]
-                }),
-                TokenKind::Semicolon,
-                TokenKind::RightBrace,
-            ]
+            kind_at("esac", Position::Pattern),
+            TokenKind::Reserved("esac")
         );
         assert_eq!(
-            single_word("{a,b}"),
-            vec![WordPart::Literal("{a,b}".to_owned())]
+            kind_at("]]", Position::Conditional),
+            TokenKind::Reserved("]]")
         );
+        assert_eq!(kind_at("in", Position::Keyword), TokenKind::Reserved("in"));
+        assert_eq!(
+            kind_at("{a,b}", Position::Command),
+            TokenKind::Word(Word {
+                parts: vec![WordPart::Literal("{a,b}".to_owned())]
+            })
+        );
+    }
+
+    #[test]
+    fn assignment_words_are_read_only_where_a_command_may_assign() {
+        let assignment = TokenKind::Assignment(crate::ast::Assignment {
+            name: "out".to_owned(),
+            value: Word {
+                parts: vec![WordPart::Literal("x".to_owned())],
+            },
+            append: true,
+        });
+        for position in [Position::Command, Position::Prefix] {
+            assert_eq!(kind_at("out+=x", position), assignment);
+            assert_eq!(
+                kind_at("a[1 + 1]=x", position),
+                TokenKind::ElementAssignment
+            );
+            assert_eq!(kind_at("a+=(x)", position), TokenKind::CompoundAssignment);
+        }
+        for position in [Position::Argument, Position::Pattern, Position::Conditional] {
+            assert_eq!(
+                kind_at("out+=x", position),
+                TokenKind::Word(Word {
+                    parts: vec![WordPart::Literal("out+=x".to_owned())]
+                })
+            );
+        }
     }
 
     #[test]

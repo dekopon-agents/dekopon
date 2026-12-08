@@ -94,6 +94,7 @@ impl Nested<'_, '_> {
         self.expect_reserved("if", Construct::If)?;
         let mut branches = Vec::new();
         let condition = self.parse_and_or_list()?;
+        self.lex_position = Position::Command;
         self.skip_separators();
         self.expect_reserved("then", Construct::If)?;
         let body = self.parse_program(&["elif", "else", "fi"])?;
@@ -104,7 +105,9 @@ impl Nested<'_, '_> {
             match self.peek_reserved() {
                 Some("elif") => {
                     self.position += 1;
+                    self.lex_position = Position::Command;
                     let condition = self.parse_and_or_list()?;
+                    self.lex_position = Position::Command;
                     self.skip_separators();
                     self.expect_reserved("then", Construct::Elif)?;
                     let body = self.parse_program(&["elif", "else", "fi"])?;
@@ -112,6 +115,7 @@ impl Nested<'_, '_> {
                 }
                 Some("else") => {
                     self.position += 1;
+                    self.lex_position = Position::Command;
                     otherwise = Some(self.parse_program(&["fi"])?);
                     break;
                 }
@@ -133,6 +137,7 @@ impl Nested<'_, '_> {
         };
         self.expect_reserved(keyword, context)?;
         let condition = self.parse_and_or_list()?;
+        self.lex_position = Position::Command;
         self.skip_separators();
         self.expect_reserved("do", context)?;
         let body = self.parse_program(&["done"])?;
@@ -152,6 +157,7 @@ impl Nested<'_, '_> {
             return Err(ParseError::refused(line, Refusal::ExpectedGroupClose));
         }
         self.position += 1;
+        self.lex_position = Position::Command;
         if body.statements.is_empty() {
             return Err(ParseError::refused(line, Refusal::EmptyGroup));
         }
@@ -161,8 +167,9 @@ impl Nested<'_, '_> {
     pub(super) fn parse_conditional(&mut self) -> Result<Conditional, ParseError> {
         let line = self.line();
         self.position += 1;
+        self.lex_position = Position::Conditional;
         let expression = self.parse_conditional_or()?;
-        if !self.peek_literal_word("]]") {
+        if self.peek_reserved() != Some("]]") {
             let found = self.peek_kind().cloned();
             return Err(ParseError::refused(
                 line,
@@ -172,6 +179,7 @@ impl Nested<'_, '_> {
             ));
         }
         self.position += 1;
+        self.lex_position = Position::Command;
         Ok(expression)
     }
 
@@ -182,6 +190,7 @@ impl Nested<'_, '_> {
         let body = self.parse_program(&["esac"])?;
         if matches!(self.peek_kind(), Some(TokenKind::DoubleSemicolon)) {
             self.position += 1;
+            self.lex_position = Position::Pattern;
         } else if self.peek_reserved() != Some("esac") {
             let line = self.line();
             return Err(ParseError::refused(line, Refusal::ExpectedCaseClauseEnd));

@@ -6,8 +6,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dekopon_process::{ExitCode, Limits};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter};
+use dekopon_process::{ExitCode, LimitExceeded, Limits};
+use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
 use parking_lot::Mutex;
 
 struct Counting;
@@ -56,6 +56,7 @@ static ALLOCATOR: Counting = Counting;
 
 const BUDGET: u64 = 1024 * 1024;
 const PEAK_BOUND: usize = 4 * 1024 * 1024;
+const STEPS: u64 = 4 * 1024 * 1024;
 
 fn shell_threads() -> dekopon_process::ShellThreads {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
@@ -102,6 +103,7 @@ fn peak_growth(script: &str) -> (dekopon_shell::ScriptOutcome, usize) {
     let interpreter = Interpreter::new(
         Limits {
             max_value_bytes: BUDGET,
+            max_steps: STEPS,
             ..Limits::default()
         },
         threads,
@@ -210,5 +212,17 @@ fn nested_strip_patterns_charge_the_source_they_hold() {
     let nested = format!("{}x{}", "${s#".repeat(20), "}".repeat(20));
     let (outcome, growth) = peak_growth(&format!("{}; y={nested}; echo reached", doubled(18)));
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn an_append_loop_grows_in_place_until_the_value_limit() {
+    let (outcome, growth) = peak_growth("s=; while :; do s+=xxxxxxxxxxxxxxxx; done");
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    assert_eq!(
+        (outcome.exit_code, outcome.output.as_str()),
+        (refused.exit_code, refused.output.as_str()),
+        "{outcome:?}"
+    );
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
 }

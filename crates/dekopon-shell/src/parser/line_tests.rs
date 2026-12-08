@@ -85,3 +85,186 @@ fn a_backtick_after_completed_here_documents_is_refused_on_its_own_line() {
         ParseError::lexical(5, LexError::Backtick)
     );
 }
+
+const ELEMENT: Refusal = Refusal::ElementAssignment;
+
+const ARRAY: Refusal = Refusal::ArrayLiteral;
+
+const FORMS: [(&str, Refusal); 9] = [
+    ("a[0]=x", ELEMENT),
+    ("a[$i]=x", ELEMENT),
+    ("a[0]+=x", ELEMENT),
+    ("a[1<<2]=x", ELEMENT),
+    ("arr=(x)", ARRAY),
+    ("arr+=(x)", ARRAY),
+    ("arr+=()", ARRAY),
+    ("a[0]=()", ELEMENT),
+    ("a[0]+=()", ELEMENT),
+];
+
+#[test]
+fn element_and_compound_assignments_are_refused_as_such() {
+    for (form, refusal) in FORMS {
+        assert_refusal_line(&format!("\n{form}; echo done"), 2, refusal);
+    }
+}
+
+#[test]
+fn a_subscript_is_read_whole_before_any_operator_quote_or_comment() {
+    for subscript in [
+        "1 + 1",
+        "(1)",
+        "1 | 2",
+        "1 & 2",
+        "1 && 2",
+        "1 || 2",
+        "1 > 2",
+        "1 >> 2",
+        "1 < 2",
+        "1 << 2",
+        "1<<2",
+        "1<<<2",
+        "x;y",
+        "x;&y",
+        "x<&y",
+        "x>&y",
+        "x&>&y",
+        "{x}",
+        "<(x)",
+        "x #y",
+        "\"]\"",
+        "'['",
+        "1\n+1",
+        "${i:-]}",
+        "$(echo ])",
+        "\"$(echo \"]\")\"",
+        "$(echo [)",
+        "${i:-[}",
+        "$(echo x # ]\n)",
+        "$(cat <<E\n]\nE\n)",
+    ] {
+        assert_refusal_line(&format!("\na[{subscript}]=x; echo done"), 2, ELEMENT);
+    }
+}
+
+#[test]
+fn element_and_compound_assignments_are_refused_wherever_a_command_may_assign() {
+    for (before, after, line) in [
+        ("f() {\n", "\n}", 2),
+        ("x=$(", ")", 1),
+        ("echo hi | ", "", 1),
+        ("y=1 ", "", 1),
+        (">buf ", "", 1),
+        ("2>&1 ", "", 1),
+        ("<<E ", "\nbody\nE\n", 1),
+        ("y=1 >buf ", "", 1),
+        ("for i in 1; do ", "; done", 1),
+        ("if true; then ", "; fi", 1),
+        ("case y in y) ", ";; esac", 1),
+        ("{ ", "; }", 1),
+        ("true && ", "", 1),
+    ] {
+        for (form, refusal) in FORMS {
+            assert_refusal_line(&format!("{before}{form}{after}"), line, refusal);
+        }
+    }
+}
+
+fn first_assignment(script: &str) -> crate::ast::Assignment {
+    let program = parse(script).expect(script);
+    let crate::ast::Statement::List(list) = &program.statements[0] else {
+        panic!("{script}: {program:?}");
+    };
+    let crate::ast::Command::Simple(command) = &list.first.commands[0] else {
+        panic!("{script}: {program:?}");
+    };
+    command.assignments[0].clone()
+}
+
+#[test]
+fn line_continuations_inside_a_name_or_operator_are_joined_first() {
+    let append = crate::ast::Assignment {
+        name: "out".to_owned(),
+        value: crate::ast::Word {
+            parts: vec![crate::ast::WordPart::Literal("x".to_owned())],
+        },
+        append: true,
+    };
+    for script in ["out+\\\n=x", "ou\\\nt+=x"] {
+        assert_eq!(first_assignment(script), append, "{script:?}");
+    }
+    for (form, refusal) in [
+        ("a[0]\\\n=x", ELEMENT),
+        ("a[0]+\\\n=x", ELEMENT),
+        ("a\\\n[0]=x", ELEMENT),
+        ("a[0]\\\n=()", ELEMENT),
+        ("arr+\\\n=()", ARRAY),
+        ("arr=\\\n(x)", ARRAY),
+    ] {
+        assert_refusal_line(form, 1, refusal);
+    }
+}
+
+#[test]
+fn an_unclosed_subscript_is_refused_at_its_opening_line_in_one_pass() {
+    assert_eq!(
+        parse(&"a[;\n".repeat(20_000)).expect_err("the subscript never closes"),
+        ParseError::lexical(1, LexError::UnterminatedSubscript)
+    );
+}
+
+#[test]
+fn brackets_outside_assignment_position_keep_their_meaning() {
+    for script in [
+        "echo out+\\\n=x a[0]\\\n=x",
+        "echo ${x:-a[}",
+        "case ab in\n  a[b]) echo m;;\nesac",
+        "echo if a[; out+=x",
+        "for i in if a[; do out+=x; done",
+        "[[ a == a && a[ == 'a[' ]]; out+=x",
+        "echo >if a[",
+        "a[1 + 1] x",
+    ] {
+        parse(script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
+    }
+    assert_refusal_line("case x in\na[) a[0]=x;; esac", 2, ELEMENT);
+    assert_eq!(
+        parse("echo a[1<<2]=x").expect_err("an argument's `<<` opens a here-document"),
+        ParseError::lexical(
+            1,
+            LexError::UnterminatedHereDocument {
+                delimiter: "2".to_owned()
+            }
+        )
+    );
+}
+
+#[test]
+fn reserved_words_and_braces_stand_only_where_a_command_starts() {
+    for (script, refusal) in [
+        (
+            "x=1 if true; then echo y; fi",
+            Refusal::UnexpectedReserved { other: "then" },
+        ),
+        (
+            ">f if true; then :; fi",
+            Refusal::UnexpectedReserved { other: "then" },
+        ),
+        (
+            "for i in x do echo $i; done",
+            Refusal::ExpectedReserved {
+                expected: "do",
+                context: Construct::For,
+            },
+        ),
+        ("{ echo hi }", Refusal::ExpectedGroupClose),
+        (
+            "f() { echo hi }",
+            Refusal::ExpectedFunctionClose {
+                name: "f".to_owned(),
+            },
+        ),
+    ] {
+        assert_refusal_line(script, 1, refusal);
+    }
+}

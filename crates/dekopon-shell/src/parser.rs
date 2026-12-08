@@ -11,12 +11,12 @@ use refusal::{Found, Refusal, TooDeep};
 
 use crate::{
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assignment, Background,
-        CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
-        FunctionDefinition, HereDocument, IfStatement, Pattern, Pipeline, Program, Redirect,
-        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Background, CaseClause,
+        CaseStatement, Command, Conditional, ConditionalTest, ForLoop, FunctionDefinition,
+        HereDocument, IfStatement, Pattern, Pipeline, Program, Redirect, RedirectTarget,
+        SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
-    lexer::{Lexer, Token, TokenKind},
+    lexer::{Lexer, Position, Token, TokenKind},
 };
 
 const MAX_NESTING_DEPTH: u32 = 64;
@@ -71,6 +71,11 @@ pub(crate) fn parse_substitution(
             Ok((program, end))
         }
         kind @ (TokenKind::Word(_)
+        | TokenKind::Reserved(_)
+        | TokenKind::Bang
+        | TokenKind::Assignment(_)
+        | TokenKind::ElementAssignment
+        | TokenKind::CompoundAssignment
         | TokenKind::Pipe
         | TokenKind::Semicolon
         | TokenKind::DoubleSemicolon
@@ -130,6 +135,7 @@ struct Parser<'a> {
     lexer: Lexer<'a>,
     lex_error: Option<ParseError>,
     substitution: bool,
+    lex_position: Position,
 }
 
 impl<'a> Parser<'a> {
@@ -143,13 +149,14 @@ impl<'a> Parser<'a> {
             lexer: Lexer::new(source, depth, start_line),
             lex_error: None,
             substitution: false,
+            lex_position: Position::Command,
         }
     }
 
     fn token_at(&mut self, position: usize) -> Option<&Token> {
         while self.tokens.len() <= position && self.lex_error.is_none() {
             self.lexer.set_parser_depth(self.depth);
-            match self.lexer.next_token() {
+            match self.lexer.next_token(self.lex_position) {
                 Ok(Some(token)) => self.tokens.push(token),
                 Ok(None) => break,
                 Err(error) => self.lex_error = Some(error),
@@ -201,13 +208,7 @@ impl<'a> Parser<'a> {
     )]
     fn peek_reserved(&mut self) -> Option<&'static str> {
         match self.peek_kind()? {
-            TokenKind::Word(word) => {
-                let literal = word.as_literal()?;
-                RESERVED_WORDS
-                    .iter()
-                    .find(|reserved| **reserved == literal)
-                    .copied()
-            }
+            TokenKind::Reserved(word) => Some(*word),
             _ => None,
         }
     }
@@ -215,6 +216,7 @@ impl<'a> Parser<'a> {
     fn eat_reserved(&mut self, expected: &str) -> bool {
         if self.peek_reserved() == Some(expected) {
             self.position += 1;
+            self.lex_position = Position::Command;
             return true;
         }
         false
@@ -242,6 +244,7 @@ impl<'a> Parser<'a> {
     fn parse_program_body(&mut self, terminators: &[&str]) -> Result<Program, ParseError> {
         let mut statements = Vec::new();
         loop {
+            self.lex_position = Position::Command;
             self.skip_separators();
             if self.substitution && matches!(self.peek_kind(), Some(TokenKind::RightParen)) {
                 break;
@@ -266,7 +269,6 @@ impl<'a> Parser<'a> {
             if self.substitution && matches!(self.peek_kind(), Some(TokenKind::RightParen)) {
                 break;
             }
-            let reserved = self.peek_reserved().is_some();
             let line = self.line();
             match self.peek_kind() {
                 None
@@ -274,9 +276,9 @@ impl<'a> Parser<'a> {
                     TokenKind::Newline
                     | TokenKind::Semicolon
                     | TokenKind::RightBrace
-                    | TokenKind::DoubleSemicolon,
+                    | TokenKind::DoubleSemicolon
+                    | TokenKind::Reserved(_),
                 ) => {}
-                Some(TokenKind::Word(_)) if reserved => {}
                 Some(other) => {
                     let other = other.clone();
                     return Err(ParseError::refused(
@@ -350,6 +352,7 @@ impl<'a> Parser<'a> {
         let Some(name) = word.as_literal().map(str::to_owned) else {
             return Ok(None);
         };
+        self.lex_position = Position::Argument;
         if !matches!(
             self.token_at(self.position + 1).map(|token| &token.kind),
             Some(TokenKind::LeftParen)
@@ -381,6 +384,7 @@ impl<'a> Parser<'a> {
         }
 
         self.position += 3;
+        self.lex_position = Position::Command;
         self.skip_newlines();
         if !matches!(self.peek_kind(), Some(TokenKind::LeftBrace)) {
             let line = self.line();
@@ -399,11 +403,13 @@ impl<'a> Parser<'a> {
             ));
         }
         self.position += 1;
+        self.lex_position = Position::Command;
         Ok(Some(FunctionDefinition { name, body }))
     }
 
     fn parse_for(&mut self) -> Result<ForLoop, ParseError> {
         self.expect_reserved("for", Construct::For)?;
+        self.lex_position = Position::Argument;
         let line = self.line();
         if matches!(self.peek_kind(), Some(TokenKind::LeftParen)) {
             return Err(ParseError::refused(line, Refusal::CStyleFor));
@@ -421,17 +427,17 @@ impl<'a> Parser<'a> {
             ));
         }
         self.position += 1;
+        self.lex_position = Position::Keyword;
         self.expect_reserved("in", Construct::For)?;
+        self.lex_position = Position::Argument;
 
         let mut words = Vec::new();
         while let Some(TokenKind::Word(word)) = self.peek_kind().cloned() {
-            if self.peek_reserved() == Some("do") {
-                break;
-            }
             self.position += 1;
             words.push(word);
         }
 
+        self.lex_position = Position::Command;
         self.skip_separators();
         self.expect_reserved("do", Construct::For)?;
         self.nest(Construct::For)?.parse_for_body(variable, words)
@@ -439,14 +445,17 @@ impl<'a> Parser<'a> {
 
     fn parse_case(&mut self) -> Result<CaseStatement, ParseError> {
         self.expect_reserved("case", Construct::Case)?;
+        self.lex_position = Position::Argument;
         let line = self.line();
         let Some(TokenKind::Word(word)) = self.peek_kind() else {
             return Err(ParseError::refused(line, Refusal::ExpectedCaseSubject));
         };
         let subject = word.clone();
         self.position += 1;
+        self.lex_position = Position::Keyword;
         self.skip_newlines();
         self.expect_reserved("in", Construct::Case)?;
+        self.lex_position = Position::Pattern;
 
         let mut clauses = Vec::new();
         loop {
@@ -473,11 +482,13 @@ impl<'a> Parser<'a> {
     fn parse_case_clause(&mut self) -> Result<CaseClause, ParseError> {
         if matches!(self.peek_kind(), Some(TokenKind::LeftParen)) {
             self.position += 1;
+            self.lex_position = Position::Argument;
         }
 
         let mut patterns = vec![self.parse_case_pattern()?];
         while matches!(self.peek_kind(), Some(TokenKind::Pipe)) {
             self.position += 1;
+            self.lex_position = Position::Argument;
             self.skip_newlines();
             patterns.push(self.parse_case_pattern()?);
         }
@@ -486,6 +497,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError::refused(line, Refusal::ExpectedCasePatternClose));
         }
         self.position += 1;
+        self.lex_position = Position::Command;
 
         self.nest(Construct::Case)?.parse_case_body(patterns)
     }
@@ -502,9 +514,8 @@ impl<'a> Parser<'a> {
             ));
         };
         let word = word.clone();
-
         self.position += 1;
-
+        self.lex_position = Position::Argument;
         Ok(word)
     }
 
@@ -518,6 +529,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.position += 1;
+            self.lex_position = Position::Command;
             self.skip_newlines();
             rest.push((operator, self.parse_pipeline()?));
         }
@@ -529,6 +541,7 @@ impl<'a> Parser<'a> {
         let mut commands = vec![self.parse_command()?];
         while matches!(self.peek_kind(), Some(TokenKind::Pipe)) {
             self.position += 1;
+            self.lex_position = Position::Command;
             self.skip_newlines();
             commands.push(self.parse_command()?);
         }
@@ -550,7 +563,7 @@ impl<'a> Parser<'a> {
         };
         let compound = match compound {
             Some(statement) => Some(statement),
-            None if self.peek_literal_word("[[") => Some(Statement::Conditional(
+            None if self.peek_reserved() == Some("[[") => Some(Statement::Conditional(
                 self.nest(Construct::Conditional)?.parse_conditional()?,
             )),
             None if matches!(self.peek_kind(), Some(TokenKind::LeftBrace)) => Some(
@@ -614,7 +627,6 @@ impl<'a> Parser<'a> {
         let mut words = Vec::new();
         loop {
             match self.peek_kind() {
-                Some(TokenKind::Word(word)) if word.as_literal() == Some("]]") => break,
                 Some(TokenKind::Word(word)) => {
                     let word = word.clone();
                     self.position += 1;
@@ -680,17 +692,20 @@ impl<'a> Parser<'a> {
 
     fn parse_redirects(&mut self) -> Result<Vec<Redirect>, ParseError> {
         let mut redirects = Vec::new();
+        let after = self.lex_position.after_redirect();
         loop {
             match self.peek_kind() {
                 Some(TokenKind::Redirect { source, append }) => {
                     let (source, append) = (*source, *append);
                     let line = self.line();
                     self.position += 1;
+                    self.lex_position = Position::Argument;
                     let Some(TokenKind::Word(word)) = self.peek_kind() else {
                         return Err(ParseError::refused(line, Refusal::ExpectedRedirectBuffer));
                     };
                     let word = word.clone();
                     self.position += 1;
+                    self.lex_position = after;
                     redirects.push(Redirect {
                         source,
                         target: RedirectTarget::Buffer {
@@ -703,6 +718,7 @@ impl<'a> Parser<'a> {
                     let (source, target) = (*source, *target);
                     let line = self.line();
                     self.position += 1;
+                    self.lex_position = after;
                     if source == target {
                         return Err(ParseError::refused(
                             line,
@@ -721,10 +737,7 @@ impl<'a> Parser<'a> {
     }
 
     fn eat_pipeline_negation(&mut self) -> bool {
-        let Some(TokenKind::Word(word)) = self.peek_kind() else {
-            return false;
-        };
-        if word.as_literal() != Some("!") {
+        if !matches!(self.peek_kind(), Some(TokenKind::Bang)) {
             return false;
         }
         self.position += 1;
@@ -736,37 +749,32 @@ impl<'a> Parser<'a> {
         let mut words = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         let mut here_doc: Option<HereDocument> = None;
-        let mut after_empty_assignment = false;
 
         loop {
             match self.peek_kind().cloned() {
                 Some(TokenKind::Word(word)) => {
-                    if words.is_empty() && self.peek_reserved().is_some() {
-                        break;
-                    }
                     self.position += 1;
-                    let assignment = if words.is_empty() {
-                        split_assignment(&word)
-                    } else {
-                        None
-                    };
-                    if let Some((name, value)) = assignment {
-                        after_empty_assignment = value.parts.is_empty();
-                        assignments.push(Assignment { name, value });
-                        continue;
-                    }
-                    after_empty_assignment = false;
+                    self.lex_position = Position::Argument;
                     words.push(word);
                 }
+                Some(TokenKind::Assignment(assignment)) => {
+                    self.position += 1;
+                    self.lex_position = Position::Prefix;
+                    assignments.push(assignment);
+                }
+                Some(TokenKind::ElementAssignment) => {
+                    let line = self.line();
+                    return Err(ParseError::refused(line, Refusal::ElementAssignment));
+                }
+                Some(TokenKind::CompoundAssignment) => {
+                    let line = self.line();
+                    return Err(ParseError::refused(line, Refusal::ArrayLiteral));
+                }
                 Some(TokenKind::Redirect { .. } | TokenKind::Duplicate { .. }) => {
-                    after_empty_assignment = false;
                     redirects.extend(self.parse_redirects()?);
                 }
                 Some(TokenKind::LeftParen) => {
                     let line = self.line();
-                    if after_empty_assignment {
-                        return Err(ParseError::refused(line, Refusal::ArrayLiteral));
-                    }
                     if matches!(
                         self.token_at(self.position + 1).map(|token| &token.kind),
                         Some(TokenKind::LeftParen)
@@ -785,11 +793,11 @@ impl<'a> Parser<'a> {
                 Some(TokenKind::HereDoc(body)) => {
                     let line = self.line();
                     self.position += 1;
+                    self.lex_position = self.lex_position.after_redirect();
                     if here_doc.is_some() {
                         self.read_pending_bodies();
                         return Err(ParseError::refused(line, Refusal::MultipleHereDocuments));
                     }
-                    after_empty_assignment = false;
                     here_doc = Some(body);
                 }
                 Some(TokenKind::LessParen) => {
@@ -863,7 +871,7 @@ fn literal_pattern_metacharacter(word: &Word) -> Option<char> {
     })
 }
 
-fn is_valid_name(name: &str) -> bool {
+pub(crate) fn is_valid_name(name: &str) -> bool {
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
         return false;
@@ -872,24 +880,6 @@ fn is_valid_name(name: &str) -> bool {
         return false;
     }
     characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-}
-
-fn split_assignment(word: &Word) -> Option<(String, Word)> {
-    let WordPart::Literal(first) = word.parts.first()? else {
-        return None;
-    };
-    let equals = first.find('=')?;
-    let name = &first[..equals];
-    if !is_valid_name(name) {
-        return None;
-    }
-    let remainder = &first[equals + 1..];
-    let mut parts = Vec::new();
-    if !remainder.is_empty() {
-        parts.push(WordPart::Literal(remainder.to_owned()));
-    }
-    parts.extend(word.parts.iter().skip(1).cloned());
-    Some((name.to_owned(), Word { parts }))
 }
 
 pub(crate) fn parameter_pattern(word: Word, line: usize) -> Result<Pattern, ParseError> {
@@ -1266,7 +1256,7 @@ mod tests {
     #[test]
     fn substitution_reports_unexpected_token_variants() {
         for (source, kind) in [
-            ("$(echo })", TokenKind::RightBrace),
+            ("$(})", TokenKind::RightBrace),
             ("$(echo a ;; )", TokenKind::DoubleSemicolon),
         ] {
             assert_refusal(source, Refusal::UnexpectedToken { kind });

@@ -33,6 +33,9 @@ fn shell_threads() -> dekopon_process::ShellThreads {
 #[path = "grammar/ifs.rs"]
 mod ifs;
 
+#[path = "grammar/assignments.rs"]
+mod assignments;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -390,6 +393,26 @@ fn assigns_and_expands_variables() {
     assert_eq!(output("name=world\necho \"hello $name\""), "hello world");
     assert_eq!(output("x=1\ny=$x\necho ${y}"), "1");
     assert_eq!(output("echo \"[$missing]\""), "[]");
+}
+
+#[test]
+fn appending_text_to_a_captured_json_value_is_refused_and_keeps_the_value() {
+    for capture in ["probe list", "probe object --a one"] {
+        let kept = output(&format!("x=$({capture}); echo \"$x\""));
+        let outcome = run(&format!("x=$({capture}); x+=y; echo $?; echo \"$x\""));
+        assert_eq!(
+            outcome.output,
+            format!(
+                "dekopon-shell: `x+=text` would append to JSON text; append an element with `x+=(text)`\n1\n{kept}"
+            ),
+            "{capture}"
+        );
+    }
+}
+
+#[test]
+fn an_append_after_a_leading_redirection_assigns() {
+    assert_eq!(output("out=a; >buf out+=x; echo \"$out\""), "ax");
 }
 
 #[test]
