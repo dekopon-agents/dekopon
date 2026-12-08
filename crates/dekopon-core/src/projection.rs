@@ -47,14 +47,40 @@ impl Projection {
     }
 
     pub fn resolve(entry: &Path, expected_uid: u32) -> Result<Self, ProjectionError> {
-        let root = entry.parent().ok_or_else(|| ProjectionError::Untrusted {
-            path: entry.to_path_buf(),
-        })?;
-        Self::verify(entry, expected_uid, mounted_read_only(root)?)
+        Self::resolve_with(entry, expected_uid, Self::mounted_read_only)
     }
 
     pub fn resolve_root(root: &Path, expected_uid: u32) -> Result<Self, ProjectionError> {
-        Self::verify_root(root, expected_uid, mounted_read_only(root)?)
+        Self::resolve_root_with(root, expected_uid, Self::mounted_read_only)
+    }
+
+    pub fn resolve_with(
+        entry: &Path,
+        expected_uid: u32,
+        read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+    ) -> Result<Self, ProjectionError> {
+        let root = entry.parent().ok_or_else(|| ProjectionError::Untrusted {
+            path: entry.to_path_buf(),
+        })?;
+        Self::verify(entry, expected_uid, read_only(root)?)
+    }
+
+    pub fn resolve_root_with(
+        root: &Path,
+        expected_uid: u32,
+        read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+    ) -> Result<Self, ProjectionError> {
+        Self::verify_root(root, expected_uid, read_only(root)?)
+    }
+
+    pub fn mounted_read_only(root: &Path) -> Result<bool, ProjectionError> {
+        Ok(rustix::fs::statvfs(root)
+            .map_err(|source| ProjectionError::Io {
+                path: root.to_path_buf(),
+                source: source.into(),
+            })?
+            .f_flag
+            .contains(rustix::fs::StatVfsMountFlags::RDONLY))
     }
 
     pub fn verify(
@@ -123,7 +149,7 @@ impl Projection {
         let generation = link(&data)?;
         if !matches!(
             generation.components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
+            [Component::Normal(name)] if *name == generation.as_os_str()
         ) {
             return Err(untrusted());
         }
@@ -181,12 +207,43 @@ impl Projection {
     }
 }
 
-fn mounted_read_only(root: &Path) -> Result<bool, ProjectionError> {
-    Ok(rustix::fs::statvfs(root)
-        .map_err(|source| ProjectionError::Io {
-            path: root.to_path_buf(),
-            source: source.into(),
-        })?
-        .f_flag
-        .contains(rustix::fs::StatVfsMountFlags::RDONLY))
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::MetadataExt as _, os::unix::fs::symlink, path::Path};
+
+    use super::{Projection, ProjectionError};
+
+    fn published(data: &str) -> (tempfile::TempDir, u32) {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let generation = root.path().join("..2026_12_08");
+        fs::create_dir(&generation).expect("generation");
+        fs::write(generation.join("SKILL.md"), "body").expect("key");
+        symlink(data, root.path().join("..data")).expect("data link");
+        symlink("..data/SKILL.md", root.path().join("SKILL.md")).expect("key link");
+        let uid = fs::metadata(root.path()).expect("root").uid();
+        (root, uid)
+    }
+
+    fn both(root: &Path, uid: u32) -> [Result<Projection, ProjectionError>; 2] {
+        [
+            Projection::verify_root(root, uid, true),
+            Projection::verify(&root.join("SKILL.md"), uid, true),
+        ]
+    }
+
+    #[test]
+    fn a_data_link_with_a_trailing_slash_is_refused() {
+        let (root, uid) = published("..2026_12_08");
+        for verified in both(root.path(), uid) {
+            verified.expect("a bare generation name is trusted");
+        }
+
+        let (root, uid) = published("..2026_12_08/");
+        for verified in both(root.path(), uid) {
+            assert!(
+                matches!(verified, Err(ProjectionError::Untrusted { .. })),
+                "{verified:?}"
+            );
+        }
+    }
 }

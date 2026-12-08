@@ -306,6 +306,71 @@ def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
     assert "/check/gatewayd.d" not in init["args"][0] and "/source/skills" not in init["args"][0]
 
 
+CHECK = (
+    "--set", "configCheck.enabled=true",
+    "--set", "configCheck.gateway.configMap=dekopon-check-gatewayd-d",
+    "--set", "configCheck.gateway.catalogConfigMap=dekopon-check-agents-d",
+)
+
+
+def layered(*overrides):
+    files = []
+    for text in overrides:
+        override = tempfile.NamedTemporaryFile("w", suffix=".yaml")
+        override.write(text)
+        override.flush()
+        files.append(override)
+    try:
+        return render("-f", str(DIRECTORY), *CHECK, *(a for f in files for a in ("-f", f.name)))
+    finally:
+        for override in files:
+            override.close()
+
+
+def check_volumes(docs):
+    job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+    return {v["name"]: v for v in job["spec"]["template"]["spec"]["volumes"] if v["name"].startswith("skills-")}
+
+
+def test_a_config_check_skill_without_items_inherits_the_live_items():
+    live = SKILLS["pull-request-review"]["items"]
+    own = [{"key": "SKILL.md", "path": "SKILL.md"}]
+    candidate = "configCheck:\n  gateway:\n    skills:\n      pull-request-review:\n        configMap: cand\n"
+    for entry, items in (
+        ("", live),
+        ("        items: null\n", live),
+        ("        items:\n          - {key: SKILL.md, path: SKILL.md}\n", own),
+        ("        items: []\n", None),
+    ):
+        volumes = check_volumes(layered(candidate + entry)[0])
+        expected = {"name": "cand", "defaultMode": 292}
+        if items is not None:
+            expected["items"] = items
+        assert volumes == {"skills-0": {"name": "skills-0", "configMap": expected}}, (entry, volumes)
+    volumes = check_volumes(layered("configCheck:\n  gateway:\n    skills:\n      gh:\n        configMap: cand-gh\n")[0])
+    assert volumes == {"skills-0": {"name": "skills-0", "configMap": {"name": "cand-gh", "defaultMode": 292}}}
+
+
+def test_a_null_skill_or_items_in_a_later_values_layer_removes_it():
+    candidates = (
+        "configCheck:\n  gateway:\n    skills:\n"
+        "      gh: {configMap: cand-gh}\n      pull-request-review: {configMap: cand-prr}\n"
+    )
+    _, _, _, volumes, gateway, _, _ = layered("gateway:\n  skills:\n    pull-request-review:\n      items: null\n")
+    assert volumes["skills-1"]["configMap"] == {"name": "dekopon-skill-pull-request-review", "defaultMode": 292}
+    docs, _, _, volumes, gateway, _, _ = layered(candidates, "gateway:\n  skills:\n    pull-request-review: null\n")
+    assert sorted(n for n in volumes if n.startswith("skills-")) == ["skills-0"]
+    assert volumes["skills-0"]["configMap"]["name"] == "dekopon-skill-gh"
+    assert [m["mountPath"] for m in gateway["volumeMounts"] if m["name"].startswith("skills-")] == [
+        "/etc/dekopon-skills/gh",
+    ]
+    assert check_volumes(docs)["skills-1"]["configMap"] == {"name": "cand-prr", "defaultMode": 292}
+    docs = layered(candidates, "configCheck:\n  gateway:\n    skills:\n      gh: null\n")[0]
+    assert check_volumes(docs) == {"skills-0": {"name": "skills-0", "configMap": {
+        "name": "cand-prr", "defaultMode": 292, "items": SKILLS["pull-request-review"]["items"],
+    }}}
+
+
 def test_obsolete_and_malformed_skill_values_fail_the_render():
     shape = "gateway.skills.<skill>: {configMap, items?}"
     check_shape = "configCheck.gateway.skills.<skill>: {configMap, items?}"
@@ -404,6 +469,8 @@ if __name__ == "__main__":
     test_broker_projections_and_init_copies()
     test_retired_source_names_and_paths_are_not_reserved()
     test_config_check_mounts_gateway_candidates_as_the_deployment_does()
+    test_a_config_check_skill_without_items_inherits_the_live_items()
+    test_a_null_skill_or_items_in_a_later_values_layer_removes_it()
     test_obsolete_and_malformed_skill_values_fail_the_render()
     test_a_skill_override_of_only_its_configmap_keeps_inherited_items()
     test_against_config_mounts_the_live_catalog_from_the_deployment_source()

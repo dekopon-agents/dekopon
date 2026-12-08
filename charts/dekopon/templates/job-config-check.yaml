@@ -18,7 +18,22 @@
 {{- include "dekopon.validateSkills" . -}}
 {{- $skills := list -}}
 {{- if $check.gateway.configMap -}}
-{{- $skills = include "dekopon.skillVolumes" $check.gateway.skills | fromYamlArray -}}
+{{- $live := .Values.gateway.skills | default dict -}}
+{{- $candidates := dict -}}
+{{- range $skill, $entry := $check.gateway.skills -}}
+{{- if not (kindIs "invalid" $entry) -}}
+{{- $candidate := $entry -}}
+{{- if kindIs "invalid" $entry.items -}}
+{{- $candidate = omit $entry "items" -}}
+{{- $from := get $live $skill -}}
+{{- if and (kindIs "map" $from) (not (kindIs "invalid" $from.items)) -}}
+{{- $_ := set $candidate "items" $from.items -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $candidates $skill $candidate -}}
+{{- end -}}
+{{- end -}}
+{{- $skills = include "dekopon.skillVolumes" $candidates | fromYamlArray -}}
 {{- end -}}
 {{- $uid := .Values.podSecurityContext.runAsUser | int -}}
 {{- $gid := .Values.podSecurityContext.runAsGroup | int -}}
