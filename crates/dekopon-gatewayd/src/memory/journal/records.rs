@@ -1524,6 +1524,9 @@ fn append_boot_slot(file: &mut File, line: SlotLine) -> Result<(), JournalError>
 
 fn valid_stem(stem: &str) -> bool {
     stem.split_once('/').is_some_and(|(agent, hash)| {
+        let hash = hash
+            .strip_prefix(crate::conversation::ROOM_JOURNAL_PREFIX)
+            .unwrap_or(hash);
         agent.parse::<dekopon_core::AgentId>().is_ok()
             && hash.len() == 64
             && hash
