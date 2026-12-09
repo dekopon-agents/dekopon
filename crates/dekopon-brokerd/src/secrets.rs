@@ -2098,23 +2098,20 @@ fn entry_bindings(
         && (entry.bindings.is_empty()
             || entry.bindings.iter().any(|binding| {
                 binding.sink != SecretSinkKind::HttpBearer
-                    || !matches!(
-                        binding.allowed_methods.as_slice(),
-                        [method] if method == "GET" || method == "PATCH"
+                    || dekopon_http_host::attested_scope(
+                        &binding.allowed_methods,
+                        &binding.allowed_paths,
                     )
+                    .is_none()
                     || binding.max_injections != 1
                     || binding.allow_query
-                    || !matches!(
-                        binding.allowed_paths.as_slice(),
-                        [HttpPathRule::Exact { .. }]
-                    )
             })
             || !matches!(entry.projection.format, DocumentFormat::Raw)
             || entry.projection.pointer.is_some()
             || entry.projection.decode_base64)
     {
         problems.push(format!(
-            "{} HTTP assertion requires one exact GET or PATCH per bearer binding and raw key material",
+            "{} HTTP assertion requires one exact GET or PATCH, or one segment-prefix POST, per bearer binding and raw key material",
             entry.drn
         ));
     }
