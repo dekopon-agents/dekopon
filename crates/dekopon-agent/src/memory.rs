@@ -36,6 +36,7 @@ impl Kept {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Item {
+    Instruction(Kept),
     User(Kept),
     Steer(Kept),
     Assistant(Kept),
@@ -126,9 +127,13 @@ pub(crate) struct RecordBuilder {
 }
 
 impl RecordBuilder {
-    pub(crate) fn new(user: &str, model: ModelKey, cap: usize) -> Self {
+    pub(crate) fn new(instruction: Option<&str>, user: &str, model: ModelKey, cap: usize) -> Self {
         Self {
-            original: vec![Item::User(Kept::new(user, cap))],
+            original: instruction
+                .map(|text| Item::Instruction(Kept::new(text, cap)))
+                .into_iter()
+                .chain([Item::User(Kept::new(user, cap))])
+                .collect(),
             model,
             cap,
         }
@@ -218,7 +223,8 @@ mod tests {
 
     #[test]
     fn capture_keeps_exact_arguments_and_caps_results_at_utf8_boundaries() {
-        let mut builder = RecordBuilder::new("user", ModelKey::new(Backend::Codex, "model"), 3);
+        let mut builder =
+            RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), 3);
         let call = ModelToolCall {
             id: "call".into(),
             kind: "function".into(),
@@ -242,7 +248,8 @@ mod tests {
     fn arguments_larger_than_the_result_cap_are_captured_exactly() {
         let cap = dekopon_process::DEFAULT_MAX_OUTPUT_BYTES;
         let arguments = format!(" {{\"command\":\"{}🦀\"}} ", "x".repeat(cap + 1));
-        let mut builder = RecordBuilder::new("user", ModelKey::new(Backend::Codex, "model"), cap);
+        let mut builder =
+            RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), cap);
         let call = ModelToolCall {
             id: "large".into(),
             kind: "function".into(),

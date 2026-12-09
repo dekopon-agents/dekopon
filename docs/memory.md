@@ -9,9 +9,13 @@ block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 ## The journal and its summaries
 
 On a route that recalls from `sessions.journal`, the gateway appends one record per turn after the
-reply: the person's text, the answer, reasoning, and every tool call with its result. Records are
-plaintext files under the gateway's UID, with no encryption at rest, evicted whole by age and
-per-agent size.
+reply: the message as the model received it, with its gateway notices, time sample and reply-mode
+instruction, then the answer, reasoning, and every tool call with its result. A message that lists
+the conversation's files keeps the person's text and arrival markers instead. A Slack room record
+keeps authored text, delivered replies, tool calls with their results and gateway notices about the
+room's own turns, never reasoning or undelivered text; it keeps the message as sent only when the
+message carries no forwarded text and no file list. Records are plaintext files under the gateway's
+UID, with no encryption at rest, evicted whole by age and per-agent size.
 
 A background engine then writes each record's summary parts through the route's model or
 `summaries.model`. Each part adds detail to those before it, so `summary-1` is a gist and the last
@@ -39,12 +43,22 @@ records whole, until the history fits three quarters of `maxBytes`. A record wit
 omitted and the model is told which, never silently lost.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
-summarized afresh each turn, changes the prompt's first bytes and makes every request a full-price
-miss. Between repacks, everything older than the hot edge is byte-identical from one request to the
-next, and a summary that finishes late waits for the next repack rather than rewriting a record in
-place. A repack costs one miss, and with a hot window of four or more turns the quarter of headroom means
-one never follows another. The per-conversation cache key is a routing hint, never isolation, and it
-lets the model provider link a conversation's turns.
+summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
+than the hot edge is byte-identical from one request to the next, and a summary that finishes late
+waits for the next repack rather than rewriting a record in place. A repack changes those bytes, and
+with a hot window of four or more turns the quarter of headroom means one never follows another.
+
+On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
+models default to `explicitPrefix`), a turn whose record reached the journal and that was answered in
+one request, with no tool call, steer, job notice or file list, replays its instruction and message
+as sent. The next turn's first request then begins with that whole request, byte for byte, while the
+model, tools, leading system messages, memory notice and cache key stay the same, no repack, rung
+step or omission falls between the two turns, and nothing in the earlier turn's record was cut to
+fit. A turn with tool steps, a steer, a file list, or forwarded text in a Slack room replays in
+another shape and breaks that match. `explicitPrefix` moves its cache marker as history grows,
+which changes an earlier message's bytes, so it has no byte guarantee. Other backends replay the
+message with no byte guarantee and never replay the instruction. The per-conversation cache key is
+a routing hint, never isolation, and it lets the model provider link a conversation's turns.
 
 ## Reading back and pinning
 
