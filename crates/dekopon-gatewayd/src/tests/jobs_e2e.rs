@@ -1710,7 +1710,7 @@ async fn tick_once(
         .pop()
         .expect("the watch is due");
     let mut ticks = tokio::task::JoinSet::new();
-    crate::spawn_tick(runner, routes, store, &mut ticks, tick).expect("tick admitted");
+    crate::spawn_tick(runner, routes, None, store, &mut ticks, tick).expect("tick admitted");
     assert!(matches!(
         ticks.join_next().await,
         Some(Ok(crate::wake::TickEnd {

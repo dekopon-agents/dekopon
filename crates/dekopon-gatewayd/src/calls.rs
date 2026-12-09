@@ -138,15 +138,19 @@ impl TurnCalls {
             MessageId::Native(_)
             | MessageId::Github(_)
             | MessageId::Wake { .. }
-            | MessageId::Job { .. } => Some(Watch::new(
-                Arc::clone(&self.live),
-                Arc::new(Origin {
-                    identifiers: identifiers.clone(),
-                    route: route.clone(),
-                    routes: Arc::clone(&self.routes),
-                }),
-            )),
+            | MessageId::Job { .. } => Some(self.bound(identifiers, route)),
         }
+    }
+
+    pub(crate) fn bound(&self, identifiers: &IdSequence, route: &BoundRoute) -> Arc<dyn CallWatch> {
+        Watch::new(
+            Arc::clone(&self.live),
+            Arc::new(Origin {
+                identifiers: identifiers.clone(),
+                route: route.clone(),
+                routes: Arc::clone(&self.routes),
+            }),
+        )
     }
 }
 
