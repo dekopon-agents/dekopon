@@ -50,6 +50,8 @@ pub mod host;
 mod http;
 mod memory;
 mod metadata;
+#[cfg(feature = "native-test")]
+mod native_workspace;
 mod random;
 mod rss;
 mod signed_download;
@@ -73,6 +75,8 @@ pub use http::{
 use http::{HttpCeilings, HttpState};
 pub use metadata::LoadedProviderMetadata;
 use metadata::identify_bytes;
+#[cfg(feature = "native-test")]
+pub use native_workspace::{TestWorkspace, TestWorkspaceSession};
 use settings::SettingsState;
 pub use spawn::{UpcallExit, UpcallRequest};
 pub use stdio::{

@@ -2927,7 +2927,6 @@ async fn session_turn(
     } else {
         route.memory.window()
     };
-    // The room owns its text history; live asset access stays with the sender and native root.
     let (journal_key, audience) = if room_message.is_some() {
         (
             key.slack_room(slack_history::room_thread(route, message)),
@@ -2935,6 +2934,10 @@ async fn session_turn(
         )
     } else {
         (key.clone(), Audience::Grant(GrantDigest::of(&granted)))
+    };
+    let room = match audience {
+        Audience::SlackRoom => Some(&journal_key),
+        Audience::Grant(_) => None,
     };
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
@@ -3044,7 +3047,7 @@ async fn session_turn(
                 created,
             } = runner
                 .conversations
-                .begin(&key, &granted, window, seed, Instant::now());
+                .begin_in(&key, room, &granted, window, seed, Instant::now());
             if created {
                 let span = tracing::Span::current();
                 span.record(
@@ -3127,7 +3130,10 @@ async fn session_turn(
     .collect::<Vec<_>>()
     .join("\n\n");
     let images_supported = route.model.accepts_images();
-    *publication = runner.assets.publication(&asset_access);
+    *publication = room
+        .is_none()
+        .then(|| runner.assets.publication(&asset_access))
+        .flatten();
     let store = Arc::clone(&runner.assets);
     let access = asset_access.clone();
     let arriving = message.assets.clone();
@@ -3230,7 +3236,8 @@ async fn session_turn(
         runner.asset_fetchers.get(&message.transport).cloned(),
         tokio::runtime::Handle::current(),
         images_supported,
-    );
+    )
+    .requested_by(principal.clone());
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
