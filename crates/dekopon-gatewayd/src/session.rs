@@ -4919,9 +4919,6 @@ fn memory_record_category(error: &MemoryRecordFailure) -> &'static str {
     match error {
         MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
             code, ..
-        })) if code == "outcome-unaudited" => "outcome-unaudited",
-        MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
-            code, ..
         })) if code == ERROR_UNAUTHENTICATED => "denied",
         MemoryRecordFailure::Broker(BrokerLegError::Client(ClientError::Remote {
             code, ..

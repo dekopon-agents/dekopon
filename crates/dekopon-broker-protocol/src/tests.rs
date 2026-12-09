@@ -747,9 +747,7 @@ async fn framing_failures_keep_the_executed_or_not_distinction() {
 
     use tokio::net::UnixListener;
 
-    use super::{
-        BrokerClient, ClientError, ERROR_BROKER_UNAVAILABLE, ERROR_OUTCOME_UNAUDITED, ExchangePhase,
-    };
+    use super::{BrokerClient, ClientError, ERROR_BROKER_UNAVAILABLE, ExchangePhase};
 
     let directory = private_socket_directory();
     let socket = directory.path().join("broker.sock");
@@ -825,13 +823,6 @@ async fn framing_failures_keep_the_executed_or_not_distinction() {
     assert!(rendered.contains("maximum is 64"), "rendered {rendered}");
     assert!(!rendered.contains("unread.sock"), "rendered {rendered}");
 
-    assert!(
-        ClientError::Remote {
-            code: ERROR_OUTCOME_UNAUDITED.to_owned(),
-            message: "audit append failed after execution".to_owned(),
-        }
-        .may_have_executed()
-    );
     assert!(
         !ClientError::Remote {
             code: ERROR_BROKER_UNAVAILABLE.to_owned(),

@@ -4278,11 +4278,7 @@ impl Broker {
                 if !output.http_calls.is_empty() {
                     evidence.push(Evidence {
                         kind: "http-calls".to_owned(),
-                        digest: outcome_evidence_digest(
-                            &invocation_id,
-                            "http-calls",
-                            &output.http_calls,
-                        )?,
+                        digest: http_calls_digest(&output.http_calls),
                         media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
                         uri: None,
                     });
@@ -4335,11 +4331,7 @@ impl Broker {
                 if !failure.http_calls.is_empty() {
                     evidence.push(Evidence {
                         kind: "http-calls".to_owned(),
-                        digest: outcome_evidence_digest(
-                            &invocation_id,
-                            "http-calls",
-                            &failure.http_calls,
-                        )?,
+                        digest: http_calls_digest(&failure.http_calls),
                         media_type: HTTP_EVIDENCE_MEDIA_TYPE.to_owned(),
                         uri: None,
                     });
@@ -5531,15 +5523,8 @@ fn decision_evidence_digest(label: &str, value: &impl Serialize) -> Result<Strin
     evidence_digest(label, value).map_err(|source| BrokerError::DecisionEvidence { source })
 }
 
-fn outcome_evidence_digest(
-    invocation: &InvocationId,
-    label: &str,
-    value: &impl Serialize,
-) -> Result<String, BrokerError> {
-    evidence_digest(label, value).map_err(|source| BrokerError::OutcomeEvidence {
-        invocation: invocation.clone(),
-        source,
-    })
+fn http_calls_digest(calls: &[HttpCallEvidence]) -> String {
+    evidence_digest("http-calls", &calls).expect("HTTP call evidence serializes")
 }
 
 fn evidence_digest(label: &str, value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -5688,12 +5673,6 @@ pub enum BrokerError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("broker could not serialize terminal evidence for {invocation}")]
-    OutcomeEvidence {
-        invocation: InvocationId,
-        #[source]
-        source: serde_json::Error,
-    },
 }
 
 impl BrokerError {
@@ -5722,19 +5701,6 @@ impl BrokerError {
     #[must_use]
     pub fn storage_namespace_reset(&self) -> bool {
         matches!(self, Self::Storage { source } if source.namespace_reset())
-    }
-
-    #[must_use]
-    pub const fn unaudited_outcome(&self) -> Option<&InvocationId> {
-        match self {
-            Self::OutcomeEvidence { invocation, .. } => Some(invocation),
-            Self::MemoryUnavailable
-            | Self::InvalidMemoryInput
-            | Self::Storage { .. }
-            | Self::StorageTask { .. }
-            | Self::Authorization { .. }
-            | Self::DecisionEvidence { .. } => None,
-        }
     }
 }
 

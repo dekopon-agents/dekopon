@@ -849,7 +849,6 @@ async fn a_panicking_storage_materialization_keeps_only_its_class_and_public_cat
     };
 
     assert_eq!(error.storage_failure_code(), Some("storage-io"));
-    assert!(error.unaudited_outcome().is_none());
     let cause = std::error::Error::source(&error).expect("the task failure is the cause");
     assert_eq!(cause.to_string(), "task panicked");
 }
@@ -2400,14 +2399,20 @@ fn a_rendered_evidence_value_is_absent_when_it_is_an_empty_list_or_null() {
 }
 
 #[test]
-fn the_outcome_evidence_digest_is_the_digest_of_the_outcome() {
-    let invocation: InvocationId = "invoke-digest".parse().expect("invocation");
-    let digest = super::outcome_evidence_digest(&invocation, "outcome", &"ok").expect("digest");
+fn the_http_calls_digest_is_the_digest_of_the_calls() {
+    let call = |status| super::HttpCallEvidence {
+        method: "GET".to_owned(),
+        authority: "api.example.internal".to_owned(),
+        status: Some(status),
+        request_bytes: 0,
+        response_bytes: 2,
+        upstream_request_id: None,
+        vm_session: None,
+        credential_injected: false,
+    };
+    let digest = super::http_calls_digest(&[call(200)]);
     assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);
-    assert_ne!(
-        digest,
-        super::outcome_evidence_digest(&invocation, "outcome", &"other").expect("digest")
-    );
+    assert_ne!(digest, super::http_calls_digest(&[call(404)]));
 }
 
 fn permit(principal: &str, action: &str, kind: &str, resource: &str) -> String {
