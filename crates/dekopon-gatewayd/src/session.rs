@@ -95,6 +95,8 @@ pub(crate) const WALL_CLOCK_REPLY: &str =
     "Time's up: this session hit its time limit. Anything I already did was not undone.";
 pub(crate) const MODEL_DEADLINE_REPLY: &str =
     "Stopped: the model took too long to answer. Anything I already did was not undone.";
+pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. Try again in a few minutes. Anything I already did was not undone.";
+pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str =
     "Stopped: the model came back with nothing. Anything I already did was not undone.";
 pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Anything I already did was not undone.";
@@ -4163,19 +4165,13 @@ async fn session_turn(
                     Terminal::Failed(bound_outbound(liveness.templates.failed()))
                 }
                 SessionError::Model(error) | SessionError::Prompt(PromptError::Model(error)) => {
+                    let cause = StopCause::Model(error.kind());
                     if room_follow {
-                        let line = if error.kind()
-                            == dekopon_model::error::InferenceErrorKind::DeadlineExceeded
-                        {
-                            MODEL_DEADLINE_REPLY
-                        } else {
-                            FAILURE_REPLY
-                        };
-                        Terminal::Failed(follow_failure(line))
+                        Terminal::Failed(follow_failure(cause.line(&liveness.templates)))
                     } else if is_follow {
                         Terminal::Silent
                     } else {
-                        remember_stop(runner, &key, StopCause::Model(error.kind()))
+                        remember_stop(runner, &key, cause)
                     }
                 }
                 SessionError::Prompt(PromptError::EmptyAnswer) => {

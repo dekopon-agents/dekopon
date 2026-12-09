@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use dekopon_agent::{
     BudgetLimit, CancelSource, CancelVia, ProgressEvent, ProgressSink, SessionOutcome,
 };
-use dekopon_model::ModelText;
+use dekopon_model::{ModelText, error::InferenceErrorKind};
 
 use crate::{
     config::{
@@ -27,7 +27,10 @@ use crate::{
         policy::CALL_DEADLINE,
         text::{RenderState, TemplateField},
     },
-    session::{FAILURE_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY},
+    session::{
+        FAILURE_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY, MODEL_RATE_LIMITED_REPLY,
+        STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
+    },
     transport::{
         CancelButton, CancelPress, ChatDriver, InboundReaction, LivenessTarget, MessageRef,
         NativeStatus, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, Status,
@@ -2813,5 +2816,47 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
         super::policy::CUMULATIVE_COPIES.with(std::cell::Cell::get),
         expected.len() + 1,
         "8,192 observed deltas copy the cumulative text once per render and once at the terminal"
+    );
+}
+
+#[test]
+fn a_model_stop_names_rate_limits_and_credential_failures_and_templates_the_rest() {
+    let overrides = TemplateOverrides {
+        failed: Some("Custom failure.".to_owned()),
+        ..TemplateOverrides::default()
+    };
+    let templates = Templates::resolve(&overrides, STOPPED_REPLY, FAILURE_REPLY).0;
+    let lines: Vec<(InferenceErrorKind, &str)> = [
+        InferenceErrorKind::InvalidRequest,
+        InferenceErrorKind::Provider,
+        InferenceErrorKind::Transport,
+        InferenceErrorKind::Protocol,
+        InferenceErrorKind::Attachment,
+        InferenceErrorKind::Authentication,
+        InferenceErrorKind::RateLimited,
+        InferenceErrorKind::DeadlineExceeded,
+        InferenceErrorKind::Cancelled,
+        InferenceErrorKind::OverBudget,
+    ]
+    .into_iter()
+    .map(|kind| (kind, StopCause::Model(kind).line(&templates)))
+    .collect();
+    assert_eq!(
+        lines,
+        vec![
+            (InferenceErrorKind::InvalidRequest, "Custom failure."),
+            (InferenceErrorKind::Provider, "Custom failure."),
+            (InferenceErrorKind::Transport, "Custom failure."),
+            (InferenceErrorKind::Protocol, "Custom failure."),
+            (InferenceErrorKind::Attachment, "Custom failure."),
+            (
+                InferenceErrorKind::Authentication,
+                MODEL_AUTHENTICATION_REPLY
+            ),
+            (InferenceErrorKind::RateLimited, MODEL_RATE_LIMITED_REPLY),
+            (InferenceErrorKind::DeadlineExceeded, MODEL_DEADLINE_REPLY),
+            (InferenceErrorKind::Cancelled, "Custom failure."),
+            (InferenceErrorKind::OverBudget, "Custom failure."),
+        ]
     );
 }
