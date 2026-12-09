@@ -11,17 +11,19 @@ use std::{
 };
 
 use dekopon_broker_host::{
-    BrokerHostLimits, BrokerProviderRegistry, TestImports, UpcallExit, UpcallRequest, UpcallStdin,
+    BrokerHostLimits, BrokerProviderRegistry, TestImports, TestWorkspace, TestWorkspaceSession,
+    UpcallExit, UpcallRequest, UpcallStdin,
 };
 use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
-    ProposedInvocation, RequestTemplate, broker::AuthorizationGate,
+    ProposedInvocation, RequestTemplate, StorageAccess, broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, AgentId, InvocationId, PrincipalId, TraceId, offload};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_provider_sdk::provider::{
     self, Exit, Header, HttpError, HttpErrorCode, NativeChild, NativeChildStdin, NativeExit,
-    NativeStdio, Port, Provider, Request, Response, StreamedRequest, StreamedResponse,
+    NativeStdio, NativeWorkspace, Port, Provider, Request, Response, StreamedRequest,
+    StreamedResponse,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -715,6 +717,38 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
     })
 }
 
+#[derive(Clone)]
+pub struct Workspace(Arc<WorkspaceRoot>);
+
+struct WorkspaceRoot {
+    pool: TestWorkspace,
+    _directory: tempfile::TempDir,
+}
+
+impl Workspace {
+    pub fn new() -> Result<Self, HarnessError> {
+        let directory = tempfile::tempdir()?;
+        let pool = TestWorkspace::open(&directory.path().canonicalize()?.join("storage"))?;
+        Ok(Self(Arc::new(WorkspaceRoot {
+            pool,
+            _directory: directory,
+        })))
+    }
+
+    fn begin<P: Provider>(
+        &self,
+        capability: &str,
+        access: StorageAccess,
+    ) -> Result<TestWorkspaceSession, HarnessError> {
+        Ok(self.0.pool.begin(
+            &P::ID.parse()?,
+            &capability.parse()?,
+            access,
+            runtime().handle().clone(),
+        )?)
+    }
+}
+
 pub struct Native<P: Provider> {
     clock: Option<SystemTime>,
     settings: Option<Value>,
@@ -726,6 +760,7 @@ pub struct Native<P: Provider> {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: VecDeque<ChildScript>,
     children: Arc<Mutex<Vec<ChildRun>>>,
+    workspace: Option<(Workspace, StorageAccess)>,
     _provider: PhantomData<P>,
 }
 
@@ -742,6 +777,7 @@ impl<P: Provider> Default for Native<P> {
             requests: Arc::new(Mutex::new(Vec::new())),
             scripts: VecDeque::new(),
             children: Arc::new(Mutex::new(Vec::new())),
+            workspace: None,
             _provider: PhantomData,
         }
     }
@@ -805,6 +841,11 @@ impl<P: Provider> Native<P> {
         self
     }
     #[must_use]
+    pub fn workspace(mut self, workspace: &Workspace, access: StorageAccess) -> Self {
+        self.workspace = Some((workspace.clone(), access));
+        self
+    }
+    #[must_use]
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().clone()
     }
@@ -815,7 +856,16 @@ impl<P: Provider> Native<P> {
     #[must_use]
     pub fn call(&self, capability: &str, input: &str) -> NativeOutput {
         let scripts = Arc::new(Mutex::new(self.scripts.clone()));
+        let finished = Arc::new(Mutex::new(None));
+        let workspace = self
+            .workspace
+            .as_ref()
+            .map(|(workspace, access)| workspace.begin::<P>(capability, *access))
+            .transpose()
+            .unwrap_or_else(|error| panic!("{error}"));
         let port = FakePort {
+            workspace,
+            finished: Arc::clone(&finished),
             clock: self.clock,
             settings: self.settings.as_ref().map(Value::to_string),
             monotonic: self.monotonic,
@@ -841,6 +891,12 @@ impl<P: Provider> Native<P> {
         });
         if !scripts.lock().is_empty() {
             panic!("{}", HarnessError::Fixture("expected child not run"));
+        }
+        let session = finished.lock().take();
+        if let Some(session) = session {
+            session
+                .finish(status == 0)
+                .unwrap_or_else(|error| panic!("{}", HarnessError::Host(error)));
         }
         NativeOutput {
             status,
@@ -872,6 +928,8 @@ impl std::io::Write for Captured {
 }
 
 struct FakePort {
+    workspace: Option<TestWorkspaceSession>,
+    finished: Arc<Mutex<Option<TestWorkspaceSession>>>,
     download_client: Option<dekopon_http_host::BufferedHttpClient>,
     download_assets: Option<Fixtures>,
     clock: Option<SystemTime>,
@@ -904,7 +962,19 @@ impl FakePort {
     }
 }
 
+// The session leaves with the port, and the harness finishes it once the exit status is known.
+impl Drop for FakePort {
+    fn drop(&mut self) {
+        *self.finished.lock() = self.workspace.take();
+    }
+}
+
 impl Port for FakePort {
+    fn workspace(&mut self) -> Option<&mut dyn NativeWorkspace> {
+        self.workspace
+            .as_mut()
+            .map(|session| session as &mut dyn NativeWorkspace)
+    }
     fn signed_download(
         &mut self,
         request: &dekopon_provider_sdk::signed_download::Request,

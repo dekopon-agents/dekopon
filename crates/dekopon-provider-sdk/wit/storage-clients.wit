@@ -7,3 +7,7 @@ world jsonl-client {
 world durable-files-client {
     import dekopon:storage/durable-files@0.1.1;
 }
+
+world workspace-client {
+    import dekopon:storage/workspace@0.1.1;
+}
