@@ -3787,7 +3787,7 @@ async fn session_turn(
                     },
                 });
             }
-            if slack_group_dm {
+            if room_journal && slack_group_dm {
                 memory_facts.push(MemoryFact::SlackGroupDm);
             }
             let memory_notice = MemoryNotice::new(&memory_facts, None);

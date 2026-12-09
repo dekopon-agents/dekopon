@@ -691,6 +691,8 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
             .collect::<Vec<_>>()
             .join("\n")
     };
+    assert!(!history_at(0).contains("Slack group DM"));
+    assert!(history_at(1).contains("This conversation is a Slack group DM."));
     let markers = [
         "first room only",
         "Alice DM only",
