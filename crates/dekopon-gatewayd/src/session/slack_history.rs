@@ -141,11 +141,11 @@ async fn record_message(
         message,
         principal,
     } = room;
-    use dekopon_model::model::{Backend, ModelKey};
-    let (Some(journal), Some(window), Some(source)) = (
+    let (Some(journal), Some(window), Some(source), Some(model)) = (
         runner.journal.clone(),
         route.memory.window(),
         source(message),
+        route_model_key(route),
     ) else {
         return false;
     };
@@ -158,13 +158,6 @@ async fn record_message(
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
-    let backend = match route.model.as_ref() {
-        ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
-        ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
-        ModelConfig::Openrouter { .. } => Backend::OpenRouter,
-        ModelConfig::Anthropic { .. } => return false, // proxy-only models cannot serve a chat route
-    };
-    let model = ModelKey::new(backend, route.model.vendor_model());
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
     let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
