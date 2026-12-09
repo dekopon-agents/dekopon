@@ -34,6 +34,7 @@ pub(crate) struct BoundRoute {
     pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
+    pub failover: Option<Arc<[Arc<ModelConfig>]>>,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
@@ -48,6 +49,16 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    fn models(&self) -> &[Arc<ModelConfig>] {
+        self.failover
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&self.model))
+    }
+
+    fn binds(&self, model: &str) -> bool {
+        self.models().iter().any(|bound| bound.name() == model)
+    }
+
     pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
         self.memory.window().map(|window| match window.level {
             crate::config::MemoryLevel::Thread => {
@@ -165,6 +176,26 @@ impl RoutingTable {
                     continue;
                 }
             };
+            let failover = match &route.failover {
+                None => None,
+                Some(failover) => match failover
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        models
+                            .iter()
+                            .find(|model| model.name() == step.model)
+                            .cloned()
+                    })
+                    .collect::<Option<Arc<[_]>>>()
+                {
+                    Some(steps) => Some(steps),
+                    None => {
+                        problems.push(RouteProblem::UnknownModel { route: route_index });
+                        continue;
+                    }
+                },
+            };
             if route.model.is_none()
                 && let Some(summaries) = route
                     .memory_knobs
@@ -202,6 +233,7 @@ impl RoutingTable {
                 private_prompt_overrides: config.private_prompt_overrides,
                 skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
                 model: Arc::clone(model),
+                failover,
                 limits: PromptLimits {
                     max_steps: route.limits.max_steps,
                     max_capability_calls: route.limits.max_capability_calls,
@@ -241,22 +273,23 @@ impl RoutingTable {
         let mut seen = BTreeSet::new();
         self.routes
             .iter()
-            .filter(|route| seen.insert(route.model.name().to_owned()))
-            .map(|route| route.model.as_ref())
+            .flat_map(BoundRoute::models)
+            .filter(|model| seen.insert(model.name().to_owned()))
+            .map(AsRef::as_ref)
             .collect()
     }
 
     pub(crate) fn new_binding(&self, model: &str, baseline: &Self) -> bool {
         self.routes
             .iter()
-            .filter(|route| route.model.name() == model)
+            .filter(|route| route.binds(model))
             .any(|route| {
                 !baseline.routes.iter().any(|old| {
                     old.transport == route.transport
                         && old.conversation == route.conversation
                         && old.subjects == route.subjects
                         && old.agent == route.agent
-                        && old.model.name() == model
+                        && old.binds(model)
                 })
             })
     }
@@ -264,7 +297,7 @@ impl RoutingTable {
     pub(crate) fn serving(&self, model: &str) -> Vec<String> {
         self.routes
             .iter()
-            .filter(|route| route.model.name() == model)
+            .filter(|route| route.binds(model))
             .map(|route| format!("{}:{}", route.transport, route.agent))
             .collect()
     }

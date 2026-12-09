@@ -4748,6 +4748,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         private_prompt_overrides: false,
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
+        failover: None,
         limits: PromptLimits {
             max_steps: 4,
             max_capability_calls: 8,
