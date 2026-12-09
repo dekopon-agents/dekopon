@@ -2018,3 +2018,575 @@ async fn another_speaker_in_a_timed_out_private_thread_hits_the_seal() {
         );
     }
 }
+
+const ALICE_SENT: &[u8] = b"\x89PNG\r\n\x1a\nalice-sent";
+const BOB_SENT: &[u8] = b"\x89PNG\r\n\x1a\nbob-sent";
+const BOB_KEPT: &[u8] = b"\x89PNG\r\n\x1a\nbob-kept";
+const LATER: &[u8] = b"\x89PNG\r\n\x1a\nlater";
+const PHOTO: &[u8] = b"\x89PNG\r\n\x1a\nphoto";
+const FIRST_ROOT_FILE: &[u8] = b"\x89PNG\r\n\x1a\nfirst-root";
+const SECOND_ROOT_FILE: &[u8] = b"\x89PNG\r\n\x1a\nsecond-root";
+const ROOT: &str = "1700000000.000001";
+
+type Reply = (ResponseEnvelope, Vec<std::os::fd::OwnedFd>);
+
+fn read_input(descriptor: std::os::fd::OwnedFd) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let file = fs::File::from(descriptor);
+    let mut bytes = vec![0; usize::try_from(file.metadata().unwrap().len()).unwrap()];
+    file.read_exact_at(&mut bytes, 0).unwrap();
+    bytes
+}
+
+async fn input_broker(
+    directory: &Path,
+    replies: Vec<Reply>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<(u64, Vec<u8>)>) {
+    use std::os::fd::AsFd as _;
+    let socket = directory.join("broker.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let (observed, inputs) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut replies = replies.into_iter().collect();
+        while !VecDeque::is_empty(&replies) {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = DescriptorStream::new(stream);
+            let (request, descriptors) = stream
+                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                .await
+                .unwrap();
+            if let BrokerRequest::Run { assets, .. } = &request.request {
+                for (row, descriptor) in assets.iter().zip(descriptors) {
+                    observed.send((row.id, read_input(descriptor))).unwrap();
+                }
+            }
+            let (response, attached) =
+                dekopon_test_support::next_broker_reply(&request, &mut replies).unwrap();
+            let passed: Vec<_> = attached.iter().map(|fd| fd.as_fd()).collect();
+            stream
+                .write_frame(&response, &passed, FrameLimits::default())
+                .await
+                .unwrap();
+        }
+    });
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        inputs,
+    )
+}
+
+fn editor(principal: &str, distinct: &str) -> Reply {
+    plain_response(ResponseEnvelope::chat_capabilities(
+        vec![capability("gpt-image.edit"), capability(distinct)],
+        vec!["gpt-image".to_owned()],
+        BTreeMap::new(),
+        None,
+        Some(principal.parse().unwrap()),
+    ))
+}
+
+fn alice() -> Reply {
+    editor("alice", "cli-probe.upper")
+}
+
+fn bob() -> Reply {
+    editor("bob", "cli-probe.reverse")
+}
+
+fn proposal(input: Value) -> Reply {
+    plain_response(ResponseEnvelope::command_run(
+        serde_json::from_value(
+            json!({"outcome": "proposed", "capability": "gpt-image.edit", "input": input}),
+        )
+        .unwrap(),
+    ))
+}
+
+fn edit(output: &[u8]) -> [Reply; 2] {
+    [
+        proposal(json!({"prompt": "edit"})),
+        asset_response(output, "image/png"),
+    ]
+}
+
+fn send(id: u64) -> [Reply; 2] {
+    [proposal(json!({})), queued_response(id)]
+}
+
+fn edit_call(base: Option<u64>) -> AssistantTurn {
+    script_call(&match base {
+        Some(id) => format!("gpt-image edit --prompt edit --image chat-asset:{id}"),
+        None => "gpt-image edit --prompt edit".to_owned(),
+    })
+}
+
+fn said(user: &str, id: &str, root: &str, text: &str) -> InboundMessage {
+    let mut inbound = room_message(user, id, root, text);
+    inbound.assets.clear();
+    inbound
+}
+
+fn upload(user: &str, id: &str, root: &str, file: &str) -> InboundMessage {
+    let mut inbound = room_message(user, id, root, "here is a file");
+    inbound.assets = vec![pending(file, "image/png", 9)];
+    inbound
+}
+
+fn listed(prompt: &[(String, String)]) -> Vec<u64> {
+    let (_, current) = prompt
+        .iter()
+        .rev()
+        .find(|(role, _)| role == "user")
+        .unwrap();
+    let mut ids: Vec<u64> = current
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("  chat-asset:")?
+                .split_once(' ')?
+                .0
+                .parse()
+                .ok()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn minted(models: &ModelScript, request: usize, id: u64) -> bool {
+    tool_message(models, request).contains(&format!("chat-asset:{id} ("))
+}
+
+fn unknown_asset(models: &ModelScript, request: usize) -> bool {
+    tool_message(models, request)
+        .contains(&dekopon_agent::attachment::ChatAssetRefusal::UnknownAsset.note())
+}
+
+struct Uploads {
+    files: BTreeMap<String, &'static [u8]>,
+    fetches: AtomicUsize,
+}
+
+impl Uploads {
+    fn new(files: &[(&str, &'static [u8])]) -> Arc<Self> {
+        Arc::new(Self {
+            files: files
+                .iter()
+                .map(|(name, bytes)| (format!("F-{name}"), *bytes))
+                .collect(),
+            fetches: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl AssetFetcher for Uploads {
+    fn fetch(
+        &self,
+        source: &AssetSourceRef,
+        _: u64,
+    ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        let bytes = if let AssetSourceRef::Slack { file_id, .. } = source {
+            self.files.get(file_id).copied()
+        } else {
+            None
+        };
+        Box::pin(async move { bytes.map(<[u8]>::to_vec).ok_or(TransportError::Closed) })
+    }
+}
+
+struct SharedRoom {
+    _directory: tempfile::TempDir,
+    journal: tempfile::TempDir,
+    broker: ResolvedBroker,
+    inputs: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+    models: Arc<ModelScript>,
+    runner: Arc<SessionRunner>,
+    route: crate::routes::BoundRoute,
+    driver: Arc<RoomDriver>,
+}
+
+impl SharedRoom {
+    async fn new(
+        route: crate::routes::BoundRoute,
+        replies: Vec<Reply>,
+        turns: Vec<AssistantTurn>,
+    ) -> Self {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, inputs) = input_broker(directory.path(), replies).await;
+        let models = ModelScript::new(turns);
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
+        Self {
+            _directory: directory,
+            journal,
+            broker,
+            inputs,
+            models,
+            runner,
+            route,
+            driver: Arc::new(RoomDriver::default()),
+        }
+    }
+
+    async fn with_three_outputs(replies: Vec<Reply>, turns: Vec<AssistantTurn>) -> Self {
+        let room = Self::new(
+            room_route(),
+            [alice()]
+                .into_iter()
+                .chain(edit(ALICE_SENT))
+                .chain(send(1002))
+                .chain([bob()])
+                .chain(edit(BOB_SENT))
+                .chain(send(1003))
+                .chain(edit(BOB_KEPT))
+                .chain(replies)
+                .collect(),
+            [
+                edit_call(None),
+                script_call("gpt-image send"),
+                answer("alice sent one"),
+                edit_call(None),
+                script_call("gpt-image send"),
+                edit_call(None),
+                answer("bob sent one and kept one"),
+            ]
+            .into_iter()
+            .chain(turns)
+            .collect(),
+        )
+        .await;
+        room.turn(upload("u1", ROOT, ROOT, "photo.png")).await;
+        room.turn(said("u2", "1700000000.000002", ROOT, "make two"))
+            .await;
+        room
+    }
+
+    async fn turn(&self, inbound: InboundMessage) {
+        self.turn_on(&self.runner, &self.route, inbound).await;
+    }
+
+    async fn turn_on(
+        &self,
+        runner: &Arc<SessionRunner>,
+        route: &crate::routes::BoundRoute,
+        inbound: InboundMessage,
+    ) {
+        run_session(
+            Arc::clone(runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+
+    fn inputs(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::iter::from_fn(|| self.inputs.try_recv().ok()).collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_room_participant_draws_numbers_from_one_sequence_starting_at_1001() {
+    let room = SharedRoom::with_three_outputs(Vec::new(), Vec::new()).await;
+    assert_eq!(listed(&room.models.prompt(0)), [1001]);
+    assert!(minted(&room.models, 1, 1002));
+    assert!(minted(&room.models, 4, 1003));
+    assert!(minted(&room.models, 6, 1004));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_participant_edits_another_participants_sent_or_unsent_output_by_its_bytes() {
+    let mut room = SharedRoom::with_three_outputs(
+        [alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain([bob()])
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            edit_call(Some(1004)),
+            answer("alice edited bob's kept output"),
+            edit_call(Some(1002)),
+            answer("bob edited alice's sent output"),
+        ],
+    )
+    .await;
+    room.turn(said("u1", "1700000000.000003", ROOT, "edit bob's"))
+        .await;
+    room.turn(said("u2", "1700000000.000004", ROOT, "edit alice's"))
+        .await;
+    assert_eq!(listed(&room.models.prompt(7)), [1001, 1002, 1003, 1004]);
+    assert_eq!(
+        room.inputs(),
+        [(1004, BOB_KEPT.to_vec()), (1002, ALICE_SENT.to_vec())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_participant_whose_slot_idled_out_rejoins_the_live_room_list() {
+    let room = SharedRoom::with_three_outputs(
+        [alice()].into_iter().chain(edit(LATER)).collect(),
+        vec![edit_call(None), answer("alice is back")],
+    )
+    .await;
+    let mut idle = room.route.clone();
+    if let MemoryPolicy::Persistent(window) = &mut idle.memory {
+        window.idle_timeout = Duration::ZERO;
+    }
+    let (capture, _guard) = capture_spans();
+    room.turn_on(
+        &room.runner,
+        &idle,
+        said("u1", "1700000000.000003", ROOT, "one more"),
+    )
+    .await;
+    let idled = capture.events_where(
+        "dekopon_gatewayd::conversation",
+        &[
+            ("event", "gateway_conversation_evicted"),
+            ("reason", "idle"),
+        ],
+    );
+    assert_eq!(idled.len(), 1);
+    assert_eq!(listed(&room.models.prompt(7)), [1001, 1002, 1003, 1004]);
+    assert!(minted(&room.models, 8, 1005));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_ends_the_room_and_numbering_starts_again_at_1001() {
+    let mut room = SharedRoom::with_three_outputs(
+        [alice()].into_iter().chain(edit(LATER)).collect(),
+        vec![
+            edit_call(None),
+            edit_call(Some(1003)),
+            answer("after restart"),
+        ],
+    )
+    .await;
+    room.inputs();
+    let restarted = journaled_runner(
+        room.broker.clone(),
+        Arc::new(Arc::clone(&room.models)),
+        room.journal.path(),
+    );
+    room.turn_on(
+        &restarted,
+        &room.route,
+        said("u1", "1700000000.000003", ROOT, "after restart"),
+    )
+    .await;
+    assert!(listed(&room.models.prompt(7)).is_empty());
+    assert!(minted(&room.models, 8, 1001));
+    assert!(unknown_asset(&room.models, 9));
+    assert!(room.inputs().is_empty());
+}
+
+fn legacy_room(
+    runner: &SessionRunner,
+    route: &crate::routes::BoundRoute,
+    inbound: &InboundMessage,
+) {
+    use dekopon_agent::memory::{CapturedTurn, Kept};
+    let stem = room_stem(route, inbound, None);
+    for number in 1..=9 {
+        let id = format!("1600000000.00000{number}");
+        runner
+            .journal
+            .as_ref()
+            .unwrap()
+            .append(
+                &stem,
+                &crate::journal::Entry {
+                    at: SystemTime::now(),
+                    grant: &crate::memory::record::GrantDigest::of(&[]),
+                    captured: &CapturedTurn {
+                        model: dekopon_model::model::ModelKey::new(
+                            dekopon_model::model::Backend::OpenAiCompatible,
+                            route.model.vendor_model(),
+                        ),
+                        original: Vec::new(),
+                    },
+                    keep: crate::journal::Keep::SlackRoom {
+                        message: crate::memory::record::RoomMessage {
+                            author: inbound.subject.name().clone(),
+                            message_id: id.clone(),
+                            native_root: id,
+                        },
+                        text: Kept::new(
+                            &format!(
+                                "[gateway: authenticated participant: alice]\nedit chat-asset:{number}"
+                            ),
+                            4096,
+                        ),
+                        steers: Vec::new(),
+                        delivered_reply: Some(Kept::new(
+                            &format!("Edited chat-asset:{number}."),
+                            4096,
+                        )),
+                    },
+                    plan: None,
+                    attachments: Default::default(),
+                    arrivals: &[],
+                    inventory: &[],
+                    next_asset_id: 1,
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_none() {
+    let mut room = SharedRoom::new(
+        room_route(),
+        [alice()].into_iter().chain(edit(LATER)).collect(),
+        vec![
+            edit_call(None),
+            edit_call(Some(3)),
+            answer("after the upgrade"),
+        ],
+    )
+    .await;
+    let inbound = said("u1", ROOT, ROOT, "edit number three");
+    legacy_room(&room.runner, &room.route, &inbound);
+    room.turn(inbound).await;
+    let prompt = room.models.prompt(0);
+    assert!(joined(&prompt).contains("Edited chat-asset:9."));
+    assert!(listed(&prompt).is_empty());
+    assert!(minted(&room.models, 1, 1001));
+    assert!(unknown_asset(&room.models, 2));
+    assert!(room.inputs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sibling_group_threads_number_their_own_files_and_share_each_threads_list() {
+    let mut room = SharedRoom::new(
+        level_route(MemoryLevel::Thread),
+        [alice(), bob(), alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            answer("one"),
+            answer("two"),
+            edit_call(Some(1001)),
+            answer("edited the second root's file"),
+        ],
+    )
+    .await;
+    let uploads = Uploads::new(&[("one.png", FIRST_ROOT_FILE), ("two.png", SECOND_ROOT_FILE)]);
+    Arc::get_mut(&mut room.runner)
+        .unwrap()
+        .asset_fetchers
+        .insert("dev".to_owned(), uploads);
+    let second = "1700000000.000002";
+    room.turn(upload("u1", ROOT, ROOT, "one.png")).await;
+    room.turn(upload("u2", second, second, "two.png")).await;
+    room.turn(said("u1", "1700000000.000003", second, "edit that"))
+        .await;
+    assert_eq!(listed(&room.models.prompt(0)), [1001]);
+    for request in [1, 2] {
+        let prompt = room.models.prompt(request);
+        assert_eq!(listed(&prompt), [1001]);
+        let current = &prompt
+            .iter()
+            .rev()
+            .find(|(role, _)| role == "user")
+            .unwrap()
+            .1;
+        assert!(current.contains("two.png") && !current.contains("one.png"));
+    }
+    assert_eq!(room.inputs(), [(1001, SECOND_ROOT_FILE.to_vec())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_job_wake_registers_its_file_outside_the_room() {
+    let room = SharedRoom::new(
+        room_route(),
+        [alice(), alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain([alice()])
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            answer("got it"),
+            edit_call(None),
+            answer("job done"),
+            edit_call(None),
+            answer("next"),
+        ],
+    )
+    .await;
+    room.turn(upload("u1", ROOT, ROOT, "photo.png")).await;
+    let mut wake = said("u1", "1700000000.000002", ROOT, "job finished");
+    wake.slack_room_text = None;
+    wake.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: room.route.agent.clone(),
+    };
+    room.turn(wake).await;
+    room.turn(said("u1", "1700000000.000003", ROOT, "and now"))
+        .await;
+    assert!(minted(&room.models, 2, 1));
+    assert_eq!(listed(&room.models.prompt(3)), [1001]);
+    assert!(minted(&room.models, 4, 1002));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_upload_used_in_its_own_turn_stays_on_disk_for_the_next_participant() {
+    let mut room = SharedRoom::new(
+        room_route(),
+        [alice()]
+            .into_iter()
+            .chain(edit(LATER))
+            .chain([bob()])
+            .chain(edit(LATER))
+            .collect(),
+        vec![
+            edit_call(Some(1001)),
+            answer("alice edited the upload"),
+            edit_call(Some(1001)),
+            answer("bob edited the upload"),
+        ],
+    )
+    .await;
+    let assets = temporary();
+    let uploads = Uploads::new(&[("photo.png", PHOTO)]);
+    {
+        let runner = Arc::get_mut(&mut room.runner).unwrap();
+        let store = AssetStore::with_retention(
+            1024,
+            Duration::from_secs(3600),
+            crate::config::DEFAULT_ASSET_RETENTION_BYTES,
+        )
+        .with_storage(assets.path())
+        .unwrap();
+        store
+            .attach_journal(runner.journal.as_ref().unwrap())
+            .unwrap();
+        runner.assets = Arc::new(store);
+        runner.asset_fetchers.insert(
+            "dev".to_owned(),
+            Arc::clone(&uploads) as Arc<dyn AssetFetcher>,
+        );
+    }
+    room.turn(upload("u1", ROOT, ROOT, "photo.png")).await;
+    room.turn(said("u2", "1700000000.000002", ROOT, "edit it too"))
+        .await;
+    assert_eq!(
+        room.inputs(),
+        [(1001, PHOTO.to_vec()), (1001, PHOTO.to_vec())]
+    );
+    assert_eq!(uploads.fetches.load(Ordering::SeqCst), 1);
+}
