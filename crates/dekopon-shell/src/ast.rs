@@ -77,6 +77,7 @@ impl HereDocument {
 pub struct Assignment {
     pub name: String,
     pub value: Word,
+    pub append: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

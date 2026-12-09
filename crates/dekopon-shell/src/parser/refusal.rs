@@ -12,7 +12,7 @@ pub(crate) enum ParseError {
 }
 
 impl ParseError {
-    pub(super) fn refused(line: usize, refusal: Refusal) -> Self {
+    pub(crate) fn refused(line: usize, refusal: Refusal) -> Self {
         Self::Refused { line, refusal }
     }
     pub(crate) fn lexical(line: usize, refusal: LexError) -> Self {
@@ -117,6 +117,7 @@ pub(crate) enum Refusal {
         target: Stream,
     },
     ArrayLiteral,
+    ElementAssignment,
     ArithmeticCommand,
     Subshell,
     MultipleHereDocuments,
@@ -182,7 +183,7 @@ impl std::fmt::Display for Refusal {
             Self::RejectedFunction { name, rejected } => write!(formatter, "cannot define a function named {name:?}: {}", rejected.reason()),
             Self::ReservedFunction { name } => write!(formatter, "cannot define a function named {name:?}: it is a reserved word"),
             Self::ExpectedFunctionOpen { name } => write!(formatter, "expected `{{` to open the body of function {name:?}"),
-            Self::ExpectedFunctionClose { name } => write!(formatter, "expected `}}` to close the body of function {name:?}"),
+            Self::ExpectedFunctionClose { name } => write!(formatter, "expected `}}` to close the body of function {name:?}; `}}` closes a group only as a command: put `;` or a newline before it"),
             Self::CStyleFor => formatter.write_str("C-style `for (( ... ))` loops are not supported; use `for x in ...` over a list, or a `while` loop with `i=$(( i + 1 ))`"),
             Self::ExpectedForVariable => formatter.write_str("expected a `for` loop variable"),
             Self::ForVariableNotPlain => formatter.write_str("a `for` loop variable must be a plain name"),
@@ -196,7 +197,8 @@ impl std::fmt::Display for Refusal {
             Self::ConditionalPattern { character } => write!(formatter, "`[[ == ]]` patterns are literal: `{character}` is not supported; quote it as `'{character}'` or use `jq`"),
             Self::ExpectedRedirectBuffer => formatter.write_str("expected an in-memory buffer name after a redirection operator"),
             Self::SelfDuplication { source, target } => write!(formatter, "`{}>&{}` redirects a stream onto itself and would do nothing", source.descriptor(), target.descriptor()),
-            Self::ArrayLiteral => formatter.write_str("bash array literals `name=(a b c)` are not supported: arrays here are real JSON, so write `name='[\"a\",\"b\",\"c\"]'` or `name=$(... | jq ...)` and index it with `${name[0]}`"),
+            Self::ArrayLiteral => formatter.write_str("bash array literals `name=(a b c)` and `name+=(d)`: arrays are not supported yet; keep the array as JSON, as in `name='[\"a\",\"b\",\"c\"]'` or `name=$(... | jq ...)`, and index it with `${name[0]}`"),
+            Self::ElementAssignment => formatter.write_str("element assignments `name[index]=value` and `name[index]+=value`: arrays are not supported yet; rebuild the JSON value with `jq`, as in `name=$(printf '%s' \"$name\" | jq -c '.[0] = \"x\"')`"),
             Self::ArithmeticCommand => formatter.write_str("the arithmetic command `(( ... ))` is not supported; use the arithmetic expansion `x=$(( ... ))`, or `[ ... ]` to test a value"),
             Self::Subshell => formatter.write_str("subshells `( ... )` are not supported: this shell forks no processes; use a function instead"),
             Self::MultipleHereDocuments => formatter.write_str("a command accepts at most one here-document"),
@@ -215,7 +217,7 @@ impl std::fmt::Display for Refusal {
             Self::UnbalancedArithmetic => formatter.write_str("unbalanced parentheses in an arithmetic expansion"),
             Self::UnexpectedArithmeticSymbol { symbol } => write!(formatter, "unexpected `{symbol}` in an arithmetic expansion"),
             Self::ArithmeticEnded => formatter.write_str("arithmetic expansion ended unexpectedly"),
-            Self::ExpectedGroupClose => formatter.write_str("expected `}` to close a `{ ...; }` group"),
+            Self::ExpectedGroupClose => formatter.write_str("expected `}` to close a `{ ...; }` group; `}` closes a group only as a command: put `;` or a newline before it"),
             Self::EmptyGroup => formatter.write_str("an empty `{ }` group runs nothing; remove it or put a command in it"),
             Self::ExpectedConditionalClose { found } => write!(formatter, "expected `]]` to close a `[[ ... ]]` conditional, found {found}"),
             Self::ExpectedCaseClauseEnd => formatter.write_str("expected `;;` to end a `case` clause"),
