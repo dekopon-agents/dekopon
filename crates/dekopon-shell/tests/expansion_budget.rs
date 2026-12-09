@@ -6,8 +6,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dekopon_process::{ExitCode, LimitExceeded, Limits};
-use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, Interpreter, ScriptOutcome};
+use dekopon_process::{ExitCode, JobId, JobSummary, JobWait, LimitExceeded, Limits};
+use dekopon_shell::{
+    CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, JobRefusal, JobSeed,
+    ScriptOutcome,
+};
 use parking_lot::Mutex;
 
 struct Counting;
@@ -15,6 +18,8 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static MARK: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATED_MARK: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[expect(
@@ -25,6 +30,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
+            ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
             let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK.fetch_max(live, Ordering::Relaxed);
         }
@@ -41,6 +47,7 @@ unsafe impl GlobalAlloc for Counting {
         if !moved.is_null() {
             if new_size >= layout.size() {
                 let grown = new_size - layout.size();
+                ALLOCATED.fetch_add(grown, Ordering::Relaxed);
                 let live = LIVE.fetch_add(grown, Ordering::Relaxed) + grown;
                 PEAK.fetch_max(live, Ordering::Relaxed);
             } else {
@@ -69,10 +76,29 @@ fn shell_threads() -> dekopon_process::ShellThreads {
     dekopon_process::ShellThreads::new(16, RUNTIME.handle().clone())
 }
 
+struct Jobs;
+impl JobControl for Jobs {
+    fn start(&self, _seed: JobSeed) -> Result<JobId, JobRefusal> {
+        Ok(JobId::new(1))
+    }
+    fn list(&self) -> Vec<JobSummary> {
+        Vec::new()
+    }
+    fn wait(&self, ids: &[JobId], _: &dyn Fn() -> bool) -> Vec<Result<JobWait, JobRefusal>> {
+        ids.iter().map(|_| Ok(JobWait::Interrupted)).collect()
+    }
+    fn kill(&self, _: JobId) -> Result<(), JobRefusal> {
+        Ok(())
+    }
+}
+
 struct Invoker;
 impl CapabilityInvoker for Invoker {
     fn granted(&self) -> Vec<String> {
         Vec::new()
+    }
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        Some(&Jobs)
     }
     fn command_words(&self) -> Vec<String> {
         vec!["mark".to_owned()]
@@ -85,6 +111,7 @@ impl CapabilityInvoker for Invoker {
     ) -> dekopon_shell::RunResult {
         MARK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
         PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        ALLOCATED_MARK.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
         dekopon_shell::render_command(streams, "", String::new(), 0)
     }
     fn invoke(
@@ -97,7 +124,7 @@ impl CapabilityInvoker for Invoker {
     }
 }
 
-fn peak_growth(script: &str) -> (dekopon_shell::ScriptOutcome, usize) {
+fn measured(script: &str, measure: impl FnOnce() -> usize) -> (ScriptOutcome, usize) {
     let _serial = SERIAL.lock();
     let threads = shell_threads();
     let interpreter = Interpreter::new(
@@ -110,11 +137,24 @@ fn peak_growth(script: &str) -> (dekopon_shell::ScriptOutcome, usize) {
     );
     MARK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
     PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+    ALLOCATED_MARK.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
     let outcome = interpreter.run(script, &Invoker);
-    let growth = PEAK
-        .load(Ordering::Relaxed)
-        .saturating_sub(MARK.load(Ordering::Relaxed));
-    (outcome, growth)
+    (outcome, measure())
+}
+
+fn peak_growth(script: &str) -> (ScriptOutcome, usize) {
+    measured(script, || {
+        PEAK.load(Ordering::Relaxed)
+            .saturating_sub(MARK.load(Ordering::Relaxed))
+    })
+}
+
+fn allocated_since_mark(script: &str) -> (ScriptOutcome, usize) {
+    measured(script, || {
+        ALLOCATED
+            .load(Ordering::Relaxed)
+            .saturating_sub(ALLOCATED_MARK.load(Ordering::Relaxed))
+    })
 }
 
 #[test]
@@ -253,4 +293,49 @@ fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "reached");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn an_amplifying_json_capture_is_refused_before_its_tree_is_built() {
+    let text = format!("[{}0]", "0,".repeat(256 * 1024));
+    let (outcome, growth) = peak_growth(&format!("x=$(echo '{text}'); echo reached"));
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    assert_eq!(
+        (outcome.exit_code, outcome.output.as_str()),
+        (refused.exit_code, refused.output.as_str()),
+        "{outcome:?}"
+    );
+    assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
+}
+
+#[test]
+fn reading_an_element_or_the_count_does_not_copy_the_array() {
+    const ELEMENTS: usize = 20_000;
+    let array = format!("[{}]", vec!["0"; ELEMENTS].join(","));
+    let copy = ELEMENTS * size_of::<serde_json::Value>();
+    for read in ["${x[0]}", "${#x[@]}", "${#x}"] {
+        let reads = vec![format!("y={read}"); 1000].join(" ");
+        let (outcome, allocated) =
+            allocated_since_mark(&format!("x=$(echo '{array}'); mark; {reads}; echo reached"));
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, "reached");
+        assert!(
+            allocated < copy,
+            "{read}: allocated {allocated} bytes, one copy is {copy}"
+        );
+    }
+}
+
+#[test]
+fn a_background_job_charges_its_copy_of_the_locals_before_holding_it() {
+    let local = "x".repeat(600 * 1024);
+    let (outcome, _) = peak_growth(&format!(
+        "f() {{ local big; big={local}; true & }}; f; echo reached"
+    ));
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    assert_eq!(
+        (outcome.exit_code, outcome.output.as_str()),
+        (refused.exit_code, refused.output.as_str()),
+        "{outcome:?}"
+    );
 }
