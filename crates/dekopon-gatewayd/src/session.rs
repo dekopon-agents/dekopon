@@ -937,6 +937,14 @@ impl SessionGate {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cancel_for_test(&self, key: &AdmissionKey, source: CancelSource) -> bool {
+        match self.in_flight.lock().get(key) {
+            Some(Holder::Session(running)) => running.cancellation.cancel(source),
+            Some(Holder::Probe) | None => false,
+        }
+    }
+
     pub(crate) fn enrich(&self, late: Box<InboundMessage>) -> Result<(), Box<InboundMessage>> {
         let id = match &late.message_id {
             MessageId::Native(id) => id.clone(),
@@ -4575,17 +4583,22 @@ fn stopped_record(
     cap: usize,
 ) -> dekopon_agent::prompt::CapturedTurn {
     use dekopon_agent::memory::{Item, Kept};
-    captured.original.retain(|item| match item {
-        Item::Instruction(_)
-        | Item::User(_)
-        | Item::Steer(_)
-        | Item::Exchange(_)
-        | Item::Asset(_) => true,
-        Item::Assistant(_) | Item::Reasoning(_) | Item::Step => false,
-    });
-    captured
-        .original
-        .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let mut original = Vec::with_capacity(captured.original.len() + 1);
+    for item in captured.original {
+        let item = match item {
+            Item::Assistant(_) | Item::Reasoning(_) | Item::Step => Item::Step,
+            kept @ (Item::Instruction(_)
+            | Item::User(_)
+            | Item::Steer(_)
+            | Item::Exchange(_)
+            | Item::Asset(_)) => kept,
+        };
+        if item != Item::Step || original.last() != Some(&Item::Step) {
+            original.push(item);
+        }
+    }
+    original.extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    captured.original = original;
     captured
 }
 
