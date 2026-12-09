@@ -3413,10 +3413,11 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if let Some(watch) = turn_calls
+    let watch = turn_calls
         .as_ref()
-        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route))
-    {
+        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route));
+    let turn_calls = watch.as_ref().and(turn_calls);
+    if let Some(watch) = watch {
         leg = leg.with_call_watch(watch);
     }
     if let Some(anchor) = Anchor::for_job(message, route) {
@@ -3434,7 +3435,8 @@ async fn session_turn(
             )
             .with_invitation(invitation.clone())
             .with_thread_asset_import(thread_asset_import.clone())
-            .with_participant(asker_handle.map(participants::Handle::as_str)),
+            .with_participant(asker_handle.map(participants::Handle::as_str))
+            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone()))),
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
@@ -3491,6 +3493,7 @@ async fn session_turn(
             )
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
+            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         });
     let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
@@ -3541,6 +3544,7 @@ async fn session_turn(
             shell,
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
+            turn_calls,
         },
     );
     let invoker = crate::follow::FollowInvoker::new(

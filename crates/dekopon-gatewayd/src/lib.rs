@@ -1165,7 +1165,8 @@ fn observe_session(result: Result<(), tokio::task::JoinError>) {
 
 fn spawn_tick(
     runner: &Arc<SessionRunner>,
-    routes: &RoutingTable,
+    routes: &Arc<RoutingTable>,
+    live: Option<&Arc<calls::LiveCalls>>,
     store: &Arc<wake::WakeStore>,
     ticks: &mut JoinSet<wake::TickEnd>,
     tick: wake::Tick,
@@ -1209,26 +1210,31 @@ fn spawn_tick(
             runner.shell_threads.clone(),
         )
     });
-    let job_limits = routes
-        .route_for_anchor(tick.anchor())
-        .map(|route| dekopon_process::Limits {
-            max_capability_calls: route.limits.max_capability_calls,
-            timeout: route.background_job_max_runtime,
-            ..dekopon_process::Limits::default()
-        });
-    let jobs = Arc::clone(&runner.jobs);
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
+    let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
+        jobs::JobContext::from_probe(
+            Arc::clone(&runner.jobs),
+            tick.anchor().clone(),
+            broker.clone(),
+            runtime.clone(),
+            dekopon_process::Limits {
+                max_capability_calls: route.limits.max_capability_calls,
+                timeout: route.background_job_max_runtime,
+                ..dekopon_process::Limits::default()
+            },
+            std::time::Instant::now(),
+        )
+        .with_calls(live.map(|live| {
+            (
+                calls::TurnCalls::new(Arc::clone(live), Arc::clone(routes)),
+                route.clone(),
+            )
+        }))
+    });
     let result = ticket.spawn(threads::Work::Tick, move || {
         let _admission = admission;
-        wake::run_tick(
-            tick,
-            &store,
-            &broker,
-            &runtime,
-            shell,
-            job_limits.map(|limits| (jobs, limits)),
-        )
+        wake::run_tick(tick, &store, &broker, &runtime, shell, job_control)
     }).map_err(|error| {
         tracing::error!(event = "gateway_wake_task_failed", error.kind = ?error.kind(), "gateway.wake.task.failed");
         threads::Failure::Spawn { kind: error.kind() }
