@@ -1074,6 +1074,43 @@ async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rate_limited_followed_group_dm_turn_posts_its_cause() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let model = ModelScript::results([Err(InferenceError::RateLimited(
+        dekopon_model::error::RateLimitError(dekopon_model::error::ProviderFailure::new(
+            429,
+            "Provider returned error",
+        )),
+    ))]);
+    let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
+    let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        runner,
+        route,
+        msg,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0]
+            .1
+            .starts_with(crate::session::MODEL_RATE_LIMITED_REPLY),
+        "{replies:?}"
+    );
+    assert!(
+        replies[0]
+            .1
+            .ends_with("Mention me if you still need a reply."),
+        "{replies:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_room_turn_refused_at_the_thread_budget_keeps_its_notice_once() {
     for corrupt in [false, true] {
         let directory = temporary();
