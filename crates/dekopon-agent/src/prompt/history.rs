@@ -76,7 +76,8 @@ impl ConversationTurn {
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
                 | Item::Exchange(_)
-                | Item::Asset(_) => {
+                | Item::Asset(_)
+                | Item::Step => {
                     continue;
                 }
             };

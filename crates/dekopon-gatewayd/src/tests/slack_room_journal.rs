@@ -1075,6 +1075,43 @@ async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rate_limited_followed_group_dm_turn_posts_its_cause() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let model = ModelScript::results([Err(InferenceError::RateLimited(
+        dekopon_model::error::RateLimitError(dekopon_model::error::ProviderFailure::new(
+            429,
+            "Provider returned error",
+        )),
+    ))]);
+    let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
+    let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        runner,
+        route,
+        msg,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    let replies = driver.0.lock().clone();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert!(
+        replies[0]
+            .1
+            .starts_with(crate::session::MODEL_RATE_LIMITED_REPLY),
+        "{replies:?}"
+    );
+    assert!(
+        replies[0]
+            .1
+            .ends_with("Mention me if you still need a reply."),
+        "{replies:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_room_turn_refused_at_the_thread_budget_keeps_its_notice_once() {
     for corrupt in [false, true] {
         let directory = temporary();
@@ -1595,6 +1632,86 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
             .contains("the previous turn stopped before answering")
     );
     assert_each_turn_starts_with_the_last(&requests[2..]);
+}
+
+fn router_step(delta: serde_json::Value) -> Vec<u8> {
+    let body = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]})
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
+    json!({"index":0,"id":id,"type":"function","function":{
+        "name":name,"arguments":json!({"command":command}).to_string()
+    }})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
+    let directory = temporary();
+    let journal = temporary();
+    let long_id = "c".repeat(1025);
+    let mut future_call = router_call(&long_id, "bash", "printf third");
+    future_call["future"] = json!({"keep":3});
+    let second = router_call("call-bash", "bash", "printf bash");
+    let mut unknown = router_call("call-unknown-2", "nope", "x");
+    unknown["index"] = json!(1);
+    let server = LoopbackServer::sequence([
+        router_answer(),
+        router_step(json!({"tool_calls":[router_call("call-1", "bash", "printf one")]})),
+        router_step(json!({"tool_calls":[router_call("call-2", "bash", "printf two")]})),
+        router_step(json!({
+            "content":"thinking aloud",
+            "reasoning_details":[{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"cipher"}],
+            "tool_calls":[future_call]
+        })),
+        router_answer(),
+        router_step(json!({"tool_calls":[router_call("call-unknown-1", "nope", "x")]})),
+        router_step(json!({"tool_calls":[second, unknown]})),
+        router_answer(),
+    ]);
+    let (broker, _) = stub_broker(directory.path(), listings(16, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let driver = Arc::new(RecordingDriver::default());
+    for text in ["SEED", "FIRST", "SECOND", "THIRD"] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = <[WireRequest; 8]>::try_from(wire_requests(server));
+    let Ok([.., first_last, second_first, second_last, third_first]) = requests else {
+        panic!("eight requests");
+    };
+    assert_each_turn_starts_with_the_last(&[first_last, second_first]);
+    let after = second_last.messages.len();
+    let replayed: serde_json::Value =
+        serde_json::from_str(third_first.messages[after].get()).unwrap();
+    assert_eq!(replayed["role"], "assistant");
+    assert_eq!(
+        replayed["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["call-bash"]
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(third_first.messages[after + 1].get()).unwrap();
+    assert_eq!(result["role"], "tool");
+    assert_eq!(result["tool_call_id"], "call-bash");
+    assert_each_turn_starts_with_the_last(&[second_last, third_first]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

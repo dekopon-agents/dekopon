@@ -49,13 +49,14 @@ waits for the next repack rather than rewriting a record in place. A repack chan
 with a hot window of four or more turns the quarter of headroom means one never follows another.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
-models default to `explicitPrefix`), a turn whose record reached the journal and that was answered in
-one request, with no tool call, steer, job notice or file list, replays its instruction and message
-as sent. The next turn's first request then begins with that whole request, byte for byte, while the
-model, tools, leading system messages, memory notice and cache key stay the same, no repack, rung
-step or omission falls between the two turns, and nothing in the earlier turn's record was cut to
-fit. A turn with tool steps, a steer, a file list, or forwarded text in a Slack room replays in
-another shape and breaks that match. `explicitPrefix` moves its cache marker as history grows,
+models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job
+notice, file list or natively shown fetched file, replays its instruction, message and each tool
+step as sent. The next turn's first request then begins with that turn's last request, byte for
+byte, while the model, tools, leading system messages, memory notice and cache key stay the same, no
+repack, rung step or omission falls between the two turns, nothing in the earlier turn's record was
+cut to fit, and that last request was not a retry without reasoning. A Slack room keeps no
+reasoning, so a room turn with a tool step, or with forwarded text, replays in another shape and
+breaks that match. `explicitPrefix` moves its cache marker as history grows,
 which changes an earlier message's bytes, so it has no byte guarantee. Other backends replay the
 message with no byte guarantee and never replay the instruction. The per-conversation cache key is
 a routing hint, never isolation, and it lets the model provider link a conversation's turns.

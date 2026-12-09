@@ -11,6 +11,8 @@
 )]
 mod asset;
 mod cache_key;
+mod calls;
+mod children;
 mod collection;
 mod config;
 mod control;
@@ -386,6 +388,15 @@ where
     let control_listener = config.control_api.clone();
     let control_store = durable.clone();
     let runner_threads = runner.shell_threads.clone();
+    let live_calls = Arc::new(calls::LiveCalls::default());
+    let children = Arc::new(children::Children::new(
+        Arc::clone(&live_calls),
+        config.broker.clone(),
+        Arc::clone(&models),
+        Arc::clone(&metering),
+        Arc::clone(&thread_owner),
+        runner_threads.clone(),
+    ));
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -393,6 +404,7 @@ where
         Arc::new(drivers),
     )
     .with_durable(durable, store_fatal, replay)
+    .with_live_calls(Arc::clone(&live_calls))
     .with_reload_owners(
         config_path.to_path_buf(),
         candidate,
@@ -410,7 +422,12 @@ where
     }
     if let Some(control) = control_listener {
         control
-            .listen(generation.clone(), control_store, &mut owned_tasks)
+            .listen(
+                generation.clone(),
+                control_store,
+                (live_calls, children),
+                &mut owned_tasks,
+            )
             .await
             .map_err(GatewaydError::ControlApi)?;
     }

@@ -170,6 +170,7 @@ pub(crate) fn evidence(records: &[Head], now_ms: u64) -> Vec<Evidence> {
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
+                | Field::Step
                 | Field::Arguments { .. } => None,
             });
             let bash = head.header.spans.iter().any(|span| {

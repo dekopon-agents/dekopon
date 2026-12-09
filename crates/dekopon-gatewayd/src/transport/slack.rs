@@ -808,6 +808,7 @@ impl SlackTransport {
         let projection = project_message(event, top_text);
         let mut message_id = MessageId::Native(ts.to_owned());
         let mut room_received_at = None;
+        let mut addressed = explicitly_addressed;
         let thread_continuation = match (kind != ConversationKind::DirectMessage, self.experience) {
             (true, _)
                 if (kind == ConversationKind::GroupDirectMessage
@@ -842,9 +843,15 @@ impl SlackTransport {
                     thread_ts: root_ts.clone(),
                     user_id: user.to_owned(),
                 };
-                let inherited =
-                    !explicitly_addressed && !ambient && self.thread_ownership.owns(&claim);
-                if !explicitly_addressed && !inherited && !followed && !ambient {
+                let bot = self.identity.user_id.as_deref();
+                let poster_text = bound_inbound(top_text);
+                addressed =
+                    explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
+                let inherited = !addressed
+                    && !ambient
+                    && !mentions_another_user(&poster_text, bot)
+                    && self.thread_ownership.owns(&claim);
+                if !addressed && !inherited && !followed && !ambient {
                     return Ok(None);
                 }
                 Some(ThreadContinuation { claim, inherited })
@@ -884,7 +891,7 @@ impl SlackTransport {
             slack_room_text: (kind == ConversationKind::GroupDirectMessage || slack_private_follow)
                 .then(|| bound_inbound(&decode_slack_text(top_text))),
             assets: projection.assets,
-            addressed: Some(explicitly_addressed),
+            addressed: Some(addressed),
             thread_continuation,
             reply: ReplyTarget::Slack {
                 channel: channel.to_owned(),
@@ -3290,6 +3297,26 @@ fn decode_slack_text(raw: &str) -> String {
     text
 }
 
+fn user_mentions(raw: &str) -> impl Iterator<Item = &str> {
+    let mut rest = raw;
+    std::iter::from_fn(move || {
+        loop {
+            let open = rest.find("<@")?;
+            let close = rest[open..].find('>')? + open;
+            let inner = &rest[open + 2..close];
+            rest = &rest[close + 1..];
+            let id = inner.split('|').next().unwrap_or_default();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    })
+}
+
+fn mentions_another_user(raw: &str, bot: Option<&str>) -> bool {
+    user_mentions(raw).any(|id| Some(id) != bot)
+}
+
 fn push_decoded(text: &mut String, literal: &str) {
     let mut rest = literal;
     while let Some(at) = rest.find('&') {
@@ -3724,7 +3751,8 @@ mod driver_tests {
         CANCEL_ACTION_ID, Conversation, ConversationKind, DEDUP_CAPACITY, GroupMove,
         HISTORY_PAGE_LIMIT, MAX_ATTACHMENTS, MAX_INBOUND_TEXT_BYTES, MAX_TRACKED_REACTIONS,
         MOVE_READ_PAGES, OnceLock, PROGRESS_MAX_CHARS, SLACK_REQUEST_TIMEOUT, SlackReplier,
-        SlackTransport, Tracked, decode_slack_text, past_message,
+        SlackTransport, ThreadClaim, ThreadOwnership as _, Tracked, decode_slack_text,
+        past_message,
     };
     use crate::{
         config::{SlackExperience, TemplateOverrides},
@@ -6035,6 +6063,51 @@ mod driver_tests {
         assert_eq!(inbound.text, format!("<@{BOT_USER}> answer me"));
         assert_eq!(inbound.addressed, Some(false));
         assert!(inbound.thread_continuation.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reply_mentioning_only_other_people_is_not_the_owners_continuation() {
+        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        transport.identity.user_id = Some(BOT_USER.to_owned());
+        transport.thread_ownership.claim(ThreadClaim::Slack {
+            team_id: TEAM.to_owned(),
+            channel_id: GROUP_CHANNEL.to_owned(),
+            thread_ts: INBOUND_TS.to_owned(),
+            user_id: USER.to_owned(),
+        });
+        let rows = [
+            ("and then?", Some((false, true))),
+            ("<@UOTHER> could you please look at this PR", None),
+            ("<@UOTHER|other> come over :eyes:", None),
+            ("<@UBOT123> <@UOTHER> both of you", Some((true, false))),
+            ("<@UBOT123|bot> <@UOTHER> both of you", Some((true, false))),
+            ("<!here> look", Some((false, true))),
+            ("<!subteam^S0123|@reviewers> look", Some((false, true))),
+            ("see <#C0999|ops>", Some((false, true))),
+            ("&lt;@UOTHER&gt; typed", Some((false, true))),
+        ];
+        for (index, (text, expected)) in rows.into_iter().enumerate() {
+            let event = json!({
+                "type": "message", "channel": GROUP_CHANNEL, "channel_type": "group",
+                "user": USER, "ts": format!("1700000001.{index:06}"),
+                "thread_ts": INBOUND_TS, "text": text,
+            });
+            let delivered = transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .expect("readable")
+                .map(|inbound| {
+                    (
+                        inbound.addressed == Some(true),
+                        inbound
+                            .thread_continuation
+                            .expect("an agent thread reply carries its claim")
+                            .inherited,
+                    )
+                });
+            assert_eq!(delivered, expected, "{text}");
+        }
+        assert_eq!(transport.thread_ownership.owned.lock().order.len(), 1);
     }
 
     #[test]

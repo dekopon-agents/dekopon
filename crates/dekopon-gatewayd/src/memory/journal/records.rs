@@ -78,6 +78,7 @@ pub(crate) enum Field {
     },
     CallId,
     RejectedTool,
+    Step,
     Arguments {
         tool: NamedTool,
         original_bytes: u64,
@@ -424,6 +425,16 @@ impl<W: Write> BodyWriter<W> {
             Item::Asset(number) => {
                 self.write_all(b"{\"asset\":")?;
                 self.json(number)?;
+            }
+            Item::Step => {
+                self.spans.push(Span {
+                    item: index,
+                    field: Field::Step,
+                    kind: Kind::Raw,
+                    rel_offset: self.offset,
+                    len: 0,
+                });
+                return self.json(item);
             }
         }
         self.write_all(b"}")?;
@@ -1198,7 +1209,9 @@ pub(crate) fn record_text(
             .checked_add(span.rel_offset)
             .ok_or(JournalError::Corrupt)?;
         match &span.field {
-            Field::Instruction { .. } | Field::Opaque { .. } | Field::CallId => continue,
+            Field::Instruction { .. } | Field::Opaque { .. } | Field::CallId | Field::Step => {
+                continue;
+            }
             Field::RejectedTool => {
                 let mut name = Vec::new();
                 decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
@@ -1245,6 +1258,7 @@ pub(crate) fn record_text(
                         | Field::Opaque { .. }
                         | Field::CallId
                         | Field::RejectedTool
+                        | Field::Step
                         | Field::Arguments { .. }
                         | Field::Result { .. } => None,
                     });

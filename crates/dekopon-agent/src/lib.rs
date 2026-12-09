@@ -306,6 +306,21 @@ fn minted_trace_parent() -> TraceParent {
 }
 
 #[cfg(unix)]
+pub struct CallStart<'a> {
+    pub invocation: &'a InvocationId,
+    pub tree: &'a TreeContext,
+    pub claim: Option<&'a Attestation>,
+    pub principal: Option<&'a PrincipalId>,
+    pub gate: Option<&'a dekopon_broker_protocol::SendGate>,
+}
+
+#[cfg(unix)]
+pub trait CallWatch: Send + Sync {
+    #[must_use]
+    fn begin(&self, call: CallStart<'_>) -> Box<dyn Send>;
+}
+
+#[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum BrokerLegError {
     #[error(transparent)]
@@ -339,6 +354,7 @@ pub struct BrokerLeg {
     calls: CallBudget,
     jobs: Option<Arc<dyn JobControl>>,
     grants: Option<Arc<grant::SessionGrants>>,
+    watch: Option<Arc<dyn CallWatch>>,
 }
 
 #[cfg(unix)]
@@ -394,6 +410,7 @@ impl BrokerLeg {
             calls: CallBudget::new(0),
             jobs: None,
             grants: None,
+            watch: None,
         })
     }
 
@@ -422,6 +439,12 @@ impl BrokerLeg {
 
     pub fn with_send_gate(mut self, gate: dekopon_broker_protocol::SendGate) -> Self {
         self.client.set_send_gate(gate);
+        self
+    }
+
+    #[must_use]
+    pub fn with_call_watch(mut self, watch: Arc<dyn CallWatch>) -> Self {
+        self.watch = Some(watch);
         self
     }
 
@@ -825,6 +848,18 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
 impl BrokerLeg {
     const THREAD_ASSET_IMPORT: &str = "chat.slack.asset.import";
 
+    fn watch_call(&self, invocation: &InvocationId, tree: &TreeContext) -> Option<Box<dyn Send>> {
+        self.watch.as_ref().map(|watch| {
+            watch.begin(CallStart {
+                invocation,
+                tree,
+                claim: self.attestation.as_ref(),
+                principal: self.principal.as_ref(),
+                gate: self.client.send_gate(),
+            })
+        })
+    }
+
     fn import_thread_asset(
         &self,
         input: &Value,
@@ -940,6 +975,7 @@ impl BrokerLeg {
             stdin: streams.stdin,
             stdout: streams.stdout,
         });
+        let _call = self.watch_call(&invocation, tree);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
                 tokio::select! {
@@ -1135,6 +1171,8 @@ impl BrokerLeg {
         // re-enter `Handle::block_on`, which panics on a thread already inside one. Cancel drops this
         // future and its connection first; the scope then joins a child that sees the same cancel.
         let cancel = &self.cancel;
+        let id = self.identifiers.next_invocation();
+        let _call = self.watch_call(&id, tree);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
                 tokio::select! {
@@ -1148,7 +1186,7 @@ impl BrokerLeg {
                             stdout: streams.stdout,
                         });
                         let request = InvocationRequest {
-                            id: self.identifiers.next_invocation(),
+                            id,
                             capability: parsed,
                             trace_parent: self.identifiers.trace_parent(),
                             secret_use,
@@ -2286,6 +2324,7 @@ mod tests {
                 calls: dekopon_process::CallBudget::new(0),
                 jobs: None,
                 grants: None,
+                watch: None,
             }
         }
 
