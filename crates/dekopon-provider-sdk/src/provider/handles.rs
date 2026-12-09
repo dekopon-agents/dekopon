@@ -252,17 +252,29 @@ mod settings_bindings {
 
 pub struct Jsonl;
 pub struct DurableFiles;
+pub struct Workspace;
 
 mod storage_kind {
     use super::ImportSet;
     pub trait Kind: Sized {
         const IMPORTS: ImportSet;
+        #[cfg(not(target_arch = "wasm32"))]
+        fn native() -> bool {
+            false
+        }
     }
     impl Kind for super::Jsonl {
         const IMPORTS: ImportSet = ImportSet::JSONL;
     }
     impl Kind for super::DurableFiles {
         const IMPORTS: ImportSet = ImportSet::DURABLE_FILES;
+    }
+    impl Kind for super::Workspace {
+        const IMPORTS: ImportSet = ImportSet::WORKSPACE;
+        #[cfg(not(target_arch = "wasm32"))]
+        fn native() -> bool {
+            super::super::native_workspace::granted()
+        }
     }
 }
 
@@ -275,7 +287,11 @@ impl<K: storage_kind::Kind> sealed::Needs for Storage<K> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            Err(SdkFailure::ComponentHarnessRequired)
+            if K::native() {
+                Ok(Self(PhantomData))
+            } else {
+                Err(SdkFailure::ComponentHarnessRequired)
+            }
         }
     }
 }
@@ -310,6 +326,57 @@ impl Storage<Jsonl> {
         contents: &[u8],
     ) -> Result<(), crate::storage::jsonl::StorageError> {
         crate::storage::jsonl::replace(name, expected_size, contents)
+    }
+}
+
+impl Storage<Workspace> {
+    pub fn open(
+        &self,
+        path: &str,
+    ) -> Result<crate::storage::workspace::File, crate::storage::workspace::StorageError> {
+        crate::storage::workspace::open(path)
+    }
+    pub fn stage(
+        &self,
+        path: &str,
+        start: crate::storage::workspace::StageFrom,
+    ) -> Result<crate::storage::workspace::StagedFile, crate::storage::workspace::StorageError>
+    {
+        crate::storage::workspace::stage(path, start)
+    }
+    pub fn stat(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::storage::workspace::EntryStat>, crate::storage::workspace::StorageError>
+    {
+        crate::storage::workspace::stat(path)
+    }
+    pub fn list(
+        &self,
+        dir: &str,
+        cursor: Option<&str>,
+        max_entries: u32,
+    ) -> Result<crate::storage::workspace::Listing, crate::storage::workspace::StorageError> {
+        crate::storage::workspace::list(dir, cursor, max_entries)
+    }
+    pub fn create_directory(
+        &self,
+        path: &str,
+    ) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::create_directory(path)
+    }
+    pub fn remove(&self, path: &str) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::remove(path)
+    }
+    pub fn rename(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<(), crate::storage::workspace::StorageError> {
+        crate::storage::workspace::rename(from, to)
+    }
+    pub fn usage(&self) -> crate::storage::workspace::PoolUsage {
+        crate::storage::workspace::usage()
     }
 }
 

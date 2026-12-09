@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::io;
 
+use crate::storage::workspace::{EntryStat, Listing, PoolUsage, StageFrom, StorageError};
+
 pub trait Port {
     fn now_unix_millis(&mut self) -> u64;
     fn now_nanos(&mut self) -> u64;
@@ -27,6 +29,45 @@ pub trait Port {
         drop(stdin);
         panic!("this native Port runs no child script: {script}");
     }
+    fn workspace(&mut self) -> Option<&mut dyn NativeWorkspace> {
+        None
+    }
+}
+
+pub trait NativeWorkspace {
+    fn open(&mut self, path: &str) -> Result<u32, StorageError>;
+    fn stage(&mut self, path: &str, start: StageFrom) -> Result<u32, StorageError>;
+    fn stat(&mut self, path: &str) -> Result<Option<EntryStat>, StorageError>;
+    fn list(
+        &mut self,
+        dir: &str,
+        cursor: Option<&str>,
+        max_entries: u32,
+    ) -> Result<Listing, StorageError>;
+    fn create_directory(&mut self, path: &str) -> Result<(), StorageError>;
+    fn remove(&mut self, path: &str) -> Result<(), StorageError>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), StorageError>;
+    fn usage(&mut self) -> PoolUsage;
+    fn read_file(
+        &mut self,
+        file: u32,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<Vec<u8>, StorageError>;
+    fn stat_file(&mut self, file: u32) -> Result<EntryStat, StorageError>;
+    fn drop_file(&mut self, file: u32);
+    fn write_staged(&mut self, staged: u32, offset: u64, bytes: &[u8]) -> Result<(), StorageError>;
+    fn read_staged(
+        &mut self,
+        staged: u32,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<Vec<u8>, StorageError>;
+    fn stat_staged(&mut self, staged: u32) -> Result<EntryStat, StorageError>;
+    fn publish(&mut self, staged: u32) -> Result<(), StorageError>;
+    fn commit(&mut self, staged: u32) -> Result<(), StorageError>;
+    fn discard(&mut self, staged: u32);
+    fn drop_staged(&mut self, staged: u32);
 }
 
 pub enum NativeChildStdin {
@@ -144,6 +185,121 @@ pub(crate) fn signed_download(
             code: crate::signed_download::ErrorCode::Denied,
         }),
     })
+}
+
+pub(crate) mod workspace {
+    use super::{CURRENT, NativeWorkspace};
+    use crate::storage::workspace::{EntryStat, Listing, PoolUsage, StageFrom, StorageError};
+
+    fn call<R>(work: impl FnOnce(&mut dyn NativeWorkspace) -> R) -> R {
+        CURRENT.with(|current| {
+            work(
+                current
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|port| port.workspace())
+                    .expect("native workspace call requires a Port with a workspace"),
+            )
+        })
+    }
+
+    // A handle can drop while the thread's Port is gone or mid-call; the host then reclaims it at
+    // the invocation's finish.
+    fn release(work: impl FnOnce(&mut dyn NativeWorkspace)) {
+        CURRENT
+            .try_with(|current| {
+                if let Ok(mut port) = current.try_borrow_mut()
+                    && let Some(workspace) = port.as_mut().and_then(|port| port.workspace())
+                {
+                    work(workspace);
+                }
+            })
+            .unwrap_or_default();
+    }
+
+    pub(crate) fn granted() -> bool {
+        CURRENT.with(|current| {
+            current
+                .borrow_mut()
+                .as_mut()
+                .is_some_and(|port| port.workspace().is_some())
+        })
+    }
+
+    pub(crate) struct File(u32);
+
+    impl File {
+        pub(crate) fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
+            call(|host| host.read_file(self.0, offset, max_bytes))
+        }
+        pub(crate) fn stat(&self) -> Result<EntryStat, StorageError> {
+            call(|host| host.stat_file(self.0))
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            release(|host| host.drop_file(self.0));
+        }
+    }
+
+    pub(crate) struct StagedFile(u32);
+
+    impl StagedFile {
+        pub(crate) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+            call(|host| host.write_staged(self.0, offset, bytes))
+        }
+        pub(crate) fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
+            call(|host| host.read_staged(self.0, offset, max_bytes))
+        }
+        pub(crate) fn stat(&self) -> Result<EntryStat, StorageError> {
+            call(|host| host.stat_staged(self.0))
+        }
+        pub(crate) fn publish(&self) -> Result<(), StorageError> {
+            call(|host| host.publish(self.0))
+        }
+        pub(crate) fn commit(&self) -> Result<(), StorageError> {
+            call(|host| host.commit(self.0))
+        }
+        pub(crate) fn discard(&self) {
+            call(|host| host.discard(self.0));
+        }
+    }
+
+    impl Drop for StagedFile {
+        fn drop(&mut self) {
+            release(|host| host.drop_staged(self.0));
+        }
+    }
+
+    pub(crate) fn open(path: &str) -> Result<File, StorageError> {
+        call(|host| host.open(path)).map(File)
+    }
+    pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
+        call(|host| host.stage(path, start)).map(StagedFile)
+    }
+    pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
+        call(|host| host.stat(path))
+    }
+    pub(crate) fn list(
+        dir: &str,
+        cursor: Option<&str>,
+        max_entries: u32,
+    ) -> Result<Listing, StorageError> {
+        call(|host| host.list(dir, cursor, max_entries))
+    }
+    pub(crate) fn create_directory(path: &str) -> Result<(), StorageError> {
+        call(|host| host.create_directory(path))
+    }
+    pub(crate) fn remove(path: &str) -> Result<(), StorageError> {
+        call(|host| host.remove(path))
+    }
+    pub(crate) fn rename(from: &str, to: &str) -> Result<(), StorageError> {
+        call(|host| host.rename(from, to))
+    }
+    pub(crate) fn usage() -> PoolUsage {
+        call(|host| host.usage())
+    }
 }
 
 #[cfg(test)]

@@ -105,6 +105,7 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
             ImportSet::DURABLE_FILES,
             "dekopon:storage/durable-files@0.1.1",
         ),
+        (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.1.1"),
         (ImportSet::ASSETS, ASSET_IMPORT),
         (ImportSet::SPAWN, "dekopon:spawn/run@0.1.0"),
     ]
@@ -279,6 +280,21 @@ mod tests {
         );
         check_imports(spawn, imports(&["dekopon:spawn/run@0.1.0", STDIO])).unwrap();
         assert!(check_imports(spawn, imports(&[STDIO])).is_err());
+    }
+
+    #[test]
+    fn workspace_need_declares_only_the_workspace_import() {
+        const WORKSPACE: &str = "dekopon:storage/workspace@0.1.1";
+        let workspace = <provider::Storage<provider::Workspace> as provider::Needs>::IMPORTS;
+        assert_eq!(declared_imports(workspace), imports(&[WORKSPACE, STDIO]));
+        check_imports(workspace, imports(&[WORKSPACE, STDIO])).unwrap();
+        assert!(
+            check_imports(
+                workspace,
+                imports(&["dekopon:storage/durable-files@0.1.1", STDIO])
+            )
+            .is_err()
+        );
     }
 
     #[test]
