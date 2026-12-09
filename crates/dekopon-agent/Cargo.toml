@@ -55,5 +55,9 @@ test = true
 name = "script_tool_eval"
 test = true
 
+[[example]]
+name = "failover_probe"
+test = true
+
 [lints]
 workspace = true

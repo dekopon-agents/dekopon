@@ -8,6 +8,7 @@ use dekopon_core::offload;
 use dekopon_model::{
     TurnEvent,
     blocking::BlockingModel,
+    chatgpt::ChatGptError,
     codex::CodexClient,
     error::{AuthError, InferenceError, InferenceErrorKind, TransportFailure},
     inference::ModelClient,
@@ -159,16 +160,22 @@ impl From<&InferenceError> for Failure {
             | InferenceError::Transport(TransportFailure::Http {
                 context: failure, ..
             }) => failure.status,
+            InferenceError::Authentication(AuthError::Credential(source))
+            | InferenceError::Transport(TransportFailure::Credential(source)) => {
+                if let ChatGptError::TokenRefused { status, .. } = source {
+                    Some(*status)
+                } else {
+                    None
+                }
+            }
             InferenceError::InvalidRequest(_)
             | InferenceError::Transport(
                 TransportFailure::Body(_)
                 | TransportFailure::Blocking(_)
-                | TransportFailure::Encoding(_)
-                | TransportFailure::Credential(_),
+                | TransportFailure::Encoding(_),
             )
             | InferenceError::Protocol(_)
             | InferenceError::Attachment(_)
-            | InferenceError::Authentication(AuthError::Credential(_))
             | InferenceError::DeadlineExceeded
             | InferenceError::Cancelled
             | InferenceError::OverBudget(_) => None,
@@ -337,7 +344,20 @@ fn ending(
             return Ending::Unproven;
         }
         Reply::Error(_) => return Ending::Failed,
-        Reply::Turn { tool_calls, .. } if tool_calls.is_empty() => return Ending::Unproven,
+        Reply::Turn {
+            tool_calls,
+            content,
+            ..
+        } if tool_calls.is_empty() => {
+            let answered = content
+                .as_deref()
+                .is_some_and(|content| !content.trim().is_empty());
+            return if answered && session.is_ok() {
+                Ending::Unproven
+            } else {
+                Ending::Failed
+            };
+        }
         Reply::Turn { tool_calls, .. } if !matches!(tool_calls.as_slice(), [call] if call.name == SCRIPT_TOOL_NAME) =>
         {
             return Ending::Failed;
@@ -615,6 +635,33 @@ mod tests {
         let limited = InferenceError::RateLimited(RateLimitError(ProviderFailure::new(429, "")));
         assert_eq!(run([Err(limited)], []).ending, Ending::Unproven);
         assert_eq!(run([answer("no tool")], []).ending, Ending::Unproven);
+    }
+
+    #[test]
+    fn a_that_returns_an_empty_answer_fails() {
+        let report = run([answer(" ")], []);
+        assert_eq!(report.ending, Ending::Failed);
+        assert_eq!(report.session.outcome, "empty-answer");
+    }
+
+    #[test]
+    fn a_refused_token_refresh_keeps_its_status() {
+        let refused =
+            InferenceError::Authentication(AuthError::Credential(ChatGptError::TokenRefused {
+                status: 401,
+                code: None,
+                detail: String::new(),
+            }));
+        let report = run([Err(refused)], []);
+        assert_eq!(report.ending, Ending::Failed);
+        assert_eq!(report.session.status, Some(401));
+        assert!(matches!(
+            report.calls[0].reply,
+            Reply::Error(Failure {
+                kind: InferenceErrorKind::Authentication,
+                status: Some(401)
+            })
+        ));
     }
 
     #[test]
