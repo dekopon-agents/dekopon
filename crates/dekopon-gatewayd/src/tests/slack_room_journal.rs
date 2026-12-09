@@ -1775,6 +1775,46 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     assert_each_turn_starts_with_the_last(&requests);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let notices = super::memory_notice::Notices::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(notices.clone()));
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = ModelScript::new([answer("one"), answer("two")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let route = room_route();
+    let root = "1700000000.000001";
+    let driver = Arc::new(RoomDriver::default());
+    for (id, text) in [(root, "FIRST"), ("1700000000.000002", "SECOND")] {
+        let mut msg = room_message("u1", id, root, text);
+        msg.assets.clear();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert!(joined(&models.prompt(1)).contains("FIRST"));
+    let events = notices.0.lock();
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        assert_eq!(
+            event["memory.notice.kinds"],
+            json!(["fidelity", "slack-group-dm"])
+        );
+    }
+}
+
 fn router_step(delta: serde_json::Value) -> Vec<u8> {
     let body = format!(
         "data: {}\n\ndata: [DONE]\n\n",

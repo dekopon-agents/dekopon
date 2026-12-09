@@ -3,7 +3,7 @@ use crate::routes::BoundRoute;
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 #[derive(Clone, Default)]
-struct Notices(Arc<Mutex<Vec<Value>>>);
+pub(super) struct Notices(pub(super) Arc<Mutex<Vec<Value>>>);
 
 impl<S> Layer<S> for Notices
 where

@@ -2595,6 +2595,19 @@ async fn session(
     ended
 }
 
+fn leads_history(fact: &MemoryFact) -> bool {
+    match fact {
+        MemoryFact::Fidelity { .. } => true,
+        MemoryFact::WindowOmission { .. }
+        | MemoryFact::Omitted { .. }
+        | MemoryFact::Replaced { .. }
+        | MemoryFact::GrantBoundary
+        | MemoryFact::SlackGroupDm
+        | MemoryFact::ThreadWithoutMemory
+        | MemoryFact::RecallFailed { .. } => false,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
@@ -3784,31 +3797,39 @@ async fn session_turn(
                     RecallSource::Journal => true,
                     RecallSource::None | RecallSource::Platform => false,
                 });
-            let memory_notice = if !prior.is_empty() || journal_memory {
-                MemoryNotice::new(
-                    &[MemoryFact::Fidelity {
-                        source: if room_journal {
-                            ReplaySource::RoomJournal
-                        } else {
-                            replay_source
-                        },
-                    }],
-                    None,
-                )
-            } else {
-                None
-            };
+            if !prior.is_empty() || journal_memory {
+                memory_facts.push(MemoryFact::Fidelity {
+                    source: if room_journal {
+                        ReplaySource::RoomJournal
+                    } else {
+                        replay_source
+                    },
+                });
+            }
             if room_journal && slack_group_dm {
                 memory_facts.push(MemoryFact::SlackGroupDm);
             }
-            let turn_notice = MemoryNotice::new(&memory_facts, None);
+            let order: Vec<(&'static str, bool)> = memory_facts
+                .iter()
+                .map(|fact| (fact.label(), leads_history(fact)))
+                .collect();
+            let (head_facts, turn_facts): (Vec<_>, Vec<_>) =
+                memory_facts.into_iter().partition(leads_history);
+            let memory_notice = MemoryNotice::new(&head_facts, None);
+            let turn_notice = MemoryNotice::new(&turn_facts, None);
             let notices = [turn_notice.as_ref(), memory_notice.as_ref()];
-            if notices.iter().any(Option::is_some) {
-                let kinds: Vec<&str> = notices
-                    .iter()
-                    .flatten()
-                    .flat_map(|notice| notice.kinds().iter().copied())
-                    .collect();
+            let mut kinds = Vec::new();
+            for (kind, leads) in order {
+                let rendered = if leads {
+                    memory_notice.is_some()
+                } else {
+                    turn_notice.is_some()
+                };
+                if rendered && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            if !kinds.is_empty() {
                 dekopon_telemetry::with_event_string_array("memory.notice.kinds", &kinds, || {
                     tracing::info!(
                         target: "dekopon_gatewayd::audit",
