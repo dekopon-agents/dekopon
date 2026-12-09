@@ -86,11 +86,11 @@ probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "
     calls
 }
 
-fn compare(script: &str) {
+pub(super) fn compare(script: &str) {
     compare_pair(script, script, "named regression");
 }
 
-fn compare_pair(script: &str, reference: &str, context: &str) -> bool {
+pub(super) fn compare_pair(script: &str, reference: &str, context: &str) -> bool {
     let expected = bash(reference);
     let fixture = Fixture::default();
     let result = Interpreter::new(Limits::default(), super::shell_threads()).run(script, &fixture);

@@ -79,6 +79,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
         routes().await,
         Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
         Some(Arc::clone(&store)),
+        crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
     owner.transport_kind = Some(ChatTransportKind::Slack);
@@ -335,6 +336,7 @@ async fn a_group_dm_or_another_owner_never_reads_or_replaces_a_saved_private_pro
         routes_with_authored_prompt(AUTHORED, true).await,
         Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
         Some(Arc::clone(&store)),
+        crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
     owner.transport_kind = Some(ChatTransportKind::Slack);
@@ -439,6 +441,7 @@ async fn the_operator_switch_keeps_a_saved_prompt_dormant_and_refuses_prompt_pat
         generation.clone(),
         Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
         Some(Arc::clone(&store)),
+        crate::children::tests::idle(),
     );
     let mut owner = scope("reviewer", "first");
     owner.transport_kind = Some(ChatTransportKind::Slack);

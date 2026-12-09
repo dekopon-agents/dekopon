@@ -33,6 +33,9 @@ fn shell_threads() -> dekopon_process::ShellThreads {
 #[path = "grammar/ifs.rs"]
 mod ifs;
 
+#[path = "grammar/assignments.rs"]
+mod assignments;
+
 const PROBE: &str = "probe";
 
 const PROBE_HELP: &str = "Usage: probe <COMMAND>\n\nCommands:\n  upper  Uppercase text\n";
@@ -393,6 +396,69 @@ fn assigns_and_expands_variables() {
 }
 
 #[test]
+fn appending_text_to_a_captured_json_value_is_refused_and_keeps_the_value() {
+    for capture in ["probe list", "probe object --a one"] {
+        let kept = output(&format!("x=$({capture}); echo \"$x\""));
+        let outcome = run(&format!("x=$({capture}); x+=y; echo $?; echo \"$x\""));
+        assert_eq!(
+            outcome.output,
+            format!(
+                "dekopon-shell: `x+=text` would append to JSON text; append an element with `x+=(text)`\n1\n{kept}"
+            ),
+            "{capture}"
+        );
+    }
+}
+
+#[test]
+fn an_append_reads_the_variable_after_its_word_is_expanded() {
+    for (script, expected) in [
+        ("unset x; x+=${x:=a}; echo \"$x\"", "aa"),
+        (
+            "f() { echo \"$x\"; }; x=; x+=${x:=a} f; echo \"$x\"",
+            "aa\na",
+        ),
+        (
+            "f() { echo \"$x\"; }; unset x; x+=${x:=a} f; echo \"$x\"",
+            "a\na",
+        ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x; x+=${x:=a} g; }; f",
+            "<aa>",
+        ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x; x+=p${x:=a}q g; }; f",
+            "<apaq>",
+        ),
+        (
+            "g() { echo \"<$x>\"; }; f() { local x=1; unset x; x+=${x:=a} g; }; f",
+            "<aa>",
+        ),
+    ] {
+        assert_eq!(output(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn an_append_to_an_unset_variable_assigns_as_equals_does() {
+    for script in [
+        "unset u; u+=$(probe list); u+=y; echo $?",
+        "f() { u+=y; echo $?; }; unset u; u+=$(probe list) f",
+    ] {
+        assert_eq!(
+            run(script).output,
+            "dekopon-shell: `u+=text` would append to JSON text; append an element with `u+=(text)`\n1",
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn an_append_after_a_leading_redirection_assigns() {
+    assert_eq!(output("out=a; >buf out+=x; echo \"$out\""), "ax");
+}
+
+#[test]
 fn quoting_matches_bash() {
     assert_eq!(output(r#"x=v; echo '$x $(echo no)'"#), "$x $(echo no)");
     assert_eq!(output(r#"x=v; echo "$x""#), "v");
@@ -661,6 +727,34 @@ fn reduced_capture_and_overwritten_pipestatus_refund_their_excess() {
         },
     );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+}
+
+#[test]
+fn a_global_reassigned_inside_a_substitution_frees_room_for_another_value() {
+    let large = "x".repeat(1000);
+    let outcome = run_with(
+        &format!("big={large}; echo \"$(big=x other={large}; echo ok)\""),
+        Limits {
+            max_value_bytes: 2400,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "ok");
+}
+
+#[test]
+fn a_capture_keyed_by_serde_jsons_private_raw_value_token_stays_text() {
+    for text in [
+        r#"{"$serde_json::private::RawValue":"[1,2]"}"#,
+        r#"{"$serde_json::private::RawValu\u0065":"[1,2]"}"#,
+    ] {
+        let outcome = run(&format!(
+            "x=$(echo '{text}'); echo \"[${{x[1]}}]\"; echo \"$x\""
+        ));
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, format!("[]\n{text}"));
+    }
 }
 
 #[test]

@@ -68,6 +68,8 @@ instead of declining, even if you requested to leave the conversation.";
 const DECLINE_AFTER_WORK_RESULT: &str = "Not declined: a capability already ran, so reply with what \
 happened. None of this turn's tool calls ran.";
 
+const REQUIRED_REPLY_RESULT: &str = "This turn requires a reply. No tool calls from this step ran.";
+
 pub const INSPECT_AGENT_CONFIG_CAPABILITY: &str = "gateway-actions.inspect-agent-config";
 
 pub trait ScriptRuntime {
@@ -393,18 +395,35 @@ enum ReplyMode<'a> {
 impl ReplyMode<'_> {
     fn permits_decline(self, capability_invocations: u32) -> bool {
         match self {
-            Self::Required | Self::Optional => capability_invocations == 0,
+            Self::Required => false,
+            Self::Optional => capability_invocations == 0,
             Self::QuietReview(progress) => progress.permits_decline(capability_invocations),
             Self::QuietDigest => true,
         }
     }
 
-    const fn offered(self) -> bool {
+    const fn offered(self, offer: DeclineOffer) -> bool {
         match self {
-            Self::Required => false,
+            Self::Required => match offer {
+                DeclineOffer::OptionalTurns => false,
+                DeclineOffer::EveryTurn => true,
+            },
             Self::Optional | Self::QuietReview(_) | Self::QuietDigest => true,
         }
     }
+
+    const fn refusal(self) -> &'static str {
+        match self {
+            Self::Required => REQUIRED_REPLY_RESULT,
+            Self::Optional | Self::QuietReview(_) | Self::QuietDigest => DECLINE_AFTER_WORK_RESULT,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum DeclineOffer {
+    OptionalTurns,
+    EveryTurn,
 }
 
 pub struct SessionInputs<'a> {
@@ -424,6 +443,7 @@ pub struct SessionInputs<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<Arc<dyn ProgressSink>>,
     reply_mode: ReplyMode<'a>,
+    decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
@@ -460,6 +480,7 @@ impl<'a> SessionInputs<'a> {
             steering: None,
             progress: None,
             reply_mode: ReplyMode::Required,
+            decline_offer: DeclineOffer::OptionalTurns,
             skills: &[],
             progress_notes: false,
             wakes: None,
@@ -616,6 +637,12 @@ impl<'a> SessionInputs<'a> {
         self.reply_mode = ReplyMode::Optional;
         self
     }
+
+    #[must_use]
+    pub const fn with_decline_offer(mut self, offer: DeclineOffer) -> Self {
+        self.decline_offer = offer;
+        self
+    }
 }
 
 struct SessionExtensions<'a> {
@@ -632,6 +659,7 @@ struct SessionExtensions<'a> {
     steering: Option<&'a dyn SteerSource>,
     progress: Option<&'a dyn ProgressSink>,
     reply_mode: ReplyMode<'a>,
+    decline_offer: DeclineOffer,
     skills: &'a [Skill],
     progress_notes: bool,
     wakes: Option<&'a dyn WakeRegistrar>,
@@ -666,6 +694,7 @@ where
         steering,
         progress,
         reply_mode,
+        decline_offer,
         skills,
         progress_notes,
         wakes,
@@ -691,16 +720,22 @@ where
     if let Some(listing) = skills::prompt_block(skills) {
         messages.push(ModelMessage::system(listing));
     }
-    match reply_mode {
-        ReplyMode::Required => {}
-        ReplyMode::Optional => messages.push(ModelMessage::system(OPTIONAL_REPLY_INSTRUCTION)),
-        ReplyMode::QuietDigest => messages.push(ModelMessage::system(
-            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions."
-        )),
-        ReplyMode::QuietReview(_) => messages.push(ModelMessage::system(
-            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed."
-        )),
-    }
+    let instruction = match reply_mode {
+        ReplyMode::Required => None,
+        ReplyMode::Optional => Some(OPTIONAL_REPLY_INSTRUCTION),
+        ReplyMode::QuietDigest => Some(
+            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions.",
+        ),
+        ReplyMode::QuietReview(_) => Some(
+            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
+        ),
+    };
+    let trailing = if messages.is_empty() && memory_notice.is_none() {
+        messages.extend(instruction.map(ModelMessage::system));
+        None
+    } else {
+        instruction
+    };
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
         messages.push(ModelMessage::system(notice.text()));
@@ -710,9 +745,13 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
+    messages.extend(trailing.map(ModelMessage::system));
     messages.push(ModelMessage::user(prompt));
 
-    let mut record = RecordBuilder::new(recorded.unwrap_or(prompt), model.model_key(), capture_cap);
+    let mut record = match recorded {
+        Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
+        None => RecordBuilder::new(trailing, prompt, model.model_key(), capture_cap),
+    };
     let result = run_session(
         model,
         runtime,
@@ -734,6 +773,7 @@ where
             steering,
             progress,
             reply_mode,
+            decline_offer,
             skills,
             progress_notes,
             wakes,
@@ -837,6 +877,7 @@ where
         steering: _,
         progress,
         reply_mode,
+        decline_offer,
         skills,
         progress_notes,
         wakes,
@@ -858,7 +899,8 @@ where
     if !skills.is_empty() {
         model_tools.push(skills::skill_tool());
     }
-    if reply_mode.offered() {
+    let decline_offered = reply_mode.offered(decline_offer);
+    if decline_offered {
         model_tools.push(decline_reply_tool());
     }
     if wakes.is_some() {
@@ -1189,7 +1231,7 @@ where
             });
         }
 
-        let decline_requested = reply_mode.offered()
+        let decline_requested = decline_offered
             && turn
                 .tool_calls
                 .iter()
@@ -1205,7 +1247,8 @@ where
                 }
             }
             let capability_invocations = runtime.capability_calls_used();
-            if reply_mode.permits_decline(capability_invocations.saturating_sub(calls_before)) {
+            let ran = capability_invocations.saturating_sub(calls_before);
+            if reply_mode.permits_decline(ran) {
                 check_cancelled(cancellation)?;
                 match lease.seal() {
                     Seal::Stopped => return Err(PromptError::Cancelled),
@@ -1241,13 +1284,13 @@ where
 
             // Once a capability has run, the model cannot decline silently, since silence could
             // conceal an effect that capability already had outside the conversation.
-            if model_turns == limits.max_steps {
+            if model_turns == limits.max_steps && ran > 0 {
                 return Err(PromptError::UnreportedCapabilityWork);
             }
             for call in &turn.tool_calls {
                 messages.push(ModelMessage::tool(
                     call.id.clone(),
-                    DECLINE_AFTER_WORK_RESULT.to_owned(),
+                    reply_mode.refusal().to_owned(),
                 ));
                 record.result(call, &messages, RecordedOutcome::Refused);
             }
@@ -1681,7 +1724,9 @@ fn script_tool(command_words: &[String], help: &BTreeMap<String, String>) -> Mod
 fn decline_reply_tool() -> ModelTool {
     ModelTool {
         name: DECLINE_REPLY_TOOL_NAME.to_owned(),
-        description: "Post nothing to chat and end this turn.".to_owned(),
+        description:
+            "Post nothing to chat and end this turn. Refused on a turn that requires a reply."
+                .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {},
@@ -2253,9 +2298,10 @@ mod tests {
         AGENT_CONFIG_ALREADY_SHOWN, AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, AssetSource,
         BAD_SCRIPT_ARGUMENTS_FEEDBACK, CancellationProbe, CapturedTurn, ConversationTurn,
         DECLINE_AFTER_WORK_RESULT, DECLINE_REPLY_TOOL_NAME, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS,
-        FetchedAsset, Handoff, History, HistoryLimits, IMPROVEMENT_TOOL_NAME, Item,
-        MAX_TEXTUAL_ASSET_BYTES, MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver, PromptError,
-        PromptLimits, PromptOutcome, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_DESCRIPTION,
+        DeclineOffer, FetchedAsset, Handoff, History, HistoryLimits, IMPROVEMENT_TOOL_NAME, Item,
+        MAX_TEXTUAL_ASSET_BYTES, MAX_TOOL_CALLS_PER_TURN, ModelUsageObserver,
+        OPTIONAL_REPLY_INSTRUCTION, PromptError, PromptLimits, PromptOutcome,
+        REQUIRED_REPLY_RESULT, ReplyDisposition, ReviewProgress, SCRIPT_TOOL_DESCRIPTION,
         SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptRuntime, Seal, SessionInputs, Steer, SteerSource,
         Textual, agent_config_tool, asset_argument, format_script_outcome, reject_tool_call,
         run_prompt, run_prompt_session, run_prompt_with_history,
@@ -3463,7 +3509,8 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 Item::Exchange(exchange) => Some(exchange),
-                Item::User(_)
+                Item::Instruction(_)
+                | Item::User(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
@@ -3487,7 +3534,8 @@ mod tests {
                 .iter()
                 .filter(|item| match item {
                     Item::User(_) => true,
-                    Item::Steer(_)
+                    Item::Instruction(_)
+                    | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
                     | Item::Exchange(_)
@@ -3498,7 +3546,8 @@ mod tests {
         );
         assert!(captured.original.iter().all(|item| match item {
             Item::Assistant(_) => false,
-            Item::User(_)
+            Item::Instruction(_)
+            | Item::User(_)
             | Item::Steer(_)
             | Item::Reasoning(_)
             | Item::Exchange(_)
@@ -5771,6 +5820,137 @@ mod tests {
                 .iter()
                 .all(|(_, content)| !content.contains("decline_chat_reply"))
         );
+    }
+
+    #[test]
+    fn reply_modes_share_the_tools_and_the_prefix_before_history() {
+        let (_root, skill) = mounted_skill();
+        let skills = vec![skill];
+        let notice =
+            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let prior = [
+            ModelMessage::user("earlier ask"),
+            super::assistant_message(&answer("earlier answer")),
+        ];
+        let progress = ReviewProgress::default();
+        let base = || {
+            SessionInputs::new("now", limits(1, 1))
+                .with_system(Some("rules"))
+                .with_skills(&skills)
+                .with_memory_notice(Some(&notice))
+                .with_decline_offer(DeclineOffer::EveryTurn)
+        };
+        let requests = [
+            base(),
+            base().with_optional_reply(),
+            base().with_quiet_review(&progress),
+            base().with_quiet_digest(),
+        ]
+        .map(|inputs| {
+            let model = ScriptedModel::new([answer("ok")]);
+            run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &prior)
+                .0
+                .expect("answered");
+            let options = model.observed_options.lock()[0].clone();
+            let tools = model.observed_tools.lock()[0].clone();
+            (
+                tools,
+                model.first_request(),
+                options.stable_system(),
+                options.stable_prefix(),
+            )
+        });
+        let history_end = 3 + prior.len();
+        let (tools, required, stable_system, stable_prefix) = &requests[0];
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool.name == DECLINE_REPLY_TOOL_NAME)
+        );
+        assert_eq!(*stable_system, Some(2));
+        assert_eq!(*stable_prefix, Some(history_end));
+        assert_eq!(required.len(), history_end + 1);
+        assert_eq!(required[history_end].role(), "user");
+        for (other_tools, request, other_system, other_prefix) in &requests[1..] {
+            assert_eq!(other_tools, tools);
+            assert_eq!(request[..history_end], required[..history_end]);
+            assert_eq!((other_system, other_prefix), (stable_system, stable_prefix));
+            assert_eq!(request.len(), history_end + 2);
+            assert_eq!(request[history_end].role(), "system");
+            assert!(
+                request[history_end]
+                    .content()
+                    .is_some_and(|text| text.contains(DECLINE_REPLY_TOOL_NAME))
+            );
+            assert_eq!(request[history_end + 1], required[history_end]);
+        }
+
+        let model = ScriptedModel::new([answer("ok")]);
+        run_prompt_session(
+            &model,
+            &RecordingRuntime::new(0),
+            SessionInputs::new("now", limits(1, 1)).with_optional_reply(),
+            &prior,
+        )
+        .0
+        .expect("answered");
+        assert_eq!(
+            model.first_roles()[0],
+            ("system", OPTIONAL_REPLY_INSTRUCTION.to_owned()),
+            "with nothing else leading, the instruction stays first"
+        );
+    }
+
+    #[test]
+    fn a_required_turn_cannot_decline_and_replies() {
+        let decline_beside_work = AssistantTurn::new(
+            None,
+            vec![
+                decline_call("decline-call", json!({})),
+                ModelToolCall {
+                    id: "script-call".into(),
+                    kind: "function".to_owned(),
+                    function: ModelFunctionCall {
+                        name: SCRIPT_TOOL_NAME.to_owned(),
+                        arguments: json!({ "command": "echo should-not-run"}).to_string(),
+                    },
+                },
+            ],
+            None,
+        );
+        for (turns, runs, reply) in [
+            (
+                vec![decline_beside_work, answer("Here is the reply.")],
+                0,
+                Some("Here is the reply."),
+            ),
+            (
+                vec![script_call("work", "echo did-work"), decline(json!({}))],
+                1,
+                None,
+            ),
+        ] {
+            let model = ScriptedModel::new(turns);
+            let runtime = RecordingRuntime::new(1);
+            let result = run_prompt_session(
+                &model,
+                &runtime,
+                SessionInputs::new("thanks", limits(2, 4))
+                    .with_decline_offer(DeclineOffer::EveryTurn),
+                &[],
+            )
+            .0;
+            assert_eq!(runtime.scripts.lock().len(), runs);
+            match reply {
+                Some(reply) => {
+                    let outcome = result.expect("a refused decline leaves the turn to reply");
+                    assert_eq!(outcome.disposition, ReplyDisposition::Send);
+                    assert_eq!(outcome.answer, reply);
+                    assert_eq!(model.tool_messages(), [REQUIRED_REPLY_RESULT; 2]);
+                }
+                None => assert!(matches!(result, Err(PromptError::UnreportedCapabilityWork))),
+            }
+        }
     }
 
     #[test]

@@ -7,6 +7,76 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.115.0] - 2026-12-09
+
+### Added
+
+- an httpAssertion secret binding may be one POST on a segmentPrefix path; its body is a strict JSON object hashed into the assertion, sent without retries. An authority listed in http.nonPublicHttps may resolve to loopback (127.0.0.0/8 or ::1) when every resolved address is loopback or private unicast.
+- `NAME+=word` appends to a shell variable, as in bash.
+
+### Changed
+
+- On follow and Slack Agent routes, outside direct messages, decline_chat_reply is offered on every turn and refused on turns that require a reply; the not-addressed and quiet-mode instructions sit just before the message instead of at the top of the prompt, unless no system prompt, skills or memory notice precedes them.
+- The current Slack room message is no longer marked [gateway: current Slack message]; the room memory notice carries the journal-order note instead.
+- **Breaking Rust API.** dekopon_broker_host::BrokerHostError::StorageCallRejected carries a typed storage failure class instead of a string; wire codes are unchanged.
+- generated files are listed as "<capability> output for <requester>" instead of asset-N.
+- Assignments, reserved words and braces are recognised by where they stand in a command, as bash does: `echo {` prints a brace, and `{ echo hi }` is refused because `}` closes a group only as a command.
+
+### Removed
+
+- **Breaking Rust API and wire.** dekopon_broker_protocol::ERROR_OUTCOME_UNAUDITED and the outcome-unaudited response code are removed; terminal evidence can no longer fail to serialize.
+
+### Fixed
+
+- Journal records now keep a turn's reply-mode instruction and its user text as sent, time sample included, so on OpenRouter a committed turn answered in one request without tools replays byte for byte at the start of the next turn's first request; multi-request turns, turns that took a steer or job notice, turns with attachments, and room turns with forwarded content are not covered.
+- Captured JSON, job copies of local variables and globals changed inside a substitution are charged against the value budget before they are held, and array reads no longer copy the whole array.
+- in a Slack group DM or an invited or followed private thread, every participant shares one live file list and numbering starting at chat-asset:1001, so a number names one file for the whole room. The list ends when the room's last participant conversation ends or the gateway restarts.
+- `a[1<<2]=x`, leading redirections before an assignment, and keyword-like arguments no longer open here-documents or turn assignments into commands.
+- An operator inside a `${name[...]}` index, such as `${a[x|]}`, is refused by name instead of being dropped from the key.
+
+## [dekopon-chart-0.99.2] - 2026-12-09
+
+### Changed
+
+- Chart 0.99.2 targets core v0.115.0 and renders the `v0.115.0` image tag.
+
+## [0.114.0] - 2026-12-09
+
+### Added
+
+- provider SDK typed workspace storage imports.
+
+### Changed
+
+- in a multi-person conversation on a `recall: platform` route that used the default private scope, an author no broker principal maps is now labelled `unmapped participant` instead of the service id.
+- the agent-config view reports `session.memory.level` in place of `session.memory.scope`.
+- serde 1.0.230 (1.0.229 was yanked)
+
+### Removed
+
+- `memory.scope`. Every channel, thread and group-DM conversation shares one history among its participants (group DMs sliced by `memory.level`); a DM is still one person's. A route that sets `memory.scope` fails at startup.
+
+### Fixed
+
+- a time-limit stop in a Slack group DM or invited private thread seals its shared history for every participant, not only the speaker.
+- dekopon-brokerd check refuses a secret map with no entries or more than 256, as serve does.
+
+## [dekopon-chart-0.99.1] - 2026-12-09
+
+### Changed
+
+- Chart 0.99.1 targets core v0.114.0 and renders the `v0.114.0` image tag.
+- in a multi-person conversation on a `recall: platform` route that used the default private scope, an author no broker principal maps is now labelled `unmapped participant` instead of the service id.
+- the agent-config view reports `session.memory.level` in place of `session.memory.scope`.
+
+### Removed
+
+- `memory.scope`. Every channel, thread and group-DM conversation shares one history among its participants (group DMs sliced by `memory.level`); a DM is still one person's. A route that sets `memory.scope` fails at startup.
+
+### Fixed
+
+- a time-limit stop in a Slack group DM or invited private thread seals its shared history for every participant, not only the speaker.
+
 ## [0.113.0] - 2026-12-08
 
 ### Added

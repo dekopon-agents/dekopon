@@ -16,7 +16,7 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{
     ChatScopeClaim, ChatTransportKind, CommandRunOutcome, Conversation, ConversationKind, Trigger,
-    gateway_control::{Scope, Signer},
+    gateway_control::{SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, Scope, Signer},
 };
 use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_config::LocalCatalog;
@@ -127,6 +127,7 @@ async fn an_inspection_resolves_only_the_attested_route_and_refuses_bad_authoriz
         routes().await,
         Verifier::new(ISSUER.to_owned(), audience.to_owned(), public),
         None,
+        crate::children::tests::idle(),
     );
     for (agent, conversation, model) in [
         ("reviewer", "first", "local-qwen"),
@@ -551,6 +552,7 @@ async fn mounted_inspection(artifact: PathBuf, subscriber: tracing::Dispatch) ->
         routes().await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
         None,
+        crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(
         move |req: Request<Body>, next: axum::middleware::Next| {
@@ -703,4 +705,281 @@ async fn mounted_broker(
         .unwrap(),
     )
     .unwrap()
+}
+
+struct Subagents {
+    router: Router,
+    client: reqwest::Client,
+    origin: String,
+    signer: Signer,
+    server: tokio::task::JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl Drop for Subagents {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Subagents {
+    async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
+        let directory = crate::tests::temporary();
+        let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
+        let certificate = tls.cert.pem();
+        let cert = directory.path().join("cert.pem");
+        let key_file = directory.path().join("key.pem");
+        std::fs::write(&cert, &certificate).unwrap();
+        std::fs::write(&key_file, tls.signing_key.serialize_pem()).unwrap();
+        let listener = Listener::bind_server(
+            "127.0.0.1:0".parse().unwrap(),
+            server_only_config(&cert, &key_file).unwrap(),
+        )
+        .await
+        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("https://control.test:{}", address.port());
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let signer = Signer::from_pkcs8(key.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
+        let router = router(
+            routes().await,
+            Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+            None,
+            (Arc::clone(&fixture.live), Arc::clone(&fixture.children)),
+        );
+        let server = tokio::spawn(listener.serve(router.clone(), 16, pending()));
+        let client = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(certificate.as_bytes()).unwrap())
+            .resolve("control.test", address)
+            .build()
+            .unwrap();
+        Self {
+            router,
+            client,
+            origin,
+            signer,
+            server,
+            _directory: directory,
+        }
+    }
+
+    fn token(&self, scope: Scope, signed: &[u8]) -> String {
+        let now = unix_seconds();
+        let digest = <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(signed));
+        self.signer
+            .sign_http(SPAWN_OPERATION, scope, now, now + 15, Some(digest))
+            .unwrap()
+            .expose()
+            .clone()
+    }
+
+    async fn post(&self, scope: Scope, model: &str, body: &[u8], signed: &[u8]) -> (u16, String) {
+        let response = self
+            .client
+            .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
+            .bearer_auth(self.token(scope, signed))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn spawn(&self, scope: Scope, model: &str, task: &str) -> (u16, String) {
+        let body = serde_json::to_vec(&json!({"task": task, "input": ""})).unwrap();
+        self.post(scope, model, &body, &body).await
+    }
+}
+
+fn parent_scope(agent: &str, parent: &crate::children::tests::Parent) -> Scope {
+    Scope {
+        invocation: parent.invocation.clone(),
+        ..scope(agent, if agent == "writer" { "second" } else { "first" })
+    }
+}
+
+fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
+    crate::children::tests::claim(
+        agent,
+        ChatTransportKind::Local,
+        crate::children::tests::direct(if agent == "writer" { "second" } else { "first" }),
+        None,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() {
+    use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens};
+
+    let reviewer_budget = Budget::new(
+        "reviewer".parse().unwrap(),
+        Some(std::collections::BTreeSet::from(["local-qwen".to_owned()])),
+        &[MeterSpec::Session {
+            limit: Tokens(1),
+            length: Duration::from_secs(3600),
+        }],
+        (Metering::system_clock())(),
+    );
+    let fixture = crate::children::tests::Fixture::new(false, vec![reviewer_budget], 4).await;
+    let subagents = Subagents::serve(&fixture).await;
+    let long = fixture.tree(Duration::from_secs(60));
+    let short = fixture.tree(Duration::from_secs(5));
+    let writer = fixture.register(&local_claim("writer"), &long, None);
+    let reviewer = fixture.register(&local_claim("reviewer"), &long, None);
+    let late = fixture.register(&local_claim("writer"), &short, None);
+    let writer_scope = parent_scope("writer", &writer);
+
+    assert_eq!(
+        subagents
+            .spawn(writer_scope.clone(), "local-qwen", "say hi")
+            .await,
+        (200, "child answer".to_owned())
+    );
+    for model in ["missing-model", "local%2Dqwen"] {
+        assert_eq!(
+            subagents.spawn(writer_scope.clone(), model, "say hi").await,
+            (404, "unknown model".to_owned())
+        );
+    }
+    let unregistered = Scope {
+        invocation: "unregistered-1".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_principal = Scope {
+        principal: "mallory".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_subject = Scope {
+        subject: "drn:slack:user:t0123abc:u0other".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_agent = Scope {
+        agent: "reviewer".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_transport = Scope {
+        transport: "elsewhere".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_conversation = Scope {
+        conversation: Conversation {
+            id: "elsewhere".to_owned(),
+            ..writer_scope.conversation.clone()
+        },
+        ..writer_scope.clone()
+    };
+    for scope in [
+        unregistered,
+        other_principal,
+        other_subject,
+        other_agent,
+        other_transport,
+        other_conversation,
+    ] {
+        assert_eq!(
+            subagents.spawn(scope, "local-qwen", "say hi").await,
+            (404, "no parent call".to_owned())
+        );
+    }
+    assert_eq!(
+        subagents
+            .spawn(
+                parent_scope("reviewer", &reviewer),
+                "second-model",
+                "say hi"
+            )
+            .await,
+        (409, "unbudgeted model second-model".to_owned())
+    );
+    let (status, over_budget) = subagents
+        .spawn(parent_scope("reviewer", &reviewer), "local-qwen", "say hi")
+        .await;
+    assert_eq!(status, 502);
+    assert!(!over_budget.is_empty() && over_budget != "cancelled");
+    let (status, failed) = subagents
+        .spawn(writer_scope.clone(), "local-qwen", "[fail]")
+        .await;
+    assert_eq!(status, 502);
+    assert!(failed.contains("deadline exceeded"), "{failed}");
+    assert_eq!(
+        subagents
+            .spawn(parent_scope("writer", &late), "local-qwen", "say hi")
+            .await,
+        (504, "deadline after 0 s".to_owned())
+    );
+    let unknown_member =
+        serde_json::to_vec(&json!({"task": "say hi", "input": "", "model": "x"})).unwrap();
+    assert_eq!(
+        subagents
+            .post(
+                writer_scope.clone(),
+                "local-qwen",
+                &unknown_member,
+                &unknown_member
+            )
+            .await
+            .0,
+        400
+    );
+    let body = serde_json::to_vec(&json!({"task": "say hi", "input": ""})).unwrap();
+    assert_eq!(
+        subagents
+            .post(writer_scope.clone(), "local-qwen", &body, b"{}")
+            .await
+            .0,
+        401
+    );
+    let oversized = vec![b' '; SUBAGENT_MAX_REQUEST_BYTES + 1];
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{SUBAGENTS_PATH}/local-qwen"))
+        .header(
+            AUTHORIZATION,
+            format!("Bearer {}", subagents.token(writer_scope, &oversized)),
+        )
+        .body(Body::from(oversized))
+        .unwrap();
+    let mut router = subagents.router.clone();
+    assert_eq!(
+        tower_service::Service::call(&mut router, request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        openapi()["paths"][format!("{SUBAGENTS_PATH}/{{model}}")]["post"]["responses"]["504"]
+            .is_object()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_request_without_a_free_thread_is_busy_and_a_cancelled_parent_ends_its_child() {
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    let subagents = Subagents::serve(&fixture).await;
+    let (cancel, signal) = dekopon_process::CancelSignal::pair();
+    let tree = fixture
+        .tree(Duration::from_secs(60))
+        .with_cancel(vec![signal]);
+    let writer = fixture.register(&local_claim("writer"), &tree, None);
+    let scope = parent_scope("writer", &writer);
+
+    let waiting = subagents.spawn(scope.clone(), "local-qwen", "[wait]");
+    let refused = async {
+        fixture.script.entered().await;
+        let refused = subagents.spawn(scope.clone(), "local-qwen", "say hi").await;
+        cancel.cancel();
+        refused
+    };
+    let (waiting, refused) = tokio::join!(waiting, refused);
+
+    assert_eq!(refused, (429, "busy".to_owned()));
+    assert_eq!(waiting, (502, "cancelled".to_owned()));
 }

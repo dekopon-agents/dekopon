@@ -60,16 +60,14 @@ pub fn to_text(value: &Value) -> String {
     clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
-pub fn index(value: &Value, key: &str) -> Value {
+pub fn index<'v>(value: &'v Value, key: &str) -> Option<&'v Value> {
     match value {
         Value::Array(items) => key
             .parse::<usize>()
             .ok()
-            .and_then(|offset| items.get(offset))
-            .cloned()
-            .unwrap_or(Value::Null),
-        Value::Object(fields) => fields.get(key).cloned().unwrap_or(Value::Null),
-        _ => Value::Null,
+            .and_then(|offset| items.get(offset)),
+        Value::Object(fields) => fields.get(key),
+        _ => None,
     }
 }
 
@@ -122,10 +120,10 @@ mod tests {
 
     #[test]
     fn indexing_is_backed_by_real_json() {
-        assert_eq!(index(&json!([10, 20]), "1"), json!(20));
-        assert_eq!(index(&json!([10, 20]), "9"), Value::Null);
-        assert_eq!(index(&json!({"key": "v"}), "key"), json!("v"));
-        assert_eq!(index(&json!("scalar"), "0"), Value::Null);
+        assert_eq!(index(&json!([10, 20]), "1"), Some(&json!(20)));
+        assert_eq!(index(&json!([10, 20]), "9"), None);
+        assert_eq!(index(&json!({"key": "v"}), "key"), Some(&json!("v")));
+        assert_eq!(index(&json!("scalar"), "0"), None);
     }
 
     #[test]

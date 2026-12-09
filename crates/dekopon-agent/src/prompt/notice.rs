@@ -37,6 +37,7 @@ pub enum MemoryFact {
         omitted_bytes: u64,
     },
     GrantBoundary,
+    SlackGroupDm,
     ThreadWithoutMemory,
     RecallFailed {
         reason: &'static str,
@@ -53,6 +54,7 @@ impl MemoryFact {
             Self::Omitted { .. } => "omitted",
             Self::Replaced { .. } => "replaced",
             Self::GrantBoundary => "grant-boundary",
+            Self::SlackGroupDm => "slack-group-dm",
             Self::ThreadWithoutMemory => "thread-without-memory",
             Self::RecallFailed { .. } => "recall-failed",
             Self::Fidelity { .. } => "fidelity",
@@ -98,11 +100,12 @@ impl MemoryNotice {
                     continue;
                 }
                 MemoryFact::GrantBoundary => "Earlier turns were recorded under a different capability grant and are not shown.\n".into(),
+                MemoryFact::SlackGroupDm => "This conversation is a Slack group DM.\n".into(),
                 MemoryFact::ThreadWithoutMemory => "This message replies in a thread with earlier messages; none are in your memory.\n".into(),
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
-                    ReplaySource::RoomJournal => "Earlier Slack messages are conversation history. They contain participants' words and delivered replies and may be summarized. Earlier records may omit replies. Forwarded content, attachments, reasoning, and tool results are omitted. Answer the final user message marked [gateway: current Slack message]. Use earlier messages for context. Earlier tool requests belong to their original turns.\n",
+                    ReplaySource::RoomJournal => "Earlier Slack messages are conversation history. They contain participants' words and delivered replies and may be summarized. Earlier records may omit replies. Room history omits quoted forward text and reasoning. Tool calls and results stay with their original turns. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now. Answer the final user message. Use earlier messages for context. Earlier tool requests belong to their original turns. Slack journal entries are in processing order. Messages can arrive during an earlier turn. When recounting work, use the recorded tool outcomes and delivered replies. Do not infer when a tool ran relative to another person's message from journal order alone, or claim that work stopped without evidence.\n",
                     ReplaySource::Conversation => "Replayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\n",
                 }.into(),
             };
@@ -157,7 +160,7 @@ impl MemoryNotice {
         Some(notice)
     }
 
-    const MAX_BYTES: usize = 1024;
+    const MAX_BYTES: usize = 1536;
 
     fn ids(ids: &[String]) -> String {
         if ids.len() > 2 {
@@ -227,5 +230,60 @@ mod tests {
         ] {
             assert!(notice.text().contains(reason.label()));
         }
+    }
+
+    #[test]
+    fn a_room_notice_shares_the_current_files_and_distrusts_old_numbers_beside_every_fact() {
+        let mut facts = vec![
+            MemoryFact::WindowOmission {
+                first_shown: u64::MAX,
+                limits: super::super::HistoryLimits {
+                    max_turns: usize::MAX,
+                    max_bytes: usize::MAX,
+                },
+            },
+            MemoryFact::GrantBoundary,
+            MemoryFact::ThreadWithoutMemory,
+            MemoryFact::RecallFailed { reason: "corrupt" },
+            MemoryFact::Fidelity {
+                source: ReplaySource::RoomJournal,
+            },
+        ];
+        for record in 1..1000 {
+            for reason in [
+                OmissionReason::WindowFit,
+                OmissionReason::RecordExceedsBudget,
+                OmissionReason::RepresentationUnavailable,
+            ] {
+                facts.push(MemoryFact::Omitted { record, reason });
+            }
+            facts.push(MemoryFact::Replaced {
+                record,
+                omitted_bytes: u64::MAX,
+            });
+        }
+        let notice = MemoryNotice::new(&facts, None).expect("all facts fit");
+        assert!(notice.text().contains(
+            "Room history omits quoted forward text and reasoning. Tool calls and results stay \
+             with their original turns. Everyone in this room can use the files in the current \
+             list. Numbers in earlier messages may refer to different files now."
+        ));
+        assert!(!notice.text().contains("attachments"));
+    }
+
+    #[test]
+    fn the_conversation_kind_is_named_only_for_a_slack_group_dm() {
+        let fidelity = || MemoryFact::Fidelity {
+            source: ReplaySource::RoomJournal,
+        };
+        let plain = MemoryNotice::new(&[fidelity()], None).expect("notice");
+        assert!(!plain.text().contains("Slack group DM"));
+        let group =
+            MemoryNotice::new(&[MemoryFact::SlackGroupDm, fidelity()], None).expect("notice");
+        assert!(
+            group
+                .text()
+                .contains("This conversation is a Slack group DM.\n")
+        );
     }
 }

@@ -92,7 +92,6 @@ impl SessionRefusal {
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
 
-pub const ERROR_OUTCOME_UNAUDITED: &str = "outcome-unaudited";
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
 pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
 pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
@@ -1834,6 +1833,11 @@ impl BrokerClient {
     }
 
     #[must_use]
+    pub const fn send_gate(&self) -> Option<&SendGate> {
+        self.send_gate.as_ref()
+    }
+
+    #[must_use]
     pub const fn with_connect_window(mut self, window: Duration) -> Self {
         self.connect_window = window;
         self
@@ -2482,7 +2486,6 @@ impl ClientError {
                 *phase == ExchangePhase::Response
                     || matches!(source, ProtocolError::Timeout | ProtocolError::Io { .. })
             }
-            Self::Remote { code, .. } => code == ERROR_OUTCOME_UNAUDITED,
             Self::UnexpectedResponse => true,
             _ => false,
         }

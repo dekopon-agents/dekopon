@@ -4748,6 +4748,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         private_prompt_overrides: false,
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
+        failover: None,
         limits: PromptLimits {
             max_steps: 4,
             max_capability_calls: 8,
@@ -5920,8 +5921,8 @@ async fn one_hidden_record_request_follows_transport_acceptance_and_is_never_ret
         directory.path(),
         vec![
             memory_surface_response(),
-            ResponseEnvelope::error("outcome-unaudited", "do not retry"),
-            ResponseEnvelope::error("outcome-unaudited", "still do not retry"),
+            ResponseEnvelope::error("broker-unavailable", "do not retry"),
+            ResponseEnvelope::error("broker-unavailable", "still do not retry"),
         ],
     )
     .await;

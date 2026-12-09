@@ -225,6 +225,13 @@ impl Metering {
         !self.budgets.is_empty()
     }
 
+    #[must_use]
+    pub fn covers(&self, agent: &AgentId, model: &str) -> bool {
+        self.budgets
+            .get(agent)
+            .is_none_or(|budget| budget.lock().covers(model))
+    }
+
     pub fn unadmitted(call: Call, estimate: Estimate) -> Unadmitted {
         Unadmitted {
             call,

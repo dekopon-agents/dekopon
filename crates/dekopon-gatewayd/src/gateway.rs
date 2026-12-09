@@ -20,7 +20,9 @@ use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 use tracing::Instrument as _;
 
 use crate::{
-    Candidate, GatewaydError, ServeOutcome, cancel_session,
+    Candidate, GatewaydError, ServeOutcome,
+    calls::{LiveCalls, TurnCalls},
+    cancel_session,
     collection::{self, RouteIdentity},
     config::{self, GithubEvent},
     follow, jobs, observe_session,
@@ -46,6 +48,7 @@ pub(crate) struct Gateway {
     durable: Option<Arc<crate::store::DurableStore>>,
     store_fatal: Option<crate::store::FatalWatch>,
     replay: Option<wake::Replay>,
+    calls: Option<Arc<LiveCalls>>,
 }
 
 fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option<wake::Delivery> {
@@ -91,6 +94,13 @@ pub(crate) struct ServingGeneration {
 }
 
 impl ServingGeneration {
+    pub(crate) fn serving(&self, calls: Option<&Arc<LiveCalls>>) -> session::Serving {
+        session::Serving {
+            digest: self._digest.clone(),
+            calls: calls.map(|live| TurnCalls::new(Arc::clone(live), Arc::clone(&self.routes))),
+        }
+    }
+
     pub(crate) fn stop_cause(
         &self,
         identity: Option<&TransportIdentity>,
@@ -316,7 +326,13 @@ impl Gateway {
             durable: None,
             store_fatal: None,
             replay: None,
+            calls: None,
         }
+    }
+
+    pub(crate) fn with_live_calls(mut self, calls: Arc<LiveCalls>) -> Self {
+        self.calls = Some(calls);
+        self
     }
 
     pub(crate) fn with_durable(
@@ -1223,6 +1239,7 @@ impl Gateway {
             let runner = Arc::clone(&self.runner);
             let active = Arc::clone(&self.active);
             let drivers = Arc::clone(&self.drivers);
+            let calls = self.calls.clone();
             let store = Arc::clone(store);
             let route = route.clone();
             let event = batch.lead().clone();
@@ -1268,7 +1285,7 @@ impl Gateway {
                     return;
                 }
                 if !delivery.matched {
-                    run_routed_delivery(runner, active, drivers, message, (Some(ticket), None)).await;
+                    run_routed_delivery(runner, active, drivers, calls, message, (Some(ticket), None)).await;
                     return;
                 }
                 let (tickets, answer) = ticket.split(delivery.fired.len());
@@ -1276,6 +1293,7 @@ impl Gateway {
                     let runner = Arc::clone(&runner);
                     let active = Arc::clone(&active);
                     let drivers = Arc::clone(&drivers);
+                    let calls = calls.clone();
                     let receipt = &receipt;
                     async move {
                         let agent = fired.agent().clone();
@@ -1287,7 +1305,7 @@ impl Gateway {
                             ticket.answer(transport::github::Acked::Ignored);
                             return;
                         }
-                        run_routed_delivery(runner, active, drivers, wake, (Some(ticket), Some(delivered))).await;
+                        run_routed_delivery(runner, active, drivers, calls, wake, (Some(ticket), Some(delivered))).await;
                     }
                 });
                 tokio::join!(answer, futures_util::future::join_all(wakes));
@@ -1342,18 +1360,19 @@ impl Gateway {
             return;
         };
         let active = Arc::clone(&self.active);
-        sessions.spawn(session::run_session_resolving(
+        let calls = self.calls.clone();
+        sessions.spawn(session::run_session_serving(
             Arc::clone(&self.runner),
             route.clone(),
             message,
             driver,
-            (generation._digest.clone(), ticket, delivery),
+            (generation.serving(self.calls.as_ref()), ticket, delivery),
             move |message, queued| {
                 let generation = active.load();
                 let route = generation.routes.route(message)?;
                 (message.constituents.is_empty()
                     || RouteIdentity::of(route, message) == RouteIdentity::of(queued, message))
-                .then(|| (route.clone(), generation._digest.clone()))
+                .then(|| (route.clone(), generation.serving(calls.as_ref())))
             },
         ));
     }
@@ -1464,6 +1483,7 @@ async fn run_routed_delivery(
     runner: Arc<SessionRunner>,
     active: Arc<ArcSwap<ServingGeneration>>,
     drivers: Arc<BTreeMap<String, Arc<dyn ChatDriver>>>,
+    calls: Option<Arc<LiveCalls>>,
     message: InboundMessage,
     (ticket, delivery): (
         Option<transport::github::AdmissionTicket>,
@@ -1486,19 +1506,20 @@ async fn run_routed_delivery(
         return;
     };
     let agent = route.agent.clone();
-    session::run_session_resolving(
+    let serving = generation.serving(calls.as_ref());
+    session::run_session_serving(
         runner,
         route,
         message,
         driver,
-        (generation._digest.clone(), ticket, delivery),
+        (serving, ticket, delivery),
         move |message, queued| {
             let generation = active.load();
             let route = generation.routes.route(message)?;
             (!wake::space_wake(message) || route.agent == agent).then_some(())?;
             (message.constituents.is_empty()
                 || RouteIdentity::of(route, message) == RouteIdentity::of(queued, message))
-            .then(|| (route.clone(), generation._digest.clone()))
+            .then(|| (route.clone(), generation.serving(calls.as_ref())))
         },
     )
     .await;
