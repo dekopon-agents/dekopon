@@ -1120,51 +1120,51 @@ pub struct RouteFailover {
 fn resolve_failover(
     index: usize,
     route: &RouteConfig,
-    known_models: Option<&BTreeSet<String>>,
+    known_models: &BTreeSet<String>,
     proxy_only: &BTreeSet<String>,
     problems: &mut Vec<ConfigProblem>,
 ) -> Option<RouteFailover> {
-    let Some(configured) = &route.failover else {
-        if route.failover_backoff.is_some() {
+    let reported = problems.len();
+    let configured = route.failover.as_deref();
+    let mut steps = Vec::new();
+    if let Some(configured) = configured {
+        if route.model.is_some() {
+            problems.push(ConfigProblem::FailoverWithModel { route: index });
+        }
+        if configured.is_empty() {
+            problems.push(ConfigProblem::EmptyFailover { route: index });
+        }
+        for (step, config) in configured.iter().enumerate() {
+            if !known_models.contains(&config.model) {
+                problems.push(ConfigProblem::UnknownFailoverModel { route: index, step });
+            }
+            if proxy_only.contains(&config.model) {
+                problems.push(ConfigProblem::ProxyOnlyFailoverModel {
+                    route: index,
+                    step,
+                    model: config.model.clone(),
+                });
+            }
+            match NonZeroU32::new(config.attempts) {
+                Some(attempts) => steps.push(FailoverStep {
+                    model: config.model.clone(),
+                    attempts,
+                }),
+                None => problems.push(ConfigProblem::ZeroFailoverAttempts { route: index, step }),
+            }
+        }
+    }
+    match (configured, route.failover_backoff) {
+        (Some(_), None) => {
+            problems.push(ConfigProblem::MissingFailoverBackoff { route: index });
+        }
+        (None, Some(_)) => {
             problems.push(ConfigProblem::FailoverBackoffWithoutFailover { route: index });
         }
-        if route.failover_sticky.is_some() {
-            problems.push(ConfigProblem::FailoverStickyWithoutFailover { route: index });
-        }
-        return None;
-    };
-    let reported = problems.len();
-    if route.model.is_some() {
-        problems.push(ConfigProblem::FailoverWithModel { route: index });
-    }
-    if configured.is_empty() {
-        problems.push(ConfigProblem::EmptyFailover { route: index });
-    }
-    let mut steps = Vec::with_capacity(configured.len());
-    for (step, config) in configured.iter().enumerate() {
-        if known_models.is_some_and(|known| !known.contains(&config.model)) {
-            problems.push(ConfigProblem::UnknownFailoverModel { route: index, step });
-        }
-        if proxy_only.contains(&config.model) {
-            problems.push(ConfigProblem::ProxyOnlyFailoverModel {
-                route: index,
-                step,
-                model: config.model.clone(),
-            });
-        }
-        match NonZeroU32::new(config.attempts) {
-            Some(attempts) => steps.push(FailoverStep {
-                model: config.model.clone(),
-                attempts,
-            }),
-            None => problems.push(ConfigProblem::ZeroFailoverAttempts { route: index, step }),
-        }
+        (Some(_), Some(_)) | (None, None) => {}
     }
     let backoff = match route.failover_backoff {
-        None => {
-            problems.push(ConfigProblem::MissingFailoverBackoff { route: index });
-            None
-        }
+        None => None,
         Some(FailoverBackoffConfig { initial_ms, max_ms })
             if initial_ms == 0 || initial_ms > max_ms =>
         {
@@ -1180,27 +1180,28 @@ fn resolve_failover(
             max: Duration::from_millis(max_ms),
         }),
     };
-    let sticky = match (configured.len(), route.failover_sticky) {
-        (0 | 1, None) | (0, Some(_)) => None,
-        (1, Some(_)) => {
+    match (configured.map(<[_]>::len), route.failover_sticky) {
+        (None, Some(_)) => {
+            problems.push(ConfigProblem::FailoverStickyWithoutFailover { route: index });
+        }
+        (Some(1), Some(_)) => {
             problems.push(ConfigProblem::SingleStepFailoverSticky { route: index });
-            None
         }
-        (_, None) => {
+        (Some(2..), None) => {
             problems.push(ConfigProblem::MissingFailoverSticky { route: index });
-            None
         }
-        (_, Some(FailoverStickyConfig::Conversation(_))) => Some(FailoverSticky::Conversation),
-        (_, Some(FailoverStickyConfig::Idle(StickWhileActive { idle_timeout_ms: 0 }))) => {
+        (None | Some(0 | 1), None) | (Some(0 | 2..), Some(_)) => {}
+    }
+    let sticky = match route.failover_sticky {
+        None => None,
+        Some(FailoverStickyConfig::Conversation(_)) => Some(FailoverSticky::Conversation),
+        Some(FailoverStickyConfig::Idle(StickWhileActive { idle_timeout_ms: 0 })) => {
             problems.push(ConfigProblem::ZeroFailoverStickyTimeout { route: index });
             None
         }
-        (
-            _,
-            Some(FailoverStickyConfig::Idle(StickWhileActive {
-                idle_timeout_ms: milliseconds,
-            })),
-        ) => Some(FailoverSticky::Idle(Duration::from_millis(milliseconds))),
+        Some(FailoverStickyConfig::Idle(StickWhileActive {
+            idle_timeout_ms: milliseconds,
+        })) => Some(FailoverSticky::Idle(Duration::from_millis(milliseconds))),
     };
     if problems.len() > reported {
         return None;
@@ -2998,13 +2999,7 @@ fn resolve_with_service(
                 model: model.clone(),
             });
         }
-        let failover = resolve_failover(
-            index,
-            &route,
-            (!models_incomplete).then_some(&model_names),
-            &proxy_only,
-            &mut problems,
-        );
+        let failover = resolve_failover(index, &route, &model_names, &proxy_only, &mut problems);
         let model = route.model.clone().or_else(|| {
             route
                 .failover
@@ -5899,35 +5894,91 @@ routes:
     fn every_failover_refusal_is_reported_together() {
         use super::ConfigProblem;
         let problems = failover_problems(&[
-            &format!("model: m\nfailover: [{{model: m, attempts: 1}}]\n{BACKOFF}"),
-            &format!("failover: []\n{BACKOFF}"),
-            &format!("failover: [{{model: ghost, attempts: 1}}]\n{BACKOFF}"),
-            &format!("failover: [{{model: proxied, attempts: 1}}]\n{BACKOFF}"),
-            &format!("failover: [{{model: m, attempts: 0}}]\n{BACKOFF}"),
-            "failover: [{model: m, attempts: 1}]",
+            "model: m\nfailover: [{model: ghost, attempts: 0}, {model: proxied, attempts: 1}]",
+            "failover: []",
+            &format!("{BACKOFF}\nfailoverSticky: conversation"),
             &format!(
-                "failover: [{{model: m, attempts: 1}}, {{model: sol, attempts: 1}}]\n{BACKOFF}"
+                "failover: [{{model: m, attempts: 1}}]\n{BACKOFF}\nfailoverSticky: {{idleTimeoutMs: 0}}"
             ),
-            "failoverSticky: conversation",
+            "failoverBackoff: {initialMs: 0, maxMs: 10}\nfailoverSticky: {idleTimeoutMs: 0}",
         ]);
         assert!(
             matches!(
                 problems.as_slice(),
                 [
                     ConfigProblem::FailoverWithModel { route: 0 },
-                    ConfigProblem::EmptyFailover { route: 1 },
-                    ConfigProblem::UnknownFailoverModel { route: 2, step: 0 },
+                    ConfigProblem::UnknownFailoverModel { route: 0, step: 0 },
+                    ConfigProblem::ZeroFailoverAttempts { route: 0, step: 0 },
                     ConfigProblem::ProxyOnlyFailoverModel {
-                        route: 3,
-                        step: 0,
+                        route: 0,
+                        step: 1,
                         ..
                     },
-                    ConfigProblem::ZeroFailoverAttempts { route: 4, step: 0 },
-                    ConfigProblem::MissingFailoverBackoff { route: 5 },
-                    ConfigProblem::MissingFailoverSticky { route: 6 },
-                    ConfigProblem::FailoverStickyWithoutFailover { route: 7 },
+                    ConfigProblem::MissingFailoverBackoff { route: 0 },
+                    ConfigProblem::MissingFailoverSticky { route: 0 },
+                    ConfigProblem::EmptyFailover { route: 1 },
+                    ConfigProblem::MissingFailoverBackoff { route: 1 },
+                    ConfigProblem::FailoverBackoffWithoutFailover { route: 2 },
+                    ConfigProblem::FailoverStickyWithoutFailover { route: 2 },
+                    ConfigProblem::SingleStepFailoverSticky { route: 3 },
+                    ConfigProblem::ZeroFailoverStickyTimeout { route: 3 },
+                    ConfigProblem::FailoverBackoffWithoutFailover { route: 4 },
+                    ConfigProblem::InvalidFailoverBackoff {
+                        route: 4,
+                        initial_ms: 0,
+                        max_ms: 10
+                    },
+                    ConfigProblem::FailoverStickyWithoutFailover { route: 4 },
+                    ConfigProblem::ZeroFailoverStickyTimeout { route: 4 },
                 ]
             ),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_model_does_not_hide_an_unknown_failover_step() {
+        let unnamed = "\x20 - {name: '', kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: x, timeoutMs: 1000}\n";
+        let error = resolved(&format!(
+            "{unnamed}{}",
+            failover_document(&[&format!(
+                "failover: [{{model: ghost, attempts: 1}}]\n{BACKOFF}"
+            )])
+        ))
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("semantic refusals expected")
+        };
+        assert!(
+            problems
+                .iter()
+                .any(|problem| matches!(problem, super::ConfigProblem::UnnamedModel))
+        );
+        assert!(problems.iter().any(|problem| matches!(
+            problem,
+            super::ConfigProblem::UnknownFailoverModel { route: 0, step: 0 }
+        )));
+    }
+
+    #[test]
+    fn route_summaries_check_images_against_failover_step_one() {
+        let problems = resolved(&format!(
+            "{}sessions: {{journal: {{path: journal}}, assets: {{path: assets}}}}\n",
+            failover_document(&[&format!(
+                "failover: [{{model: m, attempts: 1}}]\n{BACKOFF}\nmemory: {{mode: persistent, summaries: {{attachments: {{images: summarize}}}}}}"
+            )])
+        ));
+        let Err(ConfigError::Invalid { problems, .. }) = problems else {
+            panic!("semantic refusals expected, got {problems:?}")
+        };
+        assert!(
+            problems.iter().any(|problem| matches!(
+                problem,
+                super::ConfigProblem::MemoryPolicy {
+                    route: Some(0),
+                    problem: super::PolicyProblem::ImageSummariesNeedImageModel { model },
+                } if model == "m"
+            )),
             "{problems:?}"
         );
     }
@@ -5957,5 +6008,12 @@ routes:
             ["m", "sol"]
         );
         assert_eq!(table.serving("sol"), ["dev:reviewer"]);
+        let baseline = crate::routes::RoutingTable::bind(
+            &resolved(&failover_document(&["model: m"])).unwrap(),
+            &catalog,
+        )
+        .expect("the baseline binds");
+        assert!(table.new_binding("sol", &baseline));
+        assert!(!table.new_binding("m", &baseline));
     }
 }
