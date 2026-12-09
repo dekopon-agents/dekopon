@@ -1053,6 +1053,8 @@ pub struct BufferedHttpClient {
     test_transport: Option<test_transport::Transport>,
     #[cfg(test)]
     signed_download_destination: Option<signed_download::Destination>,
+    #[cfg(test)]
+    resolver_answer: Option<Vec<SocketAddr>>,
 }
 
 impl std::fmt::Debug for BufferedHttpClient {
@@ -1162,6 +1164,8 @@ impl BufferedHttpClient {
             test_transport: None,
             #[cfg(test)]
             signed_download_destination: None,
+            #[cfg(test)]
+            resolver_answer: None,
         })
     }
 
@@ -1747,7 +1751,7 @@ impl BufferedHttpClient {
             {
                 vec![pin.address]
             } else {
-                timeout(remaining, resolve_destination(&host, port))
+                timeout(remaining, self.resolve(&host, port))
                     .await
                     .map_err(|_| {
                         http_error(ErrorCode::Timeout, "destination resolution timed out")
@@ -1914,6 +1918,14 @@ impl BufferedHttpClient {
             headers,
             body,
         })
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
+        #[cfg(test)]
+        if let Some(answer) = self.resolver_answer.clone() {
+            return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
+        }
+        resolve_destination(tokio::net::lookup_host((host, port))).await
     }
 
     fn attested_with_body(&self) -> bool {
@@ -2138,14 +2150,13 @@ fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> 
         && (secret.allow_query || request.url.query().is_none())
 }
 
-async fn resolve_destination(host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
-    tokio::net::lookup_host((host, port))
-        .await
-        .map(Iterator::collect)
-        .map_err(|error| {
-            tracing::debug!(error = %error, "http.destination.unresolved");
-            http_error(ErrorCode::Dns, "destination could not be resolved")
-        })
+async fn resolve_destination(
+    lookup: impl Future<Output = std::io::Result<impl Iterator<Item = SocketAddr>>>,
+) -> Result<Vec<SocketAddr>, HttpError> {
+    lookup.await.map(Iterator::collect).map_err(|error| {
+        tracing::debug!(error = %error, "http.destination.unresolved");
+        http_error(ErrorCode::Dns, "destination could not be resolved")
+    })
 }
 
 fn bounded_addresses(
@@ -4361,9 +4372,7 @@ mod tests {
         }
 
         fn resolving_to_itself(&self, client: &mut BufferedHttpClient) {
-            client
-                .resolved
-                .insert(self.authority.clone(), vec![self.address]);
+            client.resolver_answer = Some(vec![self.address]);
         }
 
         async fn connection(
@@ -4483,10 +4492,7 @@ mod tests {
         ] {
             let mut client =
                 attested_post_client(authority, HttpHostCeilings::default(), Arc::clone(&issue));
-            client.resolved.insert(
-                format!("{authority}:443"),
-                vec![address("93.184.216.34", 443)],
-            );
+            client.resolver_answer = Some(vec![address("93.184.216.34", 443)]);
             let error = client
                 .send(json_request(
                     "POST",
@@ -4585,7 +4591,7 @@ mod tests {
                 Duration::from_secs(5),
             )
             .unwrap();
-            client.resolved.insert(authority.to_owned(), answer);
+            client.resolver_answer = Some(answer);
             let error = client
                 .send(Request {
                     method: "GET".to_owned(),
