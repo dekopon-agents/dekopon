@@ -43,6 +43,7 @@ pub enum Item {
     Reasoning(Reasoning),
     Exchange(Exchange),
     Asset(AssetNumber),
+    Step,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -148,6 +149,7 @@ impl RecordBuilder {
         if let Some(model) = turn.model_key() {
             self.model = model.clone();
         }
+        let before = self.original.len();
         match turn.opaque_reasoning() {
             Ok(items) => {
                 for bytes in items {
@@ -170,6 +172,9 @@ impl RecordBuilder {
         if let Some(text) = &turn.content {
             self.original
                 .push(Item::Assistant(Kept::new(text, self.cap)));
+        }
+        if self.original.len() == before {
+            self.original.push(Item::Step);
         }
     }
 

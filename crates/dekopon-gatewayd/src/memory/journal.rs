@@ -161,7 +161,8 @@ impl Entry<'_> {
                         | Item::Assistant(_)
                         | Item::Reasoning(_)
                         | Item::Exchange(_)
-                        | Item::Asset(_) => None,
+                        | Item::Asset(_)
+                        | Item::Step => None,
                     }));
                 record.original.push(Item::User(text.clone()));
                 let mut steers = steers.iter();
@@ -177,7 +178,8 @@ impl Entry<'_> {
                         | Item::User(_)
                         | Item::Assistant(_)
                         | Item::Reasoning(_)
-                        | Item::Asset(_) => {}
+                        | Item::Asset(_)
+                        | Item::Step => {}
                     }
                 }
                 if let Some(reply) = delivered_reply {
@@ -200,7 +202,8 @@ impl Entry<'_> {
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
                 | Item::Exchange(_)
-                | Item::Asset(_) => None,
+                | Item::Asset(_)
+                | Item::Step => None,
             };
             let kept = !exchanges_only
                 || match item {
@@ -210,7 +213,8 @@ impl Entry<'_> {
                     | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
-                    | Item::Asset(_) => false,
+                    | Item::Asset(_)
+                    | Item::Step => false,
                 };
             if !kept {
                 continue;
@@ -249,7 +253,8 @@ impl Entry<'_> {
                 | Item::Steer(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
-                | Item::Exchange(_) => continue,
+                | Item::Exchange(_)
+                | Item::Step => continue,
             };
             let Some(asset) = inbound.get(&u64::from(number)) else {
                 continue;

@@ -862,7 +862,8 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 Field::Instruction { .. }
                 | Field::Opaque { .. }
                 | Field::CallId
-                | Field::RejectedTool => false,
+                | Field::RejectedTool
+                | Field::Step => false,
             };
             if !selected || left == 0 {
                 continue;
@@ -895,7 +896,8 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 Field::Instruction { .. }
                 | Field::Opaque { .. }
                 | Field::CallId
-                | Field::RejectedTool => continue,
+                | Field::RejectedTool
+                | Field::Step => continue,
             };
             let bytes = text_bytes(&text);
             if bytes <= left {

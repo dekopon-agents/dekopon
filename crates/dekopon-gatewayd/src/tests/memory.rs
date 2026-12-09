@@ -767,8 +767,12 @@ fn body_kinds(body: &Value) -> Vec<String> {
         .expect("a body array")
         .iter()
         .map(|item| {
-            item.as_object()
-                .and_then(|object| object.keys().next().cloned())
+            item.as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    item.as_object()
+                        .and_then(|object| object.keys().next().cloned())
+                })
                 .unwrap_or_default()
         })
         .collect()
@@ -1052,7 +1056,10 @@ async fn a_failed_turn_keeps_its_record() {
     let records = journal_records(&path);
     assert_eq!(records.len(), 1);
     let (_header, body) = &records[0];
-    assert_eq!(body_kinds(body), ["user", "exchange", "exchange"]);
+    assert_eq!(
+        body_kinds(body),
+        ["user", "step", "exchange", "step", "exchange"]
+    );
     let bytes = fs::read_to_string(&path).unwrap();
     assert!(bytes.contains("first-exchange") && bytes.contains("second-exchange"));
 
