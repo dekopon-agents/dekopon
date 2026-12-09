@@ -1019,6 +1019,79 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_boot_cap_cut_queues_the_summaries_of_the_records_it_moved() {
+    let directory = temporary();
+    let stem = "reviewer/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let (journal, _boot) = crate::journal::Journal::boot(
+        directory.path(),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        64.try_into().unwrap(),
+        SystemTime::now(),
+    )
+    .unwrap();
+    for (record, ago, pending) in [(1, 1000, true), (2, 5000, false), (3, 500, false)] {
+        let mut row = crate::memory::journal::records::tests::fixture();
+        row.id = crate::memory::record::RecordId(record.try_into().unwrap());
+        row.at_ms = now_ms - ago;
+        if !pending {
+            row.summaries = vec![Slot::Generated("done".to_owned()); 3];
+        }
+        journal.append_record(stem, &row, Vec::new()).unwrap();
+    }
+    drop(journal);
+    let len = fs::metadata(journal_path(directory.path(), stem))
+        .unwrap()
+        .len();
+    let settings = crate::config::ResolvedSettings {
+        retention: crate::config::memory::Retention {
+            max_age_ms: std::num::NonZeroU64::new(24 * 3600 * 1000).unwrap(),
+            max_bytes_per_agent: std::num::NonZeroU64::new(len * 5 / 6).unwrap(),
+        },
+        summaries: crate::config::memory::SummaryEngine::default(),
+        agents: std::collections::BTreeMap::new(),
+    };
+
+    let (journal, boot) = crate::open_journal(
+        Some(crate::config::ResolvedJournal {
+            dir: directory.path().to_owned(),
+            retention: Duration::from_secs(3600),
+            seal_retention: Duration::from_secs(3600),
+        }),
+        &settings,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let snapshot = journal.record_snapshot(stem, true).unwrap().unwrap();
+    assert_eq!(
+        snapshot
+            .records
+            .iter()
+            .map(|head| (head.header.id.0.get(), now_ms - head.header.at_ms))
+            .collect::<Vec<_>>(),
+        [(2, 1000), (3, 500)]
+    );
+    assert_eq!(
+        boot.tasks
+            .iter()
+            .map(|task| (task.stem.as_str(), task.record.0.get(), task.part.get()))
+            .collect::<Vec<_>>(),
+        [(stem, 1, 1), (stem, 2, 1)],
+        "the boot scan queued the old id before the cap moved it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_turn_keeps_its_record() {
     let directory = temporary();
     let journal_dir = temporary();

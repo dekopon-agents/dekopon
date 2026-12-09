@@ -695,7 +695,7 @@ async fn open_journal(
     let max_bytes_per_agent = memory.retention.max_bytes_per_agent.get();
     let queue = memory.summaries.queue;
     let journal = offload(move || {
-        let (mut journal, boot) = journal::Journal::boot(
+        let (mut journal, mut boot) = journal::Journal::boot(
             &config.dir,
             max_age,
             config.retention,
@@ -706,7 +706,7 @@ async fn open_journal(
         journal.agent_ages = agent_ages;
         journal.agent_bytes = agent_bytes;
         journal.max_bytes_per_agent = max_bytes_per_agent;
-        journal.enforce_caps()?;
+        journal.enforce_caps(&mut boot.tasks)?;
         Ok::<_, journal::JournalError>((journal, boot))
     })
     .await

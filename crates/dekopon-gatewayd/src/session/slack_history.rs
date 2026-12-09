@@ -528,34 +528,56 @@ impl Lineage<'_> {
             return Some(journal::records::Adopted::default());
         };
         let forget_after = self.window.forget_after;
+        // A stem copied before a later one fails stays copied, so its summaries queue either way.
         let copied = offload(move || {
-            let (mut total, mut corrupt) = (journal::records::Adopted::default(), 0_usize);
-            for (from, into) in pairs {
-                // A record keeps milliseconds, so one completed in the marker's millisecond stays.
-                let adopted = journal.adopt(&from, &into, forget_after, |header| {
-                    header.at_ms < moved_us / 1000
-                        && header
-                            .room_message
-                            .as_ref()
-                            .is_some_and(|room| messages.contains(&room.message_id))
-                });
-                let adopted = match adopted {
-                    Ok(adopted) => adopted,
-                    Err(journal::JournalError::Corrupt) => {
-                        corrupt += 1;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                total.copied += adopted.copied;
-                total.skipped += adopted.skipped;
-                total.tasks.extend(adopted.tasks);
-            }
-            Ok::<_, journal::JournalError>((total, corrupt))
+            let mut tasks = Vec::new();
+            let copied = (|| {
+                let (mut total, mut corrupt) = (journal::records::Adopted::default(), 0_usize);
+                for (from, into) in pairs {
+                    // A record keeps milliseconds, so one completed in the marker's millisecond stays.
+                    let adopted = journal.adopt(
+                        &from,
+                        &into,
+                        forget_after,
+                        |header| {
+                            header.at_ms < moved_us / 1000
+                                && header
+                                    .room_message
+                                    .as_ref()
+                                    .is_some_and(|room| messages.contains(&room.message_id))
+                        },
+                        &mut tasks,
+                    );
+                    let adopted = match adopted {
+                        Ok(adopted) => adopted,
+                        Err(journal::JournalError::Corrupt) => {
+                            corrupt += 1;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    total.copied += adopted.copied;
+                    total.skipped += adopted.skipped;
+                }
+                Ok((total, corrupt))
+            })();
+            (copied, tasks)
         })
         .await;
+        let (copied, tasks) = match copied {
+            Ok(copied) => copied,
+            Err(source) => {
+                lineage_failed(dekopon_core::TaskOutcome::from(source).category());
+                return None;
+            }
+        };
+        if let Some(summaries) = &runner.summaries {
+            for task in tasks {
+                summaries.enqueue(task).await;
+            }
+        }
         match copied {
-            Ok(Ok((mut adopted, corrupt))) => {
+            Ok((adopted, corrupt)) => {
                 if corrupt > 0 {
                     tracing::warn!(
                         event = "gateway_room_lineage_records_dropped",
@@ -564,19 +586,10 @@ impl Lineage<'_> {
                         "gateway.room.lineage.records.dropped"
                     );
                 }
-                if let Some(summaries) = &runner.summaries {
-                    for task in adopted.tasks.drain(..) {
-                        summaries.enqueue(task).await;
-                    }
-                }
                 Some(adopted)
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 journal_failed(&error);
-                None
-            }
-            Err(source) => {
-                lineage_failed(dekopon_core::TaskOutcome::from(source).category());
                 None
             }
         }

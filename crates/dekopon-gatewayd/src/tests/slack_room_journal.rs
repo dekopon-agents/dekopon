@@ -3024,6 +3024,71 @@ async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_thread_copied_before_a_later_one_fails_still_queues_its_summaries() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let responses = (0..3)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    let mut room = Lineage::new(MemoryLevel::Thread, responses).await;
+    let counts = Arc::new(crate::memory::engine::Counts::default());
+    let (sender, _dispatcher) = crate::memory::engine::channel(
+        Arc::clone(room.runner.journal.as_ref().unwrap()),
+        Arc::clone(&room.runner.assets),
+        Arc::clone(&counts),
+        16.try_into().unwrap(),
+        1.try_into().unwrap(),
+    );
+    Arc::get_mut(&mut room.runner).unwrap().summaries = Some(sender);
+    room.route.memory_knobs.as_mut().unwrap().summaries =
+        Some(crate::config::memory::ResolvedSummaries {
+            model: crate::config::memory::SummaryModel::Named("summary".to_owned()),
+            parts: vec![std::num::NonZeroU32::new(64).unwrap()],
+            max_input_bytes: std::num::NonZeroU32::new(2 * 1024 * 1024).unwrap(),
+            attachments: Default::default(),
+        });
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    room.post(SOURCE, S3, S3, "S3-TEXT").await;
+    room.route.memory_knobs.as_mut().unwrap().summaries = None;
+    let probe = in_group(room_message("u1", S1, S1, ""), "groom");
+    std::fs::create_dir(
+        room.journal
+            .path()
+            .join(room_stem(&room.route, &probe, Some(S3)))
+            .with_extension("tmp"),
+    )
+    .unwrap();
+    let posted = counts.enqueued.load(std::sync::atomic::Ordering::Relaxed);
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1, S3], vec![S1, S3])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    assert_eq!(posted, 2);
+    assert_eq!(room.ids("groom", Some(S1)), [S1]);
+    assert_eq!(room.ids("groom", Some(S3)), Vec::<String>::new());
+    assert_eq!(
+        counts.enqueued.load(std::sync::atomic::Ordering::Relaxed) - posted,
+        1,
+        "the copied thread's pending summary is queued under its new stem"
+    );
+    assert!(room.carries().is_empty());
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("reason"), Some("io"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pool_carry_that_may_pass_leaves_the_move_for_the_next_turn() {
     let (capture, _guard) = crate::tests::capture_spans();
     let mut responses = (0..2)

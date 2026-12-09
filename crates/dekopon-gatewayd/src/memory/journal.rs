@@ -332,7 +332,7 @@ impl Journal {
         let journal = Self::create(dir, max_age, retention, seal_retention)?;
         journal.reset_legacy_files()?;
         let mut boot = journal.load_summary_tasks(queue)?;
-        boot.tasks.extend(journal.expire(now)?);
+        journal.expire(now, &mut boot.tasks)?;
         Ok((journal, boot))
     }
 
@@ -734,7 +734,7 @@ impl Journal {
         let mut tasks = Vec::new();
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            tasks.extend(self.sweep(SystemTime::now(), false)?);
+            self.sweep(SystemTime::now(), false, &mut tasks)?;
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
@@ -753,7 +753,7 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                tasks.extend(self.enforce_agent_cap(agent)?);
+                self.enforce_agent_cap(agent, &mut tasks)?;
             }
             self.finish_pending_assets(stem, next_asset_id)
         })();
@@ -763,27 +763,30 @@ impl Journal {
         tasks
     }
 
-    pub(crate) fn enforce_caps(&self) -> Result<Vec<SlotTask>, JournalError> {
+    // Each rewrite that commits adds its requeued summaries to `tasks` before the next can fail.
+    pub(crate) fn enforce_caps(&self, tasks: &mut Vec<SlotTask>) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
-        let mut tasks = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                tasks.extend(self.enforce_agent_cap(agent)?);
+                self.enforce_agent_cap(agent, tasks)?;
             }
         }
-        Ok(tasks)
+        Ok(())
     }
 
-    fn enforce_agent_cap(&self, agent: &str) -> Result<Vec<SlotTask>, JournalError> {
+    fn enforce_agent_cap(
+        &self,
+        agent: &str,
+        tasks: &mut Vec<SlotTask>,
+    ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
-        let mut tasks = Vec::new();
         if !directory.exists() {
-            return Ok(tasks);
+            return Ok(());
         }
         let mut files = Vec::new();
         let mut total = 0u64;
@@ -796,8 +799,9 @@ impl Journal {
             }
         }
         if total <= limit {
-            return Ok(tasks);
+            return Ok(());
         }
+        files.sort();
         let mut heads = Vec::new();
         for (index, (path, size)) in files.iter().enumerate() {
             let snapshot = match records::scan_path(path) {
@@ -833,11 +837,11 @@ impl Journal {
             expired(&rewritten.evicted, Expiry::AgentCap);
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
             tasks.extend(rewritten.tasks(&format!("{agent}/{file}")));
-            if fs::metadata(path).is_ok_and(|metadata| metadata.len() == 0) {
+            if rewritten.survivors == 0 {
                 remove(path);
             }
         }
-        Ok(tasks)
+        Ok(())
     }
 
     fn agent_cap(&self, agent: &str) -> u64 {
@@ -877,14 +881,18 @@ impl Journal {
         Ok(())
     }
 
-    fn expire(&self, now: SystemTime) -> Result<Vec<SlotTask>, JournalError> {
+    fn expire(&self, now: SystemTime, tasks: &mut Vec<SlotTask>) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
-        self.sweep(now, true)
+        self.sweep(now, true, tasks)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
-    fn sweep(&self, now: SystemTime, records: bool) -> Result<Vec<SlotTask>, JournalError> {
-        let mut tasks = Vec::new();
+    fn sweep(
+        &self,
+        now: SystemTime,
+        records: bool,
+        tasks: &mut Vec<SlotTask>,
+    ) -> Result<(), JournalError> {
         let cutoff = now.checked_sub(self.retention);
         let seal_cutoff = now.checked_sub(self.seal_retention);
         for entry in fs::read_dir(&self.dir)? {
@@ -980,7 +988,7 @@ impl Journal {
                 expired(&[], reason);
             }
         }
-        Ok(tasks)
+        Ok(())
     }
 }
 
@@ -1109,7 +1117,7 @@ fn sweep_file(path: &Path, horizon: u64) -> Result<records::Rewritten, JournalEr
         return Ok(records::Rewritten::default());
     }
     let rewritten = records::rewrite_path(path, |header| header.at_ms >= horizon)?;
-    if fs::metadata(path)?.len() == 0 {
+    if rewritten.survivors == 0 {
         remove(path);
     }
     Ok(rewritten)

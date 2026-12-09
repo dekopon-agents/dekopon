@@ -641,7 +641,6 @@ impl Journal {
 pub(crate) struct Adopted {
     pub copied: usize,
     pub skipped: usize,
-    pub tasks: Vec<crate::memory::engine::SlotTask>,
 }
 
 impl Journal {
@@ -651,9 +650,11 @@ impl Journal {
         into: &str,
         forget_after: std::time::Duration,
         mut take: impl FnMut(&Header) -> bool,
+        tasks: &mut Vec<crate::memory::engine::SlotTask>,
     ) -> Result<Adopted, JournalError> {
         let _lock = self.lock.lock();
         let mut adopted = Adopted::default();
+        let mut requeued = Vec::new();
         let open = |path: &std::path::Path| match File::open(path) {
             Ok(file) => scan(file, false, None).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -761,7 +762,7 @@ impl Journal {
                 serde_json::to_writer(&mut out, &HeaderLine { h: &header }).map_err(corrupt)?;
                 out.write_all(b"\n")?;
                 if let Some(part) = header.summaries.iter().position(Slot::is_pending) {
-                    adopted.tasks.push(crate::memory::engine::SlotTask {
+                    requeued.push(crate::memory::engine::SlotTask {
                         stem: into.to_owned(),
                         record: header.id,
                         part: NonZeroU8::new(u8::try_from(part + 1).unwrap_or(u8::MAX))
@@ -781,8 +782,9 @@ impl Journal {
             let _removed = std::fs::remove_file(&temporary);
         }
         result?;
+        tasks.extend(requeued);
         if let Some((agent, _)) = into.split_once('/') {
-            adopted.tasks.extend(self.enforce_agent_cap(agent)?);
+            self.enforce_agent_cap(agent, tasks)?;
         }
         Ok(adopted)
     }
@@ -792,13 +794,17 @@ impl Journal {
 pub(super) struct Rewritten {
     pub evicted: Vec<RecordId>,
     pub requeued: Vec<(RecordId, NonZeroU8)>,
+    pub survivors: usize,
 }
 
 impl Rewritten {
-    pub(super) fn tasks(self, stem: &str) -> impl Iterator<Item = crate::memory::engine::SlotTask> {
+    pub(super) fn tasks<'a>(
+        &'a self,
+        stem: &'a str,
+    ) -> impl Iterator<Item = crate::memory::engine::SlotTask> + 'a {
         self.requeued
-            .into_iter()
-            .map(move |(record, part)| crate::memory::engine::SlotTask {
+            .iter()
+            .map(move |&(record, part)| crate::memory::engine::SlotTask {
                 stem: stem.to_owned(),
                 record,
                 part,
@@ -837,12 +843,13 @@ pub(super) fn rewrite_path(
                 .map(|(head, _)| head.header.id)
                 .collect(),
             requeued: Vec::new(),
+            survivors: kept.iter().filter(|kept| **kept).count(),
         };
         let last = snapshot
             .records
             .last()
             .map_or(NonZeroU64::MIN, |head| head.header.id.0);
-        let mut newer = kept.iter().filter(|kept| **kept).count() as u64;
+        let mut newer = rewritten.survivors as u64;
         let path = path.to_path_buf();
         let temporary = path.with_extension("tmp");
         match std::fs::remove_file(&temporary) {
@@ -899,7 +906,8 @@ pub(super) fn rewrite_path(
     }
 }
 
-// A summary in flight under the old id is refused at write-back, so its slot is queued afresh.
+// A summary in flight under the old id is refused at write-back, so its slot is queued afresh:
+// record slots by a returned task, asset slots by the next turn's asset sweep.
 fn renumber(
     head: &mut Head,
     id: RecordId,
@@ -927,6 +935,10 @@ fn renumber(
                 AssetSideLine::Slot(line) => serde_json::to_vec(&SummaryLine {
                     s: SlotLine {
                         record: id,
+                        slot: match &line.slot {
+                            Slot::Running => Slot::Queued,
+                            slot => slot.clone(),
+                        },
                         ..line.clone()
                     },
                 }),

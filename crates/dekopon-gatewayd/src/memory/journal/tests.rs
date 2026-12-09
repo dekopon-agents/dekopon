@@ -610,7 +610,10 @@ fn a_summary_that_is_not_generated_is_refused() {
         Err(MemoryRefusal::RecordIneligible)
     ));
     journal
-        .expire(now + 2 * RETENTION + Duration::from_secs(1))
+        .expire(
+            now + 2 * RETENTION + Duration::from_secs(1),
+            &mut Vec::new(),
+        )
         .unwrap();
     assert!(!journal.path(STEM).exists());
     assert!(matches!(

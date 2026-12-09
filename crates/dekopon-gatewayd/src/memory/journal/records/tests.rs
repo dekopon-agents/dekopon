@@ -1277,6 +1277,50 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
 }
 
 #[test]
+fn a_renumbered_record_leaves_its_running_asset_summary_queued_for_the_next_sweep() {
+    use std::time::SystemTime;
+    let (_dir, journal) = journal();
+    let now = SystemTime::now();
+    let now_ms = super::super::millis(now);
+    for (number, at_ms) in [
+        (1, now_ms - 1000),
+        (2, now_ms - 2 * 3600 * 1000),
+        (3, now_ms),
+    ] {
+        let mut record = fixture();
+        record.id = RecordId(NonZeroU64::new(number).unwrap());
+        record.turn = TurnId(number);
+        record.at_ms = at_ms;
+        record.original.push(Item::Asset(1.try_into().unwrap()));
+        let mut asset = arrival(1, 1);
+        asset.summaries = vec![Slot::Queued];
+        journal.append_record(STEM, &record, vec![asset]).unwrap();
+    }
+    journal
+        .write_slot(
+            STEM,
+            SlotLine {
+                at_ms: 3,
+                record: RecordId(NonZeroU64::MIN),
+                part: NonZeroU8::MIN,
+                slot: Slot::Running,
+                subject: Subject::Asset(1.try_into().unwrap()),
+            },
+        )
+        .unwrap();
+
+    journal.maintain(STEM, now, 1);
+
+    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    let moved = &snapshot.records[0];
+    assert_eq!((moved.header.id.0.get(), moved.header.turn), (2, TurnId(1)));
+    assert_eq!(
+        moved.slots(Subject::Asset(1.try_into().unwrap())).unwrap()[0],
+        Slot::Queued
+    );
+}
+
+#[test]
 fn an_asset_number_zero_is_refused_at_decode() {
     let (_dir, journal) = journal();
     journal
@@ -1456,8 +1500,9 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
         .append_record(into, &room(1, "1700000000.000020", false), Vec::new())
         .unwrap();
 
+    let mut tasks = Vec::new();
     let adopted = journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut tasks)
         .unwrap();
 
     assert_eq!((adopted.copied, adopted.skipped), (2, 0));
@@ -1491,8 +1536,7 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
         Slot::Generated("kept".to_owned())
     );
     assert_eq!(
-        adopted
-            .tasks
+        tasks
             .iter()
             .map(|task| (task.record.0.get(), task.part.get()))
             .collect::<Vec<_>>(),
@@ -1500,7 +1544,13 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
     );
     assert_eq!(
         journal
-            .adopt(from, into, Duration::from_secs(3600), |_| true)
+            .adopt(
+                from,
+                into,
+                Duration::from_secs(3600),
+                |_| true,
+                &mut Vec::new()
+            )
             .unwrap()
             .copied,
         0,
@@ -1546,7 +1596,13 @@ fn a_merged_room_keeps_completion_times_and_ages_out_only_expired_records() {
             .unwrap();
     }
     journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .adopt(
+            from,
+            into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut Vec::new(),
+        )
         .unwrap();
     assert_eq!(
         completed(&journal, into),
@@ -1616,6 +1672,87 @@ fn the_agent_cap_cuts_the_earliest_completion_wherever_it_sits() {
     );
 }
 
+// A directory where the rewrite's temporary file goes fails that rewrite after its scan.
+fn block_rewrite(journal: &Journal, stem: &str) {
+    std::fs::create_dir(journal.path(stem).with_extension("tmp")).unwrap();
+}
+
+fn requeues(tasks: &[crate::memory::engine::SlotTask]) -> Vec<(&str, u64, u8)> {
+    tasks
+        .iter()
+        .map(|task| (task.stem.as_str(), task.record.0.get(), task.part.get()))
+        .collect()
+}
+
+#[test]
+fn a_cap_rewrite_that_fails_keeps_the_requeues_of_the_files_already_rewritten() {
+    let (_dir, mut journal) = journal();
+    let later = format!("reviewer/{}", "f".repeat(64));
+    for (stem, record, at_ms) in [
+        (STEM, 1, 100),
+        (STEM, 2, 50),
+        (STEM, 3, 110),
+        (later.as_str(), 1, 40),
+    ] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        journal.append_record(stem, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 5 / 6);
+    block_rewrite(&journal, &later);
+
+    let requeued = journal.maintain(STEM, UNIX_EPOCH + Duration::from_secs(1), 1);
+
+    assert_eq!(completed(&journal, STEM), [(2, 100), (3, 110)]);
+    assert_eq!(
+        completed(&journal, &later),
+        [(1, 40)],
+        "the cut file failed"
+    );
+    assert_eq!(requeues(&requeued), [(STEM, 2, 1)]);
+}
+
+#[test]
+fn an_adoption_whose_cap_pass_fails_keeps_the_requeues_of_the_records_it_moved() {
+    let (_dir, mut journal) = journal();
+    let from = format!("source/{}", "a".repeat(64));
+    let into = format!("reviewer/{}", "b".repeat(64));
+    journal
+        .append_record(&from, &room_row(1, "1700000000.000010", 150), Vec::new())
+        .unwrap();
+    journal
+        .append_record(STEM, &room_row(1, "1700000000.000001", 40), Vec::new())
+        .unwrap();
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 3 / 2);
+    block_rewrite(&journal, STEM);
+    let mut tasks = Vec::new();
+
+    let adopted = journal.adopt(
+        &from,
+        &into,
+        Duration::from_secs(3600),
+        |_| true,
+        &mut tasks,
+    );
+
+    assert!(
+        matches!(adopted, Err(JournalError::Io { .. })),
+        "{adopted:?}"
+    );
+    assert_eq!(completed(&journal, &into), [(1, 150)]);
+    assert_eq!(completed(&journal, STEM), [(1, 40)], "the cut file failed");
+    assert_eq!(requeues(&tasks), [(into.as_str(), 1, 1)]);
+}
+
 #[test]
 fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
     let (_dir, journal) = journal();
@@ -1629,7 +1766,13 @@ fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
     let source = journal.record_snapshot(from, true).unwrap().unwrap();
 
     journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .adopt(
+            from,
+            into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut Vec::new(),
+        )
         .unwrap();
 
     let carried = journal.record_snapshot(into, true).unwrap().unwrap();
@@ -1663,7 +1806,13 @@ fn an_adoption_leaves_behind_what_the_sources_seal_cut() {
         .unwrap();
 
     let adopted = journal
-        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .adopt(
+            from,
+            into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut Vec::new(),
+        )
         .unwrap();
 
     assert_eq!((adopted.copied, adopted.skipped), (1, 1));
