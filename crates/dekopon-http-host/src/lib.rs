@@ -32,7 +32,8 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_capability::{
-    ChatSlotValues, HttpConstraints, HttpConstraintsError, PathSegment, SecretUseGrant,
+    ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
+    SecretUseGrant,
 };
 use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 use reqwest::{
@@ -438,8 +439,31 @@ pub type AssertionIssuer =
 struct HttpAssertion {
     method: Method,
     audience: String,
-    path: String,
+    path: HttpPathRule,
     issue: AssertionIssuer,
+}
+
+impl HttpAssertion {
+    fn carries_body(&self) -> bool {
+        self.method != Method::GET
+    }
+}
+
+#[must_use]
+pub fn attested_scope<'a>(
+    methods: &[String],
+    paths: &'a [HttpPathRule],
+) -> Option<(Method, &'a HttpPathRule)> {
+    let ([method], [path]) = (methods, paths) else {
+        return None;
+    };
+    let method = match (method.as_str(), path) {
+        ("GET", HttpPathRule::Exact { .. }) => Method::GET,
+        ("PATCH", HttpPathRule::Exact { .. }) => Method::PATCH,
+        ("POST", HttpPathRule::SegmentPrefix { .. }) => Method::POST,
+        _ => return None,
+    };
+    Some((method, path))
 }
 
 #[derive(Clone)]
@@ -527,20 +551,11 @@ impl BoundCredential {
         audience: String,
         issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
-        let [dekopon_capability::HttpPathRule::Exact { path }] = grant.allowed_paths.as_slice()
+        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
         else {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact path",
+                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
             });
-        };
-        let method = match grant.allowed_methods.as_slice() {
-            [method] if method == "GET" => Method::GET,
-            [method] if method == "PATCH" => Method::PATCH,
-            _ => {
-                return Err(ConfigurationError::InvalidCredential {
-                    reason: "an attested bearer requires one GET or PATCH method",
-                });
-            }
         };
         if grant.sink != SecretSinkKind::HttpBearer
             || grant.max_injections != 1
@@ -580,10 +595,10 @@ impl BoundCredential {
         };
         if request.method != assertion.method
             || request.url.origin().ascii_serialization() != assertion.audience
-            || request.url.path() != assertion.path
+            || !assertion.path.matches(request.url.path())
             || request.url.query().is_some()
             || streamed
-            || (assertion.method == Method::GET && !request.body.is_empty())
+            || (!assertion.carries_body() && !request.body.is_empty())
         {
             return Err(http_error(
                 ErrorCode::Denied,
@@ -593,8 +608,9 @@ impl BoundCredential {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 =
-            (assertion.method == Method::PATCH).then(|| Sha256::digest(&request.body).into());
+        let body_sha256 = assertion
+            .carries_body()
+            .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
             now.as_secs(),
             now.saturating_add(remaining).as_secs(),
@@ -1662,14 +1678,14 @@ impl BufferedHttpClient {
                 .then(|| value.to_str().ok())
                 .flatten()
         });
-        if self.attested_patch()
+        if self.attested_with_body()
             && (streamed.is_some()
                 || !content_type.is_some_and(dekopon_core::strict_json::is_json)
                 || dekopon_core::strict_json::object(&request.body).is_err())
         {
             return Err(http_error(
                 ErrorCode::Denied,
-                "an attested PATCH requires a strict JSON object",
+                "an attested request body must be a strict JSON object",
             ));
         }
 
@@ -1714,8 +1730,8 @@ impl BufferedHttpClient {
 
         // DNS resolution is cached for this context's lifetime, but every cached address is still
         // validated on each call, so caching narrows latency, not what may be reached.
-        let addresses = if let Some(addresses) = self.resolved.get(&authority) {
-            addresses.clone()
+        let answer = if let Some(answer) = self.resolved.get(&authority) {
+            answer.clone()
         } else {
             let remaining = self.remaining()?;
             #[allow(
@@ -1723,7 +1739,7 @@ impl BufferedHttpClient {
                 reason = "`tokio::time::error::Elapsed` carries only \"deadline has elapsed\", which \
                           the Timeout message already states"
             )]
-            let addresses = if let Some(pin) = self
+            let answer = if let Some(pin) = self
                 .ceilings
                 .loopback_https_pin
                 .as_ref()
@@ -1737,9 +1753,10 @@ impl BufferedHttpClient {
                         http_error(ErrorCode::Timeout, "destination resolution timed out")
                     })??
             };
-            self.resolved.insert(authority.clone(), addresses.clone());
-            addresses
+            self.resolved.insert(authority.clone(), answer.clone());
+            answer
         };
+        let addresses = bounded_addresses(answer.iter().copied())?;
         if !plaintext_permitted(
             url.scheme(),
             &host,
@@ -1760,16 +1777,17 @@ impl BufferedHttpClient {
                 .non_public_https
                 .iter()
                 .any(|entry| entry.authority == authority);
+            let classified = if non_public { &answer } else { &addresses };
             let pinned_loopback = self
                 .ceilings
                 .loopback_https_pin
                 .as_ref()
                 .is_some_and(|pin| pin.authority == authority && addresses == [pin.address]);
-            if !pinned_loopback && !https_addresses_permitted(non_public, &addresses) {
+            if !pinned_loopback && !https_addresses_permitted(non_public, classified) {
                 return Err(http_error(
                     ErrorCode::Denied,
                     if non_public {
-                        "non-public HTTPS requires private unicast addresses"
+                        "non-public HTTPS requires private unicast or loopback addresses"
                     } else {
                         "destination resolved to a non-public address"
                     },
@@ -1898,11 +1916,11 @@ impl BufferedHttpClient {
         })
     }
 
-    fn attested_patch(&self) -> bool {
+    fn attested_with_body(&self) -> bool {
         self.credential
             .as_ref()
             .and_then(|credential| credential.assertion.as_ref())
-            .is_some_and(|assertion| assertion.method == Method::PATCH)
+            .is_some_and(HttpAssertion::carries_body)
     }
 
     fn pinned_client(
@@ -1926,7 +1944,7 @@ impl BufferedHttpClient {
             )]))
             .connect_timeout(budget)
             .resolve_to_addrs(host, addresses);
-        if self.attested_patch() {
+        if self.attested_with_body() {
             builder = builder.retry(reqwest::retry::never());
         }
         let pinned_ca = self
@@ -2121,13 +2139,13 @@ fn secret_allows_request(secret: &SecretUseGrant, request: &PreparedRequest) -> 
 }
 
 async fn resolve_destination(host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
-    let addresses = tokio::net::lookup_host((host, port))
+    tokio::net::lookup_host((host, port))
         .await
+        .map(Iterator::collect)
         .map_err(|error| {
             tracing::debug!(error = %error, "http.destination.unresolved");
             http_error(ErrorCode::Dns, "destination could not be resolved")
-        })?;
-    bounded_addresses(addresses)
+        })
 }
 
 fn bounded_addresses(
@@ -2293,7 +2311,7 @@ fn https_addresses_permitted(non_public: bool, addresses: &[SocketAddr]) -> bool
     !addresses.is_empty()
         && addresses.iter().all(|address| {
             if non_public {
-                is_private_unicast(address.ip())
+                is_private_unicast(address.ip()) || address.ip().is_loopback()
             } else {
                 !is_forbidden_public_destination(address.ip())
             }
@@ -4182,62 +4200,402 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_attested_patch_rejects_bad_json_before_request_authorization() {
+    async fn an_attested_body_must_be_a_strict_json_object_before_request_authorization() {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
 
-        let authority = "settings.example.test";
-        let evaluated = Arc::new(AtomicUsize::new(0));
-        let signed = Arc::new(AtomicUsize::new(0));
-        let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/v1/settings");
-        secret.allowed_methods = vec!["PATCH".to_owned()];
-        let minted = Arc::clone(&signed);
-        let credential = BoundCredential::attested_bearer(
-            &secret,
-            format!("https://{authority}"),
-            Arc::new(move |_, _, _| {
-                minted.fetch_add(1, Ordering::Relaxed);
-                None
+        let authority = "control.example.test";
+        let valid = br#"{"input":"summarize the thread"}"#.as_slice();
+        for (method, rule, path) in [
+            (
+                "PATCH",
+                HttpPathRule::Exact {
+                    path: "/v1/settings".to_owned(),
+                },
+                "/v1/settings",
+            ),
+            (
+                "POST",
+                HttpPathRule::SegmentPrefix {
+                    path: "/v1/subagents".to_owned(),
+                },
+                "/v1/subagents/kimi",
+            ),
+        ] {
+            let evaluated = Arc::new(AtomicUsize::new(0));
+            let signed = Arc::new(AtomicUsize::new(0));
+            let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, path);
+            secret.allowed_methods = vec![method.to_owned()];
+            secret.allowed_paths = vec![rule];
+            let minted = Arc::clone(&signed);
+            let credential = BoundCredential::attested_bearer(
+                &secret,
+                format!("https://{authority}"),
+                Arc::new(move |_, _, _| {
+                    minted.fetch_add(1, Ordering::Relaxed);
+                    None
+                }),
+            )
+            .unwrap();
+            for body in [
+                br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
+                b"not json",
+                br#"["summarize the thread"]"#,
+                valid,
+            ] {
+                let evaluated_by_policy = Arc::clone(&evaluated);
+                let mut client = BufferedHttpClient::authorized_with_secret_credential(
+                    grant(authority.to_owned(), method),
+                    secret.clone(),
+                    credential.clone(),
+                    HttpHostCeilings::default(),
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+                .with_request_authorizer(Arc::new(move |facts| {
+                    assert_eq!(facts.body.as_deref(), Some(valid));
+                    assert_eq!(facts.content_type.as_deref(), Some("application/json"));
+                    evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
+                    Box::pin(async { false })
+                }));
+                let error = client
+                    .send(json_request(
+                        method,
+                        &format!("https://{authority}{path}"),
+                        body,
+                    ))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, ErrorCode::Denied);
+                assert_eq!(
+                    evaluated.load(Ordering::Relaxed),
+                    usize::from(body == valid),
+                    "{method} {body:?}"
+                );
+            }
+            assert_eq!(signed.load(Ordering::Relaxed), 0, "{method}");
+        }
+    }
+
+    fn json_request(method: &str, uri: &str, body: &[u8]) -> Request {
+        Request {
+            method: method.to_owned(),
+            uri: uri.to_owned(),
+            headers: vec![Header {
+                name: "content-type".to_owned(),
+                value: b"application/json".to_vec(),
+            }],
+            body: body.to_vec(),
+        }
+    }
+
+    fn attested_post_client(
+        authority: &str,
+        ceilings: HttpHostCeilings,
+        issue: super::AssertionIssuer,
+    ) -> BufferedHttpClient {
+        let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/");
+        secret.allowed_methods = vec!["POST".to_owned()];
+        secret.allowed_paths = vec![HttpPathRule::SegmentPrefix {
+            path: "/v1/subagents".to_owned(),
+        }];
+        let credential =
+            BoundCredential::attested_bearer(&secret, format!("https://{authority}"), issue)
+                .unwrap();
+        BufferedHttpClient::authorized_with_secret_credential(
+            grant(authority.to_owned(), "POST"),
+            secret,
+            credential,
+            ceilings,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    fn fixture_bearer() -> super::AssertionIssuer {
+        std::sync::Arc::new(|_, _, _| Some(Redacted::new("fixture-attested-bearer".to_owned())))
+    }
+
+    struct ListedLoopback {
+        listener: tokio::net::TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+        authority: String,
+        address: SocketAddr,
+        ceilings: HttpHostCeilings,
+    }
+
+    impl ListedLoopback {
+        async fn bind(bind: &str) -> Option<Self> {
+            let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
+            let address = listener.local_addr().unwrap();
+            let authority = format!("localhost:{}", address.port());
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let mut config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certified.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        certified.signing_key.serialize_der(),
+                    )
+                    .into(),
+                )
+                .unwrap();
+            config.alpn_protocols = vec![b"h2".to_vec()];
+            let ceilings = HttpHostCeilings {
+                extra_ca_bundles: std::sync::Arc::new(vec![certified.cert.pem().into_bytes()]),
+                non_public_https: std::sync::Arc::new(vec![
+                    super::NonPublicHttpsAuthority::new(&authority).unwrap(),
+                ]),
+                ..HttpHostCeilings::default()
+            };
+            Some(Self {
+                listener,
+                acceptor: tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)),
+                authority,
+                address,
+                ceilings,
+            })
+        }
+
+        fn resolving_to_itself(&self, client: &mut BufferedHttpClient) {
+            client
+                .resolved
+                .insert(self.authority.clone(), vec![self.address]);
+        }
+
+        async fn connection(
+            &self,
+        ) -> h2::server::Connection<
+            tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+            bytes::Bytes,
+        > {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            h2::server::handshake(self.acceptor.accept(stream).await.unwrap())
+                .await
+                .unwrap()
+        }
+
+        async fn answer_once(self) -> (http::request::Parts, Vec<u8>) {
+            let mut connection = self.connection().await;
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while let Some(Ok(_)) = connection.accept().await {} });
+            let (parts, mut body) = request.into_parts();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                body.flow_control().release_capacity(chunk.len()).unwrap();
+                received.extend_from_slice(&chunk);
+            }
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            (parts, received)
+        }
+
+        async fn refuse_every_stream(
+            self,
+            attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            loop {
+                let mut connection = self.connection().await;
+                let attempts = std::sync::Arc::clone(&attempts);
+                tokio::spawn(async move {
+                    while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                    }
+                });
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attested_post_under_its_prefix_signs_the_digest_of_the_body_it_sends() {
+        use sha2::{Digest as _, Sha256};
+        use std::sync::{Arc, Mutex};
+
+        let listed = ListedLoopback::bind("127.0.0.1:0").await.unwrap();
+        let authority = listed.authority.clone();
+        let digests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&digests);
+        let mut client = attested_post_client(
+            &authority,
+            listed.ceilings.clone(),
+            Arc::new(move |_, _, digest| {
+                seen.lock().unwrap().push(digest);
+                Some(Redacted::new("fixture-attested-bearer".to_owned()))
             }),
+        );
+        listed.resolving_to_itself(&mut client);
+        let server = tokio::spawn(listed.answer_once());
+        let body = br#"{"input":"summarize the thread"}"#;
+
+        let response = client
+            .send(json_request(
+                "POST",
+                &format!("https://{authority}/v1/subagents/kimi-k3.1-pro"),
+                body,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, 200);
+        let (parts, received) = server.await.unwrap();
+        assert_eq!(parts.method, http::Method::POST);
+        assert_eq!(parts.uri.path(), "/v1/subagents/kimi-k3.1-pro");
+        assert_eq!(
+            parts
+                .headers
+                .get_all("authorization")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["Bearer fixture-attested-bearer"]
+        );
+        assert_eq!(received, body);
+        assert_eq!(
+            *digests.lock().unwrap(),
+            [Some(<[u8; 32]>::from(Sha256::digest(body)))]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attested_post_outside_its_segment_prefix_is_refused_before_signing() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let authority = "control.example.test";
+        let signed = Arc::new(AtomicUsize::new(0));
+        let minted = Arc::clone(&signed);
+        let issue: super::AssertionIssuer = Arc::new(move |_, _, _| {
+            minted.fetch_add(1, Ordering::Relaxed);
+            Some(Redacted::new("fixture-attested-bearer".to_owned()))
+        });
+        for path in [
+            "/v1/subagents-other/kimi",
+            "/v1/subagent",
+            "/v1",
+            "/v2/subagents/kimi",
+        ] {
+            let mut client =
+                attested_post_client(authority, HttpHostCeilings::default(), Arc::clone(&issue));
+            client.resolved.insert(
+                format!("{authority}:443"),
+                vec![address("93.184.216.34", 443)],
+            );
+            let error = client
+                .send(json_request(
+                    "POST",
+                    &format!("https://{authority}{path}"),
+                    br#"{"input":"summarize the thread"}"#,
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Denied, "{path}");
+        }
+        assert_eq!(signed.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn an_attested_post_refused_by_http2_is_sent_exactly_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let listed = ListedLoopback::bind("127.0.0.1:0").await.unwrap();
+        let authority = listed.authority.clone();
+        let mut client =
+            attested_post_client(&authority, listed.ceilings.clone(), fixture_bearer());
+        listed.resolving_to_itself(&mut client);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(listed.refuse_every_stream(Arc::clone(&attempts)));
+
+        client
+            .send(json_request(
+                "POST",
+                &format!("https://{authority}/v1/subagents/kimi"),
+                br#"{"input":"summarize the thread"}"#,
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    async fn a_listed_loopback_answers(listed: ListedLoopback) {
+        let uri = format!("https://{}/v1/agent", listed.authority);
+        let mut client = BufferedHttpClient::authorized(
+            grant(listed.authority.clone(), "GET"),
+            listed.ceilings.clone(),
+            Duration::from_secs(5),
         )
         .unwrap();
-        let bodies = [
-            br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
-            br#"{"set":{"progressDetail":"off"}}"#,
-        ];
-        for (index, body) in bodies.into_iter().enumerate() {
-            let evaluated_by_policy = Arc::clone(&evaluated);
-            let mut client = BufferedHttpClient::authorized_with_secret_credential(
-                grant(authority.to_owned(), "PATCH"),
-                secret.clone(),
-                credential.clone(),
-                HttpHostCeilings::default(),
+        listed.resolving_to_itself(&mut client);
+        let server = tokio::spawn(listed.answer_once());
+        let response = client
+            .send(Request {
+                method: "GET".to_owned(),
+                uri,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(server.await.unwrap().0.uri.path(), "/v1/agent");
+    }
+
+    #[tokio::test]
+    async fn a_listed_https_authority_reaches_ipv4_and_ipv6_loopback() {
+        a_listed_loopback_answers(ListedLoopback::bind("127.0.0.1:0").await.unwrap()).await;
+        if let Some(listed) = ListedLoopback::bind("[::1]:0").await {
+            a_listed_loopback_answers(listed).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_https_needs_a_listed_authority_and_an_answer_with_no_public_address() {
+        let authority = "localhost:8443";
+        let listed = HttpHostCeilings {
+            non_public_https: std::sync::Arc::new(vec![
+                super::NonPublicHttpsAuthority::new(authority).unwrap(),
+            ]),
+            ..HttpHostCeilings::default()
+        };
+        let loopback = address("127.0.0.1", 8443);
+        let public = address("93.184.216.34", 8443);
+        let beyond_the_dialed_sixteen = (1..=16)
+            .map(|last| SocketAddr::from(([127, 0, 0, last], 8443)))
+            .chain([public])
+            .collect::<Vec<_>>();
+        for (label, ceilings, answer) in [
+            ("unlisted", HttpHostCeilings::default(), vec![loopback]),
+            ("mixed", listed.clone(), vec![loopback, public]),
+            ("seventeenth", listed, beyond_the_dialed_sixteen),
+        ] {
+            let mut client = BufferedHttpClient::authorized(
+                grant(authority.to_owned(), "GET"),
+                ceilings,
                 Duration::from_secs(5),
             )
-            .unwrap()
-            .with_request_authorizer(Arc::new(move |facts| {
-                assert_eq!(facts.body.as_deref(), Some(body));
-                assert_eq!(facts.content_type.as_deref(), Some("application/json"));
-                evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { false })
-            }));
+            .unwrap();
+            client.resolved.insert(authority.to_owned(), answer);
             let error = client
                 .send(Request {
-                    method: "PATCH".to_owned(),
-                    uri: format!("https://{authority}/v1/settings"),
-                    headers: vec![Header {
-                        name: "content-type".to_owned(),
-                        value: b"application/json".to_vec(),
-                    }],
-                    body: body.to_vec(),
+                    method: "GET".to_owned(),
+                    uri: format!("https://{authority}/v1/agent"),
+                    headers: Vec::new(),
+                    body: Vec::new(),
                 })
                 .await
                 .unwrap_err();
-            assert_eq!(error.code, ErrorCode::Denied);
-            assert_eq!(evaluated.load(Ordering::Relaxed), index);
-            assert_eq!(signed.load(Ordering::Relaxed), 0);
+            assert_eq!(error.code, ErrorCode::Denied, "{label}");
         }
     }
 
