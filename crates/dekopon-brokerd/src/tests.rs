@@ -3828,6 +3828,36 @@ async fn check_reads_binding_shapes_and_refuses_a_swap_target_without_one_bindin
 }
 
 #[tokio::test]
+async fn check_refuses_an_empty_secret_map_with_the_problem_boot_reports() {
+    use super::{BrokerdError, Mode, SecretMapError};
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.path().join("broker.yaml");
+    let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm")).unwrap();
+    write_owner_only(&root.path().join("cli-probe.wasm"), &component);
+    write_owner_only(&root.path().join("policies.cedar"), POLICIES.as_bytes());
+    write_owner_only(
+        &root.path().join("secrets.yaml"),
+        b"apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: test\nsecrets: []\n",
+    );
+    let mut document = attested_document(current_uid());
+    document["secretMapPath"] = json!("secrets.yaml");
+    write_config(&path, &document);
+    let report = super::check(&path, None, None).await;
+    let [BrokerdError::Secrets(SecretMapError::Validation { problems: checked })] =
+        report.problems.as_slice()
+    else {
+        panic!("{report:?}");
+    };
+    let (_, booted) = candidate_or_refusal(&path, Mode::Boot).await;
+    assert!(
+        booted.problems.iter().any(|problem| matches!(problem,
+            BrokerdError::Secrets(SecretMapError::Validation { problems }) if problems == checked)),
+        "{booted:?}"
+    );
+}
+
+#[tokio::test]
 async fn check_and_boot_refuse_request_shapes_from_the_same_policy_file() {
     use super::{BrokerdError, Mode};
     use dekopon_broker::PolicyBuildError;
