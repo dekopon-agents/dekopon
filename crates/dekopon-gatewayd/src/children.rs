@@ -152,7 +152,6 @@ impl Children {
             .await
             .map_err(failed)?
             .with_identifiers(parent.origin.identifiers.clone())
-            .with_progress(Arc::clone(&parent.origin.progress), calls.clone())
             .with_cancel_signal(signal.clone())
             .with_call_watch(Watch::new(
                 Arc::clone(&self.calls),
@@ -267,9 +266,7 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{
-        CallStart, CallWatch as _, IdSequence, ProgressEvent, ProgressSink, ToolOutcome,
-    };
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
@@ -615,17 +612,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[derive(Default)]
-    pub(crate) struct Progress {
-        events: Mutex<Vec<ProgressEvent>>,
-    }
-
-    impl ProgressSink for Progress {
-        fn emit(&self, event: ProgressEvent) {
-            self.events.lock().push(event);
-        }
-    }
-
     pub(crate) fn task(task: &str) -> Task {
         Task {
             task: task.to_owned(),
@@ -645,7 +631,6 @@ pub(crate) mod tests {
         pub(crate) children: Arc<Children>,
         pub(crate) script: Arc<Script>,
         pub(crate) metering: Arc<Metering>,
-        progress: Arc<Progress>,
         owner: Arc<Owner>,
         broker: Broker,
         routes: Arc<RoutingTable>,
@@ -679,7 +664,6 @@ pub(crate) mod tests {
                 children,
                 script,
                 metering,
-                progress: Arc::new(Progress::default()),
                 owner,
                 broker,
                 routes: routes().await,
@@ -711,7 +695,6 @@ pub(crate) mod tests {
                 identifiers: identifiers.clone(),
                 route: route(&self.routes, claim.agent.as_str()),
                 routes: Arc::clone(&self.routes),
-                progress: Arc::clone(&self.progress) as Arc<dyn ProgressSink>,
             });
             let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
                 invocation: &invocation,
@@ -1023,36 +1006,6 @@ pub(crate) mod tests {
         );
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
         assert_eq!(admitted.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_childs_broker_commands_report_progress_to_the_parent_turns_sink() {
-        let fixture = Fixture::new(false, Vec::new(), 1).await;
-
-        let answer = fixture
-            .writer(Duration::from_secs(60), task("[probe]"))
-            .await;
-
-        assert_eq!(answer.unwrap(), "child answer");
-        let events = fixture.progress.events.lock();
-        assert!(
-            matches!(
-                events.as_slice(),
-                [
-                    ProgressEvent::ToolStarted {
-                        word: started,
-                        calls_max: 8,
-                        ..
-                    },
-                    ProgressEvent::ToolFinished {
-                        word: finished,
-                        outcome: ToolOutcome::Succeeded,
-                        ..
-                    },
-                ] if started.as_str() == "probe" && finished.as_str() == "probe"
-            ),
-            "{events:?}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
