@@ -81,11 +81,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         return usage("the body must be {\"task\": string, \"input\": string}");
     };
     let scope = assertion.scope;
-    let Some(parent) = state
-        .calls
-        .parent(&scope.invocation)
-        .filter(|parent| parent.answers(&scope))
-    else {
+    let Some(parent) = state.calls.parent(&scope) else {
         return text(StatusCode::NOT_FOUND, "no parent call".to_owned());
     };
     let span = tracing::info_span!(

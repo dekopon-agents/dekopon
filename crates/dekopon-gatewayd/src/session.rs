@@ -3415,10 +3415,9 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if let Some(watch) = turn_calls
-        .as_ref()
-        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route))
-    {
+    if let Some(watch) = turn_calls.as_ref().and_then(|turn_calls| {
+        turn_calls.watch(&message.message_id, &identifiers, route, &progress_sink)
+    }) {
         leg = leg.with_call_watch(watch);
     }
     if let Some(anchor) = Anchor::for_job(message, route) {

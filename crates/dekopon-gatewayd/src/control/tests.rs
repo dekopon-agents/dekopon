@@ -860,7 +860,29 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
         subject: "drn:slack:user:t0123abc:u0other".parse().unwrap(),
         ..writer_scope.clone()
     };
-    for scope in [unregistered, other_principal, other_subject] {
+    let other_agent = Scope {
+        agent: "reviewer".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_transport = Scope {
+        transport: "elsewhere".parse().unwrap(),
+        ..writer_scope.clone()
+    };
+    let other_conversation = Scope {
+        conversation: Conversation {
+            id: "elsewhere".to_owned(),
+            ..writer_scope.conversation.clone()
+        },
+        ..writer_scope.clone()
+    };
+    for scope in [
+        unregistered,
+        other_principal,
+        other_subject,
+        other_agent,
+        other_transport,
+        other_conversation,
+    ] {
         assert_eq!(
             subagents.spawn(scope, "local-qwen", "say hi").await,
             (404, "no parent call".to_owned())

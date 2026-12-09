@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use dekopon_agent::{CallStart, CallWatch, IdSequence};
+use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, gateway_control::Scope};
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::TreeContext;
@@ -13,12 +13,17 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct LiveCalls {
-    calls: Mutex<HashMap<InvocationId, Arc<ParentCall>>>,
+    calls: Mutex<HashMap<InvocationId, Vec<Arc<ParentCall>>>>,
 }
 
 impl LiveCalls {
-    pub(crate) fn parent(&self, invocation: &InvocationId) -> Option<Arc<ParentCall>> {
-        self.calls.lock().get(invocation).cloned()
+    pub(crate) fn parent(&self, scope: &Scope) -> Option<Arc<ParentCall>> {
+        self.calls
+            .lock()
+            .get(&scope.invocation)?
+            .iter()
+            .find(|call| call.answers(scope))
+            .cloned()
     }
 }
 
@@ -26,6 +31,7 @@ pub(crate) struct Origin {
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
     pub(crate) routes: Arc<RoutingTable>,
+    pub(crate) progress: Arc<dyn ProgressSink>,
 }
 
 pub(crate) struct ParentCall {
@@ -37,7 +43,7 @@ pub(crate) struct ParentCall {
 }
 
 impl ParentCall {
-    pub(crate) fn answers(&self, scope: &Scope) -> bool {
+    fn answers(&self, scope: &Scope) -> bool {
         let Scope {
             principal,
             subject,
@@ -72,19 +78,23 @@ impl Watch {
 impl CallWatch for Watch {
     fn begin(&self, call: CallStart<'_>) -> Box<dyn Send> {
         let invocation = call.invocation.clone();
-        self.calls.calls.lock().insert(
-            invocation.clone(),
-            Arc::new(ParentCall {
-                claim: call.claim.cloned(),
-                principal: call.principal.cloned(),
-                gate: call.gate.cloned(),
-                tree: call.tree.clone(),
-                origin: Arc::clone(&self.origin),
-            }),
-        );
+        let entry = Arc::new(ParentCall {
+            claim: call.claim.cloned(),
+            principal: call.principal.cloned(),
+            gate: call.gate.cloned(),
+            tree: call.tree.clone(),
+            origin: Arc::clone(&self.origin),
+        });
+        self.calls
+            .calls
+            .lock()
+            .entry(invocation.clone())
+            .or_default()
+            .push(Arc::clone(&entry));
         Box::new(Registered {
             calls: Arc::clone(&self.calls),
             invocation,
+            entry,
         })
     }
 }
@@ -92,11 +102,18 @@ impl CallWatch for Watch {
 struct Registered {
     calls: Arc<LiveCalls>,
     invocation: InvocationId,
+    entry: Arc<ParentCall>,
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.calls.calls.lock().remove(&self.invocation);
+        let mut calls = self.calls.calls.lock();
+        if let Some(entries) = calls.get_mut(&self.invocation) {
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+            if entries.is_empty() {
+                calls.remove(&self.invocation);
+            }
+        }
     }
 }
 
@@ -116,6 +133,7 @@ impl TurnCalls {
         message: &MessageId,
         identifiers: &IdSequence,
         route: &BoundRoute,
+        progress: &Arc<dyn ProgressSink>,
     ) -> Option<Arc<dyn CallWatch>> {
         match message {
             MessageId::Follow(..) => None,
@@ -128,6 +146,7 @@ impl TurnCalls {
                     identifiers: identifiers.clone(),
                     route: route.clone(),
                     routes: Arc::clone(&self.routes),
+                    progress: Arc::clone(progress),
                 }),
             )),
         }
@@ -147,7 +166,11 @@ mod tests {
     use dekopon_test_support::{BrokerFixture, next_broker_reply};
 
     use super::*;
-    use crate::children::tests::{claim, direct, route, routes};
+    use crate::children::tests::{Progress, claim, direct, route, routes, scope_of};
+
+    fn progress() -> Arc<dyn ProgressSink> {
+        Arc::new(Progress::default())
+    }
 
     struct Observed {
         live: Arc<LiveCalls>,
@@ -161,6 +184,12 @@ mod tests {
         let directory = crate::tests::temporary();
         let live = Arc::new(LiveCalls::default());
         let seen = Arc::new(Mutex::new(None));
+        let claim = claim(
+            "writer",
+            ChatTransportKind::Local,
+            direct("second"),
+            Some(ConversationLevel::Thread),
+        );
         let mut replies = VecDeque::from([
             (
                 ResponseEnvelope::chat_capabilities(
@@ -184,9 +213,10 @@ mod tests {
         let broker = BrokerFixture::scripted(directory.path(), {
             let live = Arc::clone(&live);
             let seen = Arc::clone(&seen);
+            let claim = claim.clone();
             move |request, _| {
                 if let BrokerRequest::Run { invocation, .. } = &request.request {
-                    *seen.lock() = live.parent(invocation);
+                    *seen.lock() = live.parent(&scope_of(&claim, "speaker", invocation));
                 }
                 next_broker_reply(request, &mut replies)
             }
@@ -195,14 +225,13 @@ mod tests {
         let route = route(&routes, "writer");
         let identifiers = IdSequence::for_session();
         let watch = TurnCalls::new(Arc::clone(&live), routes)
-            .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+            .watch(
+                &MessageId::Native("m1".to_owned()),
+                &identifiers,
+                &route,
+                &progress(),
+            )
             .unwrap();
-        let claim = claim(
-            "writer",
-            ChatTransportKind::Local,
-            direct("second"),
-            Some(ConversationLevel::Thread),
-        );
         let leg = BrokerLeg::connect(
             BrokerClient::new(
                 broker.socket(),
@@ -299,20 +328,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calls_sharing_an_id_are_each_found_by_their_scope_and_end_only_themselves() {
+        let routes = routes().await;
+        let live = Arc::new(LiveCalls::default());
+        let watch = TurnCalls::new(Arc::clone(&live), Arc::clone(&routes))
+            .watch(
+                &MessageId::Native("m1".to_owned()),
+                &IdSequence::for_session(),
+                &route(&routes, "writer"),
+                &progress(),
+            )
+            .unwrap();
+        let tree = TreeContext::new(
+            Limits::default(),
+            CallBudget::new(1),
+            ShellThreads::new(1, tokio::runtime::Handle::current()),
+        );
+        let invocation: InvocationId = "shared-trace-5".parse().unwrap();
+        let begin = |conversation: &str| {
+            let claim = claim(
+                "writer",
+                ChatTransportKind::Local,
+                direct(conversation),
+                None,
+            );
+            let registered = watch.begin(CallStart {
+                invocation: &invocation,
+                tree: &tree,
+                claim: Some(&claim),
+                principal: Some(&"alice".parse().unwrap()),
+                gate: None,
+            });
+            (scope_of(&claim, "alice", &invocation), registered)
+        };
+        let found = |scope: &Scope| {
+            live.parent(scope).and_then(|call| {
+                call.claim
+                    .as_ref()
+                    .and_then(|claim| claim.scope.as_ref())
+                    .map(|chat| chat.conversation.id.clone())
+            })
+        };
+
+        let (first, first_registered) = begin("first-thread");
+        let (second, second_registered) = begin("second-thread");
+        assert_eq!(found(&first).as_deref(), Some("first-thread"));
+        assert_eq!(found(&second).as_deref(), Some("second-thread"));
+        drop(second_registered);
+        assert_eq!(found(&first).as_deref(), Some("first-thread"));
+        assert_eq!(found(&second), None);
+        drop(first_registered);
+        assert!(live.calls.lock().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_follow_triggered_turn_attaches_no_call_watch() {
         let routes = routes().await;
         let route = route(&routes, "writer");
         let calls = TurnCalls::new(Arc::new(LiveCalls::default()), routes);
         let identifiers = IdSequence::for_session();
+        let progress = progress();
 
         assert!(
             calls
-                .watch(&MessageId::Follow("m1".to_owned(), 7), &identifiers, &route)
+                .watch(
+                    &MessageId::Follow("m1".to_owned(), 7),
+                    &identifiers,
+                    &route,
+                    &progress
+                )
                 .is_none()
         );
         assert!(
             calls
-                .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+                .watch(
+                    &MessageId::Native("m1".to_owned()),
+                    &identifiers,
+                    &route,
+                    &progress
+                )
                 .is_some()
         );
     }

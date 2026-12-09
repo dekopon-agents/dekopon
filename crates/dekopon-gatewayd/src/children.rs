@@ -147,17 +147,18 @@ impl Children {
         if let Some(gate) = &parent.gate {
             client.set_send_gate(gate.clone());
         }
+        let calls = parent.tree.calls().clone();
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(parent.origin.identifiers.clone())
+            .with_progress(Arc::clone(&parent.origin.progress), calls.clone())
             .with_cancel_signal(signal.clone())
             .with_call_watch(Watch::new(
                 Arc::clone(&self.calls),
                 Arc::clone(&parent.origin),
             ));
         let route = &parent.origin.route;
-        let calls = parent.tree.calls().clone();
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
             max_capability_calls: calls.maximum(),
@@ -266,12 +267,14 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_agent::{
+        CallStart, CallWatch as _, IdSequence, ProgressEvent, ProgressSink, ToolOutcome,
+    };
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
         Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
         ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, SendDecision, SendGate,
-        Trigger,
+        Trigger, gateway_control::Scope,
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -374,7 +377,7 @@ pub(crate) mod tests {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
                 Ok(AssistantTurn::new(
-                    Some("é".repeat(40_000)),
+                    Some("€".repeat(30_000)),
                     Vec::new(),
                     usage,
                 ))
@@ -595,6 +598,34 @@ pub(crate) mod tests {
         )
     }
 
+    pub(crate) fn scope_of(
+        claim: &Attestation,
+        principal: &str,
+        invocation: &InvocationId,
+    ) -> Scope {
+        let chat = claim.scope.as_ref().unwrap();
+        Scope {
+            principal: principal.parse().unwrap(),
+            subject: claim.subjects.name().clone(),
+            agent: claim.agent.clone(),
+            transport: chat.transport.clone(),
+            transport_kind: Some(chat.kind),
+            conversation: chat.conversation.clone(),
+            invocation: invocation.clone(),
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Progress {
+        events: Mutex<Vec<ProgressEvent>>,
+    }
+
+    impl ProgressSink for Progress {
+        fn emit(&self, event: ProgressEvent) {
+            self.events.lock().push(event);
+        }
+    }
+
     pub(crate) fn task(task: &str) -> Task {
         Task {
             task: task.to_owned(),
@@ -605,6 +636,7 @@ pub(crate) mod tests {
     pub(crate) struct Parent {
         pub(crate) invocation: InvocationId,
         pub(crate) identifiers: IdSequence,
+        scope: Scope,
         _registered: Box<dyn Send>,
     }
 
@@ -613,6 +645,7 @@ pub(crate) mod tests {
         pub(crate) children: Arc<Children>,
         pub(crate) script: Arc<Script>,
         pub(crate) metering: Arc<Metering>,
+        progress: Arc<Progress>,
         owner: Arc<Owner>,
         broker: Broker,
         routes: Arc<RoutingTable>,
@@ -646,6 +679,7 @@ pub(crate) mod tests {
                 children,
                 script,
                 metering,
+                progress: Arc::new(Progress::default()),
                 owner,
                 broker,
                 routes: routes().await,
@@ -677,6 +711,7 @@ pub(crate) mod tests {
                 identifiers: identifiers.clone(),
                 route: route(&self.routes, claim.agent.as_str()),
                 routes: Arc::clone(&self.routes),
+                progress: Arc::clone(&self.progress) as Arc<dyn ProgressSink>,
             });
             let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
                 invocation: &invocation,
@@ -686,6 +721,7 @@ pub(crate) mod tests {
                 gate,
             });
             Parent {
+                scope: scope_of(claim, "alice", &invocation),
                 invocation,
                 identifiers,
                 _registered: registered,
@@ -693,7 +729,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn call(&self, parent: &Parent) -> Arc<ParentCall> {
-            self.live.parent(&parent.invocation).unwrap()
+            self.live.parent(&parent.scope).unwrap()
         }
 
         async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {
@@ -990,6 +1026,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_childs_broker_commands_report_progress_to_the_parent_turns_sink() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("[probe]"))
+            .await;
+
+        assert_eq!(answer.unwrap(), "child answer");
+        let events = fixture.progress.events.lock();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ProgressEvent::ToolStarted {
+                        word: started,
+                        calls_max: 8,
+                        ..
+                    },
+                    ProgressEvent::ToolFinished {
+                        word: finished,
+                        outcome: ToolOutcome::Succeeded,
+                        ..
+                    },
+                ] if started.as_str() == "probe" && finished.as_str() == "probe"
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_oversized_answer_is_cut_at_a_character_boundary_inside_the_limit() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
 
@@ -1000,8 +1066,8 @@ pub(crate) mod tests {
 
         assert!(answer.len() <= ANSWER_LIMIT);
         let kept = answer.strip_suffix(ANSWER_CUT).unwrap();
-        assert!(kept.len() > ANSWER_LIMIT - ANSWER_CUT.len() - 'é'.len_utf8());
-        assert!(kept.chars().all(|character| character == 'é'));
+        assert!(kept.len() > ANSWER_LIMIT - ANSWER_CUT.len() - '€'.len_utf8());
+        assert!(kept.chars().all(|character| character == '€'));
     }
 
     #[tokio::test(flavor = "multi_thread")]
