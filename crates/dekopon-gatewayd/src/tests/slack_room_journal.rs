@@ -1406,7 +1406,7 @@ async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_ho
     let stable = second_stable.expect("a stable system breakpoint");
     assert_eq!(*third_stable, Some(stable));
     assert_eq!(third[..stable], second[..stable]);
-    let history = second.len() - 1;
+    let history = second.len() - 2;
     assert!(second[..history].join("").contains("A1-QUESTION"));
     assert_ne!(third[..history], second[..history]);
     // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
