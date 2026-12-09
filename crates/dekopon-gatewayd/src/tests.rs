@@ -23673,7 +23673,7 @@ async fn a_journal_less_session_offers_no_memory_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
+async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
     struct Upload;
     impl AssetFetcher for Upload {
         fn fetch(
@@ -23746,12 +23746,12 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
         fs::read_dir(asset_dir.path().join("blobs"))
             .unwrap()
             .count(),
-        0
+        1
     );
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(asset_dir.path().join("index.json")).unwrap()).unwrap();
-    assert!(index["bindings"].as_array().unwrap().is_empty());
-    assert!(
+    assert_eq!(index["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(
         runner
             .journal
             .as_ref()
@@ -23766,7 +23766,8 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
             )
             .unwrap()
             .assets
-            .is_empty()
+            .len(),
+        1
     );
 }
 
