@@ -1,4 +1,5 @@
 mod settings;
+mod subagents;
 
 use std::{
     future::pending,
@@ -14,19 +15,21 @@ use axum::{
     extract::State,
     http::{Method, Request, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse as _, Response},
-    routing::get,
+    routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_broker_protocol::gateway_control::{
     AgentInspection, INSPECT_OPERATION, INSPECT_PATH, Refusal, RequestBody, SETTINGS_PATH,
-    VerifiedAssertion, Verifier,
+    SUBAGENTS_PATH, VerifiedAssertion, Verifier,
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::task::JoinSet;
 
-use crate::{gateway::CurrentGeneration, store::DurableStore};
+use crate::{
+    calls::LiveCalls, children::Children, gateway::CurrentGeneration, store::DurableStore,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -96,6 +99,7 @@ impl ResolvedControl {
         self,
         generation: CurrentGeneration,
         durable: Option<Arc<DurableStore>>,
+        (calls, children): (Arc<LiveCalls>, Arc<Children>),
         tasks: &mut JoinSet<()>,
     ) -> Result<(), ListenError> {
         let listener =
@@ -104,6 +108,7 @@ impl ResolvedControl {
             generation,
             Verifier::new(self.issuer, self.audience, self.key),
             durable,
+            (calls, children),
         );
         tasks.spawn(listener.serve(app, 16, pending()));
         Ok(())
@@ -122,6 +127,7 @@ pub fn openapi() -> serde_json::Value {
         },
         "paths": {
             (SETTINGS_PATH): settings_openapi(),
+            (format!("{SUBAGENTS_PATH}/{{model}}")): subagents::openapi(),
             (INSPECT_PATH): {
                 "get": {
                     "operationId": "inspectAgent",
@@ -196,14 +202,21 @@ fn router(
     generation: CurrentGeneration,
     verifier: Verifier,
     durable: Option<Arc<DurableStore>>,
+    (calls, children): (Arc<LiveCalls>, Arc<Children>),
 ) -> Router {
     Router::new()
         .route(INSPECT_PATH, get(inspect))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
+        .route(
+            &format!("{SUBAGENTS_PATH}/{{model}}"),
+            post(subagents::spawn),
+        )
         .with_state(Arc::new(Control {
             generation,
             verifier,
             durable,
+            calls,
+            children,
         }))
 }
 
@@ -211,6 +224,8 @@ struct Control {
     generation: CurrentGeneration,
     verifier: Verifier,
     durable: Option<Arc<DurableStore>>,
+    calls: Arc<LiveCalls>,
+    children: Arc<Children>,
 }
 
 fn clock() -> Result<Duration, StatusCode> {

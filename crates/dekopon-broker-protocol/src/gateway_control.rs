@@ -11,6 +11,9 @@ pub const SETTINGS_PATH: &str = "/v1/settings";
 pub const SETTINGS_READ_OPERATION: &str = "settings.read";
 pub const SETTINGS_PATCH_OPERATION: &str = "settings.patch";
 pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
+pub const SUBAGENTS_PATH: &str = "/v1/subagents";
+pub const SPAWN_OPERATION: &str = "agent.spawn";
+pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
 
 const PROTECTED_HEADER: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6ImRla29wb24tY29udHJvbCtqd3QifQ";

@@ -1,0 +1,201 @@
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse as _, Response},
+};
+use dekopon_broker_protocol::{
+    TraceParent,
+    gateway_control::{
+        Refusal, RequestBody, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH,
+    },
+};
+use dekopon_core::strict_json;
+use sha2::{Digest as _, Sha256};
+use tracing::Instrument as _;
+
+use crate::children::{ChildRefusal, Task};
+
+use super::{Control, Refused, clock, refuse, verify};
+
+const MODEL_NAME_BYTES: usize = 64;
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Spawn {
+    task: String,
+    input: String,
+}
+
+pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let assertion = match verify(&state, &request, SPAWN_OPERATION, RequestBody::Sha256) {
+        Ok(assertion) => assertion,
+        Err(status) => return status.into_response(),
+    };
+    let Some(expected_body) = assertion.body_sha256 else {
+        return refuse(Refused::Assertion(Refusal::DigestMissing)).into_response();
+    };
+    let model = request
+        .uri()
+        .path()
+        .strip_prefix(SUBAGENTS_PATH)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|segment| named(segment))
+        .map(str::to_owned);
+    let trace_parent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<TraceParent>().ok());
+    let Ok(now) = clock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let remaining = Duration::from_secs(assertion.expires_at).saturating_sub(now);
+    let bytes = match tokio::time::timeout(
+        remaining,
+        axum::body::to_bytes(request.into_body(), SUBAGENT_MAX_REQUEST_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_error)) => return usage("the request body is too large"),
+        Err(_elapsed) => return refuse(Refused::Assertion(Refusal::Expired)).into_response(),
+    };
+    match clock() {
+        Ok(now) if now.as_secs() < assertion.expires_at => {}
+        Ok(_) => return refuse(Refused::Assertion(Refusal::Expired)).into_response(),
+        Err(status) => return status.into_response(),
+    }
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected_body {
+        return refuse(Refused::DigestMismatch).into_response();
+    }
+    let Some(model) = model else {
+        return text(StatusCode::NOT_FOUND, "unknown model".to_owned());
+    };
+    let Some(Spawn { task, input }) = strict_json::object(&bytes)
+        .ok()
+        .and_then(|fields| serde_json::from_value(serde_json::Value::Object(fields)).ok())
+    else {
+        return usage("the body must be {\"task\": string, \"input\": string}");
+    };
+    let scope = assertion.scope;
+    let Some(parent) = state.calls.parent(&scope) else {
+        return text(StatusCode::NOT_FOUND, "no parent call".to_owned());
+    };
+    let span = tracing::info_span!(
+        "gateway.subagent",
+        subagent.model = %model,
+        subagent.parent_invocation = %scope.invocation,
+        subagent.outcome = tracing::field::Empty,
+    );
+    if let Some(trace_parent) = trace_parent
+        && let Err(error) = dekopon_telemetry::parent_remote(
+            &span,
+            dekopon_telemetry::TraceContextParts {
+                trace_id: trace_parent.trace_id(),
+                span_id: trace_parent.parent_id(),
+                flags: trace_parent.flags(),
+            },
+        )
+    {
+        tracing::debug!(
+            event = "gateway_subagent_trace_parent_ignored",
+            error = %error,
+            "gateway.subagent.trace.parent.ignored"
+        );
+    }
+    let outcome = state
+        .children
+        .run(parent, &model, Task { task, input })
+        .instrument(span.clone())
+        .await;
+    span.record("subagent.outcome", outcome_name(&outcome));
+    match outcome {
+        Ok(answer) => text(StatusCode::OK, answer),
+        Err(ChildRefusal::UnknownModel) => text(StatusCode::NOT_FOUND, "unknown model".to_owned()),
+        Err(ChildRefusal::UnbudgetedModel) => {
+            text(StatusCode::CONFLICT, format!("unbudgeted model {model}"))
+        }
+        Err(ChildRefusal::Busy) => text(StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
+        Err(ChildRefusal::OverBudget(refusal)) => {
+            text(StatusCode::BAD_GATEWAY, refusal.to_string())
+        }
+        Err(ChildRefusal::Failed(line)) => text(StatusCode::BAD_GATEWAY, line),
+        Err(ChildRefusal::Cancelled) => text(StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
+        Err(ChildRefusal::Deadline(after)) => text(
+            StatusCode::GATEWAY_TIMEOUT,
+            format!("deadline after {} s", after.as_secs()),
+        ),
+    }
+}
+
+fn named(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    segment.len() <= MODEL_NAME_BYTES
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
+    match outcome {
+        Ok(_) => "answer",
+        Err(ChildRefusal::UnknownModel) => "unknown-model",
+        Err(ChildRefusal::UnbudgetedModel) => "unbudgeted-model",
+        Err(ChildRefusal::Busy) => "busy",
+        Err(ChildRefusal::OverBudget(_)) => "over-budget",
+        Err(ChildRefusal::Deadline(_)) => "deadline",
+        Err(ChildRefusal::Cancelled) => "cancelled",
+        Err(ChildRefusal::Failed(_)) => "failed",
+    }
+}
+
+fn usage(reason: &'static str) -> Response {
+    text(StatusCode::BAD_REQUEST, reason.to_owned())
+}
+
+fn text(status: StatusCode, body: String) -> Response {
+    (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+}
+
+pub(super) fn openapi() -> serde_json::Value {
+    let plain = |description: &str| {
+        serde_json::json!({
+            "description": description,
+            "content": {"text/plain": {"schema": {"type": "string"}}}
+        })
+    };
+    serde_json::json!({
+        "post": {
+            "operationId": "spawnSubagent",
+            "summary": "Run a child model loop under the calling turn's live broker call",
+            "security": [{"brokerAssertion": []}],
+            "parameters": [{
+                "name": "model",
+                "in": "path",
+                "required": true,
+                "schema": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$", "maxLength": MODEL_NAME_BYTES}
+            }],
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": super::inline_schema::<Spawn>()}}
+            },
+            "responses": {
+                "200": plain("The child's final answer"),
+                "400": plain("The request body is too large or not a task and input"),
+                "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                "404": plain("unknown model, or no parent call for the assertion's invocation"),
+                "409": plain("The model is outside the root agent's budgets"),
+                "429": plain("No thread is free for the child"),
+                "502": plain("The child ended without an answer"),
+                "504": plain("The child reached its deadline"),
+                "503": {"description": "The verifier clock is unavailable"}
+            }
+        }
+    })
+}
