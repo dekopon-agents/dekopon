@@ -3514,7 +3514,8 @@ mod tests {
                 | Item::Steer(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
-                | Item::Asset(_) => None,
+                | Item::Asset(_)
+                | Item::Step => None,
             })
             .collect()
     }
@@ -3539,7 +3540,8 @@ mod tests {
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
                     | Item::Exchange(_)
-                    | Item::Asset(_) => false,
+                    | Item::Asset(_)
+                    | Item::Step => false,
                 })
                 .count(),
             1
@@ -3551,7 +3553,8 @@ mod tests {
             | Item::Steer(_)
             | Item::Reasoning(_)
             | Item::Exchange(_)
-            | Item::Asset(_) => true,
+            | Item::Asset(_)
+            | Item::Step => true,
         }));
         assert!(!ConversationTurn::from_captured(captured, None).is_answered());
     }

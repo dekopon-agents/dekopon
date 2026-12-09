@@ -140,7 +140,7 @@ impl OpenRouterClient {
                     messages.push(RouterMessage::Native {
                         role: "assistant",
                         content: turn.content.as_deref(),
-                        tool_calls: &native.calls,
+                        tool_calls: &turn.tool_calls,
                         reasoning_details: &native.reasoning,
                     });
                 } else {
@@ -474,8 +474,8 @@ enum RouterMessage<'a> {
     Native {
         role: &'static str,
         content: Option<&'a str>,
-        #[serde(skip_serializing_if = "<[Value]>::is_empty")]
-        tool_calls: &'a [Value],
+        #[serde(skip_serializing_if = "<[ModelToolCall]>::is_empty")]
+        tool_calls: &'a [ModelToolCall],
         #[serde(skip_serializing_if = "<[Value]>::is_empty")]
         reasoning_details: &'a [Value],
     },
@@ -483,7 +483,6 @@ enum RouterMessage<'a> {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Replay {
-    calls: Vec<Value>,
     reasoning: Vec<Value>,
 }
 
@@ -567,6 +566,7 @@ struct Delta {
 
 struct RouterStream {
     content: String,
+    calls: Vec<Value>,
     replay: Replay,
     response_id: Option<String>,
     model: Option<String>,
@@ -622,8 +622,8 @@ impl RouterStream {
     fn new() -> Self {
         Self {
             content: String::new(),
+            calls: Vec::new(),
             replay: Replay {
-                calls: Vec::new(),
                 reasoning: Vec::new(),
             },
             response_id: None,
@@ -698,19 +698,14 @@ impl RouterStream {
                 )?;
             }
             for item in delta.tool_calls.unwrap_or_default() {
-                merge_tool(
-                    &mut self.replay.calls,
-                    &mut self.call_positions,
-                    item,
-                    secrets,
-                )?;
+                merge_tool(&mut self.calls, &mut self.call_positions, item, secrets)?;
             }
         }
         Ok(())
     }
 
     fn finish(
-        mut self,
+        self,
         identity: &ModelKey,
         secrets: DiagnosticSecrets<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
@@ -728,10 +723,9 @@ impl RouterStream {
         if !self.choices_seen {
             return Err(ProtocolFailure::NoChoices.into());
         }
-        let mut calls = Vec::with_capacity(self.replay.calls.len());
-        let mut kept = Vec::with_capacity(self.replay.calls.len());
+        let mut calls = Vec::with_capacity(self.calls.len());
         let mut skipped = 0_u64;
-        for mut value in std::mem::take(&mut self.replay.calls) {
+        for mut value in self.calls {
             let object = value
                 .as_object_mut()
                 .ok_or_else(|| protocol("tool call must be an object", secrets))?;
@@ -741,13 +735,11 @@ impl RouterStream {
                 .into_model(secrets)?
             {
                 calls.push(call);
-                kept.push(value);
             } else {
                 skipped += 1;
             }
         }
         span.record("tool_call.skipped", skipped);
-        self.replay.calls = kept;
         Ok(complete_turn(
             (!self.content.is_empty()).then_some(self.content),
             calls,

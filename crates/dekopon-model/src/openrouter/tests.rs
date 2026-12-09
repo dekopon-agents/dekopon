@@ -266,10 +266,9 @@ fn indexed_merges_preserve_first_seen_order_and_unindexed_reasoning() {
         ]
     );
     assert_eq!(
-        replay
-            .calls
+        turn.tool_calls
             .iter()
-            .map(|call| call["id"].as_str().unwrap())
+            .map(|call| call.id.as_str())
             .collect::<Vec<_>>(),
         ["nine", "two"]
     );
@@ -1223,7 +1222,6 @@ async fn a_turn_of_only_unknown_tool_items_completes_empty_and_counts_the_skip()
         .unwrap();
     assert!(turn.content.is_none());
     assert!(turn.tool_calls.is_empty());
-    assert!(turn.openrouter_replay().unwrap().calls.is_empty());
     assert_eq!(trace.field("tool_call.skipped").as_deref(), Some("2"));
     trace.assert_exchange("openrouter", "chat-completions");
 }

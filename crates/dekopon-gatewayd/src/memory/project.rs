@@ -159,7 +159,8 @@ fn tool_lines(head: &Head) -> String {
             | Field::Plain { .. }
             | Field::Opaque { .. }
             | Field::CallId
-            | Field::RejectedTool => {}
+            | Field::RejectedTool
+            | Field::Step => {}
         }
     }
     lines
@@ -246,6 +247,7 @@ fn replayed_text(field: &Field, model: &ModelKey) -> bool {
         | Field::Opaque { .. }
         | Field::CallId
         | Field::RejectedTool
+        | Field::Step
         | Field::Arguments { .. }
         | Field::Result { .. } => false,
     }
@@ -256,7 +258,11 @@ fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, Jo
         .body_at
         .checked_add(span.rel_offset)
         .ok_or(JournalError::Corrupt)?;
-    escaped_text(file, offset, span.len, usize::MAX).map(ModelMessage::system)
+    whole(file, offset, span.len).map(ModelMessage::system)
+}
+
+fn whole(file: &File, offset: u64, len: u64) -> Result<String, JournalError> {
+    escaped_text(file, offset, len, usize::MAX)
 }
 
 fn asset_positions(
@@ -308,6 +314,7 @@ fn native(
                     out.push(instruction(file, head, first)?);
                 }
             }
+            Field::Step => step.flush(&mut out, model),
             Field::User { .. } | Field::Steer { .. } => {
                 step.flush(&mut out, model);
                 let text = slice(file, head, first.rel_offset, first.len)?;
@@ -363,10 +370,8 @@ fn native(
                         .checked_add(span.rel_offset)
                         .ok_or(JournalError::Corrupt)?;
                     match &span.field {
-                        Field::CallId => id = Some(escaped_text(file, offset, span.len, 1024)?),
-                        Field::RejectedTool => {
-                            name = Some(escaped_text(file, offset, span.len, 1024)?);
-                        }
+                        Field::CallId => id = Some(whole(file, offset, span.len)?),
+                        Field::RejectedTool => name = Some(whole(file, offset, span.len)?),
                         Field::Arguments {
                             tool,
                             original_bytes,
@@ -404,7 +409,8 @@ fn native(
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
                         | Field::Plain { .. }
-                        | Field::Opaque { .. } => return Err(JournalError::Corrupt),
+                        | Field::Opaque { .. }
+                        | Field::Step => return Err(JournalError::Corrupt),
                     }
                 }
                 let (Some(id), Some(name), Some(arguments), Some(text)) =
