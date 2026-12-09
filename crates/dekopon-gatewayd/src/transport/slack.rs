@@ -6635,15 +6635,26 @@ mod driver_tests {
             "{lookup:?}"
         );
 
-        let slow = lineage_mock_with(source_row("1699999999.940050"), |method| {
+        let gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
+        let held = Arc::clone(&gate);
+        let slow = lineage_mock_with(source_row("1699999999.940050"), move |method| {
             (method == "/api/conversations.replies").then(|| {
-                std::thread::sleep(Duration::from_secs(2));
+                let (open, opened) = &*held;
+                // Only the deadline can end the listing; the held answer frees its worker meanwhile.
+                tokio::task::block_in_place(|| {
+                    let mut open = open.lock();
+                    if !*open {
+                        opened.wait_for(&mut open, Duration::from_secs(30));
+                    }
+                });
                 (200, json!({"ok": true, "messages": []}))
             })
         });
-        let lookup = look_up(&slow, tokio::time::Instant::now() + Duration::from_secs(1))
+        let lookup = look_up(&slow, tokio::time::Instant::now() + Duration::from_secs(2))
             .await
             .unwrap();
+        *gate.0.lock() = true;
+        gate.1.notify_all();
         let MoveLookup::Moved(moved) = lookup else {
             panic!("the source was confirmed before the deadline: {lookup:?}");
         };
