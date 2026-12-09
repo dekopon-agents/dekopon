@@ -30,7 +30,7 @@ fn speaker(index: usize, text: &str) -> InboundMessage {
 }
 
 fn shared_route() -> BoundRoute {
-    let mut route = persistent_route(model_config(), shared_window());
+    let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
     route
 }
@@ -373,15 +373,13 @@ fn github_transport_never_steers_even_with_a_native_message_id_on_a_mapped_route
 }
 
 #[test]
-fn private_scope_and_direct_messages_keep_other_senders_as_followups() {
-    for private in [true, false] {
+fn direct_messages_keep_other_senders_as_followups_and_threads_take_their_steers() {
+    for direct in [true, false] {
         let gate = SessionGate::new(1);
-        let mut route = shared_route();
+        let route = shared_route();
         let mut first = speaker(9, "first");
         let mut second = speaker(8, "second");
-        if private {
-            route.memory = MemoryPolicy::Persistent(window());
-        } else {
+        if direct {
             first.conversation.kind = ConversationKind::DirectMessage;
             second.conversation.kind = ConversationKind::DirectMessage;
         }
@@ -392,12 +390,14 @@ fn private_scope_and_direct_messages_keep_other_senders_as_followups() {
             panic!("first admitted")
         };
         gate.resolve_mapping(&key, &admission.cancellation(), true);
-        assert!(matches!(
-            gate.admit(&route, second, Dispositions::new(Vec::new())),
-            Admit::Queued
-        ));
-        assert!(gate.take_steers(&key).is_empty());
-        assert!(admission.next_or_release().is_some());
+        let admitted = gate.admit(&route, second, Dispositions::new(Vec::new()));
+        if direct {
+            assert!(matches!(admitted, Admit::Queued));
+            assert!(gate.take_steers(&key).is_empty());
+            assert!(admission.next_or_release().is_some());
+        } else {
+            assert!(matches!(admitted, Admit::Steered(_)));
+        }
     }
 }
 

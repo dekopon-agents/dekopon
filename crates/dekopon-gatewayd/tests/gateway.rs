@@ -129,11 +129,10 @@ fn gateway_config_with(
     directory: &Path,
     uid: u32,
     model_endpoint: &str,
-    conversation_scope: Option<&str>,
     progress_detail: &str,
     stream: bool,
 ) -> Value {
-    let mut config = json!({
+    json!({
         "apiVersion": dekopon_gatewayd::CONFIG_API_VERSION,
         "catalogPath": directory.join("dekopon.yaml"),
         "broker": {
@@ -174,12 +173,7 @@ fn gateway_config_with(
         }],
         "sessions": {"maxConcurrent": 2},
         "shutdownGraceMs": 30_000
-    });
-    if let Some(scope) = conversation_scope {
-        config["routes"][0]["conversation"] = json!({"kind": "any"});
-        config["routes"][0]["memory"]["scope"] = json!(scope);
-    }
-    config
+    })
 }
 
 fn bash_tool_call(id: &str, script: &str) -> Value {
@@ -464,7 +458,15 @@ async fn wait_for_socket<T: std::fmt::Debug>(path: &Path, task: &mut tokio::task
 }
 
 fn ask(socket: &Path, subject: &str, text: &str) -> String {
-    let lines = ask_lines(socket, subject, text);
+    ask_in(socket, None, subject, text)
+}
+
+fn ask_in(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str) -> String {
+    let mut request = json!({"subject": subject, "text": text});
+    if let Some(conversation) = conversation {
+        request["conversation"] = conversation.clone();
+    }
+    let lines = request_lines(socket, &request);
     lines
         .last()
         .and_then(|line| line["reply"].as_str())
@@ -472,9 +474,9 @@ fn ask(socket: &Path, subject: &str, text: &str) -> String {
         .to_owned()
 }
 
-fn ask_when_idle(socket: &Path, subject: &str, text: &str) -> String {
+fn ask_when_idle(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str) -> String {
     for _ in 0..3_000 {
-        let reply = ask(socket, subject, text);
+        let reply = ask_in(socket, conversation, subject, text);
         if reply != "Hands full with another request. Try me again in a moment." {
             return reply;
         }
@@ -680,18 +682,17 @@ impl Fixture {
 }
 
 async fn boot(responses: Vec<Value>) -> Fixture {
-    boot_in_with_scope(temporary(), responses, None, "plain", true).await
+    boot_in(temporary(), responses, "plain", true).await
 }
 
 async fn boot_progress(responses: Vec<Value>) -> Fixture {
-    boot_in_with_scope(temporary(), responses, None, "plain", false).await
+    boot_in(temporary(), responses, "plain", false).await
 }
 
 async fn boot_ticking(responses: Vec<Value>, keep_alive: Value, model_delay: Duration) -> Fixture {
     boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         false,
         &Timing {
@@ -708,7 +709,6 @@ async fn boot_held(responses: Vec<Value>, hold: &ModelHold) -> Fixture {
     boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         true,
         &Timing {
@@ -723,7 +723,6 @@ async fn boot_streaming(responses: Vec<Value>, first_delta: &ModelHold) -> Fixtu
     boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         true,
         &Timing {
@@ -735,16 +734,19 @@ async fn boot_streaming(responses: Vec<Value>, first_delta: &ModelHold) -> Fixtu
 }
 
 async fn boot_rendering(responses: Vec<Value>, progress_detail: &str) -> Fixture {
-    boot_in_with_scope(temporary(), responses, None, progress_detail, false).await
+    boot_in(temporary(), responses, progress_detail, false).await
 }
 
-async fn boot_shared(responses: Vec<Value>) -> Fixture {
-    boot_in_with_scope(
+async fn boot_any_kind(responses: Vec<Value>) -> Fixture {
+    boot_with(
         temporary(),
         responses,
-        Some("sharedConversation"),
         "plain",
         true,
+        &Timing {
+            route_conversation: Some(json!({"kind": "any"})),
+            ..Timing::default()
+        },
     )
     .await
 }
@@ -798,6 +800,7 @@ struct Timing {
     #[cfg(feature = "fauxlack")]
     fauxlack_memory: bool,
     jobs: bool,
+    route_conversation: Option<Value>,
     grant_progress: Option<bool>,
     route_seen_only: bool,
     keep_alive: Option<Value>,
@@ -807,17 +810,15 @@ struct Timing {
     first_delta_hold: Option<ModelHold>,
 }
 
-async fn boot_in_with_scope(
+async fn boot_in(
     directory: tempfile::TempDir,
     responses: Vec<Value>,
-    conversation_scope: Option<&str>,
     progress_detail: &str,
     stream: bool,
 ) -> Fixture {
     boot_with(
         directory,
         responses,
-        conversation_scope,
         progress_detail,
         stream,
         &Timing::default(),
@@ -928,7 +929,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
 async fn boot_with(
     directory: tempfile::TempDir,
     responses: Vec<Value>,
-    conversation_scope: Option<&str>,
     progress_detail: &str,
     stream: bool,
     timing: &Timing,
@@ -979,14 +979,10 @@ async fn boot_with(
         timing.first_delta_hold.clone(),
     );
     let gateway_path = directory.path().join("dekopon-gatewayd.json");
-    let mut config = gateway_config_with(
-        directory.path(),
-        uid,
-        &endpoint,
-        conversation_scope,
-        progress_detail,
-        stream,
-    );
+    let mut config = gateway_config_with(directory.path(), uid, &endpoint, progress_detail, stream);
+    if let Some(conversation) = &timing.route_conversation {
+        config["routes"][0]["conversation"] = conversation.clone();
+    }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
     }
@@ -1111,7 +1107,6 @@ async fn an_unsent_gateway_job_leg_survives_a_broker_restart_and_a_fresh_connect
             final_answer("The job finished."),
             final_answer("Fresh connection succeeded."),
         ],
-        None,
         "plain",
         true,
         &Timing {
@@ -1286,7 +1281,7 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
         .expect("the first request completes");
     assert_eq!(first, "Two things broke.");
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(&socket, MAPPED_SUBJECT, "and the second one?")
+        ask_when_idle(&socket, None, MAPPED_SUBJECT, "and the second one?")
     })
     .await
     .expect("the follow-up completes");
@@ -1331,9 +1326,9 @@ async fn a_persistent_route_answers_a_follow_up_with_the_exchange_before_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn explicit_shared_scope_replays_attributed_history_across_two_principals() {
+async fn a_thread_replays_attributed_history_across_two_principals() {
     let audit = Audit::exclusive().await;
-    let fixture = boot_shared(vec![
+    let fixture = boot_any_kind(vec![
         final_answer("Two things broke."),
         bash_tool_call(
             "shared-participant-probe",
@@ -1343,15 +1338,24 @@ async fn explicit_shared_scope_replays_attributed_history_across_two_principals(
     ])
     .await;
 
+    let thread = json!({"kind": "thread", "id": "dev-thread"});
     let socket = fixture.socket();
     let asked = socket.clone();
-    let first = tokio::task::spawn_blocking(move || ask(&asked, MAPPED_SUBJECT, "what broke?"))
-        .await
-        .expect("the first participant's request completes");
+    let first_thread = thread.clone();
+    let first = tokio::task::spawn_blocking(move || {
+        ask_in(&asked, Some(&first_thread), MAPPED_SUBJECT, "what broke?")
+    })
+    .await
+    .expect("the first participant's request completes");
     assert_eq!(first, "Two things broke.");
 
     let second = tokio::task::spawn_blocking(move || {
-        ask_when_idle(&socket, OTHER_MAPPED_SUBJECT, "and the second one?")
+        ask_when_idle(
+            &socket,
+            Some(&thread),
+            OTHER_MAPPED_SUBJECT,
+            "and the second one?",
+        )
     })
     .await
     .expect("the second participant's request completes");
@@ -1452,11 +1456,14 @@ async fn an_unmapped_subject_is_refused_before_a_model_is_ever_asked() {
 }
 
 fn ask_lines(socket: &Path, subject: &str, text: &str) -> Vec<Value> {
+    request_lines(socket, &json!({"subject": subject, "text": text}))
+}
+
+fn request_lines(socket: &Path, request: &Value) -> Vec<Value> {
     let mut stream = UnixStream::connect(socket).expect("development socket accepts a caller");
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .expect("read timeout configures");
-    let request = json!({"subject": subject, "text": text}).to_string();
     writeln!(stream, "{request}").expect("request writes");
     stream.flush().expect("request flushes");
     read_lines(stream, |value| value.get("reply").is_some())
@@ -1630,7 +1637,6 @@ async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_a
                 bash_tool_call("note", "chat-progress 'Checking the sources' --eta 30"),
                 final_answer("Done."),
             ],
-            None,
             "off",
             false,
             &Timing {
@@ -1823,7 +1829,6 @@ async fn route_only_seen_reaches_the_local_steer_frame() {
     let fixture = boot_with(
         temporary(),
         vec![final_answer("discarded"), final_answer("finished")],
-        None,
         "plain",
         false,
         &Timing {

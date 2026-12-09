@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     asset::{AssetAccess, AssetFence, AssetStore},
-    config::{MemoryLevel, MemoryScope, RecallSource},
+    config::{MemoryLevel, RecallSource},
     conversation::ConversationKey,
     memory::{
         project::{ProjectionInput, project},
@@ -41,7 +41,6 @@ fn grant() -> GrantDigest {
 
 fn window() -> MemoryWindow {
     MemoryWindow {
-        scope: MemoryScope::PrivateConversation,
         level: MemoryLevel::Thread,
         idle_timeout: Duration::from_secs(300),
         limits: HistoryLimits {

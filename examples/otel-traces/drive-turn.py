@@ -2,7 +2,7 @@
 """Real daemon fixture; only the OpenAI-compatible model is a loopback stand-in.
 
 Configuration, policy, bash response and local request follow
-crates/dekopon-gatewayd/tests/gateway.rs broker_config/gateway_config/ask/boot_in_with_scope.
+crates/dekopon-gatewayd/tests/gateway.rs broker_config/gateway_config/ask/boot_in.
 """
 import http.server
 import json

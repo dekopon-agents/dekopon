@@ -73,14 +73,14 @@ The file reaches the summary model without the replying model asking. The descri
 text that replays to everyone the history replays to, never carries the file's name or platform
 locator, and is evicted with its record.
 
-## Scope: who the history replays to
+## Who the history replays to
 
-`scope: privateConversation` gives each authenticated sender their own history in a
-conversation. `sharedConversation` drops the sender: everyone in that one group DM, channel or
-thread shares it, and one participant's earlier prompt and answer replay to all of them. It is never
-cross-agent or cross-conversation memory.
+A direct message's history is its sender's. Everyone in a group DM, channel or thread shares that
+conversation's one history, so one participant's earlier prompt and answer replay to all of them; a
+person who wants a private history DMs the agent. It is never cross-agent or cross-conversation
+memory.
 
-`level` decides how a shared-journal Slack group DM splits that history. `thread`, the default,
+`level` decides how a journal-recall Slack group DM splits that history. `thread`, the default,
 keeps one history per thread; a top-level post starts its own. `channel` shares one recall window
 across the group DM's threads, so one thread's turn can shift what every other thread's next request
 recalls and make that prefix ineligible for the provider's prompt cache. Other threads already keep

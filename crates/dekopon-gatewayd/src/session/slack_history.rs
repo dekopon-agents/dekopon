@@ -5,7 +5,6 @@ pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
         && matches!(
             route.memory,
             MemoryPolicy::Persistent(MemoryWindow {
-                scope: MemoryScope::SharedConversation,
                 recall: RecallSource::Journal,
                 ..
             })
@@ -286,7 +285,7 @@ pub(super) async fn visible_at_move(
             return None;
         }
     };
-    let names = recall.names(&moved.messages, window.scope, deadline).await;
+    let names = recall.names(&moved.messages, deadline).await;
     let header = "[gateway: earlier messages visible in this Slack group when membership changed]";
     let mut bytes = header.len();
     let mut lines = Vec::new();

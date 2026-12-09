@@ -125,21 +125,12 @@ pub(super) enum Mapping {
 }
 
 impl Mapping {
-    pub(super) fn for_turn(route: &BoundRoute, message: &InboundMessage) -> Self {
-        let shared = match route.memory {
-            MemoryPolicy::OneShot => true,
-            MemoryPolicy::Persistent(window) => match window.scope {
-                MemoryScope::SharedConversation => true,
-                MemoryScope::PrivateConversation => false,
-            },
+    pub(super) fn for_turn(message: &InboundMessage) -> Self {
+        let channel_or_thread = match message.conversation.kind {
+            ConversationKind::Channel | ConversationKind::Thread => true,
+            ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => false,
         };
-        if shared
-            && match message.conversation.kind {
-                ConversationKind::Channel | ConversationKind::Thread => true,
-                ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => false,
-            }
-            && chat_transport(message)
-        {
+        if channel_or_thread && chat_transport(message) {
             Self::Pending
         } else {
             Self::Unmapped

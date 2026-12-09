@@ -327,7 +327,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
     let models = InterruptibleModel::new([answer("a1"), answer("a2")]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
     let driver = Arc::new(RecordingDriver::default());
-    let route = persistent_route(model_config(), shared_window());
+    let route = persistent_route(model_config(), window());
     let mut first = message("A's input");
     first.receive_span = tracing::info_span!(target: "dekopon_gatewayd::tests", "holder_receipt");
     first.constituents = vec![first.receive_span.clone()];

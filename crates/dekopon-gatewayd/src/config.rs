@@ -902,14 +902,6 @@ const fn default_max_capability_calls() -> u32 {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum MemoryScope {
-    #[default]
-    PrivateConversation,
-    SharedConversation,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub enum MemoryLevel {
     #[default]
     Thread,
@@ -926,8 +918,8 @@ pub enum MemoryLevel {
 pub enum MemoryConfig {
     OneShot {},
     Persistent {
-        #[serde(default)]
-        scope: MemoryScope,
+        #[serde(default, rename = "scope", deserialize_with = "refuse_scope")]
+        _retired_scope: (),
         #[serde(default)]
         level: MemoryLevel,
         #[serde(default = "default_idle_timeout_ms")]
@@ -962,7 +954,7 @@ pub enum RecallSource {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self::Persistent {
-            scope: MemoryScope::default(),
+            _retired_scope: (),
             level: MemoryLevel::default(),
             idle_timeout_ms: default_idle_timeout_ms(),
             max_turns: default_conversation_max_turns(),
@@ -1069,7 +1061,6 @@ fn github_events_present<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryWindow {
-    pub scope: MemoryScope,
     pub level: MemoryLevel,
     pub idle_timeout: Duration,
     pub limits: HistoryLimits,
@@ -2827,17 +2818,6 @@ fn resolve_with_service(
             && matches!(
                 &route.memory,
                 MemoryConfig::Persistent {
-                    scope: MemoryScope::SharedConversation,
-                    ..
-                }
-            )
-        {
-            problems.push(ConfigProblem::SharedMemoryOnDmRoute { route: index });
-        }
-        if direct_message_only
-            && matches!(
-                &route.memory,
-                MemoryConfig::Persistent {
                     level: MemoryLevel::Channel,
                     ..
                 }
@@ -2906,7 +2886,7 @@ fn resolve_with_service(
         let memory = match route.memory {
             MemoryConfig::OneShot {} => MemoryPolicy::OneShot,
             MemoryConfig::Persistent {
-                scope,
+                _retired_scope: (),
                 level,
                 idle_timeout_ms,
                 max_turns,
@@ -3005,7 +2985,6 @@ fn resolve_with_service(
                     RecallSource::None | RecallSource::Journal => {}
                 }
                 MemoryPolicy::Persistent(MemoryWindow {
-                    scope,
                     level,
                     idle_timeout: Duration::from_millis(idle_timeout_ms),
                     limits: HistoryLimits {
@@ -3798,10 +3777,6 @@ pub enum ConfigProblem {
     )]
     IdFormRouteSubject { route: usize },
     #[error(
-        "routes[{route}]: `memory.scope: sharedConversation` on a `kind: [directMessage]` route shares nothing; the direct message already is the subject"
-    )]
-    SharedMemoryOnDmRoute { route: usize },
-    #[error(
         "routes[{route}]: `memory.level: channel` on a `kind: [directMessage]` route can never take effect; it only pools the threads of a group direct message"
     )]
     ChannelLevelOnDmRoute { route: usize },
@@ -3895,6 +3870,12 @@ fn refuse_inspection<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Er
 fn refuse_progress_notes<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(
         "route progressNotes was removed; register and grant gateway-actions.progress in Cedar",
+    ))
+}
+
+fn refuse_scope<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "memory.scope was removed: a direct message keeps its sender's history and every other conversation shares one; use memory.level to pool a group DM's threads",
     ))
 }
 
@@ -4852,6 +4833,24 @@ routes:
                 .to_string()
                 .contains("routes[0]: `memory.level: channel`")
         );
+    }
+
+    #[test]
+    fn a_route_that_sets_memory_scope_fails_and_names_memory_level() {
+        for scope in ["privateConversation", "sharedConversation"] {
+            let error = super::decode(
+                format!(
+                    "{PREAMBLE}transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\nroutes:\n  - transport: chat\n    conversation: {{ kind: any }}\n    agent: reviewer\n    memory: {{ mode: persistent, scope: {scope} }}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap_err();
+            let chain = dekopon_core::error_chain(&error);
+            assert!(
+                chain.contains("memory.scope was removed") && chain.contains("memory.level"),
+                "{scope}: {chain}"
+            );
+        }
     }
 
     #[test]

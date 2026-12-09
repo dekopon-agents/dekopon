@@ -71,12 +71,12 @@ probe can only read.
 - **Time.** One-shot inputs expire with the session. History survives until a window, idle timeout
   or retention limit drops it. Agent storage spans people and sessions. Instance storage spans
   one person's transports and sessions with that agent.
-- **Audience.** Shared scope replays dialogue across speakers. A Discord conversation outside a
-  thread spans its channel. In shared-journal Slack group DMs and invited private threads,
-  registered speakers also recall tool arguments and results obtained under others’ grants.
-  A group DM shares this per thread, or across threads under `memory.level: channel`.
-  Fresh calls use the current speaker’s authority. Slack supplies visible history across group DM
-  IDs.
+- **Audience.** Every conversation but a direct message replays dialogue across speakers. A Discord
+  conversation outside a thread spans its channel. In journal-recall Slack group DMs and invited or
+  followed private threads, registered speakers also recall tool arguments and results obtained
+  under others’ grants. A group DM shares this per thread, or across threads under
+  `memory.level: channel`. Fresh calls use the current speaker’s authority. Slack supplies visible
+  history across group DM IDs.
 - **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
   capability names, so tighter constraints alone preserve earlier results. Chat transcripts and
   telemetry retain their own copies.

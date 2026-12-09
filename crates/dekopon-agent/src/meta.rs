@@ -89,9 +89,9 @@ pub struct EffectiveCapabilityView {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum MemoryScopeView {
-    PrivateConversation,
-    SharedConversation,
+pub enum MemoryLevelView {
+    Thread,
+    Channel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -99,7 +99,7 @@ pub enum MemoryScopeView {
 pub enum MemoryConfigView {
     OneShot,
     Persistent {
-        scope: MemoryScopeView,
+        level: MemoryLevelView,
         idle_timeout_ms: u64,
         max_turns: usize,
         max_bytes: usize,
@@ -231,7 +231,7 @@ mod tests {
 
     use super::{
         AgentConfigView, EffectiveCapabilityView, MAX_AGENT_CONFIG_TOOL_BYTES, MemoryConfigView,
-        MemoryScopeView, SessionConfigView, SkillView,
+        MemoryLevelView, SessionConfigView, SkillView,
     };
 
     fn view(instructions: String) -> AgentConfigView {
@@ -244,7 +244,7 @@ mod tests {
                 max_steps: 8,
                 max_capability_calls: 16,
                 memory: MemoryConfigView::Persistent {
-                    scope: MemoryScopeView::PrivateConversation,
+                    level: MemoryLevelView::Thread,
                     idle_timeout_ms: 900_000,
                     max_turns: 12,
                     max_bytes: 65_536,
@@ -305,7 +305,7 @@ mod tests {
             value["session"]["memory"],
             serde_json::json!({
                 "mode": "persistent",
-                "scope": "privateConversation",
+                "level": "thread",
                 "idle_timeout_ms": 900_000,
                 "max_turns": 12,
                 "max_bytes": 65_536
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_inspection_is_mode_only_for_one_shot_and_names_shared_scope() {
+    fn conversation_inspection_is_mode_only_for_one_shot_and_names_the_level() {
         assert_eq!(
             serde_json::to_value(MemoryConfigView::OneShot).expect("view serializes"),
             serde_json::json!({"mode": "oneShot"}),
@@ -327,7 +327,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(MemoryConfigView::Persistent {
-                scope: MemoryScopeView::SharedConversation,
+                level: MemoryLevelView::Channel,
                 idle_timeout_ms: 1,
                 max_turns: 2,
                 max_bytes: 3,
@@ -335,7 +335,7 @@ mod tests {
             .expect("view serializes"),
             serde_json::json!({
                 "mode": "persistent",
-                "scope": "sharedConversation",
+                "level": "channel",
                 "idle_timeout_ms": 1,
                 "max_turns": 2,
                 "max_bytes": 3

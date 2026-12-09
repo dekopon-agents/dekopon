@@ -176,7 +176,6 @@ fn a_refused_env_file_stops_before_serving() {
             directory.path(),
             uid,
             "http://127.0.0.1:1/v1",
-            None,
             "off",
             false,
         ))
@@ -307,14 +306,8 @@ fn a_file_supplied_ca_path_is_not_echoed() {
         &directory.path().join("dekopon.yaml"),
         catalog_text().as_bytes(),
     );
-    let mut document = gateway_config_with(
-        directory.path(),
-        uid,
-        "http://127.0.0.1:1/v1",
-        None,
-        "off",
-        false,
-    );
+    let mut document =
+        gateway_config_with(directory.path(), uid, "http://127.0.0.1:1/v1", "off", false);
     document["telemetry"] = json!({
         "endpoint": "http://127.0.0.1:1",
         "serviceName": "dekopon-gatewayd-test",

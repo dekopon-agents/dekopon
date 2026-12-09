@@ -81,7 +81,6 @@ async fn boot_subscriptions(chat: &Fauxlack, responses: Vec<Value>, settings: Se
     let fixture = boot_with(
         temporary(),
         responses,
-        None,
         "plain",
         true,
         &Timing {
