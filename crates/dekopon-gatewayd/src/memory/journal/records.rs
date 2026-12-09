@@ -946,9 +946,10 @@ fn renumber(
                 AssetSideLine::Slot(line) => serde_json::to_vec(&SummaryLine {
                     s: SlotLine {
                         record: id,
-                        slot: match &line.slot {
-                            Slot::Running => Slot::Queued,
-                            slot => slot.clone(),
+                        slot: if matches!(line.slot, Slot::Running) {
+                            Slot::Queued
+                        } else {
+                            line.slot.clone()
                         },
                         ..line.clone()
                     },
