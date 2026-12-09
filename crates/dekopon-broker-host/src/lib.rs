@@ -28,7 +28,9 @@ use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
 };
-use dekopon_storage_host::{StorageEvidence, StorageGrant, StorageHost, StorageLimits};
+use dekopon_storage_host::{
+    StorageEvidence, StorageFailureClass, StorageGrant, StorageHost, StorageLimits,
+};
 pub use host::ProviderConflicts;
 use host::{
     CommandExport, CommandExportProblem, ConflictScan, EngineError, RUN_COMMAND_EXPORT,
@@ -126,6 +128,29 @@ impl HostCallRejection {
 }
 
 impl fmt::Display for HostCallRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageRejection {
+    Class(StorageFailureClass),
+    Disabled,
+    Interface,
+}
+
+impl StorageRejection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Class(class) => class.label(),
+            Self::Disabled => "disabled",
+            Self::Interface => "interface",
+        }
+    }
+}
+
+impl fmt::Display for StorageRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.label())
     }
@@ -2658,7 +2683,7 @@ pub enum BrokerHostError {
     StorageCallRejected {
         provider: ProviderId,
         capability: CapabilityId,
-        reason: &'static str,
+        reason: StorageRejection,
     },
     #[error("broker provider {provider} failed while invoking {capability}")]
     Invoke {

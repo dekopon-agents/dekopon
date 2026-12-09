@@ -859,7 +859,10 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 | Field::Assistant { .. }
                 | Field::Plain { .. } => text_first,
                 Field::Arguments { .. } | Field::Result { .. } => !text_first,
-                Field::Opaque { .. } | Field::CallId | Field::RejectedTool => false,
+                Field::Instruction { .. }
+                | Field::Opaque { .. }
+                | Field::CallId
+                | Field::RejectedTool => false,
             };
             if !selected || left == 0 {
                 continue;
@@ -889,7 +892,10 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                     len: span.len,
                 }
                 .prefix(left as u64)?,
-                Field::Opaque { .. } | Field::CallId | Field::RejectedTool => continue,
+                Field::Instruction { .. }
+                | Field::Opaque { .. }
+                | Field::CallId
+                | Field::RejectedTool => continue,
             };
             let bytes = text_bytes(&text);
             if bytes <= left {

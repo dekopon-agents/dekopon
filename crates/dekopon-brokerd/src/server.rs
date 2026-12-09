@@ -13,9 +13,9 @@ use dekopon_broker::{
 use dekopon_broker_host::{UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_OUTCOME_UNAUDITED, ERROR_STORAGE_IO,
-    ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError,
-    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
+    ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError, ProtocolVersion,
+    RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
@@ -302,21 +302,12 @@ fn observe_task(result: Result<Result<(), ConnectionError>, tokio::task::JoinErr
         dekopon_core::TaskOutcome::Completed => {}
         dekopon_core::TaskOutcome::Failed(error) => {
             let cause = dekopon_core::error_chain(&error);
-            match error.unaudited_outcome() {
-                Some(invocation) => tracing::error!(
-                    event = "broker_outcome_unaudited",
-                    category = error.category(),
-                    invocation.id = %invocation,
-                    error = %cause,
-                    "broker.outcome.unaudited"
-                ),
-                None => tracing::warn!(
-                    event = "broker_connection_failed",
-                    category = error.category(),
-                    error = %cause,
-                    "broker.connection.failed"
-                ),
-            }
+            tracing::warn!(
+                event = "broker_connection_failed",
+                category = error.category(),
+                error = %cause,
+                "broker.connection.failed"
+            );
         }
         failure @ (dekopon_core::TaskOutcome::Panicked | dekopon_core::TaskOutcome::Cancelled) => {
             tracing::error!(
@@ -1067,17 +1058,7 @@ async fn write_broker_failure(
     limits: FrameLimits,
     error: BrokerError,
 ) -> Result<(), ConnectionError> {
-    let (code, message, failure) = if let Some(invocation) = error.unaudited_outcome() {
-        let invocation = invocation.clone();
-        (
-            ERROR_OUTCOME_UNAUDITED,
-            "provider work may already have completed and its outcome was not audited",
-            ConnectionError::OutcomeUnaudited {
-                invocation,
-                source: error,
-            },
-        )
-    } else if let Some(code) = error.storage_failure_code() {
+    let (code, message) = if let Some(code) = error.storage_failure_code() {
         (
             code,
             if error.storage_namespace_reset() {
@@ -1085,20 +1066,18 @@ async fn write_broker_failure(
             } else {
                 "broker-owned provider storage failed before provider execution"
             },
-            ConnectionError::Broker { source: error },
         )
     } else {
         (
             ERROR_BROKER_UNAVAILABLE,
             "broker could not durably complete the request",
-            ConnectionError::Broker { source: error },
         )
     };
     stream
         .write_frame(&ResponseEnvelope::error(code, message), &[], limits)
         .await
         .map_err(ConnectionError::Write)?;
-    Err(failure)
+    Err(ConnectionError::Broker { source: error })
 }
 
 #[derive(Debug, Error)]
@@ -1110,12 +1089,6 @@ enum ConnectionError {
     },
     #[error("invalid request")]
     InvalidRequest,
-    #[error("broker could not audit the outcome of {invocation}")]
-    OutcomeUnaudited {
-        invocation: InvocationId,
-        #[source]
-        source: BrokerError,
-    },
     #[error("broker failed")]
     Broker {
         #[source]
@@ -1126,21 +1099,10 @@ enum ConnectionError {
 }
 
 impl ConnectionError {
-    const fn unaudited_outcome(&self) -> Option<&InvocationId> {
-        match self {
-            Self::OutcomeUnaudited { invocation, .. } => Some(invocation),
-            Self::PeerCredentials { .. }
-            | Self::InvalidRequest
-            | Self::Broker { .. }
-            | Self::Write(_) => None,
-        }
-    }
-
     const fn category(&self) -> &'static str {
         match self {
             Self::PeerCredentials { .. } => "peer-credentials",
             Self::InvalidRequest => "invalid-request",
-            Self::OutcomeUnaudited { .. } => "broker-outcome-unaudited",
             Self::Broker { .. } => "broker",
             Self::Write(_) => "response-write",
         }

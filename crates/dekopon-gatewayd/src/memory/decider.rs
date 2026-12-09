@@ -162,7 +162,8 @@ pub(crate) fn evidence(records: &[Head], now_ms: u64) -> Vec<Evidence> {
         .map(|head| {
             let outcome = head.header.spans.iter().find_map(|span| match span.field {
                 Field::Result { outcome, .. } => Some(outcome),
-                Field::User { .. }
+                Field::Instruction { .. }
+                | Field::User { .. }
                 | Field::Steer { .. }
                 | Field::Assistant { .. }
                 | Field::Plain { .. }

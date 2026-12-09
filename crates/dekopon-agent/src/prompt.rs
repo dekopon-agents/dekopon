@@ -724,15 +724,14 @@ where
         ReplyMode::Required => None,
         ReplyMode::Optional => Some(OPTIONAL_REPLY_INSTRUCTION),
         ReplyMode::QuietDigest => Some(
-            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions."
+            "This is a daily space digest. Verify the waiting items through granted reads. Post one concise threaded summary only for changed, nonempty items; otherwise call decline_chat_reply, including after read work. Name GitHub logins as plain text, never as chat mentions.",
         ),
         ReplyMode::QuietReview(_) => Some(
-            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed."
+            "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
-    }
-    .map(ModelMessage::system);
+    };
     let trailing = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(instruction);
+        messages.extend(instruction.map(ModelMessage::system));
         None
     } else {
         instruction
@@ -746,10 +745,13 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(trailing);
+    messages.extend(trailing.map(ModelMessage::system));
     messages.push(ModelMessage::user(prompt));
 
-    let mut record = RecordBuilder::new(recorded.unwrap_or(prompt), model.model_key(), capture_cap);
+    let mut record = match recorded {
+        Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
+        None => RecordBuilder::new(trailing, prompt, model.model_key(), capture_cap),
+    };
     let result = run_session(
         model,
         runtime,
@@ -3507,7 +3509,8 @@ mod tests {
             .iter()
             .filter_map(|item| match item {
                 Item::Exchange(exchange) => Some(exchange),
-                Item::User(_)
+                Item::Instruction(_)
+                | Item::User(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
@@ -3531,7 +3534,8 @@ mod tests {
                 .iter()
                 .filter(|item| match item {
                     Item::User(_) => true,
-                    Item::Steer(_)
+                    Item::Instruction(_)
+                    | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
                     | Item::Exchange(_)
@@ -3542,7 +3546,8 @@ mod tests {
         );
         assert!(captured.original.iter().all(|item| match item {
             Item::Assistant(_) => false,
-            Item::User(_)
+            Item::Instruction(_)
+            | Item::User(_)
             | Item::Steer(_)
             | Item::Reasoning(_)
             | Item::Exchange(_)

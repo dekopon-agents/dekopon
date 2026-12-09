@@ -92,7 +92,6 @@ impl SessionRefusal {
 pub const ERROR_INVALID_REQUEST: &str = "invalid-request";
 pub const ERROR_BROKER_UNAVAILABLE: &str = "broker-unavailable";
 
-pub const ERROR_OUTCOME_UNAUDITED: &str = "outcome-unaudited";
 pub const ERROR_STORAGE_QUOTA: &str = "storage-quota";
 pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
 pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
@@ -2545,7 +2544,6 @@ impl ClientError {
                 *phase == ExchangePhase::Response
                     || matches!(source, ProtocolError::Timeout | ProtocolError::Io { .. })
             }
-            Self::Remote { code, .. } => code == ERROR_OUTCOME_UNAUDITED,
             Self::UnexpectedResponse => true,
             _ => false,
         }

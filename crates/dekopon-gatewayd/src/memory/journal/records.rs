@@ -58,6 +58,9 @@ pub(crate) struct Span {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) enum Field {
+    Instruction {
+        original_bytes: u64,
+    },
     User {
         original_bytes: u64,
     },
@@ -304,6 +307,16 @@ impl<W: Write> BodyWriter<W> {
     }
     fn item(&mut self, index: u32, item: &Item) -> Result<(), JournalError> {
         match item {
+            Item::Instruction(text) => {
+                self.write_all(b"{\"instruction\":")?;
+                self.kept(
+                    index,
+                    Field::Instruction {
+                        original_bytes: text.original_bytes(),
+                    },
+                    text,
+                )?;
+            }
             Item::User(text) => {
                 self.write_all(b"{\"user\":")?;
                 self.kept(
@@ -1130,7 +1143,7 @@ pub(crate) fn record_text(
             .checked_add(span.rel_offset)
             .ok_or(JournalError::Corrupt)?;
         match &span.field {
-            Field::Opaque { .. } | Field::CallId => continue,
+            Field::Instruction { .. } | Field::Opaque { .. } | Field::CallId => continue,
             Field::RejectedTool => {
                 let mut name = Vec::new();
                 decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
@@ -1169,7 +1182,8 @@ pub(crate) fn record_text(
                     .iter()
                     .find_map(|other| match other.field {
                         Field::Result { outcome, .. } if other.item == span.item => Some(outcome),
-                        Field::User { .. }
+                        Field::Instruction { .. }
+                        | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
                         | Field::Plain { .. }

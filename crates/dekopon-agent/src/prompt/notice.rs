@@ -102,7 +102,7 @@ impl MemoryNotice {
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
-                    ReplaySource::RoomJournal => "Earlier Slack messages are conversation history. They contain participants' words and delivered replies and may be summarized. Earlier records may omit replies. Room history omits quoted forward text and reasoning. Tool calls and results stay with their original turns. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now. Answer the final user message marked [gateway: current Slack message]. Use earlier messages for context. Earlier tool requests belong to their original turns.\n",
+                    ReplaySource::RoomJournal => "Earlier Slack messages are conversation history. They contain participants' words and delivered replies and may be summarized. Earlier records may omit replies. Room history omits quoted forward text and reasoning. Tool calls and results stay with their original turns. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now. Answer the final user message. Use earlier messages for context. Earlier tool requests belong to their original turns. Slack journal entries are in processing order. Messages can arrive during an earlier turn. When recounting work, use the recorded tool outcomes and delivered replies. Do not infer when a tool ran relative to another person's message from journal order alone, or claim that work stopped without evidence.\n",
                     ReplaySource::Conversation => "Replayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\n",
                 }.into(),
             };
@@ -157,7 +157,7 @@ impl MemoryNotice {
         Some(notice)
     }
 
-    const MAX_BYTES: usize = 1280;
+    const MAX_BYTES: usize = 1536;
 
     fn ids(ids: &[String]) -> String {
         if ids.len() > 2 {

@@ -159,6 +159,17 @@ impl Entry<'_> {
                 delivered_reply,
             } => {
                 record.room_message = Some(message.clone());
+                record
+                    .original
+                    .extend(self.captured.original.iter().filter_map(|item| match item {
+                        Item::Instruction(text) => Some(Item::Instruction(text.clone())),
+                        Item::User(_)
+                        | Item::Steer(_)
+                        | Item::Assistant(_)
+                        | Item::Reasoning(_)
+                        | Item::Exchange(_)
+                        | Item::Asset(_) => None,
+                    }));
                 record.original.push(Item::User(text.clone()));
                 let mut steers = steers.iter();
                 for item in &self.captured.original {
@@ -169,7 +180,8 @@ impl Entry<'_> {
                         Item::Steer(_) => record
                             .original
                             .extend(steers.next().cloned().map(Item::Steer)),
-                        Item::User(_)
+                        Item::Instruction(_)
+                        | Item::User(_)
                         | Item::Assistant(_)
                         | Item::Reasoning(_)
                         | Item::Asset(_) => {}
@@ -191,14 +203,17 @@ impl Entry<'_> {
         for item in &self.captured.original {
             let arrivals = match item {
                 Item::User(_) | Item::Steer(_) => registrations.next(),
-                Item::Assistant(_) | Item::Reasoning(_) | Item::Exchange(_) | Item::Asset(_) => {
-                    None
-                }
+                Item::Instruction(_)
+                | Item::Assistant(_)
+                | Item::Reasoning(_)
+                | Item::Exchange(_)
+                | Item::Asset(_) => None,
             };
             let kept = !exchanges_only
                 || match item {
                     Item::Exchange(_) => true,
-                    Item::User(_)
+                    Item::Instruction(_)
+                    | Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)
                     | Item::Reasoning(_)
@@ -236,7 +251,8 @@ impl Entry<'_> {
         for (item, original) in record.original.iter().enumerate() {
             let number = match original {
                 Item::Asset(number) => *number,
-                Item::User(_)
+                Item::Instruction(_)
+                | Item::User(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
