@@ -45,7 +45,7 @@ pub use egress::{
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
-    ProviderCapability,
+    ProviderCapability, StorageRejection,
 };
 use dekopon_broker_protocol::gateway_control::{Scope, Signer};
 pub use dekopon_broker_protocol::{
@@ -71,7 +71,7 @@ use dekopon_policy::{
 };
 use dekopon_storage_host::{
     ContinuityPolicy, MemoryContinuity, PoolIsolation, RetentionPolicies, StorageEvidence,
-    StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
+    StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -5624,19 +5624,14 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
             | dekopon_broker_host::HostCallRejection::RandomEntropy
             | dekopon_broker_host::HostCallRejection::AssetCallRejected => reason.label(),
         },
-        BrokerHostError::StorageCallRejected {
-            reason: "quota", ..
-        } => "storage-quota",
-        BrokerHostError::StorageCallRejected {
-            reason: "timeout", ..
-        } => "storage-timeout",
-        BrokerHostError::StorageCallRejected {
-            reason: "corrupt", ..
-        } => "storage-corrupt",
-        BrokerHostError::StorageCallRejected {
-            reason: "denied", ..
-        } => "storage-io",
-        BrokerHostError::StorageCallRejected { .. } => "storage-io",
+        BrokerHostError::StorageCallRejected { reason, .. } => match reason {
+            StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
+            StorageRejection::Class(StorageFailureClass::Timeout) => "storage-timeout",
+            StorageRejection::Class(StorageFailureClass::Corrupt) => "storage-corrupt",
+            StorageRejection::Class(StorageFailureClass::Denied | StorageFailureClass::Io)
+            | StorageRejection::Disabled
+            | StorageRejection::Interface => "storage-io",
+        },
         BrokerHostError::Storage { source } => match source {
             dekopon_storage_host::StorageHostError::QuotaExceeded => "storage-quota",
             dekopon_storage_host::StorageHostError::Busy => "storage-busy",

@@ -11,7 +11,7 @@ use dekopon_storage_host::{
 };
 use wasmtime::component::{Resource, ResourceTable};
 
-use crate::{StoreState, bindings};
+use crate::{StorageRejection, StoreState, bindings};
 
 use bindings::dekopon::storage::{durable_files as durable, jsonl, workspace as ws};
 
@@ -52,12 +52,12 @@ pub(crate) enum StorageState {
     },
     Active {
         active: ActiveStorage,
-        violation: Option<&'static str>,
+        violation: Option<StorageRejection>,
         evidence: Option<StorageEvidence>,
     },
     Workspace {
         session: Option<Box<WorkspaceSession>>,
-        violation: Option<&'static str>,
+        violation: Option<StorageRejection>,
         evidence: Option<StorageEvidence>,
     },
 }
@@ -102,10 +102,10 @@ impl StorageState {
             Self::Active { .. } | Self::Workspace { .. } => false,
         }
     }
-    pub(crate) const fn violation(&self) -> Option<&'static str> {
+    pub(crate) const fn violation(&self) -> Option<StorageRejection> {
         match self {
             Self::Active { violation, .. } | Self::Workspace { violation, .. } => *violation,
-            Self::Disabled { attempted: true } => Some("disabled"),
+            Self::Disabled { attempted: true } => Some(StorageRejection::Disabled),
             Self::Disabled { attempted: false } => None,
         }
     }
@@ -121,7 +121,7 @@ impl StorageState {
                 return Err(StorageHostError::PermissionDenied);
             }
             Self::Workspace { violation, .. } => {
-                *violation = Some("interface");
+                *violation = Some(StorageRejection::Interface);
                 return Err(StorageHostError::PermissionDenied);
             }
             Self::Active { active, .. } => active,
@@ -145,7 +145,7 @@ impl StorageState {
             && terminal(error)
             && let Self::Active { violation, .. } = self
         {
-            *violation = Some(error.class().label());
+            *violation = Some(StorageRejection::Class(error.class()));
         }
         result
     }
@@ -237,7 +237,7 @@ impl StorageState {
                 return Err(ws_failure(path, ws::Failure::PermissionDenied));
             }
             Self::Active { violation, .. } | Self::Workspace { violation, .. } => {
-                *violation = Some("interface");
+                *violation = Some(StorageRejection::Interface);
                 return Err(ws_failure(path, ws::Failure::PermissionDenied));
             }
         };
@@ -252,7 +252,7 @@ impl StorageState {
         match charged {
             Ok(allowed) => Ok((session.pool(), allowed)),
             Err(error) => {
-                *violation = Some(error.class().label());
+                *violation = Some(StorageRejection::Class(error.class()));
                 Err(ws_failure(path, ws::Failure::Io))
             }
         }
@@ -1176,8 +1176,8 @@ mod workspace_tests {
 
     use super::{StorageState, Transaction, jsonl, ws};
     use crate::{
-        BrokerHostLimits, BrokerHostOptions, Runtime, StoreState, clock::ClockState,
-        http::HttpState, settings::SettingsState,
+        BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
+        clock::ClockState, http::HttpState, settings::SettingsState,
     };
     use ws::{Host as _, HostStagedFile as _};
 
@@ -1299,7 +1299,10 @@ mod workspace_tests {
                 .expect("host")
                 .is_err()
         );
-        assert_eq!(violated.storage.violation(), Some("interface"));
+        assert_eq!(
+            violated.storage.violation(),
+            Some(StorageRejection::Interface)
+        );
         violated.storage.finish(true).await.expect("finish");
         assert_eq!(fixture.read("f").await.as_deref(), Some(&b"old"[..]));
 

@@ -17,14 +17,16 @@ use std::{
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry,
     CommandRunOutcome, HARD_MAX_PROVIDER_COMPONENT_BYTES, HTTP_WIT, LockedProviderSource,
-    PROVIDER_WIT, STORAGE_WIT,
+    PROVIDER_WIT, STORAGE_WIT, StorageRejection,
 };
 use dekopon_capability::{
     AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation, StorageAccess,
     StorageConstraints, StorageInterface, StorageScope, broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, TraceId};
-use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
+use dekopon_storage_host::{
+    ContinuityPolicy, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
+};
 use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1894,7 +1896,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageInterface::DurableFiles,
             StorageAccess::ReadOnly,
             StorageLimits::default().max_host_calls_per_invocation,
-            "denied",
+            StorageRejection::Class(StorageFailureClass::Denied),
         ),
         (
             1,
@@ -1902,7 +1904,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageInterface::Jsonl,
             StorageAccess::ReadWrite,
             StorageLimits::default().max_host_calls_per_invocation,
-            "denied",
+            StorageRejection::Class(StorageFailureClass::Denied),
         ),
         (
             2,
@@ -1910,7 +1912,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
             StorageLimits::default().max_host_calls_per_invocation,
-            "quota",
+            StorageRejection::Class(StorageFailureClass::Quota),
         ),
         (
             3,
@@ -1918,7 +1920,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
             1,
-            "quota",
+            StorageRejection::Class(StorageFailureClass::Quota),
         ),
         (
             4,
@@ -1926,7 +1928,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageInterface::DurableFiles,
             StorageAccess::ReadWrite,
             StorageLimits::default().max_host_calls_per_invocation,
-            "quota",
+            StorageRejection::Class(StorageFailureClass::Quota),
         ),
     ] {
         let directory = tempfile::tempdir().expect("storage directory");

@@ -2354,6 +2354,46 @@ fn each_storage_host_error_maps_to_its_public_category() {
 }
 
 #[test]
+fn each_storage_rejection_maps_to_its_public_category() {
+    use dekopon_broker_host::StorageRejection;
+    use dekopon_storage_host::StorageFailureClass;
+
+    for (reason, expected) in [
+        (
+            StorageRejection::Class(StorageFailureClass::Quota),
+            "storage-quota",
+        ),
+        (
+            StorageRejection::Class(StorageFailureClass::Timeout),
+            "storage-timeout",
+        ),
+        (
+            StorageRejection::Class(StorageFailureClass::Corrupt),
+            "storage-corrupt",
+        ),
+        (
+            StorageRejection::Class(StorageFailureClass::Denied),
+            "storage-io",
+        ),
+        (
+            StorageRejection::Class(StorageFailureClass::Io),
+            "storage-io",
+        ),
+        (StorageRejection::Disabled, "storage-io"),
+        (StorageRejection::Interface, "storage-io"),
+    ] {
+        assert_eq!(
+            public_host_error(&BrokerHostError::StorageCallRejected {
+                provider: "storage-probe".parse().expect("provider"),
+                capability: "storage-probe.run".parse().expect("capability"),
+                reason,
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_rendered_evidence_value_is_absent_when_it_is_an_empty_list_or_null() {
     assert_eq!(super::rendered(&Vec::<String>::new()), None);
     assert_eq!(super::rendered(&None::<u8>), None);
