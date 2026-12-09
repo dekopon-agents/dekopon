@@ -9,13 +9,13 @@ block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 ## The journal and its summaries
 
 On a route that recalls from `sessions.journal`, the gateway appends one record per turn after the
-reply: the message as the model received it, with its gateway notices, time sample and reply-mode
-instruction, then the answer, reasoning, and every tool call with its result. A message that lists
-the conversation's files keeps the person's text and arrival markers instead. A Slack room record
-keeps authored text, delivered replies, tool calls with their results and gateway notices about the
-room's own turns, never reasoning or undelivered text; it keeps the message as sent only when the
-message carries no forwarded text and no file list. Records are plaintext files under the gateway's
-UID, with no encryption at rest, evicted whole by age and per-agent size.
+reply: the message as the model received it, with its gateway notices, time sample, memory notes and
+reply-mode instruction, then the answer, reasoning, and every tool call with its result. A message
+that lists the conversation's files keeps the person's text and arrival markers instead. A Slack
+room record keeps authored text, delivered replies, tool calls with their results and gateway
+notices about the room's own turns, never reasoning or undelivered text; it keeps the message as
+sent only when the message carries no forwarded text and no file list. Records are plaintext files
+under the gateway's UID, with no encryption at rest, evicted whole by age and per-agent size.
 
 A background engine then writes each record's summary parts through the route's model or
 `summaries.model`. Each part adds detail to those before it, so `summary-1` is a gist and the last
@@ -46,20 +46,24 @@ omitted and the model is told which, never silently lost.
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
 than the hot edge is byte-identical from one request to the next, and a summary that finishes late
 waits for the next repack rather than rewriting a record in place. A repack changes those bytes, and
-with a hot window of four or more turns the quarter of headroom means one never follows another.
+with a hot window of four or more turns the quarter of headroom means one never follows another. The
+memory notice before the history describes the route's replay and is the same on every turn. Notes
+about a turn's own memory sit just before its message and replay with that turn when it was recorded
+as sent and replays natively on OpenRouter; in a Slack room any later participant can receive them,
+whatever their grant.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
 models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job
 notice, file list or natively shown fetched file, replays its instruction, message and each tool
 step as sent. The next turn's first request then begins with that turn's last request, byte for
-byte, while the model, tools, leading system messages, memory notice and cache key stay the same, no
-repack, rung step or omission falls between the two turns, nothing in the earlier turn's record was
-cut to fit, and that last request was not a retry without reasoning. A Slack room keeps no
-reasoning, so a room turn with a tool step, or with forwarded text, replays in another shape and
-breaks that match. `explicitPrefix` moves its cache marker as history grows,
-which changes an earlier message's bytes, so it has no byte guarantee. Other backends replay the
-message with no byte guarantee and never replay the instruction. The per-conversation cache key is
-a routing hint, never isolation, and it lets the model provider link a conversation's turns.
+byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
+step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
+and that last request was not a retry without reasoning. A Slack room keeps no reasoning, so a room
+turn with a tool step, or with forwarded text, replays in another shape and breaks that match.
+`explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
+so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
+replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
+lets the model provider link a conversation's turns.
 
 ## Reading back and pinning
 

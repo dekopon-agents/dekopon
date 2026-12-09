@@ -1633,6 +1633,127 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
     assert_each_turn_starts_with_the_last(&requests[2..]);
 }
 
+fn before_the_message(request: &WireRequest) -> (usize, Value) {
+    let at = request.messages.len() - 2;
+    (
+        at,
+        serde_json::from_str(request.messages[at].get()).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_first_turn() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let driver = Arc::new(RecordingDriver::default());
+    for text in ["FIRST", "SECOND"] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["done"; 2]);
+    assert_each_turn_starts_with_the_last(&wire_requests(server));
+
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let mut runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let (mut route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.level = MemoryLevel::Thread;
+    }
+    let root = followed.conversation.thread.unwrap();
+    let driver = Arc::new(RoomDriver::default());
+    for (id, text) in [
+        ("1700000000.000002", "FIRST-QUESTION"),
+        ("1700000000.000003", "SECOND-QUESTION"),
+    ] {
+        let mut msg = room_message("u1", id, &root, text);
+        msg.addressed = Some(true);
+        msg.assets.clear();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let missing = "none are in your memory";
+    let (at, note) = before_the_message(&requests[0]);
+    assert_eq!(note["role"], "system");
+    assert!(requests[0].messages[at].get().contains(missing));
+    assert!(!requests[0].messages[1].get().contains(missing));
+    assert_eq!(
+        requests[1].messages[at].get(),
+        requests[0].messages[at].get()
+    );
+    assert_each_turn_starts_with_the_last(&requests);
+
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let mut window = recall_window(RecallSource::Journal);
+    window.limits.max_turns = 2;
+    let route = persistent_route(model_config(), window);
+    let first = message("FIRST");
+    let stem = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &first.conversation,
+        Some(first.subject.name()),
+    )
+    .journal_stem();
+    for record in 1..=5 {
+        append_captured(
+            runner.journal.as_ref().unwrap(),
+            &stem,
+            &["cli-probe.upper"],
+            &captured(&format!("OLD-{record}"), Some("old answer")),
+        );
+    }
+    let driver = Arc::new(RecordingDriver::default());
+    for inbound in [first, message("SECOND")] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let notices: Vec<_> = requests
+        .iter()
+        .map(|request| before_the_message(request).1)
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .all(|note| note["content"].to_string().contains("Turns before record"))
+    );
+    assert_ne!(notices[0], notices[1]);
+    assert_each_turn_starts_with_the_last(&requests);
+}
+
 fn router_step(delta: serde_json::Value) -> Vec<u8> {
     let body = format!(
         "data: {}\n\ndata: [DONE]\n\n",
