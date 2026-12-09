@@ -3,7 +3,7 @@ use crate::routes::BoundRoute;
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 #[derive(Clone, Default)]
-struct Notices(Arc<Mutex<Vec<Value>>>);
+pub(super) struct Notices(pub(super) Arc<Mutex<Vec<Value>>>);
 
 impl<S> Layer<S> for Notices
 where
@@ -103,17 +103,20 @@ impl Fixture {
         .await;
     }
 
-    fn notice(&self, request: usize) -> String {
+    fn head(&self, request: usize) -> String {
         let prompt = self.models.prompt(request);
-        let notices: Vec<_> = prompt
-            .iter()
-            .filter(|(_, text)| text.starts_with("[gateway: memory]\n"))
-            .collect();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].0, "system");
-        assert_eq!(&prompt[1], notices[0]);
-        assert!(notices[0].1.len() <= 1024);
-        notices[0].1.clone()
+        assert_eq!(prompt[1].0, "system");
+        prompt[1].1.clone()
+    }
+
+    fn turn_notice(&self, request: usize) -> String {
+        let prompt = self.models.prompt(request);
+        let [.., (role, notice), (user, _)] = prompt.as_slice() else {
+            panic!("a request with a system message before its user message");
+        };
+        assert_eq!((role.as_str(), user.as_str()), ("system", "user"));
+        assert!(notice.starts_with("[gateway: memory]\n"));
+        notice.clone()
     }
 }
 
@@ -127,7 +130,8 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
         fixture.append(&["cli-probe.upper"], "old question");
     }
     fixture.run().await;
-    let notice = fixture.notice(0);
+    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
+    let notice = fixture.turn_notice(0);
     assert!(notice.contains("Turns before record 2 are not shown: maxTurns=12, maxBytes=65536"));
     assert!(notice.contains("read_memory_record"));
     assert!(notice.contains("Omitted window-fit: 13 records"));
@@ -140,7 +144,10 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
     );
     assert_eq!(events[0]["memory.record.first_shown"], json!(2_u64));
     assert_eq!(events[0]["memory.records.omitted"], json!(13_u64));
-    assert_eq!(events[0]["memory.notice.bytes"], json!(notice.len() as u64));
+    assert_eq!(
+        events[0]["memory.notice.bytes"],
+        json!((JOURNAL_FIDELITY_NOTICE.len() + notice.len()) as u64)
+    );
 }
 
 #[tokio::test]
@@ -150,7 +157,7 @@ async fn a_thread_reply_with_no_recalled_turns_tells_the_model_earlier_messages_
     fixture.run().await;
     assert!(
         fixture
-            .notice(0)
+            .turn_notice(0)
             .contains("thread with earlier messages; none are in your memory")
     );
 }
@@ -161,19 +168,22 @@ async fn a_recall_that_ends_at_a_grant_change_says_so() {
     fixture.append(&["other.grant"], "older grant");
     fixture.append(&["cli-probe.upper"], "current grant");
     fixture.run().await;
-    assert!(fixture.notice(0).contains("different capability grant"));
+    assert!(
+        fixture
+            .turn_notice(0)
+            .contains("different capability grant")
+    );
 }
 
 #[tokio::test]
-async fn the_memory_notice_is_never_replayed_as_history() {
+async fn only_the_turn_notice_is_recorded_and_only_with_its_own_turn() {
     let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.inbound.conversation.thread = Some("earlier-message".into());
     fixture.run().await;
-    assert!(fixture.notice(0).contains("none are in your memory"));
+    let notice = fixture.turn_notice(0);
+    assert!(notice.contains("none are in your memory"));
     fixture.run().await;
-    let notice = fixture.notice(1);
-    assert!(!notice.contains("none are in your memory"));
-    assert!(notice.contains("every tool call with its result"));
+    assert_eq!(fixture.head(1), JOURNAL_FIDELITY_NOTICE);
     let stem = ConversationKey::of(
         &fixture.route.agent,
         &fixture.route.transport,
@@ -182,11 +192,15 @@ async fn the_memory_notice_is_never_replayed_as_history() {
     )
     .journal_stem();
     let path = fixture.journal_dir.path().join(format!("{stem}.jsonl"));
-    assert_eq!(journal_records(&path).len(), 2);
-    assert!(
-        !fs::read_to_string(path)
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].1[0]["instruction"]["text"], json!(notice));
+    assert_eq!(
+        fs::read_to_string(path)
             .unwrap()
-            .contains("[gateway: memory]")
+            .matches("[gateway: memory]")
+            .count(),
+        1
     );
 }
 
@@ -195,7 +209,7 @@ async fn a_whole_window_carries_no_omission_fact() {
     let fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.append(&["cli-probe.upper"], "whole conversation");
     fixture.run().await;
-    assert_eq!(fixture.notice(0), JOURNAL_FIDELITY_NOTICE);
+    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
 }
 
 #[tokio::test]
@@ -210,23 +224,26 @@ async fn a_corrupt_recall_tells_the_model_even_when_projection_finds_no_file() {
     fixture.run().await;
     assert!(
         fixture
-            .notice(0)
+            .turn_notice(0)
             .contains("Memory recall or projection failed this turn (corrupt)")
     );
 }
 
 #[tokio::test]
-async fn a_thread_starter_with_no_history_has_no_memory_notice() {
+async fn a_thread_starter_with_no_history_gets_only_the_replay_note() {
     let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.inbound.message_id = MessageId::Native("thread-start".into());
     fixture.inbound.conversation.thread = Some("thread-start".into());
     fixture.run().await;
-    assert!(
-        !fixture
+    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
+    assert_eq!(
+        fixture
             .models
             .prompt(0)
             .iter()
-            .any(|(_, text)| text.starts_with("[gateway: memory]"))
+            .filter(|(_, text)| text.starts_with("[gateway: memory]"))
+            .count(),
+        1
     );
 }
 
@@ -243,7 +260,7 @@ async fn records_dropped_to_fit_the_byte_window_are_named_in_the_request() {
     fixture.append(&["cli-probe.upper"], &"older".repeat(50));
     fixture.append(&["cli-probe.upper"], &"newer".repeat(50));
     fixture.run().await;
-    assert!(fixture.notice(0).contains("Omitted window-fit: 1"));
+    assert!(fixture.turn_notice(0).contains("Omitted window-fit: 1"));
 }
 
 #[tokio::test]
@@ -264,7 +281,7 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
             .any(|(role, text)| role == "tool" && text.contains("resident-bash-sentinel"))
     );
     fixture.run().await;
-    assert_eq!(fixture.notice(2), FIDELITY_NOTICE);
+    assert_eq!(fixture.head(2), FIDELITY_NOTICE);
     assert!(
         !fixture
             .models
@@ -289,5 +306,5 @@ async fn platform_recall_reports_conversation_only_fidelity() {
         driver as Arc<dyn ChatDriver>,
     )
     .await;
-    assert_eq!(fixture.notice(0), FIDELITY_NOTICE);
+    assert_eq!(fixture.head(0), FIDELITY_NOTICE);
 }

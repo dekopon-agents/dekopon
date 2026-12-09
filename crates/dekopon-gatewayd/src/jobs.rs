@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_agent::{BrokerLeg, current_trace_parent};
+use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::AgentId;
 use dekopon_process::{
@@ -16,7 +16,9 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 use crate::{
+    calls::TurnCalls,
     config::ResolvedBroker,
+    routes::BoundRoute,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
         floor_boundary,
@@ -658,6 +660,7 @@ pub(crate) struct JobContext {
     participant_delivery: Option<DeliveryIdentity>,
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     invitation: Option<crate::follow::RunningInvitation>,
+    calls: Option<(TurnCalls, BoundRoute)>,
 }
 
 impl JobContext {
@@ -687,6 +690,7 @@ impl JobContext {
             participant_delivery,
             thread_asset_import: None,
             invitation: None,
+            calls: None,
         }
     }
 
@@ -708,6 +712,11 @@ impl JobContext {
 
     pub(crate) fn with_participant(mut self, handle: Option<&str>) -> Self {
         self.participant = handle.map(str::to_owned);
+        self
+    }
+
+    pub(crate) fn with_calls(mut self, calls: Option<(TurnCalls, BoundRoute)>) -> Self {
+        self.calls = calls;
         self
     }
 
@@ -745,6 +754,7 @@ impl JobContext {
             participant_delivery: None,
             thread_asset_import: None,
             invitation: None,
+            calls: None,
         }
     }
 
@@ -787,6 +797,14 @@ impl JobContext {
             .ok()?;
         let leg = match &self.invitation {
             Some(invitation) => leg.with_send_gate(invitation.gate.clone()),
+            None => leg,
+        };
+        let leg = match &self.calls {
+            Some((calls, route)) => {
+                let identifiers = IdSequence::for_session();
+                leg.with_identifiers(identifiers.clone())
+                    .with_call_watch(calls.bound(&identifiers, route))
+            }
             None => leg,
         };
         let nested = Self {
@@ -983,5 +1001,272 @@ impl JobControl for JobContext {
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.jobs.kill(&self.owner, id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dekopon_broker_protocol::{
+        Attestation, ChatTransportKind, FrameLimits, SendDecision, SendGate,
+    };
+    use dekopon_core::InvocationId;
+    use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Streams};
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    use super::*;
+    use crate::{
+        calls::ParentCall,
+        children::{
+            ChildRefusal,
+            tests::{Broker, Fixture, SUBJECT, direct, route, routes, scope_of, settled, task},
+        },
+        threads::Owner,
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    pub(crate) fn resolved(broker: &Broker) -> ResolvedBroker {
+        ResolvedBroker {
+            socket_path: broker.socket.clone(),
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        }
+    }
+
+    pub(crate) fn asked(subject: &str) -> (Anchor, InboundMessage) {
+        let anchor = Anchor::restored(crate::store::AnchorRow {
+            transport: "dev".parse().unwrap(),
+            kind: ChatTransportKind::Slack,
+            subject: subject.parse().unwrap(),
+            subject_id: None,
+            conversation: direct("second"),
+            reply: crate::transport::ReplyTarget::Slack {
+                channel: "d0123".to_owned(),
+                thread_ts: None,
+            },
+            agent: "writer".parse().unwrap(),
+            scheduled_in: None,
+            level: None,
+        })
+        .unwrap();
+        let mut message = anchor.job_inbound(JobId::new(1), "probe &".to_owned(), None);
+        message.message_id = MessageId::Native("1700000000.000200".to_owned());
+        (anchor, message)
+    }
+
+    struct Starter(JobContext);
+
+    impl CapabilityInvoker for Starter {
+        fn granted(&self) -> Vec<String> {
+            vec![dekopon_shell::START_JOB_CAPABILITY.to_owned()]
+        }
+
+        fn job_control(&self) -> Option<&dyn JobControl> {
+            Some(&self.0)
+        }
+
+        fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
+            CapabilityCallResult::Succeeded
+        }
+    }
+
+    struct Job {
+        fixture: Fixture,
+        broker: Broker,
+        jobs: Arc<Jobs>,
+        owner: JobOwner,
+        turn: IdSequence,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Job {
+        async fn start(
+            dispatch: tracing::Dispatch,
+            context: impl FnOnce(JobContext) -> JobContext,
+        ) -> Self {
+            let fixture = Fixture::new(false, Vec::new(), 2).await;
+            let directory = crate::tests::temporary();
+            let broker = Broker::serve(directory.path(), true);
+            let jobs = Arc::new(Jobs::new(2, Owner::new(8)));
+            let routes = routes().await;
+            let route = route(&routes, "writer");
+            let (anchor, message) = asked(SUBJECT);
+            let limits = ShellLimits {
+                timeout: Duration::from_secs(60),
+                ..ShellLimits::default()
+            };
+            let context = context(
+                JobContext::for_turn(
+                    Arc::clone(&jobs),
+                    &message,
+                    anchor,
+                    resolved(&broker),
+                    limits,
+                )
+                .with_calls(Some((
+                    TurnCalls::new(Arc::clone(&fixture.live), routes),
+                    route,
+                ))),
+            );
+            let threads = dekopon_process::ShellThreads::new(8, tokio::runtime::Handle::current());
+            let turn = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    tracing::info_span!("gateway.session").in_scope(|| {
+                        let turn = IdSequence::for_session();
+                        let started =
+                            Interpreter::new(limits, threads).run("probe &", &Starter(context));
+                        assert_eq!(started.exit_code, ExitCode::SUCCESS);
+                        turn
+                    })
+                })
+            })
+            .await
+            .unwrap();
+            broker.held().await;
+            Self {
+                fixture,
+                broker,
+                jobs,
+                owner: JobOwner::of(&message),
+                turn,
+                _directory: directory,
+            }
+        }
+
+        fn run(&self) -> (Attestation, InvocationId) {
+            let (attestation, invocation, _) = self.broker.runs().remove(0);
+            (attestation.unwrap(), invocation)
+        }
+
+        fn parent(&self, attestation: &Attestation, invocation: &InvocationId) -> Arc<ParentCall> {
+            self.fixture
+                .live
+                .parent(&scope_of(attestation, "alice", invocation))
+                .unwrap()
+        }
+
+        async fn stop(self) {
+            for row in self.jobs.list(&self.owner) {
+                assert!(matches!(
+                    self.jobs.kill(&self.owner, row.id),
+                    Ok(()) | Err(JobRefusal::Finished)
+                ));
+            }
+            let ended = settled(|| {
+                self.jobs
+                    .list(&self.owner)
+                    .iter()
+                    .all(|row| matches!(row.state, JobState::Finished { .. }))
+            })
+            .await;
+            assert!(ended);
+            self.jobs.thread_owner.shutdown().await;
+        }
+    }
+
+    fn quiet() -> tracing::Dispatch {
+        tracing::dispatcher::get_default(Clone::clone)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jobs_call_registers_the_jobs_claim_and_its_invitation_gate() {
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let gate = {
+            let admitted = Arc::clone(&admitted);
+            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
+                admitted.fetch_add(1, Ordering::SeqCst);
+                SendDecision::Admit
+            })
+        };
+        let invitation = crate::follow::RunningInvitation {
+            key: "follow".to_owned(),
+            id: 1,
+            signal: CancelSignal::never(),
+            gate,
+        };
+        let job = Job::start(quiet(), |context| {
+            context
+                .with_invitation(Some(invitation))
+                .with_participant(Some("p2"))
+        })
+        .await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+
+        let claim = parent.claim.as_ref().unwrap();
+        assert!(attestation == claim.bound_to(invocation.clone()));
+        let chat = claim.scope.as_ref().unwrap();
+        assert_eq!(chat.trigger, Trigger::Job);
+        assert_eq!(chat.participant.as_deref(), Some("p2"));
+        assert_eq!(
+            chat.delivery,
+            Some(DeliveryIdentity::Slack {
+                channel: "second".to_owned(),
+                timestamp: "1700000000.000200".to_owned(),
+            })
+        );
+        assert_eq!(admitted.load(Ordering::SeqCst), 1);
+        let answer = job
+            .fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("[probe]"))
+            .await;
+        assert_eq!(answer.unwrap(), "child answer");
+        assert_eq!(admitted.load(Ordering::SeqCst), 2);
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_jobs_cancel_cancels_the_child_of_its_call() {
+        let job = Job::start(quiet(), |context| context).await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+        let children = Arc::clone(&job.fixture.children);
+        let child =
+            tokio::spawn(async move { children.run(parent, "local-qwen", task("[wait]")).await });
+        job.fixture.script.entered().await;
+
+        let rows = job.jobs.list(&job.owner);
+        job.jobs.kill(&job.owner, rows[0].id).unwrap();
+
+        let outcome = tokio::time::timeout(WAIT, child).await.unwrap().unwrap();
+        assert!(matches!(outcome, Err(ChildRefusal::Cancelled)));
+        assert!(settled(|| job.fixture.script.stopped()).await);
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_jobs_invocations_and_its_turns_never_share_an_id() {
+        let (provider, spans) = crate::tests::exporting_provider();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("job-ids"))),
+        );
+        let job = Job::start(dispatch, |context| context).await;
+        let (attestation, invocation) = job.run();
+        let parent = job.parent(&attestation, &invocation);
+        let sequence = &parent.origin.identifiers;
+
+        assert_eq!(invocation.as_str(), format!("{}-1", sequence.trace()));
+        assert_eq!(
+            sequence.next_invocation().as_str(),
+            format!("{}-2", sequence.trace())
+        );
+        assert_ne!(invocation.as_str(), job.turn.next_invocation().as_str());
+        let turn = job.turn.trace().to_string();
+        job.stop().await;
+        provider.force_flush().unwrap();
+        let session = spans
+            .0
+            .lock()
+            .iter()
+            .find(|span| span.name == "gateway.session")
+            .map(|span| span.span_context.trace_id().to_string())
+            .unwrap();
+        assert_eq!(session, turn);
+        provider.shutdown().unwrap();
     }
 }

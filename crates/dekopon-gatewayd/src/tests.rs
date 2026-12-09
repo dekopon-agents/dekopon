@@ -23608,9 +23608,9 @@ async fn a_sealed_conversation_stays_sealed_after_a_restart() {
                 assert_eq!(next.requests(), 0);
             }
             ConversationKind::DirectMessage => {
-                assert_eq!(next.prompt(0).len(), 2);
+                assert_eq!(next.prompt(0).len(), 3);
                 assert_eq!(
-                    next.prompt(0)[1],
+                    next.prompt(0)[2],
                     (
                         "user".to_owned(),
                         "[gateway: unmapped participant]\nafter restart".to_owned()
