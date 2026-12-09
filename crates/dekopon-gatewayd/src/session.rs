@@ -2397,6 +2397,7 @@ impl From<MessageOutcome> for Ended {
 struct Turn {
     outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
     captured: Option<dekopon_agent::prompt::CapturedTurn>,
+    request: Option<String>,
     images: Vec<dekopon_agent::attachment::GeneratedImage>,
     commit: Option<Commit>,
     pins: Vec<crate::memory::record::PinLine>,
@@ -2405,10 +2406,14 @@ struct Turn {
 }
 
 impl Turn {
-    fn unstarted(outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>) -> Self {
+    fn unstarted(
+        outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
+        request: String,
+    ) -> Self {
         Self {
             outcome,
             captured: None,
+            request: Some(request),
             images: Vec::new(),
             commit: None,
             pins: Vec::new(),
@@ -3615,7 +3620,7 @@ async fn session_turn(
             let _entered = blocking_span.enter();
             let model = match models.client_bound(&model_config, model_runtime, model_cancel) {
                 Ok(model) => ChatProviderGovernor::wrap(model, &metering, &agent_id, &model_config),
-                Err(error) => return Turn::unstarted(Err(error)),
+                Err(error) => return Turn::unstarted(Err(error), recorded.unwrap_or(text)),
             };
             let model_key = model.model_key();
             let runtime = participants::Runtime {
@@ -3872,10 +3877,6 @@ async fn session_turn(
             }
             let (outcome, captured) = run_prompt_session(model.as_ref(), &runtime, inputs, &prior);
             let outcome = outcome.map_err(SessionError::from);
-            let captured = match &outcome {
-                Err(SessionError::Prompt(PromptError::Cancelled)) if !room_journal => None,
-                Ok(_) | Err(_) => captured,
-            };
             let images = if outcome.is_ok() {
                 session_attachments.take()
             } else {
@@ -3884,6 +3885,7 @@ async fn session_turn(
             Turn {
                 outcome,
                 captured,
+                request: None,
                 images,
                 commit,
                 pins: memory_tools.map_or_else(Vec::new, |tools| tools.into_pins()),
@@ -3907,6 +3909,7 @@ async fn session_turn(
     let Turn {
         outcome,
         captured,
+        request,
         images,
         commit,
         pins,
@@ -3917,14 +3920,16 @@ async fn session_turn(
         Err(failure) => {
             match steers.seal() {
                 Seal::Stopped => {
+                    let by =
+                        deliver_stop(runner, &key, message, &mut progress, &cancellation).await;
                     return stopped(
                         runner,
                         route,
                         &key,
                         message,
-                        &mut progress,
+                        &progress,
                         StoppedTurn {
-                            cancellation: &cancellation,
+                            by,
                             principal: principal.as_ref(),
                             seal_key: &seal_key,
                             deferred,
@@ -3984,12 +3989,37 @@ async fn session_turn(
             Seal::Stopped => true,
             Seal::Sealed { .. } => false,
         };
-    if !cancelled {
+    let stopped_by = if cancelled {
+        Some(deliver_stop(runner, &key, message, &mut progress, &cancellation).await)
+    } else {
         progress.seal();
-    }
+        None
+    };
+    let kept_stop = window.is_some()
+        && !room_journal
+        && match stopped_by {
+            Some(CancelSource::User { .. }) => true,
+            Some(CancelSource::Operator | CancelSource::Budget { .. }) | None => false,
+        };
+    let stop_reply = progress.accepted_text().filter(|_| kept_stop);
+    let captured = if kept_stop {
+        let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+        captured
+            .or_else(|| {
+                Some(dekopon_agent::prompt::CapturedTurn {
+                    original: vec![dekopon_agent::memory::Item::User(
+                        dekopon_agent::memory::Kept::new(&request?, cap),
+                    )],
+                    model: route_model_key(route)?,
+                })
+            })
+            .map(|captured| stopped_record(captured, stop_reply.as_deref(), cap))
+    } else {
+        captured
+    };
 
     if let Some(window) = window
-        && (!cancelled || room_journal)
+        && (!cancelled || room_journal || kept_stop)
         && let Some(captured) = captured
         && let Some(lease) = conversation_lease
     {
@@ -4007,7 +4037,7 @@ async fn session_turn(
                         Ok(outcome) if outcome.disposition == ReplyDisposition::Send => {
                             Some(outcome.answer.as_str())
                         }
-                        Ok(_) | Err(_) => None,
+                        Ok(_) | Err(_) => stop_reply.as_deref(),
                     },
                 ),
             },
@@ -4062,15 +4092,29 @@ async fn session_turn(
         }
     }
 
-    if cancelled {
+    if let Some(by) = stopped_by {
+        if memory_surface.is_some()
+            && let Some(answer) = stop_reply
+            && let Some(claim) = chat_claim
+        {
+            record_delivered_turn(
+                runner,
+                message,
+                claim,
+                steers.user_text(&message.text),
+                DeliveredAnswer::accepted_by_transport(answer),
+                &identifiers,
+            )
+            .await;
+        }
         return stopped(
             runner,
             route,
             &key,
             message,
-            &mut progress,
+            &progress,
             StoppedTurn {
-                cancellation: &cancellation,
+                by,
                 principal: principal.as_ref(),
                 seal_key: &seal_key,
                 deferred,
@@ -4525,8 +4569,72 @@ fn remember_stop(runner: &SessionRunner, key: &ConversationKey, cause: StopCause
     Terminal::Stopped(cause)
 }
 
+fn stopped_record(
+    mut captured: dekopon_agent::prompt::CapturedTurn,
+    reply: Option<&str>,
+    cap: usize,
+) -> dekopon_agent::prompt::CapturedTurn {
+    use dekopon_agent::memory::{Item, Kept};
+    captured.original.retain(|item| match item {
+        Item::Instruction(_)
+        | Item::User(_)
+        | Item::Steer(_)
+        | Item::Exchange(_)
+        | Item::Asset(_) => true,
+        Item::Assistant(_) | Item::Reasoning(_) | Item::Step => false,
+    });
+    captured
+        .original
+        .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    captured
+}
+
+fn route_model_key(route: &BoundRoute) -> Option<dekopon_model::model::ModelKey> {
+    use dekopon_model::model::{Backend, ModelKey};
+    let backend = match route.model.as_ref() {
+        ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
+        ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
+        ModelConfig::Openrouter { .. } => Backend::OpenRouter,
+        ModelConfig::Anthropic { .. } => return None, // proxy-only models cannot serve a chat route
+    };
+    Some(ModelKey::new(backend, route.model.vendor_model()))
+}
+
+const fn seals(by: CancelSource) -> bool {
+    match by {
+        CancelSource::Budget {
+            limit: BudgetLimit::WallClock,
+        } => true,
+        CancelSource::User { .. } | CancelSource::Operator => false,
+    }
+}
+
+async fn deliver_stop(
+    runner: &SessionRunner,
+    key: &ConversationKey,
+    message: &InboundMessage,
+    progress: &mut ProgressPolicy,
+    cancellation: &SessionCancellation,
+) -> CancelSource {
+    tracing::info!(
+        event = "gateway_session_cancelled",
+        "gateway.session.cancelled"
+    );
+    let by = cancellation.source().unwrap_or(CancelSource::Operator);
+    let terminal = if seals(by) && message.conversation.kind == ConversationKind::Thread {
+        revoke_thread_ownership(runner, message).await;
+        Terminal::Stopped(StopCause::Cancelled(by))
+    } else {
+        remember_stop(runner, key, StopCause::Cancelled(by))
+    };
+    if progress.terminal(terminal).await.accepted() {
+        reply_delivered(MessageOutcome::Cancelled);
+    }
+    by
+}
+
 struct StoppedTurn<'a> {
-    cancellation: &'a SessionCancellation,
+    by: CancelSource,
     principal: Option<&'a PrincipalId>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
@@ -4537,35 +4645,15 @@ async fn stopped(
     route: &BoundRoute,
     key: &ConversationKey,
     message: &InboundMessage,
-    progress: &mut ProgressPolicy,
+    progress: &ProgressPolicy,
     turn: StoppedTurn<'_>,
 ) -> MessageOutcome {
     let StoppedTurn {
-        cancellation,
+        by,
         principal,
         seal_key,
         mut deferred,
     } = turn;
-    tracing::info!(
-        event = "gateway_session_cancelled",
-        "gateway.session.cancelled"
-    );
-    let by = cancellation.source().unwrap_or(CancelSource::Operator);
-    let seals = match by {
-        CancelSource::Budget {
-            limit: BudgetLimit::WallClock,
-        } => true,
-        CancelSource::User { .. } | CancelSource::Operator => false,
-    };
-    let terminal = if seals && message.conversation.kind == ConversationKind::Thread {
-        revoke_thread_ownership(runner, message).await;
-        Terminal::Stopped(StopCause::Cancelled(by))
-    } else {
-        remember_stop(runner, key, StopCause::Cancelled(by))
-    };
-    if progress.terminal(terminal).await.accepted() {
-        reply_delivered(MessageOutcome::Cancelled);
-    }
     slack_history::keep_reply(
         runner,
         route,
@@ -4579,7 +4667,7 @@ async fn stopped(
     )
     .await;
     crate::memory::generation::drain(runner, deferred).await;
-    if seals {
+    if seals(by) {
         if !seal_conversation(runner, route, message, seal_key).await {
             remember_stop(runner, key, StopCause::Cancelled(by));
         }

@@ -1323,18 +1323,20 @@ async fn a_pin_is_appended_by_persist() {
     assert_eq!(*lines_before_persist.lock(), [2]);
     let lines = journal_lines(&path);
     let pins: Vec<&Value> = lines.iter().filter_map(|line| line.get("p")).collect();
-    assert_eq!(pins.len(), 1, "{lines:?}");
-    assert_eq!(pins[0]["pin"], "metadata");
-    assert_eq!(journal_records(&path).len(), 2);
-    assert!(!driver.replies().contains(&"never delivered".to_owned()));
-    let dropped = capture.events_where(
-        "dekopon_gatewayd",
-        &[("event", "gateway_memory_pin_dropped")],
-    );
-    assert_eq!(dropped.len(), 1);
     assert_eq!(
-        dropped[0].field("memory.pin.reason"),
-        Some("turn-not-persisted")
+        pins.iter().map(|pin| &pin["pin"]).collect::<Vec<_>>(),
+        ["metadata", "native"],
+        "{lines:?}"
+    );
+    assert_eq!(journal_records(&path).len(), 3);
+    assert!(!driver.replies().contains(&"never delivered".to_owned()));
+    assert!(
+        capture
+            .events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_memory_pin_dropped")],
+            )
+            .is_empty()
     );
 }
 
@@ -2968,4 +2970,229 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     assert_eq!(images.len(), 15);
     assert_eq!(&images[..5], &images[10..]);
     assert_eq!(models.requests(), 3);
+}
+
+const ROOT: &str = "1700000000.000001";
+const REPLY: &str = "1700000000.000002";
+
+fn threaded(kind: ConversationKind, id: &str, text: &str) -> InboundMessage {
+    let mut inbound = message(text);
+    inbound.conversation.kind = kind;
+    inbound.conversation.thread = Some(ROOT.to_owned());
+    inbound.message_id = MessageId::Native(id.to_owned());
+    inbound
+}
+
+fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
+    crate::transport::CancelRequest {
+        transport: inbound.transport.clone(),
+        conversation_id: inbound.conversation.key(),
+        subject: inbound.subject.name().canonical().to_owned(),
+        via: CancelVia::NativeStop,
+    }
+}
+
+fn assert_recalls_the_stopped_request(prompt: &[(String, String)], request: &str) {
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains(request)),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "assistant" && text == crate::session::STOPPED_REPLY),
+        "{prompt:?}"
+    );
+    assert!(
+        !prompt
+            .iter()
+            .any(|(_, text)| text.contains("none are in your memory")),
+        "{prompt:?}"
+    );
+}
+
+async fn stop_first_turn(
+    runner: &Arc<SessionRunner>,
+    route: &crate::routes::BoundRoute,
+    first: InboundMessage,
+    entered: impl std::future::Future<Output = ()>,
+) -> tokio::task::JoinHandle<()> {
+    let stop = native_stop(&first);
+    let turn = tokio::spawn(run_session(
+        Arc::clone(runner),
+        route.clone(),
+        first,
+        Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+    ));
+    entered.await;
+    assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+    turn
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_turn_stopped_after_an_exchange_leaves_its_work_but_not_its_draft_to_the_next_turn() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let model = InterruptibleModel::at_request(
+        [
+            script_call("printf %s%s kum quat"),
+            answer("superseded draft"),
+            tool_call("sleep-call", "bash", json!({"command": "sleep 300"})),
+            answer("recalled"),
+        ],
+        2,
+    );
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    route.steering = crate::config::Steering::Boundary;
+    let first = threaded(ConversationKind::DirectMessage, ROOT, "review both PRs");
+    let turn = stop_first_turn(&runner, &route, first, async {
+        model.wait_until_entered().await;
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            threaded(
+                ConversationKind::DirectMessage,
+                "1700000000.000003",
+                "and check CI",
+            ),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        model.release();
+        until("the steer is taken", || model.requests() == 3).await;
+    })
+    .await;
+    turn.await.unwrap();
+    run_session(
+        runner,
+        route,
+        threaded(ConversationKind::DirectMessage, REPLY, "go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let prompt = model.prompt(3);
+    assert_recalls_the_stopped_request(&prompt, "review both PRs");
+    for (role, kept) in [("user", "and check CI"), ("tool", "kumquat")] {
+        assert!(
+            prompt
+                .iter()
+                .any(|(seen, text)| seen == role && text.contains(kept)),
+            "{prompt:?}"
+        );
+    }
+    assert!(
+        !prompt
+            .iter()
+            .any(|(_, text)| text.contains("superseded draft")),
+        "{prompt:?}"
+    );
+}
+
+struct StoppedAtBuild {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    then: Arc<ModelScript>,
+}
+
+impl ModelFactory for StoppedAtBuild {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        let Some(entered) = self.entered.lock().take() else {
+            return self.then.build_bound(model, runtime, cancel);
+        };
+        entered.send(()).unwrap();
+        runtime
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(10),
+                cancel.wait_for(|stopped| *stopped),
+            ))
+            .expect("the turn was stopped")
+            .unwrap();
+        Err(SessionError::Prompt(
+            dekopon_agent::prompt::PromptError::Cancelled,
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_turn_stopped_before_capture_leaves_its_request_and_stop_notice_to_the_next_turn() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let (entered, building) = tokio::sync::oneshot::channel();
+    let model = ModelScript::new([answer("recalled")]);
+    let factory = StoppedAtBuild {
+        entered: Mutex::new(Some(entered)),
+        then: Arc::clone(&model),
+    };
+    let runner = journaled_runner(broker, Arc::new(factory), journal.path());
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let first = threaded(ConversationKind::DirectMessage, ROOT, "review both PRs");
+    stop_first_turn(&runner, &route, first, async {
+        building.await.unwrap();
+    })
+    .await
+    .await
+    .unwrap();
+    run_session(
+        runner,
+        route,
+        threaded(ConversationKind::DirectMessage, REPLY, "go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_recalls_the_stopped_request(&model.prompt(0), "review both PRs");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_reply_recalls_its_stopped_channel_root() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let model = InterruptibleModel::new([answer("recalled")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    route.conversation.kind = ConversationKindMatch::Any;
+    let root = threaded(ConversationKind::Channel, ROOT, "review both PRs");
+    stop_first_turn(&runner, &route, root, model.wait_until_entered())
+        .await
+        .await
+        .unwrap();
+    run_session(
+        runner,
+        route,
+        threaded(ConversationKind::Thread, REPLY, "can you review the above?"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_recalls_the_stopped_request(&model.prompt(1), "review both PRs");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wall_clock_stop_commits_nothing() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
+    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    route.max_duration = Some(Duration::from_secs(30));
+    let driver = Arc::new(RecordingDriver::default());
+    let (model, session) = begin_parked_turn(
+        &mut runner,
+        route,
+        message("review both PRs"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    finish_wall_clock_turn(&model, session).await;
+    assert_eq!(driver.replies(), [crate::session::WALL_CLOCK_REPLY]);
+    assert_eq!(runner.conversations.tracked(), 0);
+    assert!(!journal_path(journal.path(), &dev_stem()).exists());
 }
