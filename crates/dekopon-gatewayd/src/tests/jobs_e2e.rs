@@ -1667,6 +1667,7 @@ pub(super) fn attested(
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }

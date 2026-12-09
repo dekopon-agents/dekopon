@@ -7,13 +7,15 @@ use std::{
     time::Duration,
 };
 
-use dekopon_broker::{AttestorGrant, AuthenticatedContext, Broker, BrokerError};
+use dekopon_broker::{
+    AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, WorkspaceCarry,
+};
 use dekopon_broker_host::{UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_OUTCOME_UNAUDITED,
-    ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError, ProtocolVersion,
-    RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_OUTCOME_UNAUDITED, ERROR_STORAGE_IO,
+    ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError,
+    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
@@ -878,6 +880,45 @@ async fn handle(
                 Err(error) => return write_broker_failure(&mut stream, limits, error).await,
             }
         }
+        BrokerRequest::CarryWorkspace {
+            attestation,
+            trace_parent,
+            from,
+            moved_at_ms,
+            threads,
+        } => {
+            if !claim_is_valid(Some(&attestation), None) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let span = tracing::info_span!(
+                "broker.workspace.carry",
+                trace = %trace_parent.trace(),
+                subject = %attestation.subjects,
+                agent = %attestation.agent,
+            );
+            adopt_trace_parent(&span, trace_parent);
+            let carry = WorkspaceCarry {
+                from,
+                moved_at: std::time::UNIX_EPOCH + Duration::from_millis(moved_at_ms),
+                threads,
+            };
+            match broker
+                .carry_workspace(context, peer.attestor.as_ref(), &attestation, carry)
+                .instrument(span)
+                .await
+            {
+                Ok(_carried) => ResponseEnvelope::carried(),
+                Err(error) => {
+                    let code = match error {
+                        CarryError::Refused => ERROR_UNAUTHENTICATED,
+                        CarryError::Unavailable => ERROR_BROKER_UNAVAILABLE,
+                        CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
+                        CarryError::Failed(_) => ERROR_STORAGE_IO,
+                    };
+                    ResponseEnvelope::error(code, error.to_string())
+                }
+            }
+        }
     };
     use std::os::fd::AsFd as _;
     let descriptors = outputs
@@ -995,6 +1036,7 @@ impl Upcaller<'_> {
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
@@ -1174,6 +1216,7 @@ impl ReceivedRequest {
             }
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }

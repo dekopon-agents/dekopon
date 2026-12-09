@@ -34,8 +34,15 @@ use crate::{
 
 const EXTENSION: &str = "jsonl";
 const SEAL_EXTENSION: &str = "sealed";
+const MOVED_EXTENSION: &str = "moved";
 const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MovedThrough {
+    through: String,
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum JournalError {
@@ -430,6 +437,50 @@ impl Journal {
         self.read_seal(stem, forget_after)
     }
 
+    // The newest Slack history read for group-move markers, so each marker is carried once.
+    pub(crate) fn moved_through(&self, stem: &str) -> Result<Option<String>, JournalError> {
+        match fs::read(self.dir.join(format!("{stem}.{MOVED_EXTENSION}"))) {
+            Ok(bytes) => Ok(serde_json::from_slice::<MovedThrough>(&bytes)
+                .ok()
+                .map(|moved| moved.through)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn carried_through(&self, stem: &str, through: &str) -> Result<(), JournalError> {
+        let _lock = self.lock.lock();
+        if self
+            .moved_through(stem)?
+            .is_some_and(|current| current.as_str() > through)
+        {
+            return Ok(());
+        }
+        let path = self.dir.join(format!("{stem}.{MOVED_EXTENSION}"));
+        if let Some(parent) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let temporary = path.with_extension("moved.tmp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer(
+            &mut file,
+            &MovedThrough {
+                through: through.to_owned(),
+            },
+        )
+        .map_err(io::Error::from)?;
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
     fn seal_path(&self, stem: &str) -> PathBuf {
         let name = Path::new(stem).file_name().unwrap_or_default();
         self.dir.join(name).with_extension(SEAL_EXTENSION)
@@ -807,14 +858,22 @@ impl Journal {
                 for file in fs::read_dir(&path)? {
                     let file = file?;
                     let file_path = file.path();
-                    if !is_journal_file(&file_path) {
-                        continue;
-                    }
-                    if cutoff.is_some_and(|limit| {
+                    let modified_before = |limit: SystemTime| {
                         file.metadata()
                             .and_then(|m| m.modified())
                             .is_ok_and(|modified| modified < limit)
-                    }) {
+                    };
+                    if file_path
+                        .extension()
+                        .is_some_and(|extension| extension == MOVED_EXTENSION)
+                        && cutoff.is_some_and(modified_before)
+                    {
+                        remove(&file_path);
+                    }
+                    if !is_journal_file(&file_path) {
+                        continue;
+                    }
+                    if cutoff.is_some_and(modified_before) {
                         let evicted: Vec<RecordId> = records::scan_path(&file_path)
                             .map(|snapshot| {
                                 snapshot.records.iter().map(|head| head.header.id).collect()

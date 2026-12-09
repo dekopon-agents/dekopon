@@ -2965,6 +2965,9 @@ async fn session_turn(
         sender: principal.as_ref(),
         sealed_at: sealed.map(|seal| seal.at),
     };
+    if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
+        slack_history::carry_moves(&recall, window, &identifiers).await;
+    }
     let mut newest_seen = match &message.message_id {
         MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.clone()),
         MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,

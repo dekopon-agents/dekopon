@@ -20,7 +20,7 @@ use crate::{
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
     key::{DOMAIN_DECISION_EVIDENCE, commitment},
     path_lock::{LockSnapshot, LockStats, PathLocks},
-    pool_identity::PoolIdentity,
+    pool_identity::{PoolCarry, PoolIdentity},
     workspace_path::{WsPath, decode_component},
 };
 
@@ -167,6 +167,14 @@ pub(crate) struct Workspace {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Carried {
+    pub pools: u64,
+    pub files: u64,
+    pub newer: u64,
+    pub present: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
     pub(crate) deleted: u64,
@@ -268,6 +276,48 @@ impl Workspace {
         ));
         pools.insert(identity.clone(), Arc::clone(&pool));
         Ok(pool)
+    }
+
+    pub(crate) fn carry(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
+        let mut sources = self
+            .pools
+            .lock()
+            .iter()
+            .filter_map(|(identity, pool)| {
+                identity
+                    .carried_to(carry)
+                    .map(|into| (identity.components(), Arc::clone(pool), into))
+            })
+            .collect::<Vec<_>>();
+        sources.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut carried = Carried::default();
+        let result = sources.into_iter().try_for_each(|(_, from, into)| {
+            let into = self
+                .pool(&into)
+                .map_err(|_unavailable| WorkspaceError::at("/", Failure::Io))?;
+            into.touch();
+            carried.pools += 1;
+            carry_tree(&from, &into, carry.moved_at, &mut carried)
+        });
+        match &result {
+            Ok(()) => tracing::info!(
+                event = "storage_fs_carried",
+                storage.fs.pools = carried.pools,
+                storage.fs.files.copied = carried.files,
+                storage.fs.files.skipped.newer = carried.newer,
+                storage.fs.files.skipped.present = carried.present,
+                "storage.fs.carried"
+            ),
+            Err(error) => tracing::warn!(
+                event = "storage_fs_carry_stopped",
+                storage.fs.pools = carried.pools,
+                storage.fs.files.copied = carried.files,
+                storage.fs.files.skipped.newer = carried.newer,
+                storage.fs.files.skipped.present = carried.present,
+                "{error}"
+            ),
+        }
+        result.map(|()| carried)
     }
 
     pub(crate) fn lock_stats(&self) -> LockSnapshot {
@@ -407,6 +457,56 @@ fn recount(dir: &Path) -> io::Result<(u64, u64)> {
         }
     }
     Ok((bytes, entries))
+}
+
+// A file already at the path stays: the destination's own work wins over what the move brings.
+fn carry_tree(
+    from: &Pool,
+    into: &Arc<Pool>,
+    moved_at: SystemTime,
+    carried: &mut Carried,
+) -> Result<(), WorkspaceError> {
+    let mut directories = vec![String::new()];
+    while let Some(directory) = directories.pop() {
+        let mut cursor = None;
+        loop {
+            let listing = from.list(&directory, cursor.as_deref(), MAX_LIST_ENTRIES)?;
+            for entry in listing.entries {
+                let raw = format!("{directory}/{}", entry.name);
+                match entry.stat.kind {
+                    EntryKind::Directory => directories.push(raw),
+                    EntryKind::File => {
+                        let path = WsPath::parse(&raw)
+                            .map_err(|failure| WorkspaceError::at(&raw, failure))?;
+                        let source = from.host_path(&path);
+                        let modified = fs::symlink_metadata(&source)
+                            .and_then(|meta| meta.modified())
+                            .map_err(host_failure(&path))?;
+                        if modified > moved_at {
+                            carried.newer += 1;
+                        } else if into.make_parents(&path)? && into.stat(&raw)?.is_none() {
+                            let mut staged = into.stage(&raw, StageFrom::Empty)?;
+                            staged.staging.copy_from(&source)?;
+                            staged
+                                .staging
+                                .file
+                                .set_modified(modified)
+                                .map_err(host_failure(&path))?;
+                            staged.publish()?;
+                            carried.files += 1;
+                        } else {
+                            carried.present += 1;
+                        }
+                    }
+                }
+            }
+            match listing.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -625,6 +725,32 @@ impl Pool {
                 BrokerLedger::release_entry(&self.ledger);
                 WorkspaceError::io(&path, &error)
             })
+    }
+
+    fn make_parents(&self, path: &WsPath) -> Result<bool, WorkspaceError> {
+        let mut ancestors = path.with_ancestors().collect::<Vec<_>>();
+        ancestors.pop();
+        for ancestor in ancestors {
+            match self.stat(&ancestor.to_string())? {
+                Some(EntryStat {
+                    kind: EntryKind::Directory,
+                    ..
+                }) => {}
+                Some(EntryStat {
+                    kind: EntryKind::File,
+                    ..
+                }) => return Ok(false),
+                None => match self.create_directory(&ancestor.to_string()) {
+                    Ok(()) => {}
+                    Err(WorkspaceError {
+                        failure: Failure::AlreadyExists,
+                        ..
+                    }) => {}
+                    Err(error) => return Err(error),
+                },
+            }
+        }
+        Ok(true)
     }
 
     pub fn remove(&self, raw: &str) -> Result<(), WorkspaceError> {

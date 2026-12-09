@@ -98,6 +98,7 @@ pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
 pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
 pub const ERROR_STORAGE_CORRUPT: &str = "storage-corrupt";
 pub const ERROR_STORAGE_IO: &str = "storage-io";
+pub const MAX_CARRIED_THREADS: usize = 256;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
 
@@ -892,6 +893,16 @@ pub enum BrokerRequest {
         attestation: Attestation,
         turn: DeliveredTurnRequest,
     },
+    CarryWorkspace {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        from: String,
+        #[serde(rename = "movedAtMs")]
+        moved_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        threads: Vec<String>,
+    },
     UpcallResult {
         status: u8,
         stderr: String,
@@ -953,6 +964,7 @@ impl BrokerRequest {
             Self::Invoke { .. }
             | Self::Capabilities { .. }
             | Self::RecordDeliveredTurn { .. }
+            | Self::CarryWorkspace { .. }
             | Self::UpcallResult { .. }
             | Self::PrepareGeneration { .. }
             | Self::CommitGeneration { .. }
@@ -1350,6 +1362,21 @@ impl ResponseEnvelope {
                 attached,
                 removed,
                 sent,
+            },
+        }
+    }
+
+    // A carry answers with an existing variant so exhaustive response matches stay as they are.
+    #[must_use]
+    pub const fn carried() -> Self {
+        Self {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Ran {
+                outcome: RunOutcome::Rendered {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    status: 0,
+                },
             },
         }
     }
@@ -2091,6 +2118,40 @@ impl BrokerClient {
         }
     }
 
+    pub async fn carry_workspace(
+        &self,
+        attestation: Attestation,
+        trace_parent: TraceParent,
+        from: String,
+        moved_at_ms: u64,
+        threads: Vec<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::CarryWorkspace {
+                    attestation,
+                    trace_parent,
+                    from,
+                    moved_at_ms,
+                    threads,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::Ran {
+                outcome: RunOutcome::Rendered { status: 0, .. },
+            } => Ok(()),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     pub async fn prepare_generation(
         &self,
         expected_active: String,
@@ -2153,6 +2214,7 @@ impl BrokerClient {
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::ObserveGeneration => return Err(ClientError::UnexpectedResponse),

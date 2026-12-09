@@ -75,8 +75,8 @@ probe can only read.
   conversation outside a thread spans its channel. In journal-recall Slack group DMs and invited or
   followed private threads, registered speakers also recall tool arguments and results obtained
   under others’ grants. A group DM shares this per thread, or across threads under
-  `memory.level: channel`. Fresh calls use the current speaker’s authority. Slack supplies visible
-  history across group DM IDs.
+  `memory.level: channel`. Fresh calls use the current speaker’s authority. Members added when
+  Slack moves a group DM recall its earlier tool exchanges and workspace files.
 - **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
   capability names, so tighter constraints alone preserve earlier results. Chat transcripts and
   telemetry retain their own copies.

@@ -331,3 +331,285 @@ pub(super) async fn visible_at_move(
     }
     Some((moved.at, block))
 }
+
+// Resolving a move's source reads Slack more than a recall does; it happens once per marker.
+const LINEAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A marker that fails for a reason that may pass is left for the next turn's scan.
+pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: &IdSequence) {
+    let (Some(journal), Some(history), Some(before)) = (
+        recall.runner.journal.clone(),
+        recall.driver.history(),
+        recall.message.message_id.native_id(),
+    ) else {
+        return;
+    };
+    let pooled = dekopon_broker_protocol::Conversation {
+        thread: None,
+        ..recall.message.conversation.clone()
+    };
+    let destination =
+        ConversationKey::of(&recall.route.agent, &recall.route.transport, &pooled, None);
+    let mark = destination.slack_room(None).journal_stem();
+    let after = recall
+        .sealed_at
+        .map_or(horizon(window), |seal| horizon(window).max(seal));
+    let read = {
+        let (journal, mark) = (Arc::clone(&journal), mark.clone());
+        offload(move || journal.moved_through(&mark)).await
+    };
+    let Ok(Ok(through)) = read else {
+        tracing::warn!(
+            event = "gateway_room_lineage_failed",
+            reason = "journal",
+            "gateway.room.lineage.failed"
+        );
+        return;
+    };
+    if through.as_deref().is_some_and(|through| through >= before) {
+        return;
+    }
+    let mut scan = match tokio::time::timeout(
+        PLATFORM_RECALL_TIMEOUT,
+        history.group_moves(&pooled, after, through.as_deref(), before),
+    )
+    .await
+    {
+        Ok(Ok(scan)) => scan,
+        Ok(Err(error)) => return lineage_failed(error.category()),
+        Err(_) => return lineage_failed("timeout"),
+    };
+    if scan.capped {
+        tracing::info!(
+            event = "gateway_room_lineage_capped",
+            "gateway.room.lineage.capped"
+        );
+    }
+    scan.markers.sort_by(|left, right| left.at.cmp(&right.at));
+    scan.markers.dedup_by(|left, right| left.at == right.at);
+    let mut carried = Some(before.to_owned());
+    for marker in &scan.markers {
+        let lineage = Lineage {
+            recall,
+            window,
+            ids,
+            history,
+            pooled: &pooled,
+            destination: &destination,
+            after,
+        };
+        if !lineage.carry(marker).await {
+            carried = scan
+                .markers
+                .iter()
+                .take_while(|done| done.at < marker.at)
+                .last()
+                .map(|done| done.at.clone());
+            break;
+        }
+    }
+    if let Some(carried) = carried {
+        let written = offload(move || journal.carried_through(&mark, &carried)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            lineage_failed("journal");
+        }
+    }
+}
+
+fn lineage_failed(reason: &str) {
+    tracing::warn!(
+        event = "gateway_room_lineage_failed",
+        reason,
+        "gateway.room.lineage.failed"
+    );
+}
+
+struct Lineage<'a> {
+    recall: &'a Recall<'a>,
+    window: MemoryWindow,
+    ids: &'a IdSequence,
+    history: &'a dyn crate::transport::ChatHistory,
+    pooled: &'a dekopon_broker_protocol::Conversation,
+    destination: &'a ConversationKey,
+    after: SystemTime,
+}
+
+impl Lineage<'_> {
+    async fn carry(&self, marker: &crate::transport::MoveMarker) -> bool {
+        let moved = match tokio::time::timeout(
+            LINEAGE_TIMEOUT,
+            self.history.moved_from(self.pooled, marker, self.after),
+        )
+        .await
+        {
+            Ok(Ok(Some(moved))) => moved,
+            Ok(Ok(None)) => return unconfirmed(marker),
+            Ok(Err(TransportError::Service { code })) if code != "ratelimited" => {
+                return unconfirmed(marker);
+            }
+            Ok(Err(error)) => {
+                lineage_failed(error.category());
+                return false;
+            }
+            Err(_) => {
+                lineage_failed("timeout");
+                return false;
+            }
+        };
+        let Some(moved_ms) = marker_millis(&marker.at) else {
+            return unconfirmed(marker);
+        };
+        let route = self.recall.route;
+        let source = ConversationKey::of(
+            &route.agent,
+            &route.transport,
+            &dekopon_broker_protocol::Conversation {
+                id: moved.source.clone(),
+                ..self.pooled.clone()
+            },
+            None,
+        );
+        let pairs = match self.window.level {
+            MemoryLevel::Channel => vec![(
+                source.slack_room(None).journal_stem(),
+                self.destination.slack_room(None).journal_stem(),
+            )],
+            MemoryLevel::Thread => moved
+                .roots
+                .iter()
+                .map(|root| {
+                    (
+                        source.slack_room(Some(root)).journal_stem(),
+                        self.destination.slack_room(Some(root)).journal_stem(),
+                    )
+                })
+                .collect(),
+        };
+        let records = self.copy_records(pairs, moved.messages, moved_ms).await;
+        let pool = match marker.history {
+            crate::transport::MoveHistory::Partial => "partial",
+            crate::transport::MoveHistory::All => {
+                let threads = match self.window.level {
+                    MemoryLevel::Channel => Vec::new(),
+                    MemoryLevel::Thread => moved
+                        .roots
+                        .iter()
+                        .rev()
+                        .take(dekopon_broker_protocol::MAX_CARRIED_THREADS)
+                        .cloned()
+                        .collect(),
+                };
+                self.carry_pool(moved.source, moved_ms, threads).await
+            }
+        };
+        tracing::info!(
+            event = "gateway_room_lineage",
+            moved.ts = %marker.at,
+            lineage.outcome = "carried",
+            lineage.records.copied = records.copied,
+            lineage.records.skipped = records.skipped,
+            lineage.pool = pool,
+            lineage.capped = moved.capped,
+            "gateway.room.lineage"
+        );
+        true
+    }
+
+    async fn copy_records(
+        &self,
+        pairs: Vec<(String, String)>,
+        messages: std::collections::HashSet<String>,
+        moved_ms: u64,
+    ) -> journal::records::Adopted {
+        let runner = self.recall.runner;
+        let Some(journal) = runner.journal.clone() else {
+            return Default::default();
+        };
+        let copied = offload(move || {
+            let mut total = journal::records::Adopted::default();
+            for (from, into) in pairs {
+                let adopted = journal.adopt(&from, &into, |header| {
+                    header.at_ms <= moved_ms
+                        && header
+                            .room_message
+                            .as_ref()
+                            .is_some_and(|room| messages.contains(&room.message_id))
+                })?;
+                total.copied += adopted.copied;
+                total.skipped += adopted.skipped;
+                total.tasks.extend(adopted.tasks);
+            }
+            Ok::<_, journal::JournalError>(total)
+        })
+        .await;
+        match copied {
+            Ok(Ok(mut adopted)) => {
+                if let Some(summaries) = &runner.summaries {
+                    for task in adopted.tasks.drain(..) {
+                        summaries.enqueue(task).await;
+                    }
+                }
+                adopted
+            }
+            Ok(Err(error)) => {
+                lineage_failed(error.label());
+                Default::default()
+            }
+            Err(_) => {
+                lineage_failed("journal-task");
+                Default::default()
+            }
+        }
+    }
+
+    async fn carry_pool(
+        &self,
+        source: String,
+        moved_ms: u64,
+        threads: Vec<String>,
+    ) -> &'static str {
+        let recall = self.recall;
+        let carried = async {
+            let claim = chat_claim(recall.route, recall.message).map_err(|_unclaimed| None)?;
+            let client = recall
+                .runner
+                .broker
+                .leg_client()
+                .map_err(|_unavailable| None)?;
+            client
+                .carry_workspace(claim, self.ids.trace_parent(), source, moved_ms, threads)
+                .await
+                .map_err(Some)
+        }
+        .await;
+        match carried {
+            Ok(()) => "carried",
+            Err(Some(ClientError::Remote { code, message }))
+                if code == dekopon_broker_protocol::ERROR_STORAGE_QUOTA =>
+            {
+                tracing::warn!(event = "gateway_room_lineage_pool_stopped", "{message}");
+                "quota"
+            }
+            Err(_) => "failed",
+        }
+    }
+}
+
+fn unconfirmed(marker: &crate::transport::MoveMarker) -> bool {
+    tracing::info!(
+        event = "gateway_room_lineage",
+        moved.ts = %marker.at,
+        lineage.outcome = "unconfirmed",
+        "gateway.room.lineage"
+    );
+    true
+}
+
+fn marker_millis(ts: &str) -> Option<u64> {
+    let (seconds, micros) = ts.split_once('.')?;
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(micros.parse::<u64>().ok()? / 1000)
+}

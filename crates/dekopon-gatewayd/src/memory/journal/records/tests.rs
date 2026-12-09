@@ -1423,3 +1423,82 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         file.set_len(original).unwrap();
     }
 }
+
+#[test]
+fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    let room = |record: u64, ts: &str, running: bool| {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.room_message = Some(RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        row.summaries = vec![
+            Slot::Generated("kept".to_owned()),
+            Slot::Queued,
+            Slot::Queued,
+        ];
+        if running {
+            row.summaries[1] = Slot::Running;
+        }
+        row
+    };
+    journal
+        .append_record(from, &room(1, "1700000000.000010", true), Vec::new())
+        .unwrap();
+    journal
+        .append_record(from, &room(2, "1700000000.000030", false), Vec::new())
+        .unwrap();
+    journal
+        .append_record(into, &room(1, "1700000000.000020", false), Vec::new())
+        .unwrap();
+
+    let adopted = journal.adopt(from, into, |_| true).unwrap();
+
+    assert_eq!((adopted.copied, adopted.skipped), (2, 0));
+    let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
+    let rows = snapshot
+        .records
+        .iter()
+        .map(|head| {
+            (
+                head.header.id.0.get(),
+                head.header
+                    .room_message
+                    .as_ref()
+                    .unwrap()
+                    .message_id
+                    .as_str(),
+                head.header.summaries[1].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (1, "1700000000.000010", Slot::Queued),
+            (2, "1700000000.000020", Slot::Queued),
+            (3, "1700000000.000030", Slot::Queued),
+        ]
+    );
+    assert_eq!(
+        snapshot.records[0].header.summaries[0],
+        Slot::Generated("kept".to_owned())
+    );
+    assert_eq!(
+        adopted
+            .tasks
+            .iter()
+            .map(|task| (task.record.0.get(), task.part.get()))
+            .collect::<Vec<_>>(),
+        [(1, 2), (2, 2), (3, 2)]
+    );
+    assert_eq!(
+        journal.adopt(from, into, |_| true).unwrap().copied,
+        0,
+        "a ts already held is not copied again"
+    );
+}

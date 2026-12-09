@@ -624,6 +624,152 @@ impl Journal {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Adopted {
+    pub copied: usize,
+    pub skipped: usize,
+    pub tasks: Vec<crate::memory::engine::SlotTask>,
+}
+
+impl Journal {
+    pub(crate) fn adopt(
+        &self,
+        from: &str,
+        into: &str,
+        mut take: impl FnMut(&Header) -> bool,
+    ) -> Result<Adopted, JournalError> {
+        let _lock = self.lock.lock();
+        let mut adopted = Adopted::default();
+        let open = |path: &std::path::Path| match File::open(path) {
+            Ok(file) => scan(file, false, None).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(JournalError::from(error)),
+        };
+        let Some(source) = open(&self.path(from))? else {
+            return Ok(adopted);
+        };
+        let path = self.path(into);
+        let held = match open(&path) {
+            Err(JournalError::Corrupt) => {
+                super::reset_file(&path);
+                None
+            }
+            held => held?,
+        };
+        let held_rows = held.iter().flat_map(|snapshot| {
+            snapshot
+                .records
+                .iter()
+                .map(move |head| (&snapshot.file, head))
+        });
+        let known = held_rows
+            .clone()
+            .filter_map(|(_, head)| head.header.room_message.as_ref())
+            .map(|room| room.message_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut rows = held_rows.collect::<Vec<_>>();
+        for head in &source.records {
+            if head
+                .header
+                .room_message
+                .as_ref()
+                .is_some_and(|room| !known.contains(room.message_id.as_str()))
+                && take(&head.header)
+            {
+                rows.push((&source.file, head));
+                adopted.copied += 1;
+            } else {
+                adopted.skipped += 1;
+            }
+        }
+        if adopted.copied == 0 {
+            return Ok(adopted);
+        }
+        // Room records carry no assets; their side lines name record ids this renumbering moves.
+        if rows
+            .iter()
+            .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
+        {
+            return Err(JournalError::Corrupt);
+        }
+        rows.sort_by_cached_key(|(_, head)| {
+            head.header
+                .room_message
+                .as_ref()
+                .map(|room| room.message_id.clone())
+        });
+        let first = held
+            .as_ref()
+            .and_then(|snapshot| snapshot.records.first())
+            .map_or(NonZeroU64::MIN, |head| head.header.id.0);
+        let temporary = path.with_extension("tmp");
+        let result = (|| -> Result<(), JournalError> {
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let mut out = io::BufWriter::with_capacity(
+                BUFFER,
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&temporary)?,
+            );
+            for (index, (file, head)) in rows.iter().enumerate() {
+                let id = first
+                    .checked_add(index as u64)
+                    .ok_or(JournalError::Corrupt)?;
+                let mut header = head.header.clone();
+                header.id = RecordId(id);
+                header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
+                for slot in &mut header.summaries {
+                    if matches!(slot, Slot::Running) {
+                        *slot = Slot::Queued;
+                    }
+                }
+                let mut body = SliceReader {
+                    file,
+                    offset: head.body_at,
+                    left: header.body_len,
+                };
+                if io::copy(&mut body, &mut out)? != header.body_len {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                serde_json::to_writer(&mut out, &HeaderLine { h: &header }).map_err(corrupt)?;
+                out.write_all(b"\n")?;
+                if let Some(part) = header.summaries.iter().position(Slot::is_pending) {
+                    adopted.tasks.push(crate::memory::engine::SlotTask {
+                        stem: into.to_owned(),
+                        record: header.id,
+                        part: NonZeroU8::new(u8::try_from(part + 1).unwrap_or(u8::MAX))
+                            .unwrap_or(NonZeroU8::MIN),
+                        subject: Subject::Record,
+                        access: None,
+                    });
+                }
+            }
+            out.into_inner()
+                .map_err(io::IntoInnerError::into_error)?
+                .sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _removed = std::fs::remove_file(&temporary);
+        }
+        result?;
+        if let Some((agent, _)) = into.split_once('/') {
+            self.enforce_agent_cap(agent)?;
+        }
+        Ok(adopted)
+    }
+}
+
 pub(super) fn rewrite_path(
     path: &std::path::Path,
     mut keep: impl FnMut(&Header) -> bool,

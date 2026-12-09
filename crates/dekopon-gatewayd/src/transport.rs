@@ -757,6 +757,25 @@ pub(crate) trait ChatHistory: Send + Sync {
         Ok(None)
     }
 
+    async fn group_moves(
+        &self,
+        _conversation: &Conversation,
+        _after: std::time::SystemTime,
+        _through: Option<&str>,
+        _before: &str,
+    ) -> Result<MoveScan, TransportError> {
+        Ok(MoveScan::default())
+    }
+
+    async fn moved_from(
+        &self,
+        _conversation: &Conversation,
+        _marker: &MoveMarker,
+        _after: std::time::SystemTime,
+    ) -> Result<Option<MovedFrom>, TransportError> {
+        Ok(None)
+    }
+
     async fn attachment(
         &self,
         _conversation: &Conversation,
@@ -765,6 +784,35 @@ pub(crate) trait ChatHistory: Send + Sync {
     ) -> Result<Option<PendingAsset>, TransportError> {
         Ok(None)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MoveMarker {
+    pub at: String,
+    pub actor: String,
+    pub history: MoveHistory,
+    pub existing: Vec<String>,
+    pub new: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MoveHistory {
+    All,
+    Partial,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MoveScan {
+    pub markers: Vec<MoveMarker>,
+    pub capped: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MovedFrom {
+    pub source: String,
+    pub messages: HashSet<String>,
+    pub roots: std::collections::BTreeSet<String>,
+    pub capped: bool,
 }
 
 #[derive(Clone, Debug)]

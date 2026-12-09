@@ -31,11 +31,12 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
         ChatTransport, GroupMove, InboundMessage, InboundReaction, LivenessTarget,
-        MAX_INBOUND_TEXT_BYTES, MessageId, MessageRef, NativeStatus, OutboundReply, PastMessage,
-        ProgressLimits, ProgressMessage, ReplyTarget, SeenIds, Status, StatusText, SteerAck,
-        ThreadClaim, ThreadContinuation, ThreadOwnership, TransportError, TransportEvent,
-        TransportIdentity, asset_buffer, bound_inbound, credential_client, floor_boundary,
-        receive_span, record_conversation, reserve_for_chunk,
+        MAX_INBOUND_TEXT_BYTES, MessageId, MessageRef, MoveHistory, MoveMarker, MoveScan,
+        MovedFrom, NativeStatus, OutboundReply, PastMessage, ProgressLimits, ProgressMessage,
+        ReplyTarget, SeenIds, Status, StatusText, SteerAck, ThreadClaim, ThreadContinuation,
+        ThreadOwnership, TransportError, TransportEvent, TransportIdentity, asset_buffer,
+        bound_inbound, credential_client, floor_boundary, receive_span, record_conversation,
+        reserve_for_chunk,
     },
 };
 
@@ -57,6 +58,10 @@ const MAX_TRACKED_REACTIONS: usize = 256;
 const MAX_TRACKED_CHANNEL_KINDS: usize = 512;
 const HISTORY_PAGE_LIMIT: usize = 200;
 const MOVE_READ_PAGES: usize = 10;
+const MOVE_LISTING_PAGES: usize = 40;
+const MOVE_SOURCE_REQUESTS: usize = 30;
+// The source's row came 60 ms before the destination's in the study.
+const MOVE_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const LATE_FORWARD_CAPACITY: usize = 256;
 
 fn slack_message_identity<'a>(
@@ -1487,6 +1492,150 @@ impl ChatHistory for SlackReplier {
         Ok(Some(moved))
     }
 
+    async fn group_moves(
+        &self,
+        conversation: &Conversation,
+        after: SystemTime,
+        through: Option<&str>,
+        before: &str,
+    ) -> Result<MoveScan, TransportError> {
+        let mut scan = MoveScan::default();
+        if conversation.kind != ConversationKind::GroupDirectMessage {
+            return Ok(scan);
+        }
+        let channel = conversation.id.to_ascii_uppercase();
+        let horizon = slack_timestamp(after);
+        let oldest = through.map_or(horizon.as_str(), |through| through.max(horizon.as_str()));
+        let page_limit = HISTORY_PAGE_LIMIT.to_string();
+        let history = [
+            ("channel", channel.as_str()),
+            ("latest", before),
+            ("oldest", oldest),
+            ("inclusive", "false"),
+            ("limit", page_limit.as_str()),
+        ];
+        let (mut cursor, mut pages) = (String::new(), 0);
+        loop {
+            let Some(page) = self
+                .move_page("conversations.history", &history, &mut cursor, &mut pages)
+                .await?
+            else {
+                scan.capped = true;
+                break;
+            };
+            let rows = page["messages"]
+                .as_array()
+                .ok_or(TransportError::Response)?;
+            scan.markers.extend(
+                rows.iter()
+                    .filter(|row| row["mpdm_move"]["dest_channel_id_enc"].is_null())
+                    .filter_map(move_marker)
+                    .filter(|marker| marker.at.as_str() > oldest && marker.at.as_str() < before),
+            );
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        Ok(scan)
+    }
+
+    async fn moved_from(
+        &self,
+        conversation: &Conversation,
+        marker: &MoveMarker,
+        after: SystemTime,
+    ) -> Result<Option<MovedFrom>, TransportError> {
+        let destination = conversation.id.to_ascii_uppercase();
+        let Some(source) = self.move_source(&destination, marker).await? else {
+            return Ok(None);
+        };
+        let mut moved = MovedFrom {
+            source: source.to_ascii_lowercase(),
+            ..MovedFrom::default()
+        };
+        let oldest = slack_timestamp(after);
+        let page_limit = HISTORY_PAGE_LIMIT.to_string();
+        let history = [
+            ("channel", destination.as_str()),
+            ("latest", marker.at.as_str()),
+            ("oldest", oldest.as_str()),
+            ("inclusive", "false"),
+            ("limit", page_limit.as_str()),
+        ];
+        let (mut cursor, mut pages) = (String::new(), 0);
+        let mut threads = Vec::new();
+        loop {
+            let Some(page) = self
+                .capped_page(
+                    "conversations.history",
+                    &history,
+                    &mut cursor,
+                    &mut pages,
+                    MOVE_LISTING_PAGES,
+                )
+                .await?
+            else {
+                moved.capped = true;
+                return Ok(Some(moved));
+            };
+            for row in page["messages"]
+                .as_array()
+                .ok_or(TransportError::Response)?
+            {
+                let Some(ts) = moved_row(row) else {
+                    continue;
+                };
+                moved.messages.insert(ts.to_owned());
+                if row["thread_ts"].as_str().is_none_or(|root| root == ts) {
+                    moved.roots.insert(ts.to_owned());
+                    if row["reply_count"].as_u64().unwrap_or(0) > 0 {
+                        threads.push(ts.to_owned());
+                    }
+                }
+            }
+            if cursor.is_empty() {
+                break;
+            }
+        }
+        for root in &threads {
+            let replies = [
+                ("channel", destination.as_str()),
+                ("ts", root.as_str()),
+                ("latest", marker.at.as_str()),
+                ("inclusive", "false"),
+                ("limit", page_limit.as_str()),
+            ];
+            cursor.clear();
+            loop {
+                let Some(page) = self
+                    .capped_page(
+                        "conversations.replies",
+                        &replies,
+                        &mut cursor,
+                        &mut pages,
+                        MOVE_LISTING_PAGES,
+                    )
+                    .await?
+                else {
+                    moved.capped = true;
+                    return Ok(Some(moved));
+                };
+                moved.messages.extend(
+                    page["messages"]
+                        .as_array()
+                        .ok_or(TransportError::Response)?
+                        .iter()
+                        .filter_map(moved_row)
+                        .map(str::to_owned),
+                );
+                if cursor.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(Some(moved))
+    }
+
     async fn attachment(
         &self,
         conversation: &Conversation,
@@ -2299,7 +2448,19 @@ impl SlackReplier {
         cursor: &mut String,
         pages: &mut usize,
     ) -> Result<Option<Value>, TransportError> {
-        if *pages == MOVE_READ_PAGES {
+        self.capped_page(method, query, cursor, pages, MOVE_READ_PAGES)
+            .await
+    }
+
+    async fn capped_page(
+        &self,
+        method: &str,
+        query: &[(&str, &str)],
+        cursor: &mut String,
+        pages: &mut usize,
+        cap: usize,
+    ) -> Result<Option<Value>, TransportError> {
+        if *pages == cap {
             return Ok(None);
         }
         *pages += 1;
@@ -2313,6 +2474,107 @@ impl SlackReplier {
             .unwrap_or_default()
             .clone_into(cursor);
         Ok(Some(page))
+    }
+
+    // Slack keeps one group DM per member set, so the first exact match is the only candidate.
+    async fn move_source(
+        &self,
+        destination: &str,
+        marker: &MoveMarker,
+    ) -> Result<Option<String>, TransportError> {
+        let members_limit = (marker.existing.len() + 1).to_string();
+        let page_limit = HISTORY_PAGE_LIMIT.to_string();
+        let (mut cursor, mut requests) = (String::new(), 0);
+        loop {
+            let listing = [
+                ("types", "mpim"),
+                ("exclude_archived", "true"),
+                ("limit", page_limit.as_str()),
+            ];
+            let Some(page) = self
+                .capped_page(
+                    "users.conversations",
+                    &listing,
+                    &mut cursor,
+                    &mut requests,
+                    MOVE_SOURCE_REQUESTS,
+                )
+                .await?
+            else {
+                return Ok(source_capped());
+            };
+            for candidate in page["channels"]
+                .as_array()
+                .ok_or(TransportError::Response)?
+                .iter()
+                .filter_map(|channel| channel["id"].as_str())
+                .filter(|id| !id.eq_ignore_ascii_case(destination))
+            {
+                if requests == MOVE_SOURCE_REQUESTS {
+                    return Ok(source_capped());
+                }
+                requests += 1;
+                let members = self
+                    .history_page(
+                        "conversations.members",
+                        &[("channel", candidate), ("limit", members_limit.as_str())],
+                    )
+                    .await?;
+                let complete = members["response_metadata"]["next_cursor"]
+                    .as_str()
+                    .is_none_or(str::is_empty);
+                if complete && member_set(&members["members"]).as_ref() == Some(&marker.existing) {
+                    return Ok(self
+                        .confirms_move(candidate, destination, marker)
+                        .await?
+                        .then(|| candidate.to_owned()));
+                }
+            }
+            if cursor.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn confirms_move(
+        &self,
+        source: &str,
+        destination: &str,
+        marker: &MoveMarker,
+    ) -> Result<bool, TransportError> {
+        let Some(at) = slack_instant(&marker.at) else {
+            return Ok(false);
+        };
+        let oldest = slack_timestamp(at.checked_sub(MOVE_CONFIRM_WINDOW).unwrap_or(at));
+        let latest = slack_timestamp(at + MOVE_CONFIRM_WINDOW);
+        let page_limit = HISTORY_PAGE_LIMIT.to_string();
+        let page = self
+            .history_page(
+                "conversations.history",
+                &[
+                    ("channel", source),
+                    ("oldest", oldest.as_str()),
+                    ("latest", latest.as_str()),
+                    ("inclusive", "true"),
+                    ("limit", page_limit.as_str()),
+                ],
+            )
+            .await?;
+        Ok(page["messages"]
+            .as_array()
+            .ok_or(TransportError::Response)?
+            .iter()
+            .filter(|row| {
+                row["mpdm_move"]["dest_channel_id_enc"]
+                    .as_str()
+                    .is_some_and(|named| named.eq_ignore_ascii_case(destination))
+            })
+            .filter_map(move_marker)
+            .any(|row| {
+                row.actor == marker.actor
+                    && row.existing == marker.existing
+                    && row.new == marker.new
+            }))
     }
 
     async fn history_response(
@@ -3207,6 +3469,60 @@ fn destination_move(rows: &[Value]) -> Option<GroupMove> {
     })
 }
 
+fn move_marker(row: &Value) -> Option<MoveMarker> {
+    if row["subtype"] != "mpdm_move" {
+        return None;
+    }
+    let moved = &row["mpdm_move"];
+    Some(MoveMarker {
+        at: row["ts"]
+            .as_str()
+            .filter(|ts| canonical_timestamp(ts))?
+            .to_owned(),
+        actor: moved["actor_id_enc"].as_str()?.to_owned(),
+        history: if moved["move_type"] == "all_history" {
+            MoveHistory::All
+        } else {
+            MoveHistory::Partial
+        },
+        existing: member_set(&moved["existing_member_ids"])?,
+        new: member_set(&moved["new_member_ids"])?,
+    })
+}
+
+fn member_set(ids: &Value) -> Option<Vec<String>> {
+    let mut ids = ids
+        .as_array()?
+        .iter()
+        .map(|id| id.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+fn moved_row(row: &Value) -> Option<&str> {
+    row["ts"]
+        .as_str()
+        .filter(|ts| canonical_timestamp(ts) && row["subtype"] != "mpdm_move")
+}
+
+fn source_capped() -> Option<String> {
+    tracing::info!(
+        event = "gateway_room_move_source_capped",
+        requests = MOVE_SOURCE_REQUESTS,
+        "gateway.room.move.source.capped"
+    );
+    None
+}
+
+fn slack_timestamp(at: SystemTime) -> String {
+    let since = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:06}", since.as_secs(), since.subsec_micros())
+}
+
 fn visible_room_message(row: &Value, team: &str, bot: &str) -> Option<PastMessage> {
     let user = row["user"].as_str()?;
     if user != bot && !row["bot_id"].is_null() {
@@ -3334,8 +3650,9 @@ mod driver_tests {
         progress::{ProgressDetail, ProgressText, Templates},
         transport::{
             AckToken, CancelButton, CancelPress, ChatDriver, ChatHistory as _, InboundReaction,
-            LivenessTarget, MessageRef, NativeStatus, OutboundReply, ProgressMessage, Status,
-            StatusText, SteerAck, TransportError, TransportEvent, credential_client, receive_span,
+            LivenessTarget, MessageRef, MoveHistory, MoveMarker, NativeStatus, OutboundReply,
+            ProgressMessage, Status, StatusText, SteerAck, TransportError, TransportEvent,
+            credential_client, receive_span,
         },
     };
 
@@ -6012,6 +6329,224 @@ mod driver_tests {
                 ),
             ]
         );
+    }
+
+    fn lineage_row(at: &str, move_type: Option<&str>, destination: Option<&str>) -> Value {
+        let mut row = json!({"type":"message","subtype":"mpdm_move","user":"USLACKBOT","ts":at,
+            "mpdm_move":{"actor_id_enc":"U3","dest_channel_is_new":false,
+                "existing_member_ids":["U3","U1",BOT_USER],"new_member_ids":["U4"]}});
+        if let Some(move_type) = move_type {
+            row["mpdm_move"]["move_type"] = json!(move_type);
+        }
+        if let Some(destination) = destination {
+            row["mpdm_move"]["dest_channel_id_enc"] = json!(destination);
+        }
+        row
+    }
+
+    fn lineage_marker(at: &str, history: MoveHistory) -> MoveMarker {
+        MoveMarker {
+            at: at.to_owned(),
+            actor: "U3".to_owned(),
+            history,
+            existing: vec!["U1".to_owned(), "U3".to_owned(), BOT_USER.to_owned()],
+            new: vec!["U4".to_owned()],
+        }
+    }
+
+    fn group() -> Conversation {
+        Conversation {
+            kind: ConversationKind::GroupDirectMessage,
+            container: Some(TEAM.to_ascii_lowercase()),
+            id: GROUP_CHANNEL.to_ascii_lowercase(),
+            thread: None,
+        }
+    }
+
+    fn param(path: &str, key: &str) -> String {
+        path.split_once('?')
+            .map(|(_, query)| query)
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn group_moves_returns_every_destination_marker_after_the_watermark() {
+        let mock = spawn_slack_mock(|path, _| {
+            if path.contains("cursor=older") {
+                page(
+                    vec![
+                        lineage_row(&ts(50), Some("all_history"), None),
+                        said(USER, &ts(20), "MOVED"),
+                    ],
+                    "",
+                )
+            } else {
+                page(
+                    vec![
+                        said(USER, &ts(90), "chatter"),
+                        lineage_row(&ts(80), Some("all_history"), Some("G0OTHER")),
+                        lineage_row(&ts(70), None, None),
+                    ],
+                    "older",
+                )
+            }
+        });
+        let scan = replier(&mock.base, SlackExperience::Classic)
+            .group_moves(&group(), UNIX_EPOCH, Some(&ts(10)), POSTED_TS)
+            .await
+            .unwrap();
+        assert_eq!(
+            scan.markers,
+            [
+                lineage_marker(&ts(70), MoveHistory::Partial),
+                lineage_marker(&ts(50), MoveHistory::All)
+            ]
+        );
+        assert!(!scan.capped);
+        assert_eq!(
+            mock.calls()[0].0,
+            format!(
+                "/api/conversations.history?channel={GROUP_CHANNEL}&latest={POSTED_TS}&oldest={}&inclusive=false&limit={HISTORY_PAGE_LIMIT}",
+                ts(10)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_add_without_history_leaves_no_marker() {
+        let mock = spawn_slack_mock(|_, _| page(vec![said(USER, &ts(60), "hello all")], ""));
+        let scan = replier(&mock.base, SlackExperience::Classic)
+            .group_moves(&group(), UNIX_EPOCH, None, POSTED_TS)
+            .await
+            .unwrap();
+        assert!(scan.markers.is_empty());
+        assert_eq!(mock.calls().len(), 1);
+    }
+
+    // The bot's group DMs: the destination, one with other members, and the source.
+    fn lineage_mock(source_row: Value) -> SlackMock {
+        spawn_slack_mock(move |path, _| {
+            let channel = param(path, "channel");
+            match path.split_once('?').map_or(path, |(method, _)| method) {
+                "/api/users.conversations" => (
+                    200,
+                    json!({"ok":true,"channels":[{"id":GROUP_CHANNEL},{"id":"G0OTHER"},{"id":"G0SOURCE"}],
+                        "response_metadata":{"next_cursor":""}}),
+                ),
+                "/api/conversations.members" => (
+                    200,
+                    json!({"ok":true,"members": if channel == "G0SOURCE" {
+                        json!([BOT_USER, "U3", "U1"])
+                    } else {
+                        json!(["U1", "U3"])
+                    }}),
+                ),
+                "/api/conversations.history" if channel == "G0SOURCE" => {
+                    let (oldest, latest) = (param(path, "oldest"), param(path, "latest"));
+                    let at = source_row["ts"].as_str().unwrap();
+                    let shown = oldest.as_str() <= at && at <= latest.as_str();
+                    page(shown.then(|| source_row.clone()).into_iter().collect(), "")
+                }
+                "/api/conversations.history" => page(
+                    vec![
+                        said(USER, &ts(30), "TOP"),
+                        threaded(USER, &ts(10), "ROOT"),
+                        lineage_row(&ts(5), Some("all_history"), None),
+                    ],
+                    "",
+                ),
+                "/api/conversations.replies" => page(
+                    vec![
+                        threaded(USER, &ts(10), "ROOT"),
+                        said(BOT_USER, &ts(11), "REPLY"),
+                    ],
+                    "",
+                ),
+                other => panic!("unexpected call {other}"),
+            }
+        })
+    }
+
+    fn source_row(at: &str) -> Value {
+        lineage_row(at, Some("all_history"), Some(GROUP_CHANNEL))
+    }
+
+    #[tokio::test]
+    async fn moved_from_finds_the_source_by_member_set_and_confirms_it_from_the_source_row() {
+        let mock = lineage_mock(source_row("1699999999.940050"));
+        let moved = replier(&mock.base, SlackExperience::Classic)
+            .moved_from(
+                &group(),
+                &lineage_marker(&ts(50), MoveHistory::All),
+                UNIX_EPOCH,
+            )
+            .await
+            .unwrap()
+            .expect("the source confirms the move");
+        assert_eq!(moved.source, "g0source");
+        let mut messages = moved.messages.into_iter().collect::<Vec<_>>();
+        messages.sort();
+        assert_eq!(messages, [ts(10), ts(11), ts(30)]);
+        assert_eq!(
+            moved.roots.into_iter().collect::<Vec<_>>(),
+            [ts(10), ts(30)]
+        );
+        assert!(!moved.capped);
+        let paths = mock
+            .calls()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths[..4],
+            [
+                format!(
+                    "/api/users.conversations?types=mpim&exclude_archived=true&limit={HISTORY_PAGE_LIMIT}"
+                ),
+                "/api/conversations.members?channel=G0OTHER&limit=4".to_owned(),
+                "/api/conversations.members?channel=G0SOURCE&limit=4".to_owned(),
+                format!(
+                    "/api/conversations.history?channel=G0SOURCE&oldest=1699999995.000050&latest=1700000005.000050&inclusive=true&limit={HISTORY_PAGE_LIMIT}"
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn moved_from_resolves_nothing_without_a_matching_source_row_in_the_window() {
+        let mut elsewhere = source_row("1699999999.940050");
+        elsewhere["mpdm_move"]["dest_channel_id_enc"] = json!("G0ELSEWHERE");
+        let mut other_actor = source_row("1699999999.940050");
+        other_actor["mpdm_move"]["actor_id_enc"] = json!("U9");
+        let mut other_new = source_row("1699999999.940050");
+        other_new["mpdm_move"]["new_member_ids"] = json!(["U5"]);
+        for row in [
+            elsewhere,
+            other_actor,
+            other_new,
+            source_row("1699999994.000050"),
+        ] {
+            let mock = lineage_mock(row);
+            let moved = replier(&mock.base, SlackExperience::Classic)
+                .moved_from(
+                    &group(),
+                    &lineage_marker(&ts(50), MoveHistory::All),
+                    UNIX_EPOCH,
+                )
+                .await
+                .unwrap();
+            assert!(moved.is_none());
+            assert!(
+                mock.calls()
+                    .iter()
+                    .all(|(path, _)| !path.contains(&format!("channel={GROUP_CHANNEL}"))),
+                "an unconfirmed move reads nothing more"
+            );
+        }
     }
 
     #[tokio::test]

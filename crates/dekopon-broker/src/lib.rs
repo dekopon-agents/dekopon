@@ -69,9 +69,11 @@ pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, Po
 use dekopon_policy::{
     PolicyContext, PolicyConversation, PolicyDecision, PolicyRequest, PolicyTarget, SecretSelection,
 };
+pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
-    ContinuityPolicy, MemoryContinuity, PoolIsolation, RetentionPolicies, StorageEvidence,
-    StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
+    ContinuityPolicy, Failure, MemoryContinuity, PoolCarry, PoolIsolation, QuotaRefusal,
+    RetentionPolicies, StorageEvidence, StorageGrantPreparation, StorageGrantRequest,
+    StorageScopeCommitment,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -2890,6 +2892,75 @@ impl Broker {
         .await
     }
 
+    pub async fn carry_workspace(
+        &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
+        attestation: &Attestation,
+        carry: WorkspaceCarry,
+    ) -> Result<Carried, CarryError> {
+        let (context, refusal) = self.resolve_context(peer, grant, attestation);
+        let (None, Some(scope), Actor::Agent { agent }) =
+            (refusal, context.chat_scope(), context.actor())
+        else {
+            return Err(CarryError::Refused);
+        };
+        let source = Conversation {
+            id: carry.from,
+            thread: None,
+            ..scope.conversation.clone()
+        };
+        if scope.conversation.kind != ConversationKind::GroupDirectMessage
+            || source.id == scope.conversation.id
+            || !source.is_bounded()
+            || carry.threads.len() > dekopon_broker_protocol::MAX_CARRIED_THREADS
+            || carry.threads.iter().any(|thread| {
+                !Conversation {
+                    thread: Some(thread.clone()),
+                    ..source.clone()
+                }
+                .is_bounded()
+            })
+        {
+            return Err(CarryError::Refused);
+        }
+        let host = self
+            .registry
+            .storage_host()
+            .ok_or(CarryError::Unavailable)?;
+        let (agent, level, kind, transport, to) = (
+            agent.to_string(),
+            scope.level.unwrap_or_default(),
+            scope.kind.to_string(),
+            scope.transport.to_string(),
+            scope.conversation.id.clone(),
+        );
+        let span = tracing::Span::current();
+        offload(move || {
+            span.in_scope(|| {
+                host.carry_pools(&PoolCarry {
+                    agent: &agent,
+                    level,
+                    transport_kind: &kind,
+                    transport: &transport,
+                    from: &source.id,
+                    to: &to,
+                    threads: &carry.threads,
+                    moved_at: carry.moved_at,
+                })
+            })
+        })
+        .await
+        .map_err(|_cancelled| CarryError::Unavailable)?
+        .map_err(|error| {
+            if let Failure::QuotaExceeded(refusal) = error.failure {
+                CarryError::Quota(refusal)
+            } else {
+                CarryError::Failed(error.failure)
+            }
+        })
+    }
+
     pub fn resolve_context(
         &self,
         peer: &AuthenticatedContext,
@@ -5665,6 +5736,30 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidManifest { .. }
         | BrokerHostError::Manifest { .. } => "broker-host-failure",
     }
+}
+
+pub struct WorkspaceCarry {
+    pub from: String,
+    pub moved_at: std::time::SystemTime,
+    pub threads: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum CarryError {
+    #[error("the attestation does not admit this workspace carry")]
+    Refused,
+    #[error("workspace storage is unavailable")]
+    Unavailable,
+    #[error(
+        "workspace carry stopped at storage.fs {}: {} against {}, needed {} more",
+        .0.limit.label(),
+        .0.used,
+        .0.cap,
+        .0.requested
+    )]
+    Quota(QuotaRefusal),
+    #[error("workspace carry failed: {0:?}")]
+    Failed(Failure),
 }
 
 #[derive(Debug, Error)]

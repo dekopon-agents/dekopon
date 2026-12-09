@@ -43,8 +43,8 @@ The model proposes; a separate broker authorizes and executes provider effects.
   and per invited private thread. Registered speakers share authored messages, delivered replies
   and captured tool calls and results across grants. Journal an unregistered human as
   `[ message from unregistered user, ignore ]`. Only the current speaker initiates work, using their
-  own Cedar authority. When Slack changes the DM ID, use the history Slack exposes at the
-  destination. Keep internal tool exchanges in their original DM.
+  own Cedar authority. When Slack moves a group DM to a new ID, copy the confirmed source's
+  records the destination shows, tool exchanges included, and on a full move its workspace.
 - Identity comes from authenticated transport, never model, repository, or payload text.
   Instructions and skills are untrusted model text and grant no authority.
 - Keep `dekopon-gatewayd` and `dekopon-brokerd` separate processes with separate UIDs.
