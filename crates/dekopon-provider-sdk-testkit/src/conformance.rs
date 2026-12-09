@@ -100,12 +100,12 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
         (ImportSet::MONOTONIC, "dekopon:clock/monotonic@1.1.0"),
         (ImportSet::RANDOM, "dekopon:random/source@0.1.0"),
         (ImportSet::SETTINGS, "dekopon:settings/config@0.1.0"),
-        (ImportSet::JSONL, "dekopon:storage/jsonl@0.1.1"),
+        (ImportSet::JSONL, "dekopon:storage/jsonl@0.1.2"),
         (
             ImportSet::DURABLE_FILES,
-            "dekopon:storage/durable-files@0.1.1",
+            "dekopon:storage/durable-files@0.1.2",
         ),
-        (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.1.1"),
+        (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.1.2"),
         (ImportSet::ASSETS, ASSET_IMPORT),
         (ImportSet::SPAWN, "dekopon:spawn/run@0.1.0"),
     ]
@@ -284,14 +284,14 @@ mod tests {
 
     #[test]
     fn workspace_need_declares_only_the_workspace_import() {
-        const WORKSPACE: &str = "dekopon:storage/workspace@0.1.1";
+        const WORKSPACE: &str = "dekopon:storage/workspace@0.1.2";
         let workspace = <provider::Storage<provider::Workspace> as provider::Needs>::IMPORTS;
         assert_eq!(declared_imports(workspace), imports(&[WORKSPACE, STDIO]));
         check_imports(workspace, imports(&[WORKSPACE, STDIO])).unwrap();
         assert!(
             check_imports(
                 workspace,
-                imports(&["dekopon:storage/durable-files@0.1.1", STDIO])
+                imports(&["dekopon:storage/durable-files@0.1.2", STDIO])
             )
             .is_err()
         );

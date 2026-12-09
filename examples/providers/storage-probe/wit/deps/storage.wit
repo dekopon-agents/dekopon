@@ -1,4 +1,4 @@
-package dekopon:storage@0.1.1;
+package dekopon:storage@0.1.2;
 
 interface jsonl {
     enum storage-error {
