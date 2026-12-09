@@ -744,6 +744,20 @@ fn a_global_reassigned_inside_a_substitution_frees_room_for_another_value() {
 }
 
 #[test]
+fn a_capture_keyed_by_serde_jsons_private_raw_value_token_stays_text() {
+    for text in [
+        r#"{"$serde_json::private::RawValue":"[1,2]"}"#,
+        r#"{"$serde_json::private::RawValu\u0065":"[1,2]"}"#,
+    ] {
+        let outcome = run(&format!(
+            "x=$(echo '{text}'); echo \"[${{x[1]}}]\"; echo \"$x\""
+        ));
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert_eq!(outcome.output, format!("[]\n{text}"));
+    }
+}
+
+#[test]
 fn capture_reduction_charges_the_combined_value_before_allocation() {
     let outcome = run_with(
         "v=$(printf a; printf b; printf c; printf d)",
