@@ -17,6 +17,7 @@ use dekopon_process::Limits as ShellLimits;
 use dekopon_shell::{CapabilityInvoker, Interpreter, ScriptOutcome};
 
 use crate::{
+    calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
     store::Durability,
@@ -468,6 +469,7 @@ pub(crate) struct SessionWakes {
     space_access: bool,
     job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
     invitation: Option<crate::follow::RunningInvitation>,
+    calls: Option<(TurnCalls, BoundRoute)>,
 }
 
 impl SessionWakes {
@@ -491,6 +493,7 @@ impl SessionWakes {
             started: SystemTime::now(),
             space_access: false,
             invitation: None,
+            calls: None,
         }
     }
 
@@ -504,6 +507,11 @@ impl SessionWakes {
         invitation: Option<crate::follow::RunningInvitation>,
     ) -> Self {
         self.invitation = invitation;
+        self
+    }
+
+    pub(crate) fn with_calls(mut self, calls: Option<(TurnCalls, BoundRoute)>) -> Self {
+        self.calls = calls;
         self
     }
 
@@ -612,7 +620,8 @@ impl WakeRegistrar for SessionWakes {
                             *limits,
                             self.turn_received_at,
                         )
-                        .with_invitation(self.invitation.clone()),
+                        .with_invitation(self.invitation.clone())
+                        .with_calls(self.calls.clone()),
                     ));
                 }
                 let probe = Probe::baseline(script, &leg, &self.shell)?;
@@ -673,7 +682,7 @@ pub(crate) fn run_tick(
     broker: &ResolvedBroker,
     runtime: &tokio::runtime::Handle,
     shell: Option<Interpreter>,
-    job_control: Option<(Arc<crate::jobs::Jobs>, ShellLimits)>,
+    job_control: Option<crate::jobs::JobContext>,
 ) -> TickEnd {
     let wake = tick.id();
     let verdict = match shell {
@@ -683,15 +692,8 @@ pub(crate) fn run_tick(
         },
         Some(shell) => match tick.anchor().probe_leg(broker, runtime) {
             Some(mut leg) => {
-                if let Some((jobs, job_limits)) = job_control {
-                    leg = leg.with_job_control(Arc::new(crate::jobs::JobContext::from_probe(
-                        jobs,
-                        tick.anchor().clone(),
-                        broker.clone(),
-                        runtime.clone(),
-                        job_limits,
-                        std::time::Instant::now(),
-                    )));
+                if let Some(jobs) = job_control {
+                    leg = leg.with_job_control(Arc::new(jobs));
                 }
                 let authorization = "gateway-actions.check-watch";
                 if shell.authorize_host_action(&leg, authorization, serde_json::json!({})) {
