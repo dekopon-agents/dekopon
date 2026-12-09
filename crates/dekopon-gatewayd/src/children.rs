@@ -1,0 +1,1052 @@
+use std::{sync::Arc, time::Duration};
+
+use dekopon_agent::{
+    BrokerLeg, ShellRuntime,
+    prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
+};
+use dekopon_broker_protocol::BrokerClient;
+use dekopon_model::error::InferenceError;
+use dekopon_model_token_governor::{Metering, Refusal};
+use dekopon_process::{CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads};
+
+use crate::{
+    calls::{LiveCalls, ParentCall, Watch},
+    config::{ModelConfig, ResolvedBroker},
+    metering::ChatProviderGovernor,
+    session::ModelCache,
+    threads::{Owner, Ticket, Work},
+};
+
+const CUTOFF_MARGIN: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: usize = 65_536;
+const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
+
+pub(crate) struct Task {
+    pub(crate) task: String,
+    pub(crate) input: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum ChildRefusal {
+    UnknownModel,
+    UnbudgetedModel,
+    Busy,
+    OverBudget(Refusal),
+    Deadline(Duration),
+    Cancelled,
+    Failed(String),
+}
+
+struct ChildCancel(CancelHandle);
+
+impl Drop for ChildCancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub(crate) struct Children {
+    calls: Arc<LiveCalls>,
+    broker: ResolvedBroker,
+    models: Arc<ModelCache>,
+    metering: Arc<Metering>,
+    owner: Arc<Owner>,
+    threads: ShellThreads,
+}
+
+impl Children {
+    pub(crate) const fn new(
+        calls: Arc<LiveCalls>,
+        broker: ResolvedBroker,
+        models: Arc<ModelCache>,
+        metering: Arc<Metering>,
+        owner: Arc<Owner>,
+        threads: ShellThreads,
+    ) -> Self {
+        Self {
+            calls,
+            broker,
+            models,
+            metering,
+            owner,
+            threads,
+        }
+    }
+
+    pub(crate) fn run<'a>(
+        &'a self,
+        parent: Arc<ParentCall>,
+        model: &'a str,
+        task: Task,
+    ) -> impl Future<Output = Result<String, ChildRefusal>> + Send + 'a {
+        let (handle, signal) = CancelSignal::pair();
+        let cancel = ChildCancel(handle);
+        async move {
+            let answer = self.supervise(&parent, model, task, signal).await;
+            drop(cancel);
+            answer
+        }
+    }
+
+    async fn supervise(
+        &self,
+        parent: &ParentCall,
+        model: &str,
+        task: Task,
+        signal: CancelSignal,
+    ) -> Result<String, ChildRefusal> {
+        let config = parent
+            .origin
+            .routes
+            .models
+            .get(model)
+            .filter(|config| served(config))
+            .cloned()
+            .ok_or(ChildRefusal::UnknownModel)?;
+        if !self
+            .metering
+            .covers(&parent.origin.route.agent, config.name())
+        {
+            return Err(ChildRefusal::UnbudgetedModel);
+        }
+        let budget = parent
+            .tree
+            .remaining()
+            .min(self.broker.frame.io_timeout)
+            .saturating_sub(CUTOFF_MARGIN);
+        if budget.is_zero() {
+            return Err(ChildRefusal::Deadline(budget));
+        }
+        let cutoff = tokio::time::Instant::now() + budget;
+        let ticket = self
+            .owner
+            .reserve(&self.threads)
+            .map_err(|_full| ChildRefusal::Busy)?;
+        tokio::select! {
+            biased;
+            () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
+            () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
+            answer = self.child(parent, config, task, ticket, signal) => answer,
+        }
+    }
+
+    async fn child(
+        &self,
+        parent: &ParentCall,
+        config: Arc<ModelConfig>,
+        task: Task,
+        ticket: Ticket,
+        signal: CancelSignal,
+    ) -> Result<String, ChildRefusal> {
+        let mut client = BrokerClient::new(
+            &self.broker.socket_path,
+            self.broker.server_uid,
+            self.broker.frame,
+        )
+        .map_err(failed)?;
+        if let Some(gate) = &parent.gate {
+            client.set_send_gate(gate.clone());
+        }
+        let leg = BrokerLeg::connect(client, parent.claim.clone())
+            .await
+            .map_err(failed)?
+            .with_identifiers(parent.origin.identifiers.clone())
+            .with_cancel_signal(signal.clone())
+            .with_call_watch(Watch::new(
+                Arc::clone(&self.calls),
+                Arc::clone(&parent.origin),
+            ));
+        let route = &parent.origin.route;
+        let calls = parent.tree.calls().clone();
+        let limits = PromptLimits {
+            max_steps: route.limits.max_steps,
+            max_capability_calls: calls.maximum(),
+        };
+        let runtime = ShellRuntime {
+            invoker: leg,
+            limits: ShellLimits {
+                max_capability_calls: calls.maximum(),
+                timeout: route.script_timeout,
+                ..ShellLimits::default()
+            },
+            calls,
+            threads: self.threads.clone(),
+        };
+        let instructions = route.instructions.clone();
+        let skills = Arc::clone(&route.skills);
+        let agent = route.agent.clone();
+        let models = Arc::clone(&self.models);
+        let metering = Arc::clone(&self.metering);
+        let model_runtime = tokio::runtime::Handle::current();
+        let prompt = prompt(task);
+        let span = tracing::Span::current();
+        ticket
+            .spawn(Work::Turn, move || {
+                span.in_scope(|| {
+                    let model = models
+                        .client_bound(&config, model_runtime, signal.watch())
+                        .map_err(failed)?;
+                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config);
+                    let inputs = SessionInputs::new(&prompt, limits)
+                        .with_system(instructions.as_deref())
+                        .with_skills(&skills);
+                    let (outcome, _captured) =
+                        run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
+                    outcome
+                        .map(|outcome| bounded(outcome.answer))
+                        .map_err(refusal)
+                })
+            })
+            .map_err(|error| {
+                ChildRefusal::Failed(format!(
+                    "the child's thread could not start: {}",
+                    error.kind()
+                ))
+            })?
+            .await
+            .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
+            .map_err(failed)?
+    }
+}
+
+const fn served(config: &ModelConfig) -> bool {
+    match config {
+        ModelConfig::OpenaiCompatible { .. }
+        | ModelConfig::ChatgptSubscription { .. }
+        | ModelConfig::Openrouter { .. } => true,
+        ModelConfig::Anthropic { .. } => false,
+    }
+}
+
+fn failed(error: impl std::fmt::Display) -> ChildRefusal {
+    ChildRefusal::Failed(error.to_string())
+}
+
+fn refusal(error: PromptError) -> ChildRefusal {
+    if let PromptError::Model(InferenceError::OverBudget(refusal)) = error {
+        ChildRefusal::OverBudget(refusal)
+    } else if matches!(
+        error,
+        PromptError::Cancelled | PromptError::Model(InferenceError::Cancelled)
+    ) {
+        ChildRefusal::Cancelled
+    } else {
+        failed(error)
+    }
+}
+
+fn prompt(Task { task, input }: Task) -> String {
+    let input = if input.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n[gateway: input]\n{input}")
+    };
+    format!(
+        "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
+         an answer over {ANSWER_LIMIT} bytes is cut]"
+    )
+}
+
+fn bounded(mut answer: String) -> String {
+    if answer.len() > ANSWER_LIMIT {
+        answer.truncate(answer.floor_char_boundary(ANSWER_LIMIT - ANSWER_CUT.len()));
+        answer.push_str(ANSWER_CUT);
+    }
+    answer
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        ops::ControlFlow,
+        os::unix::fs::PermissionsExt as _,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
+    use dekopon_broker_protocol::{
+        Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
+        Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
+        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, SendDecision, SendGate,
+        Trigger,
+    };
+    use dekopon_config::LocalCatalog;
+    use dekopon_core::{AttestedSubject, InvocationId};
+    use dekopon_model::{
+        TurnEvent,
+        model::{
+            AssistantTurn, ChatModel, CompletionOptions, ModelFunctionCall, ModelMessage,
+            ModelTool, ModelToolCall,
+        },
+    };
+    use dekopon_model_token_governor::{Budget, ModelUsage};
+    use dekopon_process::{CallBudget, TreeContext};
+    use parking_lot::Mutex;
+    use serde_json::json;
+    use tokio::{
+        net::UnixListener,
+        runtime::Handle,
+        sync::{Notify, watch},
+    };
+    use tracing::Instrument as _;
+
+    use super::*;
+    use crate::{
+        calls::Origin,
+        routes::{BoundRoute, RoutingTable},
+        session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
+    };
+
+    pub(crate) const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    pub(crate) struct Script {
+        tools: Mutex<Vec<Vec<String>>>,
+        entered: Notify,
+        stopped: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl Script {
+        pub(crate) async fn entered(&self) {
+            tokio::time::timeout(WAIT, self.entered.notified())
+                .await
+                .expect("the child reached its model");
+        }
+
+        fn stopped(&self) -> bool {
+            self.stopped.load(Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Bound {
+        script: Arc<Script>,
+        runtime: Handle,
+        cancel: watch::Receiver<bool>,
+    }
+
+    impl ModelFactory for Arc<Script> {
+        fn build_bound(
+            &self,
+            _model: &Arc<ModelConfig>,
+            runtime: Handle,
+            cancel: watch::Receiver<bool>,
+        ) -> Result<SharedModel, SessionError> {
+            Ok(Arc::new(Bound {
+                script: Arc::clone(self),
+                runtime,
+                cancel,
+            }))
+        }
+    }
+
+    impl ChatModel for Bound {
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            tools: &[ModelTool],
+            _options: &CompletionOptions,
+            _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            self.script.calls.fetch_add(1, Ordering::SeqCst);
+            self.script
+                .tools
+                .lock()
+                .push(tools.iter().map(|tool| tool.name.clone()).collect());
+            let prompt = serde_json::to_string(messages).unwrap();
+            let usage = Some(ModelUsage {
+                input_tokens: Some(1000),
+                output_tokens: Some(234),
+                ..ModelUsage::default()
+            });
+            let answered = messages
+                .iter()
+                .any(|message| matches!(message, ModelMessage::ToolResults { .. }));
+            if prompt.contains("[fail]") {
+                Err(InferenceError::DeadlineExceeded)
+            } else if prompt.contains("[big]") {
+                Ok(AssistantTurn::new(
+                    Some("é".repeat(40_000)),
+                    Vec::new(),
+                    usage,
+                ))
+            } else if prompt.contains("[probe]") && !answered {
+                Ok(AssistantTurn::new(
+                    None,
+                    vec![ModelToolCall {
+                        id: "probe-call".into(),
+                        kind: "function".to_owned(),
+                        function: ModelFunctionCall {
+                            name: "bash".to_owned(),
+                            arguments: json!({"command": "probe"}).to_string(),
+                        },
+                    }],
+                    usage,
+                ))
+            } else if prompt.contains("[wait]") {
+                self.script.entered.notify_one();
+                let mut cancel = self.cancel.clone();
+                let stopped = self.runtime.block_on(async move {
+                    tokio::time::timeout(WAIT, cancel.wait_for(|cancelled| *cancelled))
+                        .await
+                        .is_ok_and(|seen| seen.is_ok())
+                });
+                self.script.stopped.store(stopped, Ordering::SeqCst);
+                Err(InferenceError::Cancelled)
+            } else {
+                Ok(AssistantTurn::new(
+                    Some("child answer".to_owned()),
+                    Vec::new(),
+                    usage,
+                ))
+            }
+        }
+    }
+
+    pub(crate) struct Broker {
+        socket: PathBuf,
+        requests: Arc<Mutex<Vec<RequestEnvelope>>>,
+        held: Arc<Notify>,
+        closed: Arc<AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Broker {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Broker {
+        fn serve(directory: &Path, hold: bool) -> Self {
+            let socket = directory.join("broker.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let held = Arc::new(Notify::new());
+            let closed = Arc::new(AtomicBool::new(false));
+            let server = tokio::spawn({
+                let requests = Arc::clone(&requests);
+                let held = Arc::clone(&held);
+                let closed = Arc::clone(&closed);
+                async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let requests = Arc::clone(&requests);
+                        let held = Arc::clone(&held);
+                        let closed = Arc::clone(&closed);
+                        tokio::spawn(async move {
+                            let mut stream = DescriptorStream::new(stream);
+                            let Ok((request, _descriptors)) = stream
+                                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                                .await
+                            else {
+                                return;
+                            };
+                            let run = matches!(request.request, BrokerRequest::Run { .. });
+                            requests.lock().push(request);
+                            let response = if !run {
+                                ResponseEnvelope::chat_capabilities(
+                                    Vec::new(),
+                                    vec!["probe".to_owned()],
+                                    BTreeMap::new(),
+                                    None,
+                                    Some("alice".parse().unwrap()),
+                                )
+                            } else if hold {
+                                held.notify_one();
+                                let _ended = stream
+                                    .read_frame::<RequestEnvelope>(FrameLimits::default())
+                                    .await;
+                                closed.store(true, Ordering::SeqCst);
+                                return;
+                            } else {
+                                ResponseEnvelope {
+                                    api_version: ProtocolVersion::V1Alpha2,
+                                    response: BrokerResponse::Ran {
+                                        outcome: RunOutcome::Rendered {
+                                            stdout: "probed\n".to_owned(),
+                                            stderr: String::new(),
+                                            status: 0,
+                                        },
+                                    },
+                                }
+                            };
+                            let _written = stream
+                                .write_frame(&response, &[], FrameLimits::default())
+                                .await;
+                        });
+                    }
+                }
+            });
+            Self {
+                socket,
+                requests,
+                held,
+                closed,
+                server,
+            }
+        }
+
+        async fn held(&self) {
+            tokio::time::timeout(WAIT, self.held.notified())
+                .await
+                .expect("the child's broker call arrived");
+        }
+
+        fn runs(
+            &self,
+        ) -> Vec<(
+            Option<Attestation>,
+            InvocationId,
+            dekopon_broker_protocol::TraceParent,
+        )> {
+            self.requests
+                .lock()
+                .iter()
+                .filter_map(|request| match &request.request {
+                    BrokerRequest::Run {
+                        attestation,
+                        invocation,
+                        trace_parent,
+                        ..
+                    } => Some((attestation.clone(), invocation.clone(), *trace_parent)),
+                    BrokerRequest::Capabilities { .. }
+                    | BrokerRequest::Invoke { .. }
+                    | BrokerRequest::RecordDeliveredTurn { .. }
+                    | BrokerRequest::UpcallResult { .. }
+                    | BrokerRequest::PrepareGeneration { .. }
+                    | BrokerRequest::CommitGeneration { .. }
+                    | BrokerRequest::AbortGeneration { .. }
+                    | BrokerRequest::ObserveGeneration => None,
+                })
+                .collect()
+        }
+    }
+
+    pub(crate) async fn routes() -> Arc<RoutingTable> {
+        let directory = crate::tests::temporary();
+        let mut document = crate::tests::document(directory.path());
+        let mut model = document["models"][0].clone();
+        model["name"] = json!("second-model");
+        document["models"].as_array_mut().unwrap().push(model);
+        document["routes"][0]["conversation"]["ids"] = json!(["first"]);
+        document["routes"].as_array_mut().unwrap().push(json!({
+            "transport": "dev",
+            "conversation": {"kind": ["directMessage"], "ids": ["second"]},
+            "agent": "writer",
+            "model": "second-model"
+        }));
+        let config = crate::tests::load(directory.path(), &document)
+            .await
+            .unwrap();
+        let base = crate::tests::catalog_text(true, Some("reasoning"));
+        let second = base.replace("name: reviewer", "name: writer");
+        let catalog =
+            LocalCatalog::from_str(Path::new("catalog.yaml"), &format!("{base}\n---\n{second}"))
+                .unwrap();
+        Arc::new(RoutingTable::bind(&config, &catalog).unwrap())
+    }
+
+    pub(crate) fn route(routes: &RoutingTable, agent: &str) -> BoundRoute {
+        let id = if agent == "writer" { "second" } else { "first" };
+        routes
+            .find("dev", &direct(id), &SUBJECT.parse().unwrap())
+            .unwrap()
+            .1
+            .clone()
+    }
+
+    pub(crate) fn direct(id: &str) -> Conversation {
+        Conversation {
+            kind: ConversationKind::DirectMessage,
+            container: None,
+            id: id.to_owned(),
+            thread: None,
+        }
+    }
+
+    pub(crate) fn claim(
+        agent: &str,
+        kind: ChatTransportKind,
+        conversation: Conversation,
+        level: Option<ConversationLevel>,
+    ) -> Attestation {
+        Attestation::for_chat(
+            AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap(),
+            agent.parse().unwrap(),
+            ChatScopeClaim {
+                transport: "dev".parse().unwrap(),
+                kind,
+                conversation,
+                trigger: Trigger::Message,
+                delivery: None,
+                participant: None,
+                github: None,
+                level,
+            },
+        )
+    }
+
+    pub(crate) fn task(task: &str) -> Task {
+        Task {
+            task: task.to_owned(),
+            input: String::new(),
+        }
+    }
+
+    pub(crate) struct Parent {
+        pub(crate) invocation: InvocationId,
+        pub(crate) identifiers: IdSequence,
+        _registered: Box<dyn Send>,
+    }
+
+    pub(crate) struct Fixture {
+        pub(crate) live: Arc<LiveCalls>,
+        pub(crate) children: Arc<Children>,
+        pub(crate) script: Arc<Script>,
+        pub(crate) metering: Arc<Metering>,
+        owner: Arc<Owner>,
+        broker: Broker,
+        routes: Arc<RoutingTable>,
+        threads: ShellThreads,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        pub(crate) async fn new(hold: bool, budgets: Vec<Budget>, slots: u32) -> Self {
+            let directory = crate::tests::temporary();
+            let broker = Broker::serve(directory.path(), hold);
+            let script = Arc::new(Script::default());
+            let live = Arc::new(LiveCalls::default());
+            let metering = Arc::new(Metering::new(budgets, Metering::system_clock()));
+            let threads = ShellThreads::new(8, Handle::current());
+            let owner = Owner::new(slots);
+            let children = Arc::new(Children::new(
+                Arc::clone(&live),
+                ResolvedBroker {
+                    socket_path: broker.socket.clone(),
+                    server_uid: crate::current_uid(),
+                    frame: FrameLimits::default(),
+                },
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&script)))),
+                Arc::clone(&metering),
+                Arc::clone(&owner),
+                threads.clone(),
+            ));
+            Self {
+                live,
+                children,
+                script,
+                metering,
+                owner,
+                broker,
+                routes: routes().await,
+                threads,
+                _directory: directory,
+            }
+        }
+
+        pub(crate) fn tree(&self, timeout: Duration) -> TreeContext {
+            TreeContext::new(
+                ShellLimits {
+                    timeout,
+                    ..ShellLimits::default()
+                },
+                CallBudget::new(8),
+                self.threads.clone(),
+            )
+        }
+
+        pub(crate) fn register(
+            &self,
+            claim: &Attestation,
+            tree: &TreeContext,
+            gate: Option<&SendGate>,
+        ) -> Parent {
+            let identifiers = IdSequence::for_session();
+            let invocation = identifiers.next_invocation();
+            let origin = Arc::new(Origin {
+                identifiers: identifiers.clone(),
+                route: route(&self.routes, claim.agent.as_str()),
+                routes: Arc::clone(&self.routes),
+            });
+            let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
+                invocation: &invocation,
+                tree,
+                claim: Some(claim),
+                principal: Some(&"alice".parse().unwrap()),
+                gate,
+            });
+            Parent {
+                invocation,
+                identifiers,
+                _registered: registered,
+            }
+        }
+
+        pub(crate) fn call(&self, parent: &Parent) -> Arc<ParentCall> {
+            self.live.parent(&parent.invocation).unwrap()
+        }
+
+        async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {
+            let tree = self.tree(timeout);
+            let parent = self.register(
+                &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                &tree,
+                None,
+            );
+            self.children
+                .run(self.call(&parent), "local-qwen", task)
+                .await
+        }
+    }
+
+    pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
+        let live = Arc::new(LiveCalls::default());
+        let children = Arc::new(Children::new(
+            Arc::clone(&live),
+            ResolvedBroker {
+                socket_path: PathBuf::from("/nonexistent/broker.sock"),
+                server_uid: crate::current_uid(),
+                frame: FrameLimits::default(),
+            },
+            Arc::new(ModelCache::new(Arc::new(Arc::new(Script::default())))),
+            Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
+            Owner::new(0),
+            ShellThreads::new(0, Handle::current()),
+        ));
+        (live, children)
+    }
+
+    async fn settled(flag: impl Fn() -> bool) -> bool {
+        tokio::time::timeout(WAIT, async {
+            while !flag() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_charges_its_tokens_to_the_root_agents_meter() {
+        let agent: dekopon_core::AgentId = "writer".parse().unwrap();
+        let budget = Budget::new(
+            agent.clone(),
+            None,
+            &[dekopon_model_token_governor::MeterSpec::Session {
+                limit: dekopon_model_token_governor::Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            (Metering::system_clock())(),
+        );
+        let fixture = Fixture::new(false, vec![budget], 1).await;
+        let used = || fixture.metering.statuses(&agent).unwrap()[0].1.used;
+
+        assert_eq!(used(), dekopon_model_token_governor::Tokens(0));
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("say hi"))
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "child answer");
+        assert_eq!(used(), dekopon_model_token_governor::Tokens(1234));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        ParentCancel,
+        Dropped,
+        Cutoff,
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_parent_cancel_a_dropped_request_and_the_cutoff_each_stop_the_model_and_broker_call()
+     {
+        for broker_call in [false, true] {
+            for stop in [Stop::ParentCancel, Stop::Dropped, Stop::Cutoff] {
+                let fixture = Fixture::new(true, Vec::new(), 1).await;
+                let timeout = match stop {
+                    Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(2),
+                    Stop::ParentCancel | Stop::Dropped => Duration::from_secs(60),
+                };
+                let (cancel, signal) = CancelSignal::pair();
+                let tree = fixture.tree(timeout).with_cancel(vec![signal]);
+                let parent = fixture.register(
+                    &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                    &tree,
+                    None,
+                );
+                let mut run = Box::pin(fixture.children.run(
+                    fixture.call(&parent),
+                    "local-qwen",
+                    task(if broker_call { "[probe]" } else { "[wait]" }),
+                ));
+                let reached = async {
+                    if broker_call {
+                        fixture.broker.held().await;
+                    } else {
+                        fixture.script.entered().await;
+                    }
+                };
+                tokio::select! {
+                    outcome = &mut run => panic!("{stop:?} ended before the stop: {outcome:?}"),
+                    () = reached => {}
+                }
+                match stop {
+                    Stop::ParentCancel => {
+                        cancel.cancel();
+                        assert!(matches!(
+                            tokio::time::timeout(WAIT, run).await.unwrap(),
+                            Err(ChildRefusal::Cancelled)
+                        ));
+                    }
+                    Stop::Dropped => drop(run),
+                    Stop::Cutoff => assert!(matches!(
+                        tokio::time::timeout(WAIT, run).await.unwrap(),
+                        Err(ChildRefusal::Deadline(_))
+                    )),
+                }
+                let stopped = if broker_call {
+                    settled(|| fixture.broker.closed.load(Ordering::SeqCst)).await
+                } else {
+                    settled(|| fixture.script.stopped()).await
+                };
+                assert!(
+                    stopped,
+                    "{stop:?} left the child's {broker_call} call running"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupting_the_parent_turns_model_leaves_the_child_running() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let session = SessionCancellation::new();
+        let tree = fixture
+            .tree(Duration::from_secs(60))
+            .with_cancel(vec![session.signal()]);
+        let parent = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+            None,
+        );
+        let mut run = Box::pin(fixture.children.run(
+            fixture.call(&parent),
+            "local-qwen",
+            task("[wait]"),
+        ));
+        tokio::select! {
+            outcome = &mut run => panic!("the child ended early: {outcome:?}"),
+            () = fixture.script.entered() => {}
+        }
+
+        session.interrupt_model();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut run)
+                .await
+                .is_err()
+        );
+        assert!(!fixture.script.stopped());
+        drop(run);
+        assert!(settled(|| fixture.script.stopped()).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cap_of_five_seconds_or_less_is_a_deadline_before_any_work() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(500),
+            fixture.writer(CUTOFF_MARGIN, task("say hi")),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, Err(ChildRefusal::Deadline(after)) if after.is_zero()));
+        assert_eq!(fixture.script.calls(), 0);
+        assert!(fixture.broker.requests.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_runs_with_every_job_permit_held() {
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        let jobs = Arc::new(crate::jobs::Jobs::new(1, Arc::clone(&fixture.owner)));
+        let anchor = crate::wake::Anchor::restored(crate::store::AnchorRow {
+            transport: "dev".parse().unwrap(),
+            kind: ChatTransportKind::Slack,
+            subject: SUBJECT.parse().unwrap(),
+            subject_id: None,
+            conversation: direct("second"),
+            reply: crate::transport::ReplyTarget::Slack {
+                channel: "d0123".to_owned(),
+                thread_ts: None,
+            },
+            agent: "writer".parse().unwrap(),
+            scheduled_in: None,
+            level: None,
+        })
+        .unwrap();
+        let message = anchor.job_inbound(dekopon_process::JobId::new(1), "sleep".to_owned(), None);
+        let job = jobs
+            .admit(
+                (
+                    crate::jobs::JobOwner::of(&message),
+                    std::time::Instant::now(),
+                ),
+                anchor,
+                None,
+                Arc::from("sleep"),
+                &fixture.threads,
+            )
+            .unwrap();
+        assert_eq!(jobs.free_permits(), 0);
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("say hi"))
+            .await;
+
+        assert_eq!(answer.unwrap(), "child answer");
+        drop(job);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_with_no_free_thread_is_busy_at_once() {
+        let fixture = Fixture::new(false, Vec::new(), 0).await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(500),
+            fixture.writer(Duration::from_secs(60), task("say hi")),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, Err(ChildRefusal::Busy)));
+        assert_eq!(fixture.script.calls(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_childs_broker_calls_carry_the_parent_legs_claim_gate_and_trace() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let thread = Conversation {
+            kind: ConversationKind::Channel,
+            container: Some("t0123abc".to_owned()),
+            id: "c0123".to_owned(),
+            thread: Some("1700000000.000100".to_owned()),
+        };
+        let mut parent_claim = claim(
+            "writer",
+            ChatTransportKind::Slack,
+            thread,
+            Some(ConversationLevel::Channel),
+        );
+        if let Some(scope) = parent_claim.scope.as_mut() {
+            scope.participant = Some("bob".to_owned());
+        }
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let gate = {
+            let admitted = Arc::clone(&admitted);
+            SendGate::new(Arc::new(tokio::sync::RwLock::new(())), move || {
+                admitted.fetch_add(1, Ordering::SeqCst);
+                SendDecision::Admit
+            })
+        };
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(&parent_claim, &tree, Some(&gate));
+
+        let answer = fixture
+            .children
+            .run(fixture.call(&parent), "local-qwen", task("[probe]"))
+            .await;
+
+        assert_eq!(answer.unwrap(), "child answer");
+        let runs = fixture.broker.runs();
+        assert_eq!(runs.len(), 1);
+        let (attestation, invocation, trace_parent) = &runs[0];
+        assert!(attestation.as_ref() == Some(&parent_claim.bound_to(invocation.clone())));
+        assert_eq!(
+            attestation
+                .as_ref()
+                .and_then(|claim| claim.scope.as_ref())
+                .and_then(|scope| scope.level),
+            Some(ConversationLevel::Channel)
+        );
+        assert_eq!(
+            invocation.as_str(),
+            format!("{}-2", parent.identifiers.trace())
+        );
+        assert_eq!(trace_parent.trace(), parent.identifiers.trace());
+        assert_eq!(admitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_answer_is_cut_at_a_character_boundary_inside_the_limit() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("[big]"))
+            .await
+            .unwrap();
+
+        assert!(answer.len() <= ANSWER_LIMIT);
+        let kept = answer.strip_suffix(ANSWER_CUT).unwrap();
+        assert!(kept.len() > ANSWER_LIMIT - ANSWER_CUT.len() - 'é'.len_utf8());
+        assert!(kept.chars().all(|character| character == 'é'));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_childs_prompt_span_joins_the_handlers_trace() {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::prelude::*;
+
+        let (provider, exported) = crate::tests::exporting_provider();
+        let _subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("subagent-test")))
+            .set_default();
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let handler = tracing::info_span!("gateway.subagent");
+
+        let answer = fixture
+            .writer(Duration::from_secs(60), task("say hi"))
+            .instrument(handler.clone())
+            .await;
+        drop(handler);
+        provider.force_flush().unwrap();
+
+        assert!(answer.is_ok());
+        let spans = exported.0.lock();
+        let trace = |name: &str| {
+            spans
+                .iter()
+                .find(|span| span.name == name)
+                .map(|span| span.span_context.trace_id())
+                .unwrap()
+        };
+        assert_eq!(trace("prompt.session"), trace("gateway.subagent"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_child_is_offered_no_chat_acting_tool() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+
+        fixture
+            .writer(Duration::from_secs(60), task("say hi"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *fixture.script.tools.lock(),
+            vec![vec!["bash".to_owned(), "suggest_improvement".to_owned()]]
+        );
+    }
+}

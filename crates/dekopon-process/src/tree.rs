@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -136,6 +137,25 @@ impl TreeContext {
         self.cancel.iter().any(CancelSignal::is_cancelled)
     }
 
+    pub async fn cancelled(&self) {
+        let mut signals = self
+            .cancel
+            .iter()
+            .map(|signal| Box::pin(signal.cancelled()))
+            .collect::<Vec<_>>();
+        std::future::poll_fn(|context| {
+            if signals
+                .iter_mut()
+                .any(|signal| signal.as_mut().poll(context).is_ready())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
     pub fn charge_step(&self) -> Result<(), LimitExceeded> {
         if self.is_cancelled() {
             return Err(LimitExceeded::Cancelled);
@@ -231,7 +251,36 @@ impl TreeContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{CallBudget, LimitExceeded, Ordering};
+    use std::time::Duration;
+
+    use tokio::runtime::Handle;
+
+    use super::{CallBudget, LimitExceeded, Ordering, TreeContext};
+    use crate::{CancelSignal, Limits, ShellThreads};
+
+    #[tokio::test]
+    async fn cancelled_waits_for_any_signal_including_one_a_nested_tree_added() {
+        let (outer, outer_signal) = CancelSignal::pair();
+        let (nested, nested_signal) = CancelSignal::pair();
+        let tree = TreeContext::new(
+            Limits::default(),
+            CallBudget::new(1),
+            ShellThreads::new(1, Handle::current()),
+        )
+        .with_cancel(vec![outer_signal])
+        .with_parent_cancel(nested_signal);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), tree.cancelled())
+                .await
+                .is_err()
+        );
+        nested.cancel();
+        tokio::time::timeout(Duration::from_secs(5), tree.cancelled())
+            .await
+            .expect("the nested signal ends the wait");
+        drop(outer);
+    }
 
     #[test]
     fn exhausted_maximum_call_budget_returns_the_typed_error() {

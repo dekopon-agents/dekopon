@@ -1,0 +1,319 @@
+use std::{collections::HashMap, sync::Arc};
+
+use dekopon_agent::{CallStart, CallWatch, IdSequence};
+use dekopon_broker_protocol::{Attestation, SendGate, gateway_control::Scope};
+use dekopon_core::{InvocationId, PrincipalId};
+use dekopon_process::TreeContext;
+use parking_lot::Mutex;
+
+use crate::{
+    routes::{BoundRoute, RoutingTable},
+    transport::MessageId,
+};
+
+#[derive(Default)]
+pub(crate) struct LiveCalls {
+    calls: Mutex<HashMap<InvocationId, Arc<ParentCall>>>,
+}
+
+impl LiveCalls {
+    pub(crate) fn parent(&self, invocation: &InvocationId) -> Option<Arc<ParentCall>> {
+        self.calls.lock().get(invocation).cloned()
+    }
+}
+
+pub(crate) struct Origin {
+    pub(crate) identifiers: IdSequence,
+    pub(crate) route: BoundRoute,
+    pub(crate) routes: Arc<RoutingTable>,
+}
+
+pub(crate) struct ParentCall {
+    pub(crate) claim: Option<Attestation>,
+    pub(crate) principal: Option<PrincipalId>,
+    pub(crate) gate: Option<SendGate>,
+    pub(crate) tree: TreeContext,
+    pub(crate) origin: Arc<Origin>,
+}
+
+impl ParentCall {
+    pub(crate) fn answers(&self, scope: &Scope) -> bool {
+        let Scope {
+            principal,
+            subject,
+            agent,
+            transport,
+            transport_kind: _,
+            conversation,
+            invocation: _,
+        } = scope;
+        self.principal.as_ref() == Some(principal)
+            && self.claim.as_ref().is_some_and(|claim| {
+                claim.subjects.name() == subject
+                    && &claim.agent == agent
+                    && claim.scope.as_ref().is_some_and(|chat| {
+                        &chat.transport == transport && &chat.conversation == conversation
+                    })
+            })
+    }
+}
+
+pub(crate) struct Watch {
+    calls: Arc<LiveCalls>,
+    origin: Arc<Origin>,
+}
+
+impl Watch {
+    pub(crate) fn new(calls: Arc<LiveCalls>, origin: Arc<Origin>) -> Arc<Self> {
+        Arc::new(Self { calls, origin })
+    }
+}
+
+impl CallWatch for Watch {
+    fn begin(&self, call: CallStart<'_>) -> Box<dyn Send> {
+        let invocation = call.invocation.clone();
+        self.calls.calls.lock().insert(
+            invocation.clone(),
+            Arc::new(ParentCall {
+                claim: call.claim.cloned(),
+                principal: call.principal.cloned(),
+                gate: call.gate.cloned(),
+                tree: call.tree.clone(),
+                origin: Arc::clone(&self.origin),
+            }),
+        );
+        Box::new(Registered {
+            calls: Arc::clone(&self.calls),
+            invocation,
+        })
+    }
+}
+
+struct Registered {
+    calls: Arc<LiveCalls>,
+    invocation: InvocationId,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.calls.calls.lock().remove(&self.invocation);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TurnCalls {
+    live: Arc<LiveCalls>,
+    routes: Arc<RoutingTable>,
+}
+
+impl TurnCalls {
+    pub(crate) const fn new(live: Arc<LiveCalls>, routes: Arc<RoutingTable>) -> Self {
+        Self { live, routes }
+    }
+
+    pub(crate) fn watch(
+        &self,
+        message: &MessageId,
+        identifiers: &IdSequence,
+        route: &BoundRoute,
+    ) -> Option<Arc<dyn CallWatch>> {
+        match message {
+            MessageId::Follow(..) => None,
+            MessageId::Native(_)
+            | MessageId::Github(_)
+            | MessageId::Wake { .. }
+            | MessageId::Job { .. } => Some(Watch::new(
+                Arc::clone(&self.live),
+                Arc::new(Origin {
+                    identifiers: identifiers.clone(),
+                    route: route.clone(),
+                    routes: Arc::clone(&self.routes),
+                }),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, time::Duration};
+
+    use dekopon_agent::BrokerLeg;
+    use dekopon_broker_protocol::{
+        BrokerClient, BrokerRequest, ChatTransportKind, CommandRunOutcome, ConversationLevel,
+        FrameLimits, ResponseEnvelope, SendDecision,
+    };
+    use dekopon_process::{CallBudget, CancelSignal, Limits, ShellThreads};
+    use dekopon_test_support::{BrokerFixture, next_broker_reply};
+
+    use super::*;
+    use crate::children::tests::{claim, direct, route, routes};
+
+    struct Observed {
+        live: Arc<LiveCalls>,
+        parent: Arc<ParentCall>,
+        claim: Attestation,
+        tree: TreeContext,
+        nested: dekopon_process::CancelHandle,
+    }
+
+    async fn observe_one_call() -> Observed {
+        let directory = crate::tests::temporary();
+        let live = Arc::new(LiveCalls::default());
+        let seen = Arc::new(Mutex::new(None));
+        let mut replies = VecDeque::from([
+            (
+                ResponseEnvelope::chat_capabilities(
+                    Vec::new(),
+                    vec!["probe".to_owned()],
+                    std::collections::BTreeMap::new(),
+                    None,
+                    Some("speaker".parse().unwrap()),
+                ),
+                Vec::new(),
+            ),
+            (
+                ResponseEnvelope::command_run(CommandRunOutcome::Rendered {
+                    stdout: "probed\n".to_owned(),
+                    stderr: String::new(),
+                    status: 0,
+                }),
+                Vec::new(),
+            ),
+        ]);
+        let broker = BrokerFixture::scripted(directory.path(), {
+            let live = Arc::clone(&live);
+            let seen = Arc::clone(&seen);
+            move |request, _| {
+                if let BrokerRequest::Run { invocation, .. } = &request.request {
+                    *seen.lock() = live.parent(invocation);
+                }
+                next_broker_reply(request, &mut replies)
+            }
+        });
+        let routes = routes().await;
+        let route = route(&routes, "writer");
+        let identifiers = IdSequence::for_session();
+        let watch = TurnCalls::new(Arc::clone(&live), routes)
+            .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+            .unwrap();
+        let claim = claim(
+            "writer",
+            ChatTransportKind::Local,
+            direct("second"),
+            Some(ConversationLevel::Thread),
+        );
+        let leg = BrokerLeg::connect(
+            BrokerClient::new(
+                broker.socket(),
+                crate::current_uid(),
+                FrameLimits::default(),
+            )
+            .unwrap(),
+            Some(claim.clone()),
+        )
+        .await
+        .unwrap()
+        .with_identifiers(identifiers)
+        .with_participant("bob")
+        .with_send_gate(SendGate::new(
+            Arc::new(tokio::sync::RwLock::new(())),
+            || SendDecision::Admit,
+        ))
+        .with_call_watch(watch);
+        let threads = ShellThreads::new(4, tokio::runtime::Handle::current());
+        let (nested, nested_signal) = CancelSignal::pair();
+        let tree = TreeContext::new(
+            Limits {
+                timeout: Duration::from_secs(60),
+                ..Limits::default()
+            },
+            CallBudget::new(4),
+            threads.clone(),
+        )
+        .with_parent_cancel(nested_signal);
+        let outcome = tokio::task::spawn_blocking({
+            let tree = tree.clone();
+            move || {
+                dekopon_shell::Interpreter::new(*tree.limits(), threads)
+                    .run_with_tree("probe", &leg, &tree)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.output, "probed");
+        let parent = seen
+            .lock()
+            .take()
+            .expect("the call was live while the broker ran it");
+        Observed {
+            live,
+            parent,
+            claim,
+            tree,
+            nested,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_call_carries_the_legs_current_claim_and_principal_until_it_ends() {
+        let Observed {
+            live,
+            parent,
+            mut claim,
+            ..
+        } = observe_one_call().await;
+
+        if let Some(scope) = claim.scope.as_mut() {
+            scope.participant = Some("bob".to_owned());
+        }
+        assert!(parent.claim.as_ref() == Some(&claim));
+        assert_eq!(
+            parent.principal.as_ref().map(PrincipalId::as_str),
+            Some("speaker")
+        );
+        assert!(parent.gate.is_some());
+        assert!(live.calls.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_live_call_keeps_the_calling_tree_whose_wait_ends_on_a_nested_signal() {
+        let Observed {
+            parent,
+            tree,
+            nested,
+            ..
+        } = observe_one_call().await;
+
+        tree.calls().charge().unwrap();
+        assert_eq!(parent.tree.calls().used(), tree.calls().used());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), parent.tree.cancelled())
+                .await
+                .is_err()
+        );
+        nested.cancel();
+        tokio::time::timeout(Duration::from_secs(5), parent.tree.cancelled())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_follow_triggered_turn_attaches_no_call_watch() {
+        let routes = routes().await;
+        let route = route(&routes, "writer");
+        let calls = TurnCalls::new(Arc::new(LiveCalls::default()), routes);
+        let identifiers = IdSequence::for_session();
+
+        assert!(
+            calls
+                .watch(&MessageId::Follow("m1".to_owned(), 7), &identifiers, &route)
+                .is_none()
+        );
+        assert!(
+            calls
+                .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+                .is_some()
+        );
+    }
+}

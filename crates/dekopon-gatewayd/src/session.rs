@@ -49,6 +49,7 @@ use tracing::Instrument as _;
 
 use crate::{
     asset::{self, AssetAccess, AssetStore, RecalledAsset, SessionAssets},
+    calls::TurnCalls,
     collection::Dispositions,
     config::{
         MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
@@ -1194,6 +1195,12 @@ struct TurnStart {
     cancellation: SessionCancellation,
     admission: TurnAdmission,
     work: TurnWork,
+    calls: Option<TurnCalls>,
+}
+
+pub(crate) struct Serving {
+    pub(crate) digest: String,
+    pub(crate) calls: Option<TurnCalls>,
 }
 
 pub(crate) struct SessionAdmission {
@@ -2069,6 +2076,7 @@ pub(crate) fn run_session(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn run_session_resolving(
     runner: Arc<SessionRunner>,
     route: BoundRoute,
@@ -2080,6 +2088,45 @@ pub(crate) fn run_session_resolving(
         Option<crate::wake::DeliveryTicket>,
     ),
     resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, String)> + Send + 'static,
+) -> impl std::future::Future<Output = ()> + Send {
+    run_session_serving(
+        runner,
+        route,
+        message,
+        driver,
+        (
+            Serving {
+                digest,
+                calls: None,
+            },
+            ticket,
+            delivery,
+        ),
+        move |message, queued| {
+            resolve(message, queued).map(|(route, digest)| {
+                (
+                    route,
+                    Serving {
+                        digest,
+                        calls: None,
+                    },
+                )
+            })
+        },
+    )
+}
+
+pub(crate) fn run_session_serving(
+    runner: Arc<SessionRunner>,
+    route: BoundRoute,
+    message: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+    (serving, ticket, delivery): (
+        Serving,
+        Option<crate::transport::github::AdmissionTicket>,
+        Option<crate::wake::DeliveryTicket>,
+    ),
+    resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) -> impl std::future::Future<Output = ()> + Send {
     let receipts = match &message.message_id {
         MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
@@ -2095,7 +2142,7 @@ pub(crate) fn run_session_resolving(
     let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
     async move {
         let mut held_by = dekopon_telemetry::span_trace_context(&span);
-        let mut admission = execute(&runner, &route, admitting, &driver, &digest)
+        let mut admission = execute(&runner, &route, admitting, &driver, &serving)
             .instrument(span)
             .await;
         while let Some(resolved) =
@@ -2104,7 +2151,7 @@ pub(crate) fn run_session_resolving(
             let ResolvedFollowUp {
                 admission: next,
                 followup,
-                evidence: digest,
+                evidence: serving,
             } = resolved;
             let span = message_span(&followup.route, &followup.message, &followup.receipts);
             if let Some(parts) = held_by {
@@ -2118,7 +2165,7 @@ pub(crate) fn run_session_resolving(
                     followup.message,
                     &driver,
                     followup.receipts,
-                    (next, &digest),
+                    (next, &serving),
                 )
                 .instrument(span)
                 .await,
@@ -2187,7 +2234,7 @@ async fn execute(
         notice,
     }: Admitting,
     driver: &Arc<dyn ChatDriver>,
-    digest: &str,
+    serving: &Serving,
 ) -> Option<SessionAdmission> {
     match admitted {
         Admit::Admitted(admission, message, receipts) => {
@@ -2201,7 +2248,7 @@ async fn execute(
                     message,
                     driver,
                     receipts,
-                    (admission, digest),
+                    (admission, serving),
                 )
                 .await,
             )
@@ -2277,7 +2324,7 @@ async fn run_admitted(
     mut message: InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     mut receipts: Dispositions,
-    (admission, digest): (SessionAdmission, &str),
+    (admission, serving): (SessionAdmission, &Serving),
 ) -> SessionAdmission {
     if let MessageId::Github(batch) = &message.message_id {
         message.text = batch.note();
@@ -2298,11 +2345,12 @@ async fn run_admitted(
             cancellation,
             admission: admission.kind,
             work: admission.work,
+            calls: serving.calls.clone(),
         },
     )
     .instrument(tracing::info_span!(
         "gateway.session",
-        generation.digest = digest,
+        generation.digest = serving.digest,
         agent = %route.agent,
         gen_ai.agent.name = %route.agent,
         gen_ai.operation.name = "invoke_agent",
@@ -2559,6 +2607,7 @@ async fn session_turn(
         cancellation,
         admission,
         work,
+        calls: turn_calls,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
@@ -3351,6 +3400,12 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
+    if let Some(watch) = turn_calls
+        .as_ref()
+        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route))
+    {
+        leg = leg.with_call_watch(watch);
+    }
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = leg.with_job_control(Arc::new(
             JobContext::for_turn(

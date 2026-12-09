@@ -119,6 +119,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
         routes_with_authored_prompt(&long_authored, true).await,
         Verifier::new(ISSUER.to_owned(), origin.clone(), public),
         Some(Arc::clone(&store)),
+        crate::children::tests::idle(),
     )
     .layer(axum::middleware::from_fn(
         move |request, next: axum::middleware::Next| {

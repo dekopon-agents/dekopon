@@ -1834,6 +1834,11 @@ impl BrokerClient {
     }
 
     #[must_use]
+    pub const fn send_gate(&self) -> Option<&SendGate> {
+        self.send_gate.as_ref()
+    }
+
+    #[must_use]
     pub const fn with_connect_window(mut self, window: Duration) -> Self {
         self.connect_window = window;
         self
