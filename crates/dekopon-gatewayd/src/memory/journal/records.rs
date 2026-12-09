@@ -633,7 +633,7 @@ impl Journal {
         keep: impl FnMut(&Header) -> bool,
     ) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
-        rewrite_path(&self.path(stem), keep)
+        rewrite_path(&self.path(stem), keep).map(|_rewritten| ())
     }
 }
 
@@ -716,18 +716,6 @@ impl Journal {
                 .as_ref()
                 .map(|room| room.message_id.clone())
         });
-        // Sweeps and recall expect completion order, so a record ts-ordered before an earlier
-        // completion takes that completion and expires no later.
-        let mut earliest = u64::MAX;
-        let mut completed = rows
-            .iter()
-            .rev()
-            .map(|(_, head)| {
-                earliest = earliest.min(head.header.at_ms);
-                earliest
-            })
-            .collect::<Vec<_>>();
-        completed.reverse();
         let first = held
             .as_ref()
             .and_then(|snapshot| snapshot.records.first())
@@ -750,13 +738,12 @@ impl Journal {
                     .mode(0o600)
                     .open(&temporary)?,
             );
-            for (index, ((file, head), at_ms)) in rows.iter().zip(completed).enumerate() {
+            for (index, (file, head)) in rows.iter().enumerate() {
                 let id = first
                     .checked_add(index as u64)
                     .ok_or(JournalError::Corrupt)?;
                 let mut header = head.header.clone();
                 header.id = RecordId(id);
-                header.at_ms = at_ms;
                 header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
                 for slot in &mut header.summaries {
                     if matches!(slot, Slot::Running) {
@@ -795,23 +782,67 @@ impl Journal {
         }
         result?;
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent)?;
+            adopted.tasks.extend(self.enforce_agent_cap(agent)?);
         }
         Ok(adopted)
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Rewritten {
+    pub evicted: Vec<RecordId>,
+    pub requeued: Vec<(RecordId, NonZeroU8)>,
+}
+
+impl Rewritten {
+    pub(super) fn tasks(self, stem: &str) -> impl Iterator<Item = crate::memory::engine::SlotTask> {
+        self.requeued
+            .into_iter()
+            .map(move |(record, part)| crate::memory::engine::SlotTask {
+                stem: stem.to_owned(),
+                record,
+                part,
+                subject: Subject::Record,
+                access: None,
+            })
+    }
+}
+
+// A record dropped from the middle moves every older survivor up one id, so ids stay contiguous
+// and the next record's id is unchanged.
 pub(super) fn rewrite_path(
     path: &std::path::Path,
     mut keep: impl FnMut(&Header) -> bool,
-) -> Result<(), JournalError> {
+) -> Result<Rewritten, JournalError> {
     {
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Rewritten::default());
+            }
             Err(error) => return Err(error.into()),
         };
         let snapshot = scan(file, true, None)?;
+        let kept = snapshot
+            .records
+            .iter()
+            .map(|head| keep(&head.header))
+            .collect::<Vec<_>>();
+        let mut rewritten = Rewritten {
+            evicted: snapshot
+                .records
+                .iter()
+                .zip(&kept)
+                .filter(|(_, kept)| !**kept)
+                .map(|(head, _)| head.header.id)
+                .collect(),
+            requeued: Vec::new(),
+        };
+        let last = snapshot
+            .records
+            .last()
+            .map_or(NonZeroU64::MIN, |head| head.header.id.0);
+        let mut newer = kept.iter().filter(|kept| **kept).count() as u64;
         let path = path.to_path_buf();
         let temporary = path.with_extension("tmp");
         match std::fs::remove_file(&temporary) {
@@ -825,9 +856,14 @@ pub(super) fn rewrite_path(
                 .write(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            for mut head in snapshot.records {
-                if !keep(&head.header) {
+            for (mut head, kept) in snapshot.records.into_iter().zip(kept) {
+                if !kept {
                     continue;
+                }
+                newer -= 1;
+                let id = NonZeroU64::new(last.get() - newer).ok_or(JournalError::Corrupt)?;
+                if id != head.header.id.0 {
+                    renumber(&mut head, RecordId(id), &mut rewritten.requeued)?;
                 }
                 let mut body = SliceReader {
                     file: &snapshot.file,
@@ -859,8 +895,54 @@ pub(super) fn rewrite_path(
         if result.is_err() {
             let _removed = std::fs::remove_file(temporary);
         }
-        result
+        result.map(|()| rewritten)
     }
+}
+
+// A summary in flight under the old id is refused at write-back, so its slot is queued afresh.
+fn renumber(
+    head: &mut Head,
+    id: RecordId,
+    requeued: &mut Vec<(RecordId, NonZeroU8)>,
+) -> Result<(), JournalError> {
+    head.header.id = id;
+    head.header.next_record_id = id.0.checked_add(1).ok_or(JournalError::Corrupt)?;
+    for slot in &mut head.header.summaries {
+        if matches!(slot, Slot::Running) {
+            *slot = Slot::Queued;
+        }
+    }
+    if let Some(part) = head.header.summaries.iter().position(Slot::is_pending) {
+        requeued.push((
+            id,
+            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
+                .ok_or(JournalError::Corrupt)?,
+        ));
+    }
+    head.raw_asset_lines = head
+        .asset_lines
+        .iter()
+        .map(|line| {
+            let mut bytes = match line {
+                AssetSideLine::Slot(line) => serde_json::to_vec(&SummaryLine {
+                    s: SlotLine {
+                        record: id,
+                        ..line.clone()
+                    },
+                }),
+                AssetSideLine::Pin(line) => serde_json::to_vec(&PinEnvelope {
+                    p: PinLine {
+                        record: id,
+                        ..line.clone()
+                    },
+                }),
+            }
+            .map_err(corrupt)?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        })
+        .collect::<Result<_, JournalError>>()?;
+    Ok(())
 }
 
 fn validate_header(header: &Header, body_len: u64) -> Result<(), JournalError> {
@@ -1029,45 +1111,6 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
 
 pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError> {
     scan(File::open(path)?, true, None)
-}
-
-pub(crate) fn first_header(path: &std::path::Path) -> Result<Option<Header>, JournalError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut reader = BufReader::with_capacity(BUFFER, file);
-    let mut tag = [0; 5];
-    match reader.read_exact(&mut tag) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    if &tag != b"{\"b\":" {
-        return Err(JournalError::Corrupt);
-    }
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(None);
-        }
-        if let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
-            reader.consume(index + 1);
-            break;
-        }
-        let len = buffer.len();
-        reader.consume(len);
-    }
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
-        return Ok(None);
-    }
-    if !line.starts_with(b"{\"h\":") {
-        return Err(JournalError::Corrupt);
-    }
-    Ok(Some(decode_line::<HeaderLine>(&line)?.h))
 }
 
 #[derive(Clone, Debug)]

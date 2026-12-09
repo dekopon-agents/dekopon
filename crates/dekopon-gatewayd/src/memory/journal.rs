@@ -5,7 +5,7 @@ pub(crate) use tools::JournalMemoryTools;
 
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     num::{NonZeroU64, NonZeroUsize},
@@ -30,6 +30,7 @@ use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
+    memory::engine::SlotTask,
 };
 
 const EXTENSION: &str = "jsonl";
@@ -330,8 +331,8 @@ impl Journal {
     ) -> Result<(Self, Boot), JournalError> {
         let journal = Self::create(dir, max_age, retention, seal_retention)?;
         journal.reset_legacy_files()?;
-        let boot = journal.load_summary_tasks(queue)?;
-        journal.expire(now)?;
+        let mut boot = journal.load_summary_tasks(queue)?;
+        boot.tasks.extend(journal.expire(now)?);
         Ok((journal, boot))
     }
 
@@ -565,21 +566,23 @@ impl Journal {
             }
             Err(error) => return Err(failed(error.into())),
         };
-        let admitted = snapshot
+        let current = |header: &records::Header| {
+            audience.admits(header, horizon_ms.max(age_horizon_ms), seal_ms)
+        };
+        let heard = snapshot
             .records
             .iter()
-            .rev()
-            .take_while(|head| {
-                audience.admits(&head.header, horizon_ms.max(age_horizon_ms), seal_ms)
-            })
-            .count();
-        let grant_boundary = snapshot
-            .records
-            .len()
-            .checked_sub(admitted + 1)
-            .is_some_and(|index| !audience.matches(&snapshot.records[index].header));
-        snapshot.records.drain(..snapshot.records.len() - admitted);
-        let (assets, next_asset_id) = snapshot.records.last().map_or((Vec::new(), 1), |newest| {
+            .rposition(|head| !audience.matches(&head.header))
+            .map_or(0, |index| index + 1);
+        let grant_boundary = heard > 0
+            && snapshot.records[heard..]
+                .iter()
+                .all(|head| current(&head.header));
+        snapshot.records.drain(..heard);
+        // A merged room keeps message order, not completion order, so an expired record can sit
+        // between current ones.
+        let newest = snapshot.records.last().filter(|head| current(&head.header));
+        let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
             let assets = newest
                 .header
                 .assets
@@ -605,6 +608,7 @@ impl Journal {
                 .collect();
             (assets, newest.header.next_asset_id)
         });
+        snapshot.records.retain(|head| current(&head.header));
         Ok(Recalled {
             snapshot: Some(snapshot),
             assets,
@@ -719,16 +723,25 @@ impl Journal {
         Ok(Some(header))
     }
 
-    pub(crate) fn maintain(&self, stem: &str, now: SystemTime, next_asset_id: u64) {
+    pub(crate) fn maintain(
+        &self,
+        stem: &str,
+        now: SystemTime,
+        next_asset_id: u64,
+    ) -> Vec<SlotTask> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
+        let mut tasks = Vec::new();
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            self.sweep(SystemTime::now(), false)?;
+            tasks.extend(self.sweep(SystemTime::now(), false)?);
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
-                Ok(evicted) => expired(&evicted, Expiry::RecordAge),
+                Ok(rewritten) => {
+                    expired(&rewritten.evicted, Expiry::RecordAge);
+                    tasks.extend(rewritten.tasks(stem));
+                }
                 Err(JournalError::Corrupt) => {
                     remove(&path);
                     tracing::warn!(
@@ -740,34 +753,37 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                self.enforce_agent_cap(agent)?;
+                tasks.extend(self.enforce_agent_cap(agent)?);
             }
             self.finish_pending_assets(stem, next_asset_id)
         })();
         if let Err(error) = maintained {
             tracing::warn!(reason = error.label(), %error, "gateway.journal.maintain.failed");
         }
+        tasks
     }
 
-    pub(crate) fn enforce_caps(&self) -> Result<(), JournalError> {
+    pub(crate) fn enforce_caps(&self) -> Result<Vec<SlotTask>, JournalError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
+        let mut tasks = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent)?;
+                tasks.extend(self.enforce_agent_cap(agent)?);
             }
         }
-        Ok(())
+        Ok(tasks)
     }
 
-    fn enforce_agent_cap(&self, agent: &str) -> Result<(), JournalError> {
+    fn enforce_agent_cap(&self, agent: &str) -> Result<Vec<SlotTask>, JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
+        let mut tasks = Vec::new();
         if !directory.exists() {
-            return Ok(());
+            return Ok(tasks);
         }
         let mut files = Vec::new();
         let mut total = 0u64;
@@ -780,7 +796,7 @@ impl Journal {
             }
         }
         if total <= limit {
-            return Ok(());
+            return Ok(tasks);
         }
         let mut heads = Vec::new();
         for (index, (path, size)) in files.iter().enumerate() {
@@ -803,30 +819,25 @@ impl Journal {
             }
         }
         heads.sort_by(|left, right| (left.0, &files[left.1].0).cmp(&(right.0, &files[right.1].0)));
-        let mut cut: BTreeMap<usize, RecordId> = BTreeMap::new();
+        let mut cut: BTreeMap<usize, BTreeSet<RecordId>> = BTreeMap::new();
         for (_, index, id, cost) in heads {
             if total <= limit {
                 break;
             }
             total = total.saturating_sub(cost);
-            cut.insert(index, id);
+            cut.entry(index).or_default().insert(id);
         }
-        for (index, last_cut) in cut {
+        for (index, ids) in cut {
             let path = &files[index].0;
-            let mut evicted = Vec::new();
-            records::rewrite_path(path, |header| {
-                let kept = header.id > last_cut;
-                if !kept {
-                    evicted.push(header.id);
-                }
-                kept
-            })?;
-            expired(&evicted, Expiry::AgentCap);
+            let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
+            expired(&rewritten.evicted, Expiry::AgentCap);
+            let file = path.file_stem().unwrap_or_default().to_string_lossy();
+            tasks.extend(rewritten.tasks(&format!("{agent}/{file}")));
             if fs::metadata(path).is_ok_and(|metadata| metadata.len() == 0) {
                 remove(path);
             }
         }
-        Ok(())
+        Ok(tasks)
     }
 
     fn agent_cap(&self, agent: &str) -> u64 {
@@ -866,13 +877,14 @@ impl Journal {
         Ok(())
     }
 
-    fn expire(&self, now: SystemTime) -> Result<(), JournalError> {
+    fn expire(&self, now: SystemTime) -> Result<Vec<SlotTask>, JournalError> {
         let _lock = self.lock.lock();
         self.sweep(now, true)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
-    fn sweep(&self, now: SystemTime, records: bool) -> Result<(), JournalError> {
+    fn sweep(&self, now: SystemTime, records: bool) -> Result<Vec<SlotTask>, JournalError> {
+        let mut tasks = Vec::new();
         let cutoff = now.checked_sub(self.retention);
         let seal_cutoff = now.checked_sub(self.seal_retention);
         for entry in fs::read_dir(&self.dir)? {
@@ -907,14 +919,18 @@ impl Journal {
                             expired(&evicted, Expiry::FileAge);
                         }
                     } else if records {
-                        let age = self.age_for(&format!(
+                        let stem = format!(
                             "{}/{}",
                             path.file_name().unwrap_or_default().to_string_lossy(),
                             file_path.file_stem().unwrap_or_default().to_string_lossy()
-                        ));
-                        let horizon = millis(now).saturating_sub(duration_millis(age));
+                        );
+                        let horizon =
+                            millis(now).saturating_sub(duration_millis(self.age_for(&stem)));
                         match sweep_file(&file_path, horizon) {
-                            Ok(evicted) => expired(&evicted, Expiry::RecordAge),
+                            Ok(rewritten) => {
+                                expired(&rewritten.evicted, Expiry::RecordAge);
+                                tasks.extend(rewritten.tasks(&stem));
+                            }
                             Err(JournalError::Corrupt) => {
                                 remove(&file_path);
                                 tracing::warn!(
@@ -964,7 +980,7 @@ impl Journal {
                 expired(&[], reason);
             }
         }
-        Ok(())
+        Ok(tasks)
     }
 }
 
@@ -1078,22 +1094,25 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn sweep_file(path: &Path, horizon: u64) -> Result<Vec<RecordId>, JournalError> {
-    let mut evicted = Vec::new();
-    if records::first_header(path)?.is_none_or(|header| header.at_ms >= horizon) {
-        return Ok(evicted);
+fn sweep_file(path: &Path, horizon: u64) -> Result<records::Rewritten, JournalError> {
+    let current = match records::scan_path(path) {
+        Ok(snapshot) => snapshot
+            .records
+            .iter()
+            .all(|head| head.header.at_ms >= horizon),
+        Err(JournalError::Io {
+            kind: io::ErrorKind::NotFound,
+        }) => true,
+        Err(error) => return Err(error),
+    };
+    if current {
+        return Ok(records::Rewritten::default());
     }
-    records::rewrite_path(path, |header| {
-        let kept = header.at_ms >= horizon;
-        if !kept {
-            evicted.push(header.id);
-        }
-        kept
-    })?;
+    let rewritten = records::rewrite_path(path, |header| header.at_ms >= horizon)?;
     if fs::metadata(path)?.len() == 0 {
         remove(path);
     }
-    Ok(evicted)
+    Ok(rewritten)
 }
 
 #[derive(Clone, Copy)]

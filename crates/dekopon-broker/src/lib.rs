@@ -2939,10 +2939,9 @@ impl Broker {
         if let Some(reason) = refused {
             return Err(CarryError::Refused(reason));
         }
-        let host = self
-            .registry
-            .storage_host()
-            .ok_or(CarryError::Unavailable)?;
+        let Some(host) = self.registry.storage_host() else {
+            return Ok(Carried::default());
+        };
         let (agent, level, kind, transport, to) = (
             agent.to_string(),
             scope.level.unwrap_or_default(),
@@ -5743,8 +5742,6 @@ pub struct WorkspaceCarry {
 pub enum CarryError {
     #[error("the attestation does not admit this workspace carry: {0}")]
     Refused(&'static str),
-    #[error("workspace storage is unavailable")]
-    Unavailable,
     #[error("workspace carry did not complete: {}", .0.category())]
     Task(dekopon_core::TaskOutcome),
     #[error(
@@ -5757,6 +5754,26 @@ pub enum CarryError {
     Quota(QuotaRefusal),
     #[error("workspace carry failed: {0:?}")]
     Failed(Failure),
+}
+
+impl CarryError {
+    // A fault, a closing host or a race can clear; a name or file type the destination refuses
+    // or a panic comes back on every attempt.
+    #[must_use]
+    pub const fn may_pass(&self) -> bool {
+        match self {
+            Self::Task(outcome) => matches!(outcome, dekopon_core::TaskOutcome::Cancelled),
+            Self::Failed(failure) => matches!(
+                failure,
+                Failure::Io
+                    | Failure::Closed
+                    | Failure::NotFound
+                    | Failure::AlreadyExists
+                    | Failure::NotEmpty
+            ),
+            Self::Refused(_) | Self::Quota(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

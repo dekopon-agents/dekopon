@@ -13,9 +13,9 @@ use dekopon_broker::{
 use dekopon_broker_host::{UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
-    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
-    ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError, ProtocolVersion,
-    RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
+    ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO,
+    ERROR_STORAGE_QUOTA, ERROR_UNAUTHENTICATED, FrameLimits, InvocationRequest, ProtocolError,
+    ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent, write_frame,
 };
 use dekopon_core::{
     ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
@@ -902,9 +902,9 @@ async fn handle(
                 Err(error) => {
                     let code = match error {
                         CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
-                        CarryError::Unavailable => ERROR_BROKER_UNAVAILABLE,
                         CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
-                        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_IO,
+                        ref failed if failed.may_pass() => ERROR_STORAGE_IO,
+                        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_CORRUPT,
                     };
                     ResponseEnvelope::error(code, error.to_string())
                 }

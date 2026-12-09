@@ -2915,46 +2915,112 @@ async fn a_thread_level_move_asks_for_every_moved_roots_pool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pool_carry_refusal_is_final_and_names_its_cause() {
+async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
     let (capture, _guard) = crate::tests::capture_spans();
-    let refusal = "the attestation does not admit this workspace carry: not a group DM";
+    let answers = [
+        (
+            dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
+            "the attestation does not admit this workspace carry: not a group DM",
+        ),
+        (
+            dekopon_broker_protocol::ERROR_STORAGE_CORRUPT,
+            "workspace carry failed: InvalidPath",
+        ),
+        (
+            dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
+            "broker could not durably complete the request",
+        ),
+    ];
+    for (index, (code, message)) in answers.into_iter().enumerate() {
+        let mut responses = (0..2)
+            .map(|_| mapped("alice", "cli-probe.upper"))
+            .collect::<Vec<_>>();
+        responses.push(ResponseEnvelope::error(code, message));
+        let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+        room.post(SOURCE, S1, S1, "S1-TEXT").await;
+        let (at, _) = marker_now().await;
+        let driver = LineageDriver::new(vec![moved(
+            &at,
+            crate::transport::MoveHistory::All,
+            Some((SOURCE, vec![S1], vec![S1])),
+        )]);
+        let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+        room.turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+        assert_eq!(room.ids("groom", None), [S1, next.as_str()], "{code}");
+        let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+        assert_eq!(events.len(), index + 1, "{code}");
+        assert_eq!(
+            events[index].field("lineage.pool"),
+            Some("failed"),
+            "{code}"
+        );
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_room_lineage_pool_failed")],
+        );
+        assert_eq!(failed.len(), index + 1, "{code}");
+        assert_eq!(failed[index].field("reason"), Some(code));
+        assert_eq!(
+            failed[index].field("lineage.retry"),
+            Some("false"),
+            "{code}"
+        );
+        assert!(format!("{:?}", failed[index]).contains(message), "{code}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
+    let (capture, _guard) = crate::tests::capture_spans();
     let mut responses = (0..2)
         .map(|_| mapped("alice", "cli-probe.upper"))
         .collect::<Vec<_>>();
-    responses.push(ResponseEnvelope::error(
-        dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
-        refusal,
-    ));
+    responses.push(ResponseEnvelope::carried());
+    responses.push(mapped("alice", "cli-probe.upper"));
     let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
     room.post(SOURCE, S1, S1, "S1-TEXT").await;
-    let (at, _) = marker_now().await;
+    let probe = in_group(room_message("u1", S1, S1, ""), SOURCE);
+    std::fs::write(
+        room.journal
+            .path()
+            .join(room_stem(&room.route, &probe, None))
+            .with_extension("jsonl"),
+        b"{\"x\":1}\n",
+    )
+    .unwrap();
+    let (at, at_us) = marker_now().await;
     let driver = LineageDriver::new(vec![moved(
         &at,
         crate::transport::MoveHistory::All,
         Some((SOURCE, vec![S1], vec![S1])),
     )]);
     let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
-    room.turn(
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
-    )
-    .await;
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    for id in [&next, &later] {
+        room.turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", id, id, "after the move"), "groom"),
+        )
+        .await;
+    }
 
-    assert_eq!(room.ids("groom", None), [S1, next.as_str()]);
+    assert_eq!(room.ids("groom", None), [next.as_str(), later.as_str()]);
+    assert_eq!(*driver.resolved.lock(), [at]);
+    assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
+    let dropped = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_records_dropped")],
+    );
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].field("reason"), Some("corrupt"));
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].field("lineage.pool"), Some("failed"));
-    let failed = capture.events_where(
-        "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_pool_failed")],
-    );
-    assert_eq!(failed.len(), 1);
-    assert_eq!(
-        failed[0].field("reason"),
-        Some(dekopon_broker_protocol::ERROR_UNAUTHENTICATED)
-    );
-    assert_eq!(failed[0].field("lineage.retry"), Some("false"));
-    assert!(format!("{:?}", failed[0]).contains(refusal));
+    assert_eq!(events[0].field("lineage.outcome"), Some("carried"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2964,8 +3030,8 @@ async fn a_pool_carry_that_may_pass_leaves_the_move_for_the_next_turn() {
         .map(|_| mapped("alice", "cli-probe.upper"))
         .collect::<Vec<_>>();
     responses.push(ResponseEnvelope::error(
-        dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
-        "workspace storage is unavailable",
+        dekopon_broker_protocol::ERROR_STORAGE_IO,
+        "workspace carry failed: Io",
     ));
     responses.push(mapped("alice", "cli-probe.upper"));
     responses.push(ResponseEnvelope::carried());

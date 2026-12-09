@@ -2462,9 +2462,6 @@ impl SlackReplier {
                 };
                 moved.messages.insert(ts.to_owned());
                 if row["thread_ts"].as_str().is_none_or(|root| root == ts) {
-                    if moved.roots.len() == dekopon_broker_protocol::MAX_CARRIED_THREADS {
-                        return Ok(Some("roots".to_owned()));
-                    }
                     moved.roots.insert(ts.to_owned());
                     if row["reply_count"].as_u64().unwrap_or(0) > 0 {
                         threads.push(ts.to_owned());

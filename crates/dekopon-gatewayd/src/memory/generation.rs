@@ -104,6 +104,7 @@ pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) {
 
 struct Persisted {
     record: Option<SlotTask>,
+    requeued: Vec<SlotTask>,
     stem: String,
     access: AssetAccess,
     recalled: Vec<journal::records::Head>,
@@ -196,7 +197,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             {
                 let _written = journal.write_choice(&stem, choice);
             }
-            journal.maintain(&stem, SystemTime::now(), next_asset_id);
+            let requeued = journal.maintain(&stem, SystemTime::now(), next_asset_id);
             let record = appended
                 .as_ref()
                 .filter(|_| planned)
@@ -209,6 +210,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
                 });
             Some(Persisted {
                 record,
+                requeued,
                 stem,
                 access,
                 recalled: recalled.map_or_else(Vec::new, |snapshot| snapshot.records),
@@ -220,7 +222,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     match written {
         Ok(Some(written)) => {
             if let Some(summaries) = runner.summaries.as_ref() {
-                if let Some(task) = written.record {
+                for task in written.record.into_iter().chain(written.requeued) {
                     summaries.enqueue(task).await;
                 }
                 summaries.sweep(

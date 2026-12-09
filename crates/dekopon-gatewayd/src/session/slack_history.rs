@@ -360,7 +360,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     };
     let through = match read {
         Ok(Ok(through)) => through,
-        Ok(Err(error)) => return lineage_failed(error.label()),
+        Ok(Err(error)) => return journal_failed(&error),
         Err(source) => return lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
     };
     if through.as_deref().is_some_and(|through| through >= before) {
@@ -408,7 +408,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     if let Some(carried) = carried {
         match offload(move || journal.carried_through(&mark, &carried)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => lineage_failed(error.label()),
+            Ok(Err(error)) => journal_failed(&error),
             Err(source) => lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
         }
     }
@@ -418,6 +418,19 @@ fn lineage_failed(reason: &str) {
     tracing::warn!(
         event = "gateway_room_lineage_failed",
         reason,
+        "gateway.room.lineage.failed"
+    );
+}
+
+fn journal_failed(error: &journal::JournalError) {
+    let kind = match error {
+        journal::JournalError::Io { kind } => Some(*kind),
+        journal::JournalError::Corrupt => None,
+    };
+    tracing::warn!(
+        event = "gateway_room_lineage_failed",
+        reason = error.label(),
+        error.kind = kind.map(tracing::field::debug),
         "gateway.room.lineage.failed"
     );
 }
@@ -516,7 +529,7 @@ impl Lineage<'_> {
         };
         let forget_after = self.window.forget_after;
         let copied = offload(move || {
-            let mut total = journal::records::Adopted::default();
+            let (mut total, mut corrupt) = (journal::records::Adopted::default(), 0_usize);
             for (from, into) in pairs {
                 // A record keeps milliseconds, so one completed in the marker's millisecond stays.
                 let adopted = journal.adopt(&from, &into, forget_after, |header| {
@@ -525,16 +538,32 @@ impl Lineage<'_> {
                             .room_message
                             .as_ref()
                             .is_some_and(|room| messages.contains(&room.message_id))
-                })?;
+                });
+                let adopted = match adopted {
+                    Ok(adopted) => adopted,
+                    Err(journal::JournalError::Corrupt) => {
+                        corrupt += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 total.copied += adopted.copied;
                 total.skipped += adopted.skipped;
                 total.tasks.extend(adopted.tasks);
             }
-            Ok::<_, journal::JournalError>(total)
+            Ok::<_, journal::JournalError>((total, corrupt))
         })
         .await;
         match copied {
-            Ok(Ok(mut adopted)) => {
+            Ok(Ok((mut adopted, corrupt))) => {
+                if corrupt > 0 {
+                    tracing::warn!(
+                        event = "gateway_room_lineage_records_dropped",
+                        reason = "corrupt",
+                        lineage.stems = corrupt,
+                        "gateway.room.lineage.records.dropped"
+                    );
+                }
                 if let Some(summaries) = &runner.summaries {
                     for task in adopted.tasks.drain(..) {
                         summaries.enqueue(task).await;
@@ -543,7 +572,7 @@ impl Lineage<'_> {
                 Some(adopted)
             }
             Ok(Err(error)) => {
-                lineage_failed(error.label());
+                journal_failed(&error);
                 None
             }
             Err(source) => {
@@ -584,10 +613,7 @@ impl Lineage<'_> {
             }
             Err(ClientError::Remote { code, message }) => {
                 let retry = [
-                    dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
                     dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
-                    dekopon_broker_protocol::ERROR_STORAGE_BUSY,
-                    dekopon_broker_protocol::ERROR_STORAGE_TIMEOUT,
                     dekopon_broker_protocol::ERROR_STORAGE_IO,
                 ]
                 .contains(&code.as_str());

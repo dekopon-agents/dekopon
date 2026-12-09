@@ -298,12 +298,17 @@ impl Workspace {
         let mut carried = Carried::default();
         let result = sources.into_iter().try_for_each(|(_, from, into)| {
             let into = self.pool(&into).map_err(|error| {
-                let failure = if let StorageHostError::RootIo { source, .. } = &error {
-                    failure_of(source)
+                let source = if let StorageHostError::RootIo { source, .. } = &error {
+                    Some(source)
                 } else {
-                    Failure::Io
+                    None
                 };
-                WorkspaceError::at("/", failure)
+                tracing::warn!(
+                    event = "storage_fs_carry_pool_failed",
+                    error.kind = source.map(|source| tracing::field::debug(source.kind())),
+                    "{error}"
+                );
+                WorkspaceError::at("/", source.map_or(Failure::Io, failure_of))
             })?;
             into.touch();
             carried.pools += 1;

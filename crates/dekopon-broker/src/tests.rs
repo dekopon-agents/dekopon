@@ -4988,3 +4988,78 @@ fn workspace_retention_is_keyed_by_pool_isolation() {
         Err(BrokerBuildError::ConflictingWorkspaceRetention { .. })
     ));
 }
+
+#[tokio::test]
+async fn a_carry_into_a_broker_without_storage_carries_nothing() {
+    use dekopon_broker_protocol::{Attestation, ChatTransportKind, ConversationKind, Trigger};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut broker = only_cli_probe(
+        SurfaceBroker::new(dir.path(), &[])
+            .with_identities([("drn:slack:user:t0123abc:u9xyz", "maintainer")])
+            .with_policy(&permit("maintainer", "agent.prompt", "Agent", "reviewer")),
+    );
+    broker.storage = false;
+    let broker = broker.build().await;
+    let gateway = AuthenticatedContext::new(
+        "gateway".parse().expect("principal"),
+        Actor::Service {
+            principal: "gateway".parse().expect("principal"),
+        },
+    )
+    .expect("gateway");
+    let mut scope = chat_scope(
+        ChatTransportKind::Slack,
+        ConversationKind::GroupDirectMessage,
+        Trigger::Message,
+    );
+    scope.conversation.id = "g0123abc".to_owned();
+    scope.conversation.thread = Some("1712345678.000100".to_owned());
+    let claim = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(
+            "drn:slack:user:t0123abc:u9xyz".parse().expect("subject"),
+        )
+        .expect("subject"),
+        "reviewer".parse().expect("agent"),
+        scope,
+    );
+
+    let carried = broker
+        .carry_workspace(
+            &gateway,
+            Some(&super::AttestorGrant { namespaces: None }),
+            &claim,
+            super::WorkspaceCarry {
+                from: "g0source".to_owned(),
+                moved_at: std::time::SystemTime::now(),
+                threads: Vec::new(),
+            },
+        )
+        .await
+        .expect("a broker with no pools has nothing to carry");
+
+    assert_eq!(carried, super::Carried::default());
+}
+
+#[test]
+fn only_a_carry_failure_that_can_clear_may_pass() {
+    use dekopon_storage_host::Failure;
+
+    let passes = [
+        super::CarryError::Failed(Failure::Io),
+        super::CarryError::Failed(Failure::Closed),
+        super::CarryError::Failed(Failure::AlreadyExists),
+        super::CarryError::Task(dekopon_core::TaskOutcome::Cancelled),
+    ];
+    let settles = [
+        super::CarryError::Refused("not a group DM"),
+        super::CarryError::Failed(Failure::InvalidPath),
+        super::CarryError::Failed(Failure::NameTooLong),
+        super::CarryError::Failed(Failure::NotADirectory),
+        super::CarryError::Failed(Failure::IsADirectory),
+        super::CarryError::Failed(Failure::PermissionDenied),
+        super::CarryError::Task(dekopon_core::TaskOutcome::Panicked),
+    ];
+    assert!(passes.iter().all(super::CarryError::may_pass));
+    assert!(!settles.iter().any(super::CarryError::may_pass));
+}
