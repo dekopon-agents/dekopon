@@ -1363,6 +1363,77 @@ async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_ho
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let script = ModelScript::new([
+        answer("SEED-REPLY"),
+        answer("A1-REPLY"),
+        answer("F-REPLY"),
+        answer("A2-REPLY"),
+    ]);
+    let requests = Arc::new(Requests::default());
+    let model = Arc::new(RecordingModel {
+        script: ScriptedModel(Arc::clone(&script)),
+        requests: Arc::clone(&requests),
+    });
+    let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
+    let (route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    let MessageId::Follow(root, invitation) = followed.message_id else {
+        panic!("the followed room starts from a follow turn");
+    };
+    let addressed = |id: &str, text: &str| {
+        let mut msg = room_message("u1", id, &root, text);
+        msg.addressed = Some(true);
+        msg.assets.clear();
+        msg
+    };
+    let follow_id = "1700000000.000004";
+    let mut follow = room_message("u1", follow_id, &root, "F-QUESTION");
+    follow.addressed = Some(false);
+    follow.assets.clear();
+    follow.message_id = MessageId::Follow(follow_id.into(), invitation);
+    let driver = Arc::new(RoomDriver::default());
+    for inbound in [
+        addressed("1700000000.000002", "SEED-QUESTION"),
+        addressed("1700000000.000003", "A1-QUESTION"),
+        follow,
+        addressed("1700000000.000005", "A2-QUESTION"),
+    ] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let recorded = requests.0.lock().clone();
+    assert_eq!(recorded.len(), 4);
+    let tools = script.tools.lock().clone();
+    let heads = recorded[1..]
+        .iter()
+        .map(|(messages, _)| {
+            messages
+                .iter()
+                .take_while(|message| message.starts_with("system\n"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
+    for measured in 2..=3 {
+        assert_eq!(tools[measured], tools[1], "tools of request {measured}");
+        assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_the_channel() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let directory = temporary();

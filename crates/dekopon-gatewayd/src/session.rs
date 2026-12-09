@@ -3391,6 +3391,14 @@ async fn session_turn(
             .thread_continuation
             .as_ref()
             .is_some_and(|continuation| continuation.inherited);
+    let decline_offer = if route.supports_follow(&message.conversation)
+        || (message.conversation.kind != ConversationKind::DirectMessage
+            && runner.thread_ownership.contains_key(&message.transport))
+    {
+        dekopon_agent::prompt::DeclineOffer::EveryTurn
+    } else {
+        dekopon_agent::prompt::DeclineOffer::OptionalTurns
+    };
     let skills = Arc::clone(&route.skills);
     let agent = route.agent.to_string();
     let agent_id = route.agent.clone();
@@ -3842,6 +3850,7 @@ async fn session_turn(
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
+            inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
             } else if is_digest {
