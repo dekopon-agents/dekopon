@@ -440,9 +440,17 @@ impl Journal {
     // The newest Slack history read for group-move markers, so each marker is carried once.
     pub(crate) fn moved_through(&self, stem: &str) -> Result<Option<String>, JournalError> {
         match fs::read(self.dir.join(format!("{stem}.{MOVED_EXTENSION}"))) {
-            Ok(bytes) => Ok(serde_json::from_slice::<MovedThrough>(&bytes)
-                .ok()
-                .map(|moved| moved.through)),
+            Ok(bytes) => match serde_json::from_slice::<MovedThrough>(&bytes) {
+                Ok(moved) => Ok(Some(moved.through)),
+                Err(error) => {
+                    tracing::warn!(
+                        event = "gateway_room_lineage_watermark_reset",
+                        reason = ?error.classify(),
+                        "gateway.room.lineage.watermark.reset"
+                    );
+                    Ok(None)
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }

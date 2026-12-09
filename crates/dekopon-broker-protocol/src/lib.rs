@@ -98,7 +98,8 @@ pub const ERROR_STORAGE_BUSY: &str = "storage-busy";
 pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
 pub const ERROR_STORAGE_CORRUPT: &str = "storage-corrupt";
 pub const ERROR_STORAGE_IO: &str = "storage-io";
-pub const MAX_CARRIED_THREADS: usize = 256;
+// Covers every root the gateway's bounded scan of a moved group DM can list.
+pub const MAX_CARRIED_THREADS: usize = 8_000;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
 
@@ -898,8 +899,8 @@ pub enum BrokerRequest {
         #[serde(rename = "traceParent")]
         trace_parent: TraceParent,
         from: String,
-        #[serde(rename = "movedAtMs")]
-        moved_at_ms: u64,
+        #[serde(rename = "movedAtMicros")]
+        moved_at_micros: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         threads: Vec<String>,
     },
@@ -2123,7 +2124,7 @@ impl BrokerClient {
         attestation: Attestation,
         trace_parent: TraceParent,
         from: String,
-        moved_at_ms: u64,
+        moved_at_micros: u64,
         threads: Vec<String>,
     ) -> Result<(), ClientError> {
         match self
@@ -2133,7 +2134,7 @@ impl BrokerClient {
                     attestation,
                     trace_parent,
                     from,
-                    moved_at_ms,
+                    moved_at_micros,
                     threads,
                 },
             })

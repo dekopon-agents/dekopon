@@ -884,7 +884,7 @@ async fn handle(
             attestation,
             trace_parent,
             from,
-            moved_at_ms,
+            moved_at_micros,
             threads,
         } => {
             if !claim_is_valid(Some(&attestation), None) {
@@ -899,7 +899,7 @@ async fn handle(
             adopt_trace_parent(&span, trace_parent);
             let carry = WorkspaceCarry {
                 from,
-                moved_at: std::time::UNIX_EPOCH + Duration::from_millis(moved_at_ms),
+                moved_at: std::time::UNIX_EPOCH + Duration::from_micros(moved_at_micros),
                 threads,
             };
             match broker
@@ -910,10 +910,10 @@ async fn handle(
                 Ok(_carried) => ResponseEnvelope::carried(),
                 Err(error) => {
                     let code = match error {
-                        CarryError::Refused => ERROR_UNAUTHENTICATED,
+                        CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
                         CarryError::Unavailable => ERROR_BROKER_UNAVAILABLE,
                         CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
-                        CarryError::Failed(_) => ERROR_STORAGE_IO,
+                        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_IO,
                     };
                     ResponseEnvelope::error(code, error.to_string())
                 }

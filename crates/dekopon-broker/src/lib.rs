@@ -2900,20 +2900,30 @@ impl Broker {
         carry: WorkspaceCarry,
     ) -> Result<Carried, CarryError> {
         let (context, refusal) = self.resolve_context(peer, grant, attestation);
-        let (None, Some(scope), Actor::Agent { agent }) =
-            (refusal, context.chat_scope(), context.actor())
-        else {
-            return Err(CarryError::Refused);
+        if let Some(refusal) = refusal {
+            report_inspection_refusal(
+                &refusal,
+                peer,
+                attestation.subjects.name(),
+                &attestation.agent,
+            );
+            return Err(CarryError::Refused("attestation refused"));
+        }
+        let (Some(scope), Actor::Agent { agent }) = (context.chat_scope(), context.actor()) else {
+            return Err(CarryError::Refused("not an agent's chat scope"));
         };
         let source = Conversation {
             id: carry.from,
             thread: None,
             ..scope.conversation.clone()
         };
-        if scope.conversation.kind != ConversationKind::GroupDirectMessage
-            || source.id == scope.conversation.id
-            || !source.is_bounded()
-            || carry.threads.len() > dekopon_broker_protocol::MAX_CARRIED_THREADS
+        let refused = if scope.conversation.kind != ConversationKind::GroupDirectMessage {
+            Some("not a group DM")
+        } else if source.id == scope.conversation.id {
+            Some("source is the destination")
+        } else if carry.threads.len() > dekopon_broker_protocol::MAX_CARRIED_THREADS {
+            Some("too many threads")
+        } else if !source.is_bounded()
             || carry.threads.iter().any(|thread| {
                 !Conversation {
                     thread: Some(thread.clone()),
@@ -2922,7 +2932,12 @@ impl Broker {
                 .is_bounded()
             })
         {
-            return Err(CarryError::Refused);
+            Some("unbounded id")
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            return Err(CarryError::Refused(reason));
         }
         let host = self
             .registry
@@ -2951,7 +2966,7 @@ impl Broker {
             })
         })
         .await
-        .map_err(|_cancelled| CarryError::Unavailable)?
+        .map_err(|source| CarryError::Task(dekopon_core::TaskOutcome::from(source)))?
         .map_err(|error| {
             if let Failure::QuotaExceeded(refusal) = error.failure {
                 CarryError::Quota(refusal)
@@ -5746,10 +5761,12 @@ pub struct WorkspaceCarry {
 
 #[derive(Debug, Error)]
 pub enum CarryError {
-    #[error("the attestation does not admit this workspace carry")]
-    Refused,
+    #[error("the attestation does not admit this workspace carry: {0}")]
+    Refused(&'static str),
     #[error("workspace storage is unavailable")]
     Unavailable,
+    #[error("workspace carry did not complete: {}", .0.category())]
+    Task(dekopon_core::TaskOutcome),
     #[error(
         "workspace carry stopped at storage.fs {}: {} against {}, needed {} more",
         .0.limit.label(),

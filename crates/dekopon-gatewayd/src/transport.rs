@@ -767,13 +767,15 @@ pub(crate) trait ChatHistory: Send + Sync {
         Ok(MoveScan::default())
     }
 
+    // An error is an answer that may pass, so the caller asks again on a later turn.
     async fn moved_from(
         &self,
         _conversation: &Conversation,
         _marker: &MoveMarker,
         _after: std::time::SystemTime,
-    ) -> Result<Option<MovedFrom>, TransportError> {
-        Ok(None)
+        _deadline: tokio::time::Instant,
+    ) -> Result<MoveLookup, TransportError> {
+        Ok(MoveLookup::Unconfirmed("unsupported".to_owned()))
     }
 
     async fn attachment(
@@ -805,6 +807,12 @@ pub(crate) enum MoveHistory {
 pub(crate) struct MoveScan {
     pub markers: Vec<MoveMarker>,
     pub capped: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum MoveLookup {
+    Moved(MovedFrom),
+    Unconfirmed(String),
 }
 
 #[derive(Debug, Default)]

@@ -358,13 +358,10 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
         let (journal, mark) = (Arc::clone(&journal), mark.clone());
         offload(move || journal.moved_through(&mark)).await
     };
-    let Ok(Ok(through)) = read else {
-        tracing::warn!(
-            event = "gateway_room_lineage_failed",
-            reason = "journal",
-            "gateway.room.lineage.failed"
-        );
-        return;
+    let through = match read {
+        Ok(Ok(through)) => through,
+        Ok(Err(error)) => return lineage_failed(error.label()),
+        Err(source) => return lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
     };
     if through.as_deref().is_some_and(|through| through >= before) {
         return;
@@ -376,8 +373,8 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     .await
     {
         Ok(Ok(scan)) => scan,
-        Ok(Err(error)) => return lineage_failed(error.category()),
-        Err(_) => return lineage_failed("timeout"),
+        Ok(Err(error)) => return lineage_failed(transport_reason(&error)),
+        Err(_elapsed) => return lineage_failed("timeout"),
     };
     if scan.capped {
         tracing::info!(
@@ -409,9 +406,10 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
         }
     }
     if let Some(carried) = carried {
-        let written = offload(move || journal.carried_through(&mark, &carried)).await;
-        if !matches!(written, Ok(Ok(()))) {
-            lineage_failed("journal");
+        match offload(move || journal.carried_through(&mark, &carried)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => lineage_failed(error.label()),
+            Err(source) => lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
         }
     }
 }
@@ -436,28 +434,23 @@ struct Lineage<'a> {
 
 impl Lineage<'_> {
     async fn carry(&self, marker: &crate::transport::MoveMarker) -> bool {
-        let moved = match tokio::time::timeout(
-            LINEAGE_TIMEOUT,
-            self.history.moved_from(self.pooled, marker, self.after),
-        )
-        .await
-        {
-            Ok(Ok(Some(moved))) => moved,
-            Ok(Ok(None)) => return unconfirmed(marker),
-            Ok(Err(TransportError::Service { code })) if code != "ratelimited" => {
-                return unconfirmed(marker);
-            }
-            Ok(Err(error)) => {
-                lineage_failed(error.category());
-                return false;
-            }
-            Err(_) => {
-                lineage_failed("timeout");
-                return false;
-            }
+        let Some(moved_us) = marker_micros(&marker.at) else {
+            return unconfirmed(marker, "marker-ts");
         };
-        let Some(moved_ms) = marker_millis(&marker.at) else {
-            return unconfirmed(marker);
+        let deadline = tokio::time::Instant::now() + LINEAGE_TIMEOUT;
+        let moved = match self
+            .history
+            .moved_from(self.pooled, marker, self.after, deadline)
+            .await
+        {
+            Ok(crate::transport::MoveLookup::Moved(moved)) => moved,
+            Ok(crate::transport::MoveLookup::Unconfirmed(reason)) => {
+                return unconfirmed(marker, &reason);
+            }
+            Err(error) => {
+                lineage_failed(transport_reason(&error));
+                return false;
+            }
         };
         let route = self.recall.route;
         let source = ConversationKey::of(
@@ -485,51 +478,49 @@ impl Lineage<'_> {
                 })
                 .collect(),
         };
-        let records = self.copy_records(pairs, moved.messages, moved_ms).await;
+        let Some(records) = self.copy_records(pairs, moved.messages, moved_us).await else {
+            return false;
+        };
         let pool = match marker.history {
-            crate::transport::MoveHistory::Partial => "partial",
+            crate::transport::MoveHistory::Partial => Some("partial"),
             crate::transport::MoveHistory::All => {
                 let threads = match self.window.level {
                     MemoryLevel::Channel => Vec::new(),
-                    MemoryLevel::Thread => moved
-                        .roots
-                        .iter()
-                        .rev()
-                        .take(dekopon_broker_protocol::MAX_CARRIED_THREADS)
-                        .cloned()
-                        .collect(),
+                    MemoryLevel::Thread => moved.roots.into_iter().collect(),
                 };
-                self.carry_pool(moved.source, moved_ms, threads).await
+                self.carry_pool(moved.source, moved_us, threads).await
             }
         };
         tracing::info!(
             event = "gateway_room_lineage",
             moved.ts = %marker.at,
-            lineage.outcome = "carried",
+            lineage.outcome = if pool.is_some() { "carried" } else { "retry" },
             lineage.records.copied = records.copied,
             lineage.records.skipped = records.skipped,
-            lineage.pool = pool,
+            lineage.pool = pool.unwrap_or("retry"),
             lineage.capped = moved.capped,
             "gateway.room.lineage"
         );
-        true
+        pool.is_some()
     }
 
     async fn copy_records(
         &self,
         pairs: Vec<(String, String)>,
         messages: std::collections::HashSet<String>,
-        moved_ms: u64,
-    ) -> journal::records::Adopted {
+        moved_us: u64,
+    ) -> Option<journal::records::Adopted> {
         let runner = self.recall.runner;
         let Some(journal) = runner.journal.clone() else {
-            return Default::default();
+            return Some(journal::records::Adopted::default());
         };
+        let forget_after = self.window.forget_after;
         let copied = offload(move || {
             let mut total = journal::records::Adopted::default();
             for (from, into) in pairs {
-                let adopted = journal.adopt(&from, &into, |header| {
-                    header.at_ms <= moved_ms
+                // A record keeps milliseconds, so one completed in the marker's millisecond stays.
+                let adopted = journal.adopt(&from, &into, forget_after, |header| {
+                    header.at_ms < moved_us / 1000
                         && header
                             .room_message
                             .as_ref()
@@ -549,15 +540,15 @@ impl Lineage<'_> {
                         summaries.enqueue(task).await;
                     }
                 }
-                adopted
+                Some(adopted)
             }
             Ok(Err(error)) => {
                 lineage_failed(error.label());
-                Default::default()
+                None
             }
-            Err(_) => {
-                lineage_failed("journal-task");
-                Default::default()
+            Err(source) => {
+                lineage_failed(dekopon_core::TaskOutcome::from(source).category());
+                None
             }
         }
     }
@@ -565,51 +556,85 @@ impl Lineage<'_> {
     async fn carry_pool(
         &self,
         source: String,
-        moved_ms: u64,
+        moved_us: u64,
         threads: Vec<String>,
-    ) -> &'static str {
+    ) -> Option<&'static str> {
         let recall = self.recall;
-        let carried = async {
-            let claim = chat_claim(recall.route, recall.message).map_err(|_unclaimed| None)?;
-            let client = recall
-                .runner
-                .broker
-                .leg_client()
-                .map_err(|_unavailable| None)?;
-            client
-                .carry_workspace(claim, self.ids.trace_parent(), source, moved_ms, threads)
-                .await
-                .map_err(Some)
-        }
-        .await;
+        let claim = match chat_claim(recall.route, recall.message) {
+            Ok(claim) => claim,
+            Err(error) => {
+                return pool_failed(error.category(), "the turn has no chat claim", false);
+            }
+        };
+        let carried = match recall.runner.broker.leg_client() {
+            Ok(client) => {
+                client
+                    .carry_workspace(claim, self.ids.trace_parent(), source, moved_us, threads)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         match carried {
-            Ok(()) => "carried",
-            Err(Some(ClientError::Remote { code, message }))
+            Ok(()) => Some("carried"),
+            Err(ClientError::Remote { code, message })
                 if code == dekopon_broker_protocol::ERROR_STORAGE_QUOTA =>
             {
                 tracing::warn!(event = "gateway_room_lineage_pool_stopped", "{message}");
-                "quota"
+                Some("quota")
             }
-            Err(_) => "failed",
+            Err(ClientError::Remote { code, message }) => {
+                let retry = [
+                    dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
+                    dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                    dekopon_broker_protocol::ERROR_STORAGE_BUSY,
+                    dekopon_broker_protocol::ERROR_STORAGE_TIMEOUT,
+                    dekopon_broker_protocol::ERROR_STORAGE_IO,
+                ]
+                .contains(&code.as_str());
+                pool_failed(&code, &message, retry)
+            }
+            Err(error) => pool_failed("broker-client", &error.to_string(), true),
         }
     }
 }
 
-fn unconfirmed(marker: &crate::transport::MoveMarker) -> bool {
+fn unconfirmed(marker: &crate::transport::MoveMarker, reason: &str) -> bool {
     tracing::info!(
         event = "gateway_room_lineage",
         moved.ts = %marker.at,
         lineage.outcome = "unconfirmed",
+        lineage.reason = reason,
         "gateway.room.lineage"
     );
     true
 }
 
-fn marker_millis(ts: &str) -> Option<u64> {
+fn pool_failed(reason: &str, detail: &str, retry: bool) -> Option<&'static str> {
+    tracing::warn!(
+        event = "gateway_room_lineage_pool_failed",
+        reason,
+        lineage.retry = retry,
+        "{detail}"
+    );
+    (!retry).then_some("failed")
+}
+
+fn transport_reason(error: &TransportError) -> &str {
+    if let TransportError::Service { code } = error {
+        code
+    } else {
+        error.category()
+    }
+}
+
+fn marker_micros(ts: &str) -> Option<u64> {
     let (seconds, micros) = ts.split_once('.')?;
+    if micros.len() != 6 || !micros.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
     seconds
         .parse::<u64>()
         .ok()?
-        .checked_mul(1000)?
-        .checked_add(micros.parse::<u64>().ok()? / 1000)
+        .checked_mul(1_000_000)?
+        .checked_add(micros.parse().ok()?)
 }

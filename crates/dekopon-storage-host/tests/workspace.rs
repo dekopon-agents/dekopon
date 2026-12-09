@@ -906,7 +906,7 @@ fn staging_onto_a_directory_is_refused_at_stage() {
     assert_eq!(stage_files(&fixture), 0);
 }
 
-const MOVED_TO: &str = "c0cpnr3cutt";
+const MOVED_TO: &str = "c0moved";
 
 fn carry(
     host: &StorageHost,

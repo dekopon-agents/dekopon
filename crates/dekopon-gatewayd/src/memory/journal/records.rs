@@ -636,6 +636,7 @@ impl Journal {
         &self,
         from: &str,
         into: &str,
+        forget_after: std::time::Duration,
         mut take: impl FnMut(&Header) -> bool,
     ) -> Result<Adopted, JournalError> {
         let _lock = self.lock.lock();
@@ -648,6 +649,9 @@ impl Journal {
         let Some(source) = open(&self.path(from))? else {
             return Ok(adopted);
         };
+        let sealed_ms = self
+            .read_seal(from, forget_after)?
+            .map(|seal| super::millis(seal.at));
         let path = self.path(into);
         let held = match open(&path) {
             Err(JournalError::Corrupt) => {
@@ -674,6 +678,7 @@ impl Journal {
                 .room_message
                 .as_ref()
                 .is_some_and(|room| !known.contains(room.message_id.as_str()))
+                && sealed_ms.is_none_or(|seal| head.header.at_ms > seal)
                 && take(&head.header)
             {
                 rows.push((&source.file, head));
@@ -698,6 +703,18 @@ impl Journal {
                 .as_ref()
                 .map(|room| room.message_id.clone())
         });
+        // Sweeps and recall expect completion order, so a record ts-ordered before an earlier
+        // completion takes that completion and expires no later.
+        let mut earliest = u64::MAX;
+        let mut completed = rows
+            .iter()
+            .rev()
+            .map(|(_, head)| {
+                earliest = earliest.min(head.header.at_ms);
+                earliest
+            })
+            .collect::<Vec<_>>();
+        completed.reverse();
         let first = held
             .as_ref()
             .and_then(|snapshot| snapshot.records.first())
@@ -720,12 +737,13 @@ impl Journal {
                     .mode(0o600)
                     .open(&temporary)?,
             );
-            for (index, (file, head)) in rows.iter().enumerate() {
+            for (index, ((file, head), at_ms)) in rows.iter().zip(completed).enumerate() {
                 let id = first
                     .checked_add(index as u64)
                     .ok_or(JournalError::Corrupt)?;
                 let mut header = head.header.clone();
                 header.id = RecordId(id);
+                header.at_ms = at_ms;
                 header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
                 for slot in &mut header.summaries {
                     if matches!(slot, Slot::Running) {

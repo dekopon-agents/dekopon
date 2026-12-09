@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::SystemTime};
+use std::{collections::HashSet, path::PathBuf, time::SystemTime};
 
 use dekopon_capability::ConversationLevel;
 use dekopon_core::ProviderId;
@@ -113,11 +113,15 @@ impl PoolIdentity {
         &self.isolation
     }
 
-    pub(crate) fn carried_to(&self, carry: &PoolCarry<'_>) -> Option<Self> {
+    pub(crate) fn carried_to(
+        &self,
+        carry: &PoolCarry<'_>,
+        threads: &HashSet<&str>,
+    ) -> Option<Self> {
         let conversation = &self.conversation;
         let eligible = match &conversation.thread {
             None => true,
-            Some(Some(thread)) => carry.threads.contains(thread),
+            Some(Some(thread)) => threads.contains(thread.as_str()),
             Some(None) => false,
         };
         (eligible

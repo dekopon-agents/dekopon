@@ -3,7 +3,7 @@ use dekopon_agent::memory::{Call as CapturedCall, Exchange, ToolResult};
 use dekopon_model::model::{Backend, OpaqueReasoning};
 use std::{
     num::{NonZeroU8, NonZeroU32},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 pub(crate) fn fixture() -> TurnRecord {
@@ -1456,7 +1456,9 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
         .append_record(into, &room(1, "1700000000.000020", false), Vec::new())
         .unwrap();
 
-    let adopted = journal.adopt(from, into, |_| true).unwrap();
+    let adopted = journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .unwrap();
 
     assert_eq!((adopted.copied, adopted.skipped), (2, 0));
     let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
@@ -1497,8 +1499,106 @@ fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued(
         [(1, 2), (2, 2), (3, 2)]
     );
     assert_eq!(
-        journal.adopt(from, into, |_| true).unwrap().copied,
+        journal
+            .adopt(from, into, Duration::from_secs(3600), |_| true)
+            .unwrap()
+            .copied,
         0,
         "a ts already held is not copied again"
     );
+}
+
+#[test]
+fn an_adopted_merge_keeps_completion_order_so_an_age_sweep_leaves_a_readable_journal() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    let room = |record: u64, ts: &str, at_ms: u64| {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        row.room_message = Some(RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        row
+    };
+    for (stem, record, ts, at_ms) in [
+        (from, 1, "1700000000.000010", 10),
+        (from, 2, "1700000000.000030", 50),
+        (into, 1, "1700000000.000020", 100),
+        (into, 2, "1700000000.000040", 110),
+    ] {
+        journal
+            .append_record(stem, &room(record, ts, at_ms), Vec::new())
+            .unwrap();
+    }
+
+    journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .unwrap();
+    let completed = |journal: &Journal| {
+        journal
+            .record_snapshot(into, true)
+            .unwrap()
+            .unwrap()
+            .records
+            .iter()
+            .map(|head| (head.header.id.0.get(), head.header.at_ms))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(completed(&journal), [(1, 10), (2, 50), (3, 50), (4, 110)]);
+
+    journal.maintain(
+        into,
+        UNIX_EPOCH + Duration::from_secs(3600) + Duration::from_millis(60),
+        1,
+    );
+
+    assert_eq!(completed(&journal), [(4, 110)]);
+}
+
+#[test]
+fn an_adoption_leaves_behind_what_the_sources_seal_cut() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    for (record, ts, at_ms) in [
+        (1, "1700000000.000010", 1_000),
+        (2, "1700000000.000030", 3_000),
+    ] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        row.room_message = Some(RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        journal.append_record(from, &row, Vec::new()).unwrap();
+    }
+    journal
+        .seal(from, UNIX_EPOCH + Duration::from_secs(2))
+        .unwrap();
+
+    let adopted = journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true)
+        .unwrap();
+
+    assert_eq!((adopted.copied, adopted.skipped), (1, 1));
+    let kept = journal
+        .record_snapshot(into, true)
+        .unwrap()
+        .unwrap()
+        .records
+        .iter()
+        .map(|head| {
+            head.header
+                .room_message
+                .as_ref()
+                .unwrap()
+                .message_id
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept, ["1700000000.000030"]);
 }
