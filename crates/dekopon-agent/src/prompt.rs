@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt,
     ops::ControlFlow,
@@ -451,6 +452,7 @@ pub struct SessionInputs<'a> {
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
+    turn_notice: Option<&'a MemoryNotice>,
     native_asset_bytes: usize,
 }
 
@@ -488,6 +490,7 @@ impl<'a> SessionInputs<'a> {
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
+            turn_notice: None,
             native_asset_bytes: 0,
         }
     }
@@ -495,6 +498,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_memory_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
         self.memory_notice = notice;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_turn_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
+        self.turn_notice = notice;
         self
     }
 
@@ -702,6 +711,7 @@ where
         capture_cap,
         memory_tools,
         memory_notice,
+        turn_notice,
         native_asset_bytes,
     } = inputs;
     let fallback = CompletionOptions::default();
@@ -730,11 +740,18 @@ where
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
     };
+    let trailing = match (turn_notice, instruction) {
+        (Some(notice), Some(instruction)) => {
+            Some(Cow::Owned(format!("{}{instruction}", notice.text())))
+        }
+        (Some(notice), None) => Some(Cow::Borrowed(notice.text())),
+        (None, instruction) => instruction.map(Cow::Borrowed),
+    };
     let trailing = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(instruction.map(ModelMessage::system));
+        messages.extend(trailing.map(ModelMessage::system));
         None
     } else {
-        instruction
+        trailing
     };
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
@@ -745,12 +762,12 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(trailing.map(ModelMessage::system));
+    messages.extend(trailing.as_deref().map(ModelMessage::system));
     messages.push(ModelMessage::user(prompt));
 
     let mut record = match recorded {
         Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
-        None => RecordBuilder::new(trailing, prompt, model.model_key(), capture_cap),
+        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
     };
     let result = run_session(
         model,

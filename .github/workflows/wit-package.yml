@@ -47,7 +47,7 @@ env:
   STDIO_WIT_PACKAGE: dekopon:stdio@0.1.0
   HTTP_WIT_PACKAGE: dekopon:http@1.1.0
   SIGNED_DOWNLOAD_WIT_PACKAGE: dekopon:http@0.1.0
-  STORAGE_WIT_PACKAGE: dekopon:storage@0.1.1
+  STORAGE_WIT_PACKAGE: dekopon:storage@0.1.2
   CLOCK_WIT_PACKAGE: dekopon:clock@1.1.0
   RANDOM_WIT_PACKAGE: dekopon:random@0.1.0
   SPAWN_WIT_PACKAGE: dekopon:spawn@0.1.0
@@ -155,7 +155,7 @@ jobs:
               gateway-control) expected+=$'\ndekopon:http/client@1.1.0\ndekopon:settings/config@0.1.0' ;;
               http-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0\ndekopon:http/signed-download@0.1.0' ;;
               http-raw-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0' ;;
-              storage-probe) expected+=$'\ndekopon:storage/durable-files@0.1.1' ;;
+              storage-probe) expected+=$'\ndekopon:storage/durable-files@0.1.2' ;;
             esac
             imports="target/wit-package/provider-inspection/$provider.core-imports.txt"
             test -s "$imports"

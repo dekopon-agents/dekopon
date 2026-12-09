@@ -2608,6 +2608,19 @@ async fn session(
     ended
 }
 
+fn leads_history(fact: &MemoryFact) -> bool {
+    match fact {
+        MemoryFact::Fidelity { .. } => true,
+        MemoryFact::WindowOmission { .. }
+        | MemoryFact::Omitted { .. }
+        | MemoryFact::Replaced { .. }
+        | MemoryFact::GrantBoundary
+        | MemoryFact::SlackGroupDm
+        | MemoryFact::ThreadWithoutMemory
+        | MemoryFact::RecallFailed { .. } => false,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
@@ -2652,7 +2665,8 @@ async fn session_turn(
         key = key.slack_room_participant(message.subject.name());
     }
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
-    let room_follow = is_follow && message.is_slack_group_dm();
+    let slack_group_dm = message.is_slack_group_dm();
+    let room_follow = is_follow && slack_group_dm;
     let is_space_wake = crate::wake::space_wake(message);
     let is_digest = message
         .message_id
@@ -3426,10 +3440,11 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    if let Some(watch) = turn_calls
+    let watch = turn_calls
         .as_ref()
-        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route))
-    {
+        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route));
+    let turn_calls = watch.as_ref().and(turn_calls);
+    if let Some(watch) = watch {
         leg = leg.with_call_watch(watch);
     }
     if let Some(anchor) = Anchor::for_job(message, route) {
@@ -3447,7 +3462,8 @@ async fn session_turn(
             )
             .with_invitation(invitation.clone())
             .with_thread_asset_import(thread_asset_import.clone())
-            .with_participant(asker_handle.map(participants::Handle::as_str)),
+            .with_participant(asker_handle.map(participants::Handle::as_str))
+            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone()))),
         ));
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
@@ -3504,6 +3520,7 @@ async fn session_turn(
             )
             .with_invitation(invitation.clone())
             .with_space_access(space_access)
+            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         });
     let follow_ticket = (route.supports_follow(&message.conversation) || is_follow)
         .then(|| {
@@ -3554,6 +3571,7 @@ async fn session_turn(
             shell,
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
+            turn_calls,
         },
     );
     let invoker = crate::follow::FollowInvoker::new(
@@ -3788,11 +3806,15 @@ async fn session_turn(
             if let Some((_, text)) = moved_history.take() {
                 prior.push(dekopon_model::model::ModelMessage::user(text));
             }
-            if prior.is_empty() {
-                if thread_reply && recalled_empty {
-                    memory_facts.push(MemoryFact::ThreadWithoutMemory);
-                }
-            } else {
+            if prior.is_empty() && thread_reply && recalled_empty {
+                memory_facts.push(MemoryFact::ThreadWithoutMemory);
+            }
+            let journal_memory = knobs.is_some()
+                && memory_window.is_some_and(|window| match window.recall {
+                    RecallSource::Journal => true,
+                    RecallSource::None | RecallSource::Platform => false,
+                });
+            if !prior.is_empty() || journal_memory {
                 memory_facts.push(MemoryFact::Fidelity {
                     source: if room_journal {
                         ReplaySource::RoomJournal
@@ -3801,29 +3823,54 @@ async fn session_turn(
                     },
                 });
             }
-            let memory_notice = MemoryNotice::new(&memory_facts, None);
-            if let Some(notice) = memory_notice.as_ref() {
-                dekopon_telemetry::with_event_string_array(
-                    "memory.notice.kinds",
-                    notice.kinds(),
-                    || {
-                        tracing::info!(
-                            target: "dekopon_gatewayd::audit",
-                            {
-                            audit.event = "gateway.memory.notice",
-                            event = "gateway_memory_notice",
-                            memory.record.first_shown = notice.first_shown(),
-                            memory.records.omitted = notice.omitted(),
-                            memory.notice.bytes = notice.text().len() as u64,
-                            },
-                            "gateway.memory.notice"
-                        );
-                    },
-                );
+            if room_journal && slack_group_dm {
+                memory_facts.push(MemoryFact::SlackGroupDm);
+            }
+            let order: Vec<(&'static str, bool)> = memory_facts
+                .iter()
+                .map(|fact| (fact.label(), leads_history(fact)))
+                .collect();
+            let (head_facts, turn_facts): (Vec<_>, Vec<_>) =
+                memory_facts.into_iter().partition(leads_history);
+            let memory_notice = MemoryNotice::new(&head_facts, None);
+            let turn_notice = MemoryNotice::new(&turn_facts, None);
+            let notices = [turn_notice.as_ref(), memory_notice.as_ref()];
+            let mut kinds = Vec::new();
+            for (kind, leads) in order {
+                let rendered = if leads {
+                    memory_notice.is_some()
+                } else {
+                    turn_notice.is_some()
+                };
+                if rendered && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            if !kinds.is_empty() {
+                dekopon_telemetry::with_event_string_array("memory.notice.kinds", &kinds, || {
+                    tracing::info!(
+                        target: "dekopon_gatewayd::audit",
+                        {
+                        audit.event = "gateway.memory.notice",
+                        event = "gateway_memory_notice",
+                        memory.record.first_shown =
+                            turn_notice.as_ref().and_then(MemoryNotice::first_shown),
+                        memory.records.omitted =
+                            turn_notice.as_ref().map_or(0, MemoryNotice::omitted),
+                        memory.notice.bytes = notices
+                            .iter()
+                            .flatten()
+                            .map(|notice| notice.text().len() as u64)
+                            .sum::<u64>(),
+                        },
+                        "gateway.memory.notice"
+                    );
+                });
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
+                .with_turn_notice(turn_notice.as_ref())
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)

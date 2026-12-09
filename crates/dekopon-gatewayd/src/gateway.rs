@@ -563,7 +563,7 @@ impl Gateway {
                                 self.start_job_notice(&mut sessions, notice);
                             }
                             for tick in due.ticks {
-                                drop(spawn_tick(&self.runner, &self.active.load().routes, &store, &mut ticks, tick));
+                                drop(spawn_tick(&self.runner, &self.active.load().routes, self.calls.as_ref(), &store, &mut ticks, tick));
                             }
                         }
                         Ok(Err(crate::store::StoreFailed)) => {
