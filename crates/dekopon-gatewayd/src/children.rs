@@ -1039,6 +1039,7 @@ pub(crate) mod tests {
             .writer(Duration::from_secs(60), task("say hi"))
             .instrument(handler.clone())
             .await;
+        fixture.owner.drain().await;
         drop(handler);
         provider.force_flush().unwrap();
 
