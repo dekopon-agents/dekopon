@@ -7,6 +7,43 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.114.0] - 2026-12-09
+
+### Added
+
+- provider SDK typed workspace storage imports.
+
+### Changed
+
+- in a multi-person conversation on a `recall: platform` route that used the default private scope, an author no broker principal maps is now labelled `unmapped participant` instead of the service id.
+- the agent-config view reports `session.memory.level` in place of `session.memory.scope`.
+- serde 1.0.230 (1.0.229 was yanked)
+
+### Removed
+
+- `memory.scope`. Every channel, thread and group-DM conversation shares one history among its participants (group DMs sliced by `memory.level`); a DM is still one person's. A route that sets `memory.scope` fails at startup.
+
+### Fixed
+
+- a time-limit stop in a Slack group DM or invited private thread seals its shared history for every participant, not only the speaker.
+- dekopon-brokerd check refuses a secret map with no entries or more than 256, as serve does.
+
+## [dekopon-chart-0.99.1] - 2026-12-09
+
+### Changed
+
+- Chart 0.99.1 targets core v0.114.0 and renders the `v0.114.0` image tag.
+- in a multi-person conversation on a `recall: platform` route that used the default private scope, an author no broker principal maps is now labelled `unmapped participant` instead of the service id.
+- the agent-config view reports `session.memory.level` in place of `session.memory.scope`.
+
+### Removed
+
+- `memory.scope`. Every channel, thread and group-DM conversation shares one history among its participants (group DMs sliced by `memory.level`); a DM is still one person's. A route that sets `memory.scope` fails at startup.
+
+### Fixed
+
+- a time-limit stop in a Slack group DM or invited private thread seals its shared history for every participant, not only the speaker.
+
 ## [0.113.0] - 2026-12-08
 
 ### Added

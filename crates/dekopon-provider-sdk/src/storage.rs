@@ -6,6 +6,14 @@ mod jsonl_bindings {
     });
 }
 
+mod workspace_bindings {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "workspace-client",
+        generate_all,
+    });
+}
+
 mod durable_bindings {
     wit_bindgen::generate!({
         path: "wit",
@@ -296,4 +304,81 @@ pub mod durable_files {
         NotFound, AlreadyExists, InvalidName, InvalidArgument, PermissionDenied, QuotaExceeded,
         Busy, Timeout, Unsupported, Corrupt, Io,
     });
+}
+
+pub mod workspace {
+    use super::workspace_bindings::dekopon::storage::workspace as wit;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::provider::native_workspace as host;
+    #[cfg(target_arch = "wasm32")]
+    use wit as host;
+
+    pub use wit::{
+        DirEntry, EntryKind, EntryStat, Failure, Listing, PoolUsage, QuotaLimit, QuotaRefusal,
+        StageFrom, StorageError,
+    };
+
+    pub struct File(host::File);
+
+    impl File {
+        pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
+            self.0.read_at(offset, max_bytes)
+        }
+        pub fn stat(&self) -> Result<EntryStat, StorageError> {
+            self.0.stat()
+        }
+    }
+
+    pub struct StagedFile(host::StagedFile);
+
+    impl StagedFile {
+        pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+            self.0.write_at(offset, bytes)
+        }
+        pub fn read_at(&self, offset: u64, max_bytes: u32) -> Result<Vec<u8>, StorageError> {
+            self.0.read_at(offset, max_bytes)
+        }
+        pub fn stat(&self) -> Result<EntryStat, StorageError> {
+            self.0.stat()
+        }
+        pub fn publish(self) -> Result<(), StorageError> {
+            self.0.publish()
+        }
+        pub fn commit(self) -> Result<(), StorageError> {
+            self.0.commit()
+        }
+        pub fn discard(self) {
+            self.0.discard();
+        }
+    }
+
+    pub(crate) fn open(path: &str) -> Result<File, StorageError> {
+        host::open(path).map(File)
+    }
+    pub(crate) fn stage(path: &str, start: StageFrom) -> Result<StagedFile, StorageError> {
+        host::stage(path, start).map(StagedFile)
+    }
+    pub(crate) fn stat(path: &str) -> Result<Option<EntryStat>, StorageError> {
+        host::stat(path)
+    }
+    pub(crate) fn list(
+        dir: &str,
+        cursor: Option<&str>,
+        max_entries: u32,
+    ) -> Result<Listing, StorageError> {
+        host::list(dir, cursor, max_entries)
+    }
+    pub(crate) fn create_directory(path: &str) -> Result<(), StorageError> {
+        host::create_directory(path)
+    }
+    pub(crate) fn remove(path: &str) -> Result<(), StorageError> {
+        host::remove(path)
+    }
+    pub(crate) fn rename(from: &str, to: &str) -> Result<(), StorageError> {
+        host::rename(from, to)
+    }
+    pub(crate) fn usage() -> PoolUsage {
+        host::usage()
+    }
 }

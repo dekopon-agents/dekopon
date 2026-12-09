@@ -158,6 +158,8 @@ pub(crate) struct AssetFence {
     grant: Arc<String>,
 }
 
+const FIRST_ROOM_ASSET_ID: u64 = 1001;
+
 impl AssetFence {
     pub fn new() -> Self {
         Self {
@@ -165,6 +167,13 @@ impl AssetFence {
             active: AtomicBool::new(true),
             next_asset_id: AtomicU64::new(1),
             grant: Arc::new(String::new()),
+        }
+    }
+
+    pub(crate) fn room() -> Self {
+        Self {
+            next_asset_id: AtomicU64::new(FIRST_ROOM_ASSET_ID),
+            ..Self::new()
         }
     }
 
@@ -194,6 +203,7 @@ struct AssetStateKey {
 pub(crate) struct AssetAccess {
     key: AssetStateKey,
     fence: Option<Arc<AssetFence>>,
+    participant: Option<Arc<AssetFence>>,
 }
 
 impl AssetAccess {
@@ -205,6 +215,7 @@ impl AssetAccess {
                 grant: Arc::new(grant),
             },
             fence: None,
+            participant: None,
         }
     }
 
@@ -220,6 +231,19 @@ impl AssetAccess {
                 grant: Arc::clone(&fence.grant),
             },
             fence: Some(fence),
+            participant: None,
+        }
+    }
+
+    pub fn room(
+        room: ConversationKey,
+        generation: u64,
+        fence: Arc<AssetFence>,
+        participant: Arc<AssetFence>,
+    ) -> Self {
+        Self {
+            participant: Some(participant),
+            ..Self::persistent(room, generation, fence)
         }
     }
 
@@ -230,6 +254,17 @@ impl AssetAccess {
     }
 
     fn with_active<T>(&self, operation: impl FnOnce(&AssetStateKey) -> T) -> Option<T> {
+        let Some(participant) = self.participant.as_ref() else {
+            return self.with_entry(operation);
+        };
+        let _gate = participant.gate.lock();
+        participant
+            .is_active()
+            .then(|| self.with_entry(operation))
+            .flatten()
+    }
+
+    fn with_entry<T>(&self, operation: impl FnOnce(&AssetStateKey) -> T) -> Option<T> {
         let Some(fence) = self.fence.as_ref() else {
             return Some(operation(&self.key));
         };
@@ -1027,6 +1062,7 @@ pub(crate) struct SessionAssets {
     fetcher: Option<Arc<dyn AssetFetcher>>,
     runtime: Handle,
     images_supported: bool,
+    requester: Option<dekopon_core::PrincipalId>,
     pub(crate) inventory: Arc<Mutex<InventoryUsage>>,
 }
 
@@ -1085,8 +1121,14 @@ impl SessionAssets {
             fetcher,
             runtime,
             images_supported,
+            requester: None,
             inventory: Arc::default(),
         }
+    }
+
+    pub(crate) fn requested_by(mut self, requester: Option<dekopon_core::PrincipalId>) -> Self {
+        self.requester = requester;
+        self
     }
 }
 
@@ -1701,7 +1743,7 @@ impl AssetStore {
     }
 
     fn release_interest(&self, ticket: &Ticket) {
-        ticket.access.with_active(|key| {
+        ticket.access.with_entry(|key| {
             let mut entries = self.entries.lock();
             let Some(row) = row_mut(&mut entries, key, ticket.id) else {
                 return;
@@ -1725,7 +1767,7 @@ impl AssetStore {
     }
 
     fn reset(&self, ticket: &Ticket) {
-        ticket.access.with_active(|key| {
+        ticket.access.with_entry(|key| {
             let mut entries = self.entries.lock();
             if let Some(row) = row_mut(&mut entries, key, ticket.id)
                 && row.state.is_attempt(ticket.attempt)
@@ -2246,7 +2288,10 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             });
             let mut asset = AssetRef {
                 id,
-                name: format!("asset-{id}"),
+                name: match &self.requester {
+                    Some(requester) => format!("{capability} output for {requester}"),
+                    None => format!("{capability} output"),
+                },
                 mime: metadata.content_type.clone(),
                 size: Some(metadata.bytes),
                 source: Some(AssetSourceRef::Generated {
@@ -5247,5 +5292,146 @@ pub(crate) mod retention_tests {
             );
             assert!(store.take_delivery_notice(&access).is_none());
         }
+    }
+
+    fn room_participants(name: &str) -> (AssetAccess, AssetAccess) {
+        let room =
+            ConversationKey::shared(&"reviewer".parse().unwrap(), "slack", name).slack_room(None);
+        let fence = Arc::new(AssetFence::room());
+        let participant = || {
+            AssetAccess::room(
+                room.clone(),
+                1,
+                Arc::clone(&fence),
+                Arc::new(AssetFence::new()),
+            )
+        };
+        (participant(), participant())
+    }
+
+    fn upload(name: &str) -> PendingAsset {
+        PendingAsset {
+            name: name.into(),
+            mime: "image/png".into(),
+            size: Some(3),
+            source: Some(AssetSourceRef::Telegram {
+                file_id: name.into(),
+            }),
+        }
+    }
+
+    fn ids(store: &AssetStore, access: &AssetAccess) -> Vec<u64> {
+        store
+            .inventory(access)
+            .iter()
+            .map(|asset| asset.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_ended_participant_registers_nothing_while_the_room_lives() {
+        let store = store(1024);
+        let (alice, bob) = room_participants("ended-participant");
+        let alice_session = session(Arc::clone(&store), alice.clone());
+        let bob_session = session(Arc::clone(&store), bob.clone());
+        assert_eq!(
+            alice_session.register_thread_attachment(upload("first")),
+            Some(1001)
+        );
+        alice.participant.as_ref().unwrap().deactivate();
+        assert_eq!(
+            alice_session.register_thread_attachment(upload("refused")),
+            None
+        );
+        assert_eq!(bob.next_asset_id(), 1002);
+        assert_eq!(ids(&store, &bob), [1001]);
+        assert_eq!(
+            bob_session.register_thread_attachment(upload("second")),
+            Some(1002)
+        );
+        assert_eq!(ids(&store, &bob), [1001, 1002]);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_whose_starter_leaves_frees_the_room_row_for_the_next_reader() {
+        let store = store(8);
+        let (alice, bob) = room_participants("revoked-fetch");
+        let id = register(&store, &alice);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let fetcher: Arc<dyn AssetFetcher> = Arc::new(Stalled {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let reader = |access: &AssetAccess| {
+            SessionAssets::new(
+                Arc::clone(&store),
+                access.clone(),
+                Some(Arc::clone(&fetcher)),
+                Handle::current(),
+                true,
+            )
+        };
+        let (alice_session, bob_session) = (reader(&alice), reader(&bob));
+        let mut alice_read = alice_session.resolve_input(id);
+        assert!(futures_util::poll!(&mut alice_read).is_pending());
+        entered.notified().await;
+        let mut bob_read = bob_session.resolve_input(id);
+        assert!(futures_util::poll!(&mut bob_read).is_pending());
+        alice.participant.as_ref().unwrap().deactivate();
+        release.add_permits(1);
+        assert_eq!(
+            alice_read.await.map(|resolved| resolved.blob).unwrap_err(),
+            ChatAssetRefusal::Revoked
+        );
+        drop(bob_read.await);
+        match &row_mut(&mut store.entries.lock(), &bob.key, id)
+            .unwrap()
+            .state
+        {
+            Attachment::Registered => (),
+            Attachment::Downloading(_)
+            | Attachment::Resident(_)
+            | Attachment::NotStored(_)
+            | Attachment::Evicted
+            | Attachment::PlatformGone => panic!("the abandoned attempt still owns the row"),
+        }
+        release.add_permits(1);
+        assert_eq!(
+            bob_session
+                .resolve_input(id)
+                .await
+                .unwrap()
+                .blob
+                .read()
+                .unwrap(),
+            b"ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_generated_file_is_named_for_its_capability_and_requester() {
+        let store = store(1024);
+        let access = access("named-output");
+        let session = SessionAssets::new(
+            Arc::clone(&store),
+            access.clone(),
+            None,
+            Handle::current(),
+            true,
+        )
+        .requested_by(Some("alice".parse().unwrap()));
+        let (descriptor, metadata) = received(
+            b"\x89PNG\r\n\x1a\npixels",
+            "image/png",
+            AssetEncoding::Identity,
+        );
+        let id = session
+            .register(descriptor, &metadata, "gpt-image.edit", "invocation-1")
+            .unwrap();
+        assert_eq!(
+            store.get_access(&access, id, Instant::now()).unwrap().name,
+            "gpt-image.edit output for alice"
+        );
     }
 }

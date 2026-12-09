@@ -1,8 +1,8 @@
-use std::{collections::VecDeque, fmt, iter::Peekable, str::CharIndices};
+use std::{collections::VecDeque, fmt, iter::Peekable};
 
 use crate::{
-    ast::{HereDocument, Index, Modifier, Parameter, Stream, Word, WordPart},
-    parser::{self, ParseError},
+    ast::{Assignment, HereDocument, Index, Modifier, Parameter, Program, Stream, Word, WordPart},
+    parser::{self, ParseError, Refusal},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,9 +12,105 @@ pub struct Token {
     pub offset: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone)]
+struct Chars<'a> {
+    source: &'a str,
+    offset: usize,
+}
+
+impl Iterator for Chars<'_> {
+    type Item = (usize, char);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let character = self.source.get(self.offset..)?.chars().next()?;
+        #[cfg(test)]
+        VISITS.set(VISITS.get() + 1);
+        let index = self.offset;
+        self.offset += character.len_utf8();
+        Some((index, character))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Grammar {
+    Command,
+    Expression,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Position {
+    Command,
+    Prefix,
+    Argument,
+    Keyword,
+    Pattern,
+    Conditional,
+}
+
+impl Position {
+    fn assigns(self) -> bool {
+        match self {
+            Self::Command | Self::Prefix => true,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => false,
+        }
+    }
+
+    pub(crate) fn after_redirect(self) -> Self {
+        match self {
+            Self::Command | Self::Prefix => Self::Prefix,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => self,
+        }
+    }
+
+    fn reserved(self, text: &str) -> Option<TokenKind> {
+        let reserved = || {
+            parser::RESERVED_WORDS
+                .iter()
+                .find(|reserved| **reserved == text)
+                .map(|reserved| TokenKind::Reserved(reserved))
+        };
+        match self {
+            Self::Command => match text {
+                "{" => Some(TokenKind::LeftBrace),
+                "}" => Some(TokenKind::RightBrace),
+                "!" => Some(TokenKind::Bang),
+                _ => reserved(),
+            },
+            Self::Keyword => reserved(),
+            Self::Pattern => (text == "esac").then_some(TokenKind::Reserved("esac")),
+            Self::Conditional => (text == "]]").then_some(TokenKind::Reserved("]]")),
+            Self::Prefix | Self::Argument => None,
+        }
+    }
+
+    fn word(self, word: Word) -> TokenKind {
+        if let Some(text) = word.as_literal() {
+            if let Some(kind) = self.reserved(text) {
+                return kind;
+            }
+            if let Some(number) = dekopon_core::AssetNumber::parse(text) {
+                return TokenKind::Word(Word {
+                    parts: vec![WordPart::Asset(number)],
+                });
+            }
+        }
+        TokenKind::Word(word)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TokenKind {
     Word(Word),
+    Reserved(&'static str),
+    Bang,
+    Assignment(Assignment),
+    ElementAssignment,
+    CompoundAssignment,
     Pipe,
     Semicolon,
     DoubleSemicolon,
@@ -37,6 +133,13 @@ impl fmt::Display for TokenKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rendered = match self {
             Self::Word(word) => return write!(formatter, "word {}", word.describe()),
+            Self::Reserved(word) => return write!(formatter, "`{word}`"),
+            Self::Assignment(assignment) => {
+                return write!(formatter, "assignment to {}", assignment.name);
+            }
+            Self::Bang => "!",
+            Self::ElementAssignment => "element assignment",
+            Self::CompoundAssignment => "array assignment",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
             Self::Semicolon => ";",
@@ -135,6 +238,7 @@ pub(crate) enum LexError {
     CaseFallthrough,
     UnterminatedDoubleQuoted,
     UnterminatedHereBody,
+    UnterminatedSubscript,
 }
 
 impl std::fmt::Display for LexError {
@@ -180,6 +284,7 @@ impl std::fmt::Display for LexError {
             Self::CaseFallthrough => formatter.write_str("`;&` and `;;&` are not supported: a `case` clause here runs alone and never falls through to the next; end every clause with `;;`"),
             Self::UnterminatedDoubleQuoted => formatter.write_str("unterminated double-quoted string"),
             Self::UnterminatedHereBody => formatter.write_str("unterminated here-document"),
+            Self::UnterminatedSubscript => formatter.write_str("unterminated subscript: `name[` has no matching `]`"),
         }
     }
 }
@@ -209,6 +314,37 @@ impl Enclosure {
     }
 }
 
+struct PendingAssignment {
+    name: String,
+    append: bool,
+}
+
+#[derive(Default)]
+enum Refusals {
+    #[default]
+    Raised,
+    Deferred(Option<ParseError>),
+}
+
+impl Refusals {
+    fn refuse(&mut self, error: ParseError) -> Result<(), ParseError> {
+        match self {
+            Self::Raised => Err(error),
+            Self::Deferred(first) => {
+                first.get_or_insert(error);
+                Ok(())
+            }
+        }
+    }
+
+    fn first(self) -> Option<ParseError> {
+        match self {
+            Self::Raised => None,
+            Self::Deferred(first) => first,
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     Lexer::new(source, crate::parser::depth::test_depth(), 1).run()
@@ -216,7 +352,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
 
 pub(crate) struct Lexer<'a> {
     source: &'a str,
-    chars: Peekable<CharIndices<'a>>,
+    chars: Peekable<Chars<'a>>,
     line: usize,
     tokens: VecDeque<Token>,
     parts: Vec<WordPart>,
@@ -227,13 +363,19 @@ pub(crate) struct Lexer<'a> {
     token_offset: usize,
     pending_here_docs: Vec<PendingHereDoc>,
     depth: parser::depth::Depth,
+    position: Position,
+    assignment: Option<PendingAssignment>,
+    literal_is_name: bool,
+    refusals: Refusals,
+    angle: Option<usize>,
+    arithmetic: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub(crate) fn new(source: &'a str, depth: parser::depth::Depth, start_line: usize) -> Self {
         Self {
             source,
-            chars: source.char_indices().peekable(),
+            chars: Chars { source, offset: 0 }.peekable(),
             line: start_line,
             tokens: VecDeque::new(),
             parts: Vec::new(),
@@ -244,12 +386,19 @@ impl<'a> Lexer<'a> {
             token_offset: 0,
             pending_here_docs: Vec::new(),
             depth,
+            position: Position::Argument,
+            assignment: None,
+            literal_is_name: false,
+            refusals: Refusals::Raised,
+            angle: None,
+            arithmetic: false,
         }
     }
 
+    #[cfg(test)]
     fn run(mut self) -> Result<Vec<Token>, ParseError> {
         let mut tokens = Vec::new();
-        while let Some(token) = self.next_token()? {
+        while let Some(token) = self.next_token(Position::Argument)? {
             tokens.push(token);
         }
         Ok(tokens)
@@ -275,13 +424,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn offset(&mut self) -> usize {
+    fn offset(&mut self) -> usize {
         self.chars
             .peek()
             .map_or(self.source.len(), |(index, _)| *index)
     }
 
-    pub(crate) fn next_token(&mut self) -> Result<Option<Token>, ParseError> {
+    pub(crate) fn next_token(&mut self, position: Position) -> Result<Option<Token>, ParseError> {
+        self.position = position;
         loop {
             if let Some(token) = self.tokens.pop_front() {
                 return Ok(Some(token));
@@ -309,22 +459,19 @@ impl<'a> Lexer<'a> {
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
                 // Backticks are rejected by name rather than falling through as literal text, since
                 // silently treating them as text would make a script look like its command had run.
-                '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.read_operator(character)?,
-                '{' | '}' if self.brace_is_reserved_word() => {
-                    self.finish_word();
-                    self.push(if character == '{' {
-                        TokenKind::LeftBrace
-                    } else {
-                        TokenKind::RightBrace
-                    });
+                '`' => self.read_backtick()?,
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
+                    self.read_operator(character, Grammar::Command)?;
                 }
-                other => self.push_literal(other),
+                other => self.read_word_character(other)?,
             }
         }
         self.finish_word();
+        if let Some(token) = self.tokens.pop_front() {
+            return Ok(Some(token));
+        }
         self.bodies_read()?;
-        Ok(self.tokens.pop_front())
+        Ok(None)
     }
 
     fn push(&mut self, kind: TokenKind) {
@@ -335,6 +482,11 @@ impl<'a> Lexer<'a> {
 
     fn push_literal(&mut self, character: char) {
         self.begin_word();
+        self.literal_is_name = if self.literal.is_empty() {
+            parser::is_name_start(character)
+        } else {
+            self.literal_is_name && parser::is_name_character(character)
+        };
         self.literal.push(character);
     }
 
@@ -364,29 +516,197 @@ impl<'a> Lexer<'a> {
             return;
         }
         self.flush_literal();
-        let mut parts = std::mem::take(&mut self.parts);
-        if let [WordPart::Literal(text)] = parts.as_slice()
-            && let Some(number) = dekopon_core::AssetNumber::parse(text)
-        {
-            parts = vec![WordPart::Asset(number)];
-        }
-        let line = self.word_line;
+        let value = Word {
+            parts: std::mem::take(&mut self.parts),
+        };
+        let kind = match self.assignment.take() {
+            Some(PendingAssignment { name, append }) => TokenKind::Assignment(Assignment {
+                name,
+                value,
+                append,
+            }),
+            None => self.position.word(value),
+        };
+        self.end_word(kind);
+    }
+
+    fn end_word(&mut self, kind: TokenKind) {
         self.word_started = false;
+        self.literal.clear();
+        self.parts.clear();
+        self.assignment = None;
         self.tokens.push_back(Token {
-            kind: TokenKind::Word(Word { parts }),
-            line,
+            kind,
+            line: self.word_line,
             offset: self.word_offset,
         });
     }
 
-    fn brace_is_reserved_word(&mut self) -> bool {
-        if self.word_started {
+    fn read_word_character(&mut self, character: char) -> Result<(), ParseError> {
+        let names = self.position.assigns()
+            && self.assignment.is_none()
+            && self.parts.is_empty()
+            && !self.literal.is_empty()
+            && self.literal_is_name;
+        if names {
+            match character {
+                '[' => return self.read_subscript(),
+                '=' => {
+                    self.read_assignment(false);
+                    return Ok(());
+                }
+                '+' if self.eat_joined("=") => {
+                    self.read_assignment(true);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.push_literal(character);
+        Ok(())
+    }
+
+    fn eat_joined(&mut self, expected: &str) -> bool {
+        let mut ahead = self.chars.clone();
+        let mut lines = 0;
+        for wanted in expected.chars() {
+            loop {
+                match ahead.next() {
+                    Some((_, '\\')) if ahead.peek().is_some_and(|(_, next)| *next == '\n') => {
+                        ahead.next();
+                        lines += 1;
+                    }
+                    Some((_, character)) if character == wanted => break,
+                    Some(_) | None => return false,
+                }
+            }
+        }
+        self.chars = ahead;
+        self.line += lines;
+        true
+    }
+
+    fn read_assignment(&mut self, append: bool) {
+        if self.eat_joined("(") {
+            self.end_word(TokenKind::CompoundAssignment);
+            return;
+        }
+        let name = std::mem::take(&mut self.literal);
+        self.assignment = Some(PendingAssignment { name, append });
+    }
+
+    fn read_subscript(&mut self) -> Result<(), ParseError> {
+        let raised = std::mem::replace(&mut self.refusals, Refusals::Deferred(None));
+        self.push_literal('[');
+        let read = self.read_bracketed(LexError::UnterminatedSubscript);
+        let deferred = std::mem::replace(&mut self.refusals, raised);
+        read?;
+        if self.eat_joined("=") || self.eat_joined("+=") {
+            self.end_word(TokenKind::ElementAssignment);
+            return Ok(());
+        }
+        deferred.first().map_or(Ok(()), Err)
+    }
+
+    fn refused<T>(&mut self, error: ParseError, placeholder: T) -> Result<T, ParseError> {
+        self.refusals.refuse(error)?;
+        Ok(placeholder)
+    }
+
+    fn refused_rest<T>(
+        &mut self,
+        error: ParseError,
+        line: usize,
+        enclosure: Enclosure,
+        placeholder: T,
+    ) -> Result<T, ParseError> {
+        self.refusals.refuse(error)?;
+        self.read_modifier_word(line, &['}'], enclosure)?;
+        Ok(placeholder)
+    }
+
+    fn resume(&mut self, offset: usize, line: usize) {
+        self.chars = Chars {
+            source: self.source,
+            offset,
+        }
+        .peekable();
+        self.line = line;
+    }
+
+    fn read_bracketed(&mut self, unterminated: LexError) -> Result<(), ParseError> {
+        let opened = self.line;
+        let mut depth = 0_usize;
+        loop {
+            let Some((index, character)) = self.chars.next() else {
+                return Err(ParseError::lexical(opened, unterminated));
+            };
+            match character {
+                ']' if depth == 0 => {
+                    self.push_literal(']');
+                    break;
+                }
+                '\\' => self.read_escape()?,
+                '\'' => self.read_single_quoted()?,
+                '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
+                '$' => self.read_dollar(index, Enclosure::Bare)?,
+                '`' => self.read_backtick()?,
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
+                }
+                other => {
+                    match other {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        '\n' => self.line += 1,
+                        _ => {}
+                    }
+                    self.push_literal(other);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn opens_process_substitution(&mut self, index: usize) -> bool {
+        if self.arithmetic {
             return false;
         }
-        matches!(
-            self.chars.peek().map(|(_, character)| *character),
-            None | Some(' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
-        )
+        let paired = self.angle.take().is_some_and(|end| {
+            self.source.as_bytes()[end..index]
+                .chunks(2)
+                .all(|pair| pair == b"\\\n")
+        });
+        if paired {
+            return false;
+        }
+        if self.eat_joined("(") {
+            return true;
+        }
+        self.angle = Some(index + 1);
+        false
+    }
+
+    fn read_process_substitution(&mut self) -> Result<(), ParseError> {
+        self.refusals
+            .refuse(ParseError::refused(self.line, Refusal::ProcessSubstitution))?;
+        self.read_substitution()?;
+        Ok(())
+    }
+
+    fn read_backtick(&mut self) -> Result<(), ParseError> {
+        let opened = self.line;
+        self.refusals
+            .refuse(ParseError::lexical(opened, LexError::Backtick))?;
+        loop {
+            match self.chars.next() {
+                Some((_, '`')) => return Ok(()),
+                Some((_, '\\')) => self.skip_escaped(),
+                Some((_, '\n')) => self.line += 1,
+                Some(_) => {}
+                None => return Err(ParseError::lexical(opened, LexError::Backtick)),
+            }
+        }
     }
 
     fn skip_comment(&mut self) {
@@ -453,6 +773,7 @@ impl<'a> Lexer<'a> {
         enclosure: Enclosure,
     ) -> Result<Vec<WordPart>, ParseError> {
         let opened = self.line;
+        let arithmetic = std::mem::take(&mut self.arithmetic);
         let escapable: &[char] = if terminator == Some('"') {
             &['"', '\\', '$', '`']
         } else {
@@ -498,7 +819,7 @@ impl<'a> Lexer<'a> {
                         None => literal.push('$'),
                     }
                 }
-                '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
+                '`' => self.read_backtick()?,
                 other => {
                     if other == '\n' {
                         self.line += 1;
@@ -510,6 +831,7 @@ impl<'a> Lexer<'a> {
         if !literal.is_empty() {
             parts.push(WordPart::Literal(literal));
         }
+        self.arithmetic = arithmetic;
         Ok(parts)
     }
 
@@ -684,34 +1006,46 @@ impl<'a> Lexer<'a> {
         };
         match next {
             '\'' => match enclosure {
-                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::AnsiCQuoted)),
+                Enclosure::Bare => {
+                    self.refusals
+                        .refuse(ParseError::lexical(self.line, LexError::AnsiCQuoted))?;
+                    self.chars.next();
+                    self.skip_ansi_c_quoted()?;
+                    Ok(Some(WordPart::Literal(String::new())))
+                }
                 Enclosure::DoubleQuoted | Enclosure::HereDocument => Ok(None),
             },
             '"' => match enclosure {
-                Enclosure::Bare => Err(ParseError::lexical(self.line, LexError::LocaleQuoted)),
+                Enclosure::Bare => {
+                    self.refused(ParseError::lexical(self.line, LexError::LocaleQuoted), None)
+                }
                 Enclosure::DoubleQuoted | Enclosure::HereDocument => Ok(None),
             },
-            '[' => Err(ParseError::lexical(self.line, LexError::BracketArithmetic)),
+            '[' => {
+                let line = self.line;
+                self.refusals
+                    .refuse(ParseError::lexical(line, LexError::BracketArithmetic))?;
+                self.chars.next();
+                self.in_parameter_lexer(line, |lexer| {
+                    lexer.arithmetic = true;
+                    lexer.read_bracketed(LexError::BracketArithmetic)
+                })?;
+                Ok(Some(WordPart::Literal(String::new())))
+            }
             '(' => {
                 self.chars.next();
                 if self.chars.peek().map(|(_, character)| *character) == Some('(') {
                     self.chars.next();
                     let line = self.line;
-                    let body = self.read_balanced(dollar_index, '(', ')', 2)?;
-                    return Ok(Some(WordPart::Arithmetic(parser::parse_arithmetic(
-                        &body, line, self.depth,
-                    )?)));
+                    let body = self.read_balanced(dollar_index)?;
+                    return match parser::parse_arithmetic(&body, line, self.depth) {
+                        Ok(expression) => Ok(Some(WordPart::Arithmetic(expression))),
+                        Err(error) => self.refused(error, Some(WordPart::Literal(String::new()))),
+                    };
                 }
-                let start = self.offset();
-                let (program, consumed) =
-                    parser::parse_substitution(&self.source[start..], self.depth, self.line)?;
-                let end = start + consumed;
-                while self.chars.peek().is_some_and(|(index, _)| *index < end) {
-                    if let Some((_, '\n')) = self.chars.next() {
-                        self.line += 1;
-                    }
-                }
-                Ok(Some(WordPart::CommandSubstitution(program)))
+                Ok(Some(WordPart::CommandSubstitution(
+                    self.read_substitution()?,
+                )))
             }
             '{' => {
                 self.chars.next();
@@ -760,6 +1094,38 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn read_substitution(&mut self) -> Result<Program, ParseError> {
+        let start = self.offset();
+        let substitution =
+            parser::parse_substitution(&self.source[start..], self.depth, self.line)?;
+        self.resume(start + substitution.end, substitution.line);
+        Ok(substitution.program)
+    }
+
+    fn skip_ansi_c_quoted(&mut self) -> Result<(), ParseError> {
+        let opened = self.line;
+        loop {
+            match self.chars.next() {
+                Some((_, '\'')) => return Ok(()),
+                Some((_, '\\')) => self.skip_escaped(),
+                Some((_, '\n')) => self.line += 1,
+                Some(_) => {}
+                None => {
+                    return Err(ParseError::lexical(
+                        opened,
+                        LexError::UnterminatedSingleQuoted,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn skip_escaped(&mut self) {
+        if let Some((_, '\n')) = self.chars.next() {
+            self.line += 1;
+        }
+    }
+
     fn read_name(&mut self) -> String {
         let mut name = String::new();
         while let Some((_, character)) = self.chars.peek().copied() {
@@ -778,21 +1144,26 @@ impl<'a> Lexer<'a> {
         match self.chars.peek().map(|(_, character)| *character) {
             Some('?') => {
                 self.chars.next();
-                self.expect_positional_close(line, "?")?;
+                self.expect_positional_close(line, "?", enclosure)?;
                 return Ok(WordPart::Parameter(Parameter::LastStatus));
             }
             Some('@') => {
                 self.chars.next();
-                self.expect_positional_close(line, "@")?;
+                self.expect_positional_close(line, "@", enclosure)?;
                 return Ok(WordPart::Parameter(Parameter::AllPositional));
             }
             Some('*') => {
                 self.chars.next();
-                self.expect_positional_close(line, "*")?;
+                self.expect_positional_close(line, "*", enclosure)?;
                 return Ok(WordPart::Parameter(Parameter::AllPositionalJoined));
             }
             Some('!') => {
-                return Err(ParseError::lexical(line, LexError::IndirectExpansion));
+                return self.refused_rest(
+                    ParseError::lexical(line, LexError::IndirectExpansion),
+                    line,
+                    enclosure,
+                    WordPart::Literal(String::new()),
+                );
             }
             Some('#') => {
                 self.chars.next();
@@ -806,16 +1177,18 @@ impl<'a> Lexer<'a> {
                     .is_some_and(|(_, character)| character.is_ascii_digit())
                 {
                     let digits = self.read_digits();
-                    return Err(ParseError::lexical(
+                    return self.refused_rest(
+                        ParseError::lexical(line, LexError::PositionalLength { digits }),
                         line,
-                        LexError::PositionalLength { digits },
-                    ));
+                        enclosure,
+                        WordPart::Literal(String::new()),
+                    );
                 }
                 return self.read_named_parameter(line, true, enclosure);
             }
             Some(digit) if digit.is_ascii_digit() => {
                 let digits = self.read_digits();
-                self.expect_positional_close(line, &digits)?;
+                self.expect_positional_close(line, &digits, enclosure)?;
                 #[allow(
                     clippy::map_err_ignore,
                     reason = "the loop above accepted only ASCII digits, so overflow is the one \
@@ -823,8 +1196,11 @@ impl<'a> Lexer<'a> {
                 )]
                 let position = digits.parse::<usize>().map_err(|_| {
                     ParseError::lexical(line, LexError::PositionalOutOfRange { digits })
-                })?;
-                return Ok(WordPart::Parameter(Parameter::Positional(position)));
+                });
+                return match position {
+                    Ok(position) => Ok(WordPart::Parameter(Parameter::Positional(position))),
+                    Err(error) => self.refused(error, WordPart::Literal(String::new())),
+                };
             }
             _ => {}
         }
@@ -845,15 +1221,28 @@ impl<'a> Lexer<'a> {
         digits
     }
 
-    fn expect_positional_close(&mut self, line: usize, name: &str) -> Result<(), ParseError> {
-        match self.chars.next() {
-            Some((_, '}')) => Ok(()),
-            Some(_) => Err(ParseError::lexical(
+    fn expect_positional_close(
+        &mut self,
+        line: usize,
+        name: &str,
+        enclosure: Enclosure,
+    ) -> Result<(), ParseError> {
+        match self.chars.peek().map(|(_, character)| *character) {
+            Some('}') => {
+                self.chars.next();
+                Ok(())
+            }
+            Some(_) => self.refused_rest(
+                ParseError::lexical(
+                    line,
+                    LexError::PositionalModifier {
+                        name: name.to_owned(),
+                    },
+                ),
                 line,
-                LexError::PositionalModifier {
-                    name: name.to_owned(),
-                },
-            )),
+                enclosure,
+                (),
+            ),
             None => Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
         }
     }
@@ -866,13 +1255,21 @@ impl<'a> Lexer<'a> {
     ) -> Result<WordPart, ParseError> {
         let name = self.read_name();
         if name.is_empty() {
-            return Err(ParseError::lexical(line, LexError::EmptyParameter));
+            return self.refused_rest(
+                ParseError::lexical(line, LexError::EmptyParameter),
+                line,
+                enclosure,
+                WordPart::Literal(String::new()),
+            );
         }
 
         let mut indices = Vec::new();
         while self.chars.peek().map(|(_, character)| *character) == Some('[') {
             if matches!(indices.last(), Some(Index::All | Index::AllJoined)) {
-                return Err(ParseError::lexical(line, LexError::IndexAfterAll { name }));
+                self.refusals.refuse(ParseError::lexical(
+                    line,
+                    LexError::IndexAfterAll { name: name.clone() },
+                ))?;
             }
             self.chars.next();
             indices.push(self.read_index(line)?);
@@ -903,80 +1300,103 @@ impl<'a> Lexer<'a> {
             None => return Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
         };
         if length {
-            return Err(ParseError::lexical(
+            return self.refused_rest(
+                ParseError::lexical(
+                    line,
+                    LexError::LengthWithTransformation {
+                        name: name.to_owned(),
+                        first,
+                    },
+                ),
                 line,
-                LexError::LengthWithTransformation {
-                    name: name.to_owned(),
-                    first,
-                },
-            ));
+                enclosure,
+                Modifier::None,
+            );
         }
-        self.chars.next();
-
         let colon = first == ':';
-        let operator = if colon {
-            match self.chars.next() {
-                Some((_, character)) => character,
-                None => return Err(ParseError::lexical(line, LexError::UnterminatedParameter)),
-            }
-        } else {
-            first
+        if colon {
+            self.chars.next();
+        }
+        let Some(operator) = self.chars.peek().map(|(_, character)| *character) else {
+            return Err(ParseError::lexical(line, LexError::UnterminatedParameter));
         };
 
         // bash removes quotes from a `?` message and from patterns even inside double quotes.
         let modifier = match operator {
-            '-' => Modifier::Default {
-                colon,
-                word: self.read_modifier_word(line, &['}'], enclosure)?.0,
-            },
-            '=' => Modifier::Assign {
-                colon,
-                word: self.read_modifier_word(line, &['}'], enclosure)?.0,
-            },
+            '-' => {
+                self.chars.next();
+                Modifier::Default {
+                    colon,
+                    word: self.read_modifier_word(line, &['}'], enclosure)?.0,
+                }
+            }
+            '=' => {
+                self.chars.next();
+                Modifier::Assign {
+                    colon,
+                    word: self.read_modifier_word(line, &['}'], enclosure)?.0,
+                }
+            }
             '?' => {
+                self.chars.next();
                 let word = self.read_modifier_word(line, &['}'], Enclosure::Bare)?.0;
                 Modifier::Require {
                     colon,
                     word: (!word.parts.is_empty()).then_some(word),
                 }
             }
-            '+' => Modifier::Alternate {
-                colon,
-                word: self.read_modifier_word(line, &['}'], enclosure)?.0,
-            },
+            '+' => {
+                self.chars.next();
+                Modifier::Alternate {
+                    colon,
+                    word: self.read_modifier_word(line, &['}'], enclosure)?.0,
+                }
+            }
             '#' | '%' | '/' if colon => {
-                return Err(ParseError::lexical(
+                return self.refused_rest(
+                    ParseError::lexical(
+                        line,
+                        LexError::ColonInPattern {
+                            name: name.to_owned(),
+                            operator,
+                        },
+                    ),
                     line,
-                    LexError::ColonInPattern {
-                        name: name.to_owned(),
-                        operator,
-                    },
-                ));
+                    enclosure,
+                    Modifier::None,
+                );
             }
             '#' | '%' => {
+                self.chars.next();
                 let doubled = self.chars.peek().map(|(_, character)| *character) == Some(operator);
                 if doubled {
                     self.chars.next();
                 }
                 let pattern = self.read_modifier_word(line, &['}'], Enclosure::Bare)?.0;
-                if operator == '#' {
-                    Modifier::StripPrefix(parser::parameter_pattern(pattern, line)?)
-                } else {
-                    Modifier::StripSuffix(parser::parameter_pattern(pattern, line)?)
+                match parser::parameter_pattern(pattern, line) {
+                    Ok(pattern) if operator == '#' => Modifier::StripPrefix(pattern),
+                    Ok(pattern) => Modifier::StripSuffix(pattern),
+                    Err(error) => return self.refused(error, Modifier::None),
                 }
             }
             '/' => {
+                self.chars.next();
                 let all = self.chars.peek().map(|(_, character)| *character) == Some('/');
                 if all {
                     self.chars.next();
                 } else if let Some((_, anchor @ ('#' | '%'))) = self.chars.peek().copied() {
-                    return Err(ParseError::lexical(
+                    return self.refused_rest(
+                        ParseError::lexical(
+                            line,
+                            LexError::AnchoredReplacement {
+                                name: name.to_owned(),
+                                anchor,
+                            },
+                        ),
                         line,
-                        LexError::AnchoredReplacement {
-                            name: name.to_owned(),
-                            anchor,
-                        },
-                    ));
+                        enclosure,
+                        Modifier::None,
+                    );
                 }
                 let (pattern, terminator) =
                     self.read_modifier_word(line, &['/', '}'], Enclosure::Bare)?;
@@ -985,21 +1405,29 @@ impl<'a> Lexer<'a> {
                 } else {
                     Word { parts: Vec::new() }
                 };
-                Modifier::Replace {
-                    all,
-                    pattern: parser::parameter_pattern(pattern, line)?,
-                    replacement,
+                match parser::parameter_pattern(pattern, line) {
+                    Ok(pattern) => Modifier::Replace {
+                        all,
+                        pattern,
+                        replacement,
+                    },
+                    Err(error) => return self.refused(error, Modifier::None),
                 }
             }
             other => {
-                return Err(ParseError::lexical(
+                return self.refused_rest(
+                    ParseError::lexical(
+                        line,
+                        LexError::UnsupportedParameter {
+                            name: name.to_owned(),
+                            colon,
+                            other,
+                        },
+                    ),
                     line,
-                    LexError::UnsupportedParameter {
-                        name: name.to_owned(),
-                        colon,
-                        other,
-                    },
-                ));
+                    enclosure,
+                    Modifier::None,
+                );
             }
         };
         Ok(modifier)
@@ -1017,18 +1445,25 @@ impl<'a> Lexer<'a> {
             self.chars.next();
             return Ok((Word::default(), character));
         }
-        let mut lexer = self.parameter_lexer(self.source, line)?;
-        lexer.chars = self.chars.clone();
-        lexer.line = self.line;
-        let result = lexer.read_parameter_word(line, terminators, enclosure);
-        self.chars = lexer.chars;
-        self.line = lexer.line;
-        result
+        self.in_parameter_lexer(line, |lexer| {
+            lexer.read_parameter_word(line, terminators, enclosure)
+        })
     }
 
-    fn parameter_lexer<'b>(&self, source: &'b str, line: usize) -> Result<Lexer<'b>, ParseError> {
-        let lexer = Lexer::new(source, self.depth.parameter(line)?, self.line);
-        Ok(lexer)
+    fn in_parameter_lexer<T>(
+        &mut self,
+        line: usize,
+        read: impl FnOnce(&mut Lexer<'a>) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let mut lexer = Lexer::new(self.source, self.depth.parameter(line)?, self.line);
+        lexer.arithmetic = self.arithmetic;
+        lexer.chars = self.chars.clone();
+        lexer.refusals = std::mem::take(&mut self.refusals);
+        let result = read(&mut lexer);
+        self.chars = lexer.chars;
+        self.line = lexer.line;
+        self.refusals = lexer.refusals;
+        result
     }
 
     fn read_parameter_word(
@@ -1068,30 +1503,23 @@ impl<'a> Lexer<'a> {
                 '$' => {
                     match enclosure {
                         Enclosure::DoubleQuoted => match self.chars.peek().map(|(_, next)| *next) {
-                            Some('\'') => {
-                                return Err(ParseError::lexical(self.line, LexError::AnsiCQuoted));
-                            }
-                            Some('"') => {
-                                return Err(ParseError::lexical(self.line, LexError::LocaleQuoted));
-                            }
+                            Some('\'') => self
+                                .refusals
+                                .refuse(ParseError::lexical(self.line, LexError::AnsiCQuoted))?,
+                            Some('"') => self
+                                .refusals
+                                .refuse(ParseError::lexical(self.line, LexError::LocaleQuoted))?,
                             _ => {}
                         },
                         Enclosure::Bare | Enclosure::HereDocument => {}
                     }
                     self.read_dollar(index, enclosure)?;
                 }
-                '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
-                '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
-                    self.read_operator(character)?;
-                    let operator = self.tokens.back().map(|token| &token.kind);
-                    return Err(ParseError::lexical(
-                        line,
-                        LexError::OperatorInParameter {
-                            operator: operator.cloned(),
-                            character,
-                        },
-                    ));
+                '`' => self.read_backtick()?,
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
                 }
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.refuse_operator(line, character)?,
                 other => {
                     match other {
                         '{' => braces += 1,
@@ -1103,6 +1531,20 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+    }
+
+    fn refuse_operator(&mut self, line: usize, character: char) -> Result<(), ParseError> {
+        let refusal = match self.read_operator(character, Grammar::Expression) {
+            Ok(()) => ParseError::lexical(
+                line,
+                LexError::OperatorInParameter {
+                    operator: self.tokens.back().map(|token| token.kind.clone()),
+                    character,
+                },
+            ),
+            Err(error) => error,
+        };
+        self.refusals.refuse(refusal)
     }
 
     // bash keeps these quotes as text and expands between them, yet a `}` between them does not
@@ -1131,7 +1573,7 @@ impl<'a> Lexer<'a> {
                 '\\' => self.read_double_quoted_parameter_escape()?,
                 '"' => self.read_double_quoted(enclosure.inside_double_quotes())?,
                 '$' => self.read_dollar(index, enclosure)?,
-                '`' => return Err(ParseError::lexical(self.line, LexError::Backtick)),
+                '`' => self.read_backtick()?,
                 other => {
                     if other == '\n' {
                         self.line += 1;
@@ -1157,62 +1599,72 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    fn read_index(&mut self, line: usize) -> Result<Index, ParseError> {
+        self.in_parameter_lexer(line, |lexer| lexer.read_index_words(line))
+    }
+
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
     )]
-    fn read_index(&mut self, line: usize) -> Result<Index, ParseError> {
-        let mut text = String::new();
-        let mut depth = 0_usize;
-        loop {
-            match self.chars.next() {
-                Some((_, ']')) if depth == 0 => break,
-                Some((_, '\n')) => {
-                    return Err(ParseError::lexical(line, LexError::UnterminatedIndex));
+    fn read_index_words(&mut self, line: usize) -> Result<Index, ParseError> {
+        let start = self.offset();
+        let mut brackets = 0_usize;
+        let end = loop {
+            let Some((index, character)) = self.chars.next() else {
+                return Err(ParseError::lexical(line, LexError::UnterminatedIndex));
+            };
+            match character {
+                ']' if brackets == 0 => break index,
+                ' ' | '\t' | '\r' => self.finish_word(),
+                '\n' => {
+                    self.finish_word();
+                    self.line += 1;
                 }
-                Some((_, character)) => {
-                    match character {
-                        '[' => depth += 1,
-                        ']' => depth = depth.saturating_sub(1),
+                '\\' => self.read_escape()?,
+                '\'' => self.read_single_quoted()?,
+                '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
+                '$' => self.read_dollar(index, Enclosure::Bare)?,
+                '`' => self.read_backtick()?,
+                '<' | '>' if self.opens_process_substitution(index) => {
+                    self.read_process_substitution()?;
+                }
+                '|' | '&' | ';' | '<' | '>' | '(' | ')' => self.refuse_operator(line, character)?,
+                other => {
+                    match other {
+                        '[' => brackets += 1,
+                        ']' => brackets -= 1,
                         _ => {}
                     }
-                    text.push(character);
+                    self.push_literal(other);
                 }
-                None => return Err(ParseError::lexical(line, LexError::UnterminatedIndex)),
             }
-        }
-        match text.as_str() {
+        };
+        self.finish_word();
+        match &self.source[start..end] {
             "@" => return Ok(Index::All),
             "*" => return Ok(Index::AllJoined),
             _ => {}
         }
-        let tokens = self.parameter_lexer(&text, line)?.run()?;
-        let mut words = tokens.into_iter().filter_map(|token| match token.kind {
-            TokenKind::Word(word) => Some(word),
-            _ => None,
-        });
-        let word = words
-            .next()
-            .ok_or_else(|| ParseError::lexical(line, LexError::EmptyIndex))?;
-        if words.next().is_some() {
-            return Err(ParseError::lexical(
-                line,
-                LexError::MultipleIndexExpressions,
-            ));
-        }
-        Ok(Index::At(word))
+        let mut words =
+            std::mem::take(&mut self.tokens)
+                .into_iter()
+                .filter_map(|token| match token.kind {
+                    TokenKind::Word(word) => Some(word),
+                    _ => None,
+                });
+        let refusal = match (words.next(), words.next()) {
+            (Some(word), None) => return Ok(Index::At(word)),
+            (None, _) => LexError::EmptyIndex,
+            (Some(_), Some(_)) => LexError::MultipleIndexExpressions,
+        };
+        self.refused(ParseError::lexical(line, refusal), Index::All)
     }
 
-    fn read_balanced(
-        &mut self,
-        dollar_index: usize,
-        open: char,
-        close: char,
-        mut depth: usize,
-    ) -> Result<String, ParseError> {
+    fn read_balanced(&mut self, dollar_index: usize) -> Result<String, ParseError> {
         let opened = self.line;
-        let initial = depth;
-        let start = dollar_index + '$'.len_utf8() + open.len_utf8() * depth;
+        let start = dollar_index + "$((".len();
+        let mut depth = 2_usize;
         let mut body_end = None;
         loop {
             let Some((index, character)) = self.chars.next() else {
@@ -1223,14 +1675,7 @@ impl<'a> Lexer<'a> {
             };
             match character {
                 '\n' => self.line += 1,
-                '\\' => {
-                    if let Some((_, next)) = self.chars.next() {
-                        if next == '\n' {
-                            self.line += 1;
-                        }
-                        continue;
-                    }
-                }
+                '\\' => self.skip_escaped(),
                 '\'' => {
                     for (_, quoted) in self.chars.by_ref() {
                         if quoted == '\n' {
@@ -1240,41 +1685,39 @@ impl<'a> Lexer<'a> {
                             break;
                         }
                     }
-                    continue;
                 }
                 '"' => {
-                    let mut escaped = false;
-                    for (_, quoted) in self.chars.by_ref() {
-                        if quoted == '\n' {
-                            self.line += 1;
-                        }
-                        if escaped {
-                            escaped = false;
-                            continue;
-                        }
-                        if quoted == '\\' {
-                            escaped = true;
-                            continue;
-                        }
-                        if quoted == '"' {
-                            break;
-                        }
-                    }
-                    continue;
+                    let line = self.line;
+                    self.in_parameter_lexer(line, |lexer| {
+                        lexer.read_interpolated(
+                            Some('"'),
+                            LexError::UnterminatedDoubleQuoted,
+                            Enclosure::DoubleQuoted,
+                        )
+                    })?;
                 }
-                matched if matched == open => depth += 1,
-                matched if matched == close => {
+                '`' => self.read_backtick()?,
+                '$' if self.chars.peek().is_some_and(|(_, next)| *next == '\'') => {
+                    self.chars.next();
+                    self.skip_ansi_c_quoted()?;
+                }
+                '$' if self.substitution_follows() => {
+                    self.chars.next();
+                    self.read_substitution()?;
+                }
+                '(' => depth += 1,
+                ')' => {
                     depth -= 1;
-                    if depth + 1 == initial && body_end.is_none() {
+                    if depth == 1 && body_end.is_none() {
                         body_end = Some(index);
                     }
                     if depth == 0 {
                         let end = body_end.unwrap_or(index);
-                        if index != end + close.len_utf8() {
-                            return Err(ParseError::lexical(
+                        if index != end + ')'.len_utf8() {
+                            self.refusals.refuse(ParseError::lexical(
                                 opened,
                                 LexError::ArithmeticClosingText,
-                            ));
+                            ))?;
                         }
                         return Ok(self.source[start..end].to_owned());
                     }
@@ -1282,6 +1725,12 @@ impl<'a> Lexer<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn substitution_follows(&self) -> bool {
+        let mut ahead = self.chars.clone();
+        ahead.next().is_some_and(|(_, next)| next == '(')
+            && ahead.peek().is_some_and(|(_, after)| *after != '(')
     }
 
     fn read_duplication(&mut self, source: Stream) -> Result<(), ParseError> {
@@ -1302,31 +1751,37 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn read_operator(&mut self, character: char) -> Result<(), ParseError> {
+    fn read_operator(&mut self, character: char, grammar: Grammar) -> Result<(), ParseError> {
         // A leading descriptor digit, as in 2>, belongs to the redirection operator, not to argv;
         // treating it as an ordinary word would redirect the command's own output where the script
         // never asked.
         let mut source = Stream::Stdout;
-        if character == '>'
-            && self.word_started
-            && self.parts.is_empty()
-            && !self.literal.is_empty()
-            && self.literal.chars().all(|digit| digit.is_ascii_digit())
-        {
-            source = match self.literal.as_str() {
-                "1" => Stream::Stdout,
-                "2" => Stream::Stderr,
-                _ => return Err(ParseError::lexical(self.line, LexError::UnknownDescriptor)),
-            };
-            self.literal.clear();
+        let descriptor = match grammar {
+            Grammar::Command => {
+                matches!(character, '<' | '>')
+                    && self.word_started
+                    && self.assignment.is_none()
+                    && self.parts.is_empty()
+                    && !self.literal.is_empty()
+                    && self.literal.chars().all(|digit| {
+                        #[cfg(test)]
+                        VISITS.set(VISITS.get() + 1);
+                        digit.is_ascii_digit()
+                    })
+            }
+            Grammar::Expression => false,
+        };
+        if descriptor {
+            let digits = std::mem::take(&mut self.literal);
             self.word_started = false;
-        } else if character == '<'
-            && self.word_started
-            && self.parts.is_empty()
-            && !self.literal.is_empty()
-            && self.literal.chars().all(|digit| digit.is_ascii_digit())
-        {
-            return Err(ParseError::lexical(self.line, LexError::InputDuplication));
+            source = match (character, digits.as_str()) {
+                ('>', "1") => Stream::Stdout,
+                ('>', "2") => Stream::Stderr,
+                ('>', _) => {
+                    return Err(ParseError::lexical(self.line, LexError::UnknownDescriptor));
+                }
+                _ => return Err(ParseError::lexical(self.line, LexError::InputDuplication)),
+            };
         }
         self.finish_word();
         let next = self.chars.peek().map(|(_, character)| *character);
@@ -1347,20 +1802,23 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 TokenKind::AndAnd
             }
-            ('&', Some('>')) => {
-                self.chars.next();
-                if self.chars.peek().map(|(_, character)| *character) == Some('&') {
-                    return Err(ParseError::lexical(self.line, LexError::BothDuplication));
-                }
-                let append = self.chars.peek().map(|(_, character)| *character) == Some('>');
-                if append {
+            ('&', Some('>')) => match grammar {
+                Grammar::Command => {
                     self.chars.next();
+                    if self.chars.peek().map(|(_, character)| *character) == Some('&') {
+                        return Err(ParseError::lexical(self.line, LexError::BothDuplication));
+                    }
+                    let append = self.chars.peek().map(|(_, character)| *character) == Some('>');
+                    if append {
+                        self.chars.next();
+                    }
+                    TokenKind::Redirect {
+                        source: Stream::Both,
+                        append,
+                    }
                 }
-                TokenKind::Redirect {
-                    source: Stream::Both,
-                    append,
-                }
-            }
+                Grammar::Expression => TokenKind::Ampersand,
+            },
             ('&', _) => TokenKind::Ampersand,
             (';', Some(';')) => {
                 self.chars.next();
@@ -1373,21 +1831,30 @@ impl<'a> Lexer<'a> {
                 return Err(ParseError::lexical(self.line, LexError::CaseFallthrough));
             }
             (';', _) => TokenKind::Semicolon,
-            ('>', Some('>')) => {
-                self.chars.next();
-                TokenKind::Redirect {
-                    source,
-                    append: true,
+            ('>', Some('>')) => match grammar {
+                Grammar::Command => {
+                    self.chars.next();
+                    TokenKind::Redirect {
+                        source,
+                        append: true,
+                    }
                 }
-            }
+                Grammar::Expression => TokenKind::Redirect {
+                    source,
+                    append: false,
+                },
+            },
             ('>', _) => TokenKind::Redirect {
                 source,
                 append: false,
             },
-            ('<', Some('<')) => {
-                self.chars.next();
-                return self.read_here_doc_header();
-            }
+            ('<', Some('<')) => match grammar {
+                Grammar::Command => {
+                    self.chars.next();
+                    return self.read_here_doc_header();
+                }
+                Grammar::Expression => TokenKind::Less,
+            },
             ('<', Some('(')) => {
                 self.chars.next();
                 TokenKind::LessParen
@@ -1405,8 +1872,8 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Index, LexError, Modifier, Parameter, ParseError, Stream, TokenKind, Word, WordPart,
-        tokenize,
+        Index, LexError, Modifier, Parameter, ParseError, Position, Stream, TokenKind, Word,
+        WordPart, tokenize,
     };
 
     fn kinds(source: &str) -> Vec<TokenKind> {
@@ -1530,7 +1997,13 @@ mod tests {
     fn the_word_after_a_here_document_header_arrives_before_the_body_is_read() {
         let source = "cat <<E x\nbody\nE\n";
         let mut lexer = super::Lexer::new(source, crate::parser::depth::test_depth(), 1);
-        let mut next = || lexer.next_token().expect("lexes").expect("a token").kind;
+        let mut next = || {
+            lexer
+                .next_token(super::Position::Argument)
+                .expect("lexes")
+                .expect("a token")
+                .kind
+        };
         assert!(matches!(next(), TokenKind::Word(_)));
         assert!(matches!(next(), TokenKind::HereDoc(_)));
         assert_eq!(
@@ -1798,6 +2271,27 @@ mod tests {
                 LexError::OperatorInParameter {
                     operator: Some(TokenKind::RightParen),
                     character: ')',
+                },
+            ),
+            (
+                "echo ${name:-a<<b}",
+                LexError::OperatorInParameter {
+                    operator: Some(TokenKind::Less),
+                    character: '<',
+                },
+            ),
+            (
+                "echo ${name[1<<2]}",
+                LexError::OperatorInParameter {
+                    operator: Some(TokenKind::Less),
+                    character: '<',
+                },
+            ),
+            (
+                "echo ${name[x|]}",
+                LexError::OperatorInParameter {
+                    operator: Some(TokenKind::Pipe),
+                    character: '|',
                 },
             ),
         ] {
@@ -2171,31 +2665,75 @@ mod tests {
         }
     }
 
+    fn kind_at(source: &str, position: Position) -> TokenKind {
+        super::Lexer::new(source, crate::parser::depth::test_depth(), 1)
+            .next_token(position)
+            .expect("lexes")
+            .expect("a token")
+            .kind
+    }
+
     #[test]
-    fn braces_are_reserved_words_only_as_complete_words() {
+    fn braces_bang_and_reserved_words_are_read_only_in_command_position() {
+        for (source, command) in [
+            ("{", TokenKind::LeftBrace),
+            ("}", TokenKind::RightBrace),
+            ("!", TokenKind::Bang),
+            ("if", TokenKind::Reserved("if")),
+        ] {
+            assert_eq!(kind_at(source, Position::Command), command, "{source}");
+            for position in [Position::Prefix, Position::Argument, Position::Pattern] {
+                assert_eq!(
+                    kind_at(source, position),
+                    TokenKind::Word(Word {
+                        parts: vec![WordPart::Literal(source.to_owned())]
+                    }),
+                    "{source} at {position:?}"
+                );
+            }
+        }
         assert_eq!(
-            kinds("f() { echo hi; }"),
-            vec![
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("f".to_owned())]
-                }),
-                TokenKind::LeftParen,
-                TokenKind::RightParen,
-                TokenKind::LeftBrace,
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("echo".to_owned())]
-                }),
-                TokenKind::Word(super::Word {
-                    parts: vec![WordPart::Literal("hi".to_owned())]
-                }),
-                TokenKind::Semicolon,
-                TokenKind::RightBrace,
-            ]
+            kind_at("esac", Position::Pattern),
+            TokenKind::Reserved("esac")
         );
         assert_eq!(
-            single_word("{a,b}"),
-            vec![WordPart::Literal("{a,b}".to_owned())]
+            kind_at("]]", Position::Conditional),
+            TokenKind::Reserved("]]")
         );
+        assert_eq!(kind_at("in", Position::Keyword), TokenKind::Reserved("in"));
+        assert_eq!(
+            kind_at("{a,b}", Position::Command),
+            TokenKind::Word(Word {
+                parts: vec![WordPart::Literal("{a,b}".to_owned())]
+            })
+        );
+    }
+
+    #[test]
+    fn assignment_words_are_read_only_where_a_command_may_assign() {
+        let assignment = TokenKind::Assignment(crate::ast::Assignment {
+            name: "out".to_owned(),
+            value: Word {
+                parts: vec![WordPart::Literal("x".to_owned())],
+            },
+            append: true,
+        });
+        for position in [Position::Command, Position::Prefix] {
+            assert_eq!(kind_at("out+=x", position), assignment);
+            assert_eq!(
+                kind_at("a[1 + 1]=x", position),
+                TokenKind::ElementAssignment
+            );
+            assert_eq!(kind_at("a+=(x)", position), TokenKind::CompoundAssignment);
+        }
+        for position in [Position::Argument, Position::Pattern, Position::Conditional] {
+            assert_eq!(
+                kind_at("out+=x", position),
+                TokenKind::Word(Word {
+                    parts: vec![WordPart::Literal("out+=x".to_owned())]
+                })
+            );
+        }
     }
 
     #[test]
