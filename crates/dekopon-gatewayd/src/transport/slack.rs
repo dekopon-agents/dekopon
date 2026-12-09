@@ -6696,21 +6696,13 @@ mod driver_tests {
         assert_eq!(moved.source, "g0source");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn moved_from_ends_at_its_deadline_unconfirmed_before_the_source_and_capped_after() {
-        let mock = lineage_mock(source_row("1699999999.940050"));
-        let lookup = look_up(&mock, tokio::time::Instant::now()).await.unwrap();
-        assert!(
-            matches!(&lookup, MoveLookup::Unconfirmed(reason) if reason == "deadline"),
-            "{lookup:?}"
-        );
-
+    // Only the deadline can end a lookup at the held call; the held answer frees its worker meanwhile.
+    fn holding(held: &'static str) -> (SlackMock, impl FnOnce()) {
         let gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
-        let held = Arc::clone(&gate);
-        let slow = lineage_mock_with(source_row("1699999999.940050"), move |method| {
-            (method == "/api/conversations.replies").then(|| {
-                let (open, opened) = &*held;
-                // Only the deadline can end the listing; the held answer frees its worker meanwhile.
+        let waiting = Arc::clone(&gate);
+        let mock = lineage_mock_with(source_row("1699999999.940050"), move |method| {
+            (method == held).then(|| {
+                let (open, opened) = &*waiting;
                 tokio::task::block_in_place(|| {
                     let mut open = open.lock();
                     if !*open {
@@ -6720,11 +6712,33 @@ mod driver_tests {
                 (200, json!({"ok": true, "messages": []}))
             })
         });
+        let release = move || {
+            *gate.0.lock() = true;
+            gate.1.notify_all();
+        };
+        (mock, release)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moved_from_ends_at_its_deadline_unconfirmed_before_the_source_and_capped_after() {
+        let (stalled, release) = holding("/api/users.conversations");
+        let lookup = look_up(
+            &stalled,
+            tokio::time::Instant::now() + Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        release();
+        assert!(
+            matches!(&lookup, MoveLookup::Unconfirmed(reason) if reason == "deadline"),
+            "{lookup:?}"
+        );
+
+        let (slow, release) = holding("/api/conversations.replies");
         let lookup = look_up(&slow, tokio::time::Instant::now() + Duration::from_secs(2))
             .await
             .unwrap();
-        *gate.0.lock() = true;
-        gate.1.notify_all();
+        release();
         let MoveLookup::Moved(moved) = lookup else {
             panic!("the source was confirmed before the deadline: {lookup:?}");
         };
