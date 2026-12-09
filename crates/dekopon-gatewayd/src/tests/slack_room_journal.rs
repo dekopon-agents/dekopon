@@ -1383,7 +1383,11 @@ async fn a_thread_level_group_turn_extends_its_own_prefix_byte_for_byte() {
     let recorded = prefix_scenario(MemoryLevel::Thread).await;
     let (second, _) = &recorded[1];
     let (third, _) = &recorded[3];
-    let history = second.len() - 1;
+    let history = second.len() - 2;
+    assert!(
+        second[history]
+            .starts_with("system\n[gateway: memory]\nThis conversation is a Slack group DM.")
+    );
     assert!(second[..history].join("").contains("A1-QUESTION"));
     assert_eq!(third[..history], second[..history]);
     let third = third.join("");
@@ -1402,7 +1406,7 @@ async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_ho
     let stable = second_stable.expect("a stable system breakpoint");
     assert_eq!(*third_stable, Some(stable));
     assert_eq!(third[..stable], second[..stable]);
-    let history = second.len() - 1;
+    let history = second.len() - 2;
     assert!(second[..history].join("").contains("A1-QUESTION"));
     assert_ne!(third[..history], second[..history]);
     // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
@@ -1648,6 +1652,167 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
             .contains("the previous turn stopped before answering")
     );
     assert_each_turn_starts_with_the_last(&requests[2..]);
+}
+
+fn before_the_message(request: &WireRequest) -> (usize, Value) {
+    let at = request.messages.len() - 2;
+    (
+        at,
+        serde_json::from_str(request.messages[at].get()).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_first_turn() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let driver = Arc::new(RecordingDriver::default());
+    for text in ["FIRST", "SECOND"] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["done"; 2]);
+    assert_each_turn_starts_with_the_last(&wire_requests(server));
+
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let mut runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let (mut route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.level = MemoryLevel::Thread;
+    }
+    let root = followed.conversation.thread.unwrap();
+    let driver = Arc::new(RoomDriver::default());
+    for (id, text) in [
+        ("1700000000.000002", "FIRST-QUESTION"),
+        ("1700000000.000003", "SECOND-QUESTION"),
+    ] {
+        let mut msg = room_message("u1", id, &root, text);
+        msg.addressed = Some(true);
+        msg.assets.clear();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let missing = "none are in your memory";
+    let (at, note) = before_the_message(&requests[0]);
+    assert_eq!(note["role"], "system");
+    assert!(requests[0].messages[at].get().contains(missing));
+    assert!(!requests[0].messages[1].get().contains(missing));
+    assert_eq!(
+        requests[1].messages[at].get(),
+        requests[0].messages[at].get()
+    );
+    assert_each_turn_starts_with_the_last(&requests);
+
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let mut window = recall_window(RecallSource::Journal);
+    window.limits.max_turns = 2;
+    let route = persistent_route(model_config(), window);
+    let first = message("FIRST");
+    let stem = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &first.conversation,
+        Some(first.subject.name()),
+    )
+    .journal_stem();
+    for record in 1..=5 {
+        append_captured(
+            runner.journal.as_ref().unwrap(),
+            &stem,
+            &["cli-probe.upper"],
+            &captured(&format!("OLD-{record}"), Some("old answer")),
+        );
+    }
+    let driver = Arc::new(RecordingDriver::default());
+    for inbound in [first, message("SECOND")] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let notices: Vec<_> = requests
+        .iter()
+        .map(|request| before_the_message(request).1)
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .all(|note| note["content"].to_string().contains("Turns before record"))
+    );
+    assert_ne!(notices[0], notices[1]);
+    assert_each_turn_starts_with_the_last(&requests);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let notices = super::memory_notice::Notices::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(notices.clone()));
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = ModelScript::new([answer("one"), answer("two")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let route = room_route();
+    let root = "1700000000.000001";
+    let driver = Arc::new(RoomDriver::default());
+    for (id, text) in [(root, "FIRST"), ("1700000000.000002", "SECOND")] {
+        let mut msg = room_message("u1", id, root, text);
+        msg.assets.clear();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert!(joined(&models.prompt(1)).contains("FIRST"));
+    let events = notices.0.lock();
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        assert_eq!(
+            event["memory.notice.kinds"],
+            json!(["fidelity", "slack-group-dm"])
+        );
+    }
 }
 
 fn router_step(delta: serde_json::Value) -> Vec<u8> {

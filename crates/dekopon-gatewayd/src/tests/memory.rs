@@ -554,8 +554,13 @@ async fn no_reply_waits_on_a_summary() {
         driver.replies().len() == 1
     })
     .await;
+    let prompt = models.prompt(0);
     assert_eq!(
-        models.prompt(0)[1],
+        prompt[1],
+        ("system".to_owned(), JOURNAL_FIDELITY_NOTICE.to_owned())
+    );
+    assert_eq!(
+        prompt[prompt.len() - 2],
         (
             "system".to_owned(),
             "[gateway: memory]\nOmitted window-fit: 1.\n".to_owned()

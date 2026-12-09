@@ -2595,6 +2595,19 @@ async fn session(
     ended
 }
 
+fn leads_history(fact: &MemoryFact) -> bool {
+    match fact {
+        MemoryFact::Fidelity { .. } => true,
+        MemoryFact::WindowOmission { .. }
+        | MemoryFact::Omitted { .. }
+        | MemoryFact::Replaced { .. }
+        | MemoryFact::GrantBoundary
+        | MemoryFact::SlackGroupDm
+        | MemoryFact::ThreadWithoutMemory
+        | MemoryFact::RecallFailed { .. } => false,
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
@@ -3780,11 +3793,15 @@ async fn session_turn(
             if let Some((_, text)) = moved_history.take() {
                 prior.push(dekopon_model::model::ModelMessage::user(text));
             }
-            if prior.is_empty() {
-                if thread_reply && recalled_empty {
-                    memory_facts.push(MemoryFact::ThreadWithoutMemory);
-                }
-            } else {
+            if prior.is_empty() && thread_reply && recalled_empty {
+                memory_facts.push(MemoryFact::ThreadWithoutMemory);
+            }
+            let journal_memory = knobs.is_some()
+                && memory_window.is_some_and(|window| match window.recall {
+                    RecallSource::Journal => true,
+                    RecallSource::None | RecallSource::Platform => false,
+                });
+            if !prior.is_empty() || journal_memory {
                 memory_facts.push(MemoryFact::Fidelity {
                     source: if room_journal {
                         ReplaySource::RoomJournal
@@ -3796,29 +3813,51 @@ async fn session_turn(
             if room_journal && slack_group_dm {
                 memory_facts.push(MemoryFact::SlackGroupDm);
             }
-            let memory_notice = MemoryNotice::new(&memory_facts, None);
-            if let Some(notice) = memory_notice.as_ref() {
-                dekopon_telemetry::with_event_string_array(
-                    "memory.notice.kinds",
-                    notice.kinds(),
-                    || {
-                        tracing::info!(
-                            target: "dekopon_gatewayd::audit",
-                            {
-                            audit.event = "gateway.memory.notice",
-                            event = "gateway_memory_notice",
-                            memory.record.first_shown = notice.first_shown(),
-                            memory.records.omitted = notice.omitted(),
-                            memory.notice.bytes = notice.text().len() as u64,
-                            },
-                            "gateway.memory.notice"
-                        );
-                    },
-                );
+            let order: Vec<(&'static str, bool)> = memory_facts
+                .iter()
+                .map(|fact| (fact.label(), leads_history(fact)))
+                .collect();
+            let (head_facts, turn_facts): (Vec<_>, Vec<_>) =
+                memory_facts.into_iter().partition(leads_history);
+            let memory_notice = MemoryNotice::new(&head_facts, None);
+            let turn_notice = MemoryNotice::new(&turn_facts, None);
+            let notices = [turn_notice.as_ref(), memory_notice.as_ref()];
+            let mut kinds = Vec::new();
+            for (kind, leads) in order {
+                let rendered = if leads {
+                    memory_notice.is_some()
+                } else {
+                    turn_notice.is_some()
+                };
+                if rendered && !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            if !kinds.is_empty() {
+                dekopon_telemetry::with_event_string_array("memory.notice.kinds", &kinds, || {
+                    tracing::info!(
+                        target: "dekopon_gatewayd::audit",
+                        {
+                        audit.event = "gateway.memory.notice",
+                        event = "gateway_memory_notice",
+                        memory.record.first_shown =
+                            turn_notice.as_ref().and_then(MemoryNotice::first_shown),
+                        memory.records.omitted =
+                            turn_notice.as_ref().map_or(0, MemoryNotice::omitted),
+                        memory.notice.bytes = notices
+                            .iter()
+                            .flatten()
+                            .map(|notice| notice.text().len() as u64)
+                            .sum::<u64>(),
+                        },
+                        "gateway.memory.notice"
+                    );
+                });
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
+                .with_turn_notice(turn_notice.as_ref())
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)
