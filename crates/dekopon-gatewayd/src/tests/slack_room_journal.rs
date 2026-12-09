@@ -3,6 +3,7 @@ use crate::config::MemoryLevel;
 use crate::memory::journal::{JournalMemoryTools, records::Audience, tools::Admission};
 use dekopon_agent::memory_tools::{MemoryTools as _, Target};
 use dekopon_broker_protocol::SessionRefusal;
+use dekopon_test_support::LoopbackServer;
 
 #[derive(Default)]
 struct RoomDriver(Mutex<Vec<(ReplyTarget, String)>>);
@@ -176,7 +177,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     let messages = models.prompt(3);
     let (role, current) = messages.last().unwrap();
     assert_eq!(role, "user");
-    assert!(current.starts_with("[gateway: current Slack message]"));
+    assert!(!current.contains("[gateway: current Slack message]"));
     assert!(current.contains("third room message"));
     for (role, text) in &messages[..messages.len() - 1] {
         if role == "user" {
@@ -972,10 +973,10 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
     }
     let failed = rows[0].1.as_array().unwrap();
     assert_eq!(
-        failed[2]["exchange"]["result"]["outcome"],
+        failed[3]["exchange"]["result"]["outcome"],
         json!({"Exit": 0})
     );
-    assert_eq!(failed[3]["assistant"]["text"], replies[0].1);
+    assert_eq!(failed[4]["assistant"]["text"], replies[0].1);
     assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
     assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
 }
@@ -1431,6 +1432,168 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
     }
+}
+
+fn router_answer() -> Vec<u8> {
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
+    use dekopon_model::{
+        inference::ModelClient,
+        openrouter::{
+            OpenRouterClient,
+            settings::{Cache, CacheStyle, Settings},
+        },
+    };
+    let client = OpenRouterClient::new(
+        "anthropic/test",
+        "synthetic-key".into(),
+        Duration::from_secs(5),
+        Settings {
+            cache: Some(Cache {
+                style: CacheStyle::Automatic,
+                ttl: None,
+            }),
+            ..Settings::default()
+        },
+        &[],
+    )
+    .unwrap()
+    .with_loopback_endpoint(&format!("{}/router/chat/completions", server.url()))
+    .unwrap();
+    Arc::new(super::task_time::WireModels(Arc::new(
+        ModelClient::OpenRouter(client),
+    )))
+}
+
+#[derive(serde::Deserialize)]
+struct WireRequest {
+    messages: Vec<Box<serde_json::value::RawValue>>,
+    tools: Box<serde_json::value::RawValue>,
+}
+
+fn wire_requests(server: LoopbackServer) -> Vec<WireRequest> {
+    let requests = server
+        .recorded()
+        .iter()
+        .map(|request| {
+            let text = std::str::from_utf8(request).unwrap();
+            serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap()
+        })
+        .collect();
+    server.join();
+    requests
+}
+
+fn assert_each_turn_starts_with_the_last(measured: &[WireRequest]) {
+    for (turn, pair) in measured.windows(2).enumerate() {
+        let [previous, next] = pair else {
+            unreachable!("windows of two")
+        };
+        assert_eq!(
+            previous.tools.get(),
+            next.tools.get(),
+            "tools of turn {turn}"
+        );
+        assert!(next.messages.len() > previous.messages.len());
+        for (index, message) in previous.messages.iter().enumerate() {
+            assert_eq!(
+                message.get(),
+                next.messages[index].get(),
+                "message {index} of turn {turn}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
+    let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+    let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let driver = Arc::new(RecordingDriver::default());
+    for text in ["SEED", "FIRST", "SECOND", "THIRD"] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["done"; 4]);
+    assert_each_turn_starts_with_the_last(&wire_requests(server)[1..]);
+
+    let directory = temporary();
+    let journal = temporary();
+    let rate_limited =
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let server = LoopbackServer::sequence([
+        router_answer(),
+        rate_limited.to_vec(),
+        router_answer(),
+        router_answer(),
+        router_answer(),
+    ]);
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..5).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let mut runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let (route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
+    let MessageId::Follow(root, invitation) = followed.message_id else {
+        panic!("the followed room starts from a follow turn");
+    };
+    let addressed = |id: &str, text: &str| {
+        let mut msg = room_message("u1", id, &root, text);
+        msg.addressed = Some(true);
+        msg.assets.clear();
+        msg
+    };
+    let follow_id = "1700000000.000005";
+    let mut follow = addressed(follow_id, "FOLLOW-QUESTION");
+    follow.addressed = Some(false);
+    follow.message_id = MessageId::Follow(follow_id.into(), invitation);
+    let driver = Arc::new(RoomDriver::default());
+    for inbound in [
+        addressed("1700000000.000002", "SEED-QUESTION"),
+        addressed("1700000000.000003", "FAILED-QUESTION"),
+        addressed("1700000000.000004", "FIRST-QUESTION"),
+        follow,
+        addressed("1700000000.000006", "THIRD-QUESTION"),
+    ] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[2]
+            .messages
+            .last()
+            .unwrap()
+            .get()
+            .contains("the previous turn stopped before answering")
+    );
+    assert_each_turn_starts_with_the_last(&requests[2..]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

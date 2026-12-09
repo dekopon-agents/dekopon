@@ -3197,20 +3197,14 @@ async fn session_turn(
     );
     let text = participants::with_handle(text, asker_handle);
     let text = participants::with_join(text, asker_join.as_deref());
-    let current = if room_message.is_some() {
-        "[gateway: current Slack message]\n"
-    } else {
-        ""
-    };
-    let chronology = if room_message.is_some() {
-        "\n\n[gateway: Slack journal entries are in processing order. Messages can arrive \
-         during an earlier turn. When recounting work, use the recorded tool outcomes and \
-         delivered replies. Do not infer when a tool ran relative to another person's message \
-         from journal order alone, or claim that work stopped without evidence.]"
-    } else {
-        ""
-    };
-    let text = format!("{current}{text}{chronology}\n\n{time_reference}");
+    let text = format!("{text}\n\n{time_reference}");
+    let as_sent = registered.inventory.is_empty()
+        && match window.map(|window| window.recall) {
+            Some(RecallSource::Journal) => room_message
+                .as_ref()
+                .is_none_or(|(_, authored)| message.text == *authored),
+            Some(RecallSource::None | RecallSource::Platform) | None => false,
+        };
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
@@ -3222,11 +3216,13 @@ async fn session_turn(
         };
         participants::with_handle(attributed_prompt(principal.as_ref(), &text), asker_handle)
     };
-    let recorded = if is_follow {
-        attributed_prompt(principal.as_ref(), &recorded)
-    } else {
-        frame(recorded)
-    };
+    let recorded = (!as_sent).then(|| {
+        if is_follow {
+            attributed_prompt(principal.as_ref(), &recorded)
+        } else {
+            frame(recorded)
+        }
+    });
     let mut assets = SessionAssets::new(
         Arc::clone(&runner.assets),
         asset_access.clone(),
@@ -3548,6 +3544,15 @@ async fn session_turn(
         .summaries
         .as_ref()
         .map(|sender| Arc::clone(&sender.counts));
+    let room_record = room_message.map(|(source, authored)| {
+        let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+        let text = if as_sent {
+            dekopon_agent::memory::Kept::new(&text, cap)
+        } else {
+            dekopon_agent::memory::Kept::new(&attributed_prompt(principal.as_ref(), authored), cap)
+        };
+        (source, text)
+    });
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -3749,7 +3754,6 @@ async fn session_turn(
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
-                .with_recorded_prompt(&recorded)
                 .with_system(Some(&instructions))
                 .with_skills(&skills)
                 .with_agent(&agent)
@@ -3790,6 +3794,9 @@ async fn session_turn(
             }
             if let Some(cap) = capture_cap {
                 inputs = inputs.with_capture_cap(cap);
+            }
+            if let Some(recorded) = recorded.as_deref() {
+                inputs = inputs.with_recorded_prompt(recorded);
             }
             // Withholding the view hides the dump, not the system prompt it shows.
             if inspect_agent_config {
@@ -3951,7 +3958,7 @@ async fn session_turn(
         if lease.commit(window, commit, taken, &cache_key, Instant::now())
             && runner.journal.is_some()
         {
-            let keep = room_message.map_or_else(
+            let keep = room_record.map_or_else(
                 || crate::memory::generation::keep(window.recall),
                 |(source, text)| journal::Keep::SlackRoom {
                     message: source,
@@ -3968,10 +3975,7 @@ async fn session_turn(
                         })
                         .collect(),
                     delivered_reply: None,
-                    text: dekopon_agent::memory::Kept::new(
-                        &attributed_prompt(principal.as_ref(), text),
-                        capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
-                    ),
+                    text,
                 },
             );
             deferred.record = Some(PostReply {

@@ -72,7 +72,11 @@ impl ConversationTurn {
         for item in &captured.original {
             let text = match item {
                 Item::User(text) | Item::Steer(text) => text.text(),
-                Item::Assistant(_) | Item::Reasoning(_) | Item::Exchange(_) | Item::Asset(_) => {
+                Item::Instruction(_)
+                | Item::Assistant(_)
+                | Item::Reasoning(_)
+                | Item::Exchange(_)
+                | Item::Asset(_) => {
                     continue;
                 }
             };

@@ -96,7 +96,7 @@ async fn a_running_task_keeps_its_sample_and_the_next_task_refreshes_across_utc_
     assert_eq!(driver.replies(), ["done", "next"]);
 }
 
-struct WireModels(Arc<ModelClient>);
+pub(super) struct WireModels(pub(super) Arc<ModelClient>);
 
 impl ModelFactory for WireModels {
     fn build_bound(

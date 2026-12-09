@@ -6,7 +6,7 @@ mod object;
 use dekopon_agent::memory_tools::Rung;
 use dekopon_model::{
     body::OpaqueSource,
-    model::{ModelKey, ModelMessage},
+    model::{Backend, ModelKey, ModelMessage},
     replay::{ReplayCall, ReplayMessage, ReplayReasoning},
     text::Text,
 };
@@ -16,7 +16,7 @@ use crate::config::memory::JournalProjection;
 use super::{
     journal::{
         JournalError,
-        records::{Field, Head, NamedTool, Unescaped, escaped_text},
+        records::{Field, Head, NamedTool, Span, Unescaped, escaped_text},
         tools::envelope,
     },
     record::{RecordId, Slot},
@@ -152,7 +152,8 @@ fn tool_lines(head: &Head) -> String {
                 };
                 lines.push_str(&format!("\n[tool: {}, {outcome}]", tool.name()));
             }
-            Field::User { .. }
+            Field::Instruction { .. }
+            | Field::User { .. }
             | Field::Steer { .. }
             | Field::Assistant { .. }
             | Field::Plain { .. }
@@ -175,7 +176,7 @@ fn envelope_text(head: &Head, rung: Rung) -> String {
 }
 
 struct Native {
-    messages: Vec<ReplayMessage>,
+    messages: Vec<ModelMessage>,
     bytes: u64,
     opaque_dropped: u32,
     positions: Vec<(u32, usize)>,
@@ -190,7 +191,7 @@ struct Step {
 }
 
 impl Step {
-    fn flush(&mut self, out: &mut Vec<ReplayMessage>, model: &ModelKey) {
+    fn flush(&mut self, out: &mut Vec<ModelMessage>, model: &ModelKey) {
         let step = std::mem::take(self);
         let message = ReplayMessage::Assistant {
             content: step.content,
@@ -198,9 +199,13 @@ impl Step {
             reasoning: step.reasoning,
         };
         if !message.is_empty_for(model) {
-            out.push(message);
+            out.push(ModelMessage::Journal { message });
         }
-        out.extend(step.results);
+        out.extend(
+            step.results
+                .into_iter()
+                .map(|message| ModelMessage::Journal { message }),
+        );
     }
 
     fn started(&self) -> bool {
@@ -229,6 +234,31 @@ fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     })
 }
 
+fn replays_instructions(model: &ModelKey) -> bool {
+    model.is_for(Backend::OpenRouter, model.upstream())
+}
+
+fn replayed_text(field: &Field, model: &ModelKey) -> bool {
+    match field {
+        Field::Instruction { .. } => replays_instructions(model),
+        Field::User { .. } | Field::Steer { .. } | Field::Assistant { .. } => true,
+        Field::Plain { .. }
+        | Field::Opaque { .. }
+        | Field::CallId
+        | Field::RejectedTool
+        | Field::Arguments { .. }
+        | Field::Result { .. } => false,
+    }
+}
+
+fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, JournalError> {
+    let offset = head
+        .body_at
+        .checked_add(span.rel_offset)
+        .ok_or(JournalError::Corrupt)?;
+    escaped_text(file, offset, span.len, usize::MAX).map(ModelMessage::system)
+}
+
 fn asset_positions(
     head: &Head,
     item: u32,
@@ -252,12 +282,7 @@ fn native(
     let spans = &head.header.spans;
     let text_bytes: u64 = spans
         .iter()
-        .filter(|span| {
-            matches!(
-                span.field,
-                Field::User { .. } | Field::Steer { .. } | Field::Assistant { .. }
-            )
-        })
+        .filter(|span| replayed_text(&span.field, model))
         .map(|span| span.len)
         .sum();
     let mut left = share.saturating_sub(text_bytes.saturating_add(asset_bytes));
@@ -277,14 +302,18 @@ fn native(
         index = end;
         let first = &group[0];
         match &first.field {
+            Field::Instruction { .. } => {
+                step.flush(&mut out, model);
+                if replays_instructions(model) {
+                    out.push(instruction(file, head, first)?);
+                }
+            }
             Field::User { .. } | Field::Steer { .. } => {
                 step.flush(&mut out, model);
-                out.push(ReplayMessage::User(vec![slice(
-                    file,
-                    head,
-                    first.rel_offset,
-                    first.len,
-                )?]));
+                let text = slice(file, head, first.rel_offset, first.len)?;
+                out.push(ModelMessage::Journal {
+                    message: ReplayMessage::User(vec![text]),
+                });
                 let next_item = spans.get(index).map_or(u32::MAX, |span| span.item);
                 positions.extend(asset_positions(head, item, next_item, out.len()));
             }
@@ -370,7 +399,8 @@ fn native(
                             bytes = bytes.saturating_add(used);
                             result = Some(text);
                         }
-                        Field::User { .. }
+                        Field::Instruction { .. }
+                        | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
                         | Field::Plain { .. }
@@ -652,7 +682,7 @@ fn assemble(
                 }
                 opaque_dropped += native.opaque_dropped;
                 for (index, message) in native.messages.into_iter().enumerate() {
-                    messages.push(ModelMessage::Journal { message });
+                    messages.push(message);
                     for asset in &mut rows[i] {
                         if native
                             .positions
