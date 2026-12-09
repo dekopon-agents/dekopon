@@ -176,11 +176,14 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     let messages = models.prompt(3);
     let (role, current) = messages.last().unwrap();
     assert_eq!(role, "user");
-    assert!(current.starts_with("[gateway: current Slack message]"));
+    assert!(current.starts_with(
+        "[gateway: current Slack message]\n[gateway: this conversation is a Slack group DM]\n"
+    ));
     assert!(current.contains("third room message"));
     for (role, text) in &messages[..messages.len() - 1] {
         if role == "user" {
             assert!(!text.starts_with("[gateway: current Slack message]"));
+            assert!(!text.contains("this conversation is a Slack group DM"));
         }
     }
     let prompt = messages
@@ -566,6 +569,12 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
             .prompt(3)
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
+    );
+    assert!(
+        !models
+            .prompt(3)
+            .iter()
+            .any(|(_, text)| text.contains("this conversation is a Slack group DM"))
     );
 }
 

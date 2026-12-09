@@ -3191,10 +3191,12 @@ async fn session_turn(
     );
     let text = participants::with_handle(text, asker_handle);
     let text = participants::with_join(text, asker_join.as_deref());
-    let current = if room_message.is_some() {
-        "[gateway: current Slack message]\n"
-    } else {
-        ""
+    let current = match (room_message.is_some(), message.is_slack_group_dm()) {
+        (true, true) => {
+            "[gateway: current Slack message]\n[gateway: this conversation is a Slack group DM]\n"
+        }
+        (true, false) => "[gateway: current Slack message]\n",
+        (false, _) => "",
     };
     let chronology = if room_message.is_some() {
         "\n\n[gateway: Slack journal entries are in processing order. Messages can arrive \
