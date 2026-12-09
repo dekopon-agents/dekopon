@@ -182,8 +182,17 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     for (role, text) in &messages[..messages.len() - 1] {
         if role == "user" {
             assert!(!text.starts_with("[gateway: current Slack message]"));
+            assert!(
+                text.starts_with("[gateway: memory]")
+                    || !text.contains("This conversation is a Slack group DM")
+            );
         }
     }
+    assert!(!current.contains("This conversation is a Slack group DM"));
+    assert!(messages.iter().any(|(_, text)| {
+        text.starts_with("[gateway: memory]")
+            && text.contains("This conversation is a Slack group DM.\n")
+    }));
     let prompt = messages
         .into_iter()
         .map(|(_, text)| text)
@@ -568,6 +577,12 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
     );
+    assert!(
+        !models
+            .prompt(3)
+            .iter()
+            .any(|(_, text)| text.contains("Slack group DM"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -676,6 +691,8 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
             .collect::<Vec<_>>()
             .join("\n")
     };
+    assert!(!history_at(0).contains("Slack group DM"));
+    assert!(history_at(1).contains("This conversation is a Slack group DM."));
     let markers = [
         "first room only",
         "Alice DM only",

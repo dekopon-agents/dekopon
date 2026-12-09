@@ -2639,7 +2639,8 @@ async fn session_turn(
         key = key.slack_room_participant(message.subject.name());
     }
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
-    let room_follow = is_follow && message.is_slack_group_dm();
+    let slack_group_dm = message.is_slack_group_dm();
+    let room_follow = is_follow && slack_group_dm;
     let is_space_wake = crate::wake::space_wake(message);
     let is_digest = message
         .message_id
@@ -3787,6 +3788,9 @@ async fn session_turn(
                         replay_source
                     },
                 });
+            }
+            if room_journal && slack_group_dm {
+                memory_facts.push(MemoryFact::SlackGroupDm);
             }
             let memory_notice = MemoryNotice::new(&memory_facts, None);
             if let Some(notice) = memory_notice.as_ref() {
