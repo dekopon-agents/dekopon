@@ -98,6 +98,10 @@ swapped away from it.
 Every refusal looks the same, so guessing names reveals nothing about the map, though a DRN's public
 path can reveal what the secret is for.
 
+Trace a default in the [conditional-write example](../examples/conditional-write/): the provider's
+`defaultSecretUse` names the DRN and sink. Match them to the private map's example binding.
+The broker injects the value only on a matching request; the guest receives the API response.
+
 ## Each outbound request is checked again
 
 A capability decision says nothing about what the provider will send, so every HTTP request passes,
