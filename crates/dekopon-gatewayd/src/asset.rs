@@ -1270,10 +1270,24 @@ impl AssetSource for SessionAssets {
     fn fetch(&self, id: u64) -> Result<FetchedAsset, String> {
         let asset = self.asset(id).map_err(|failure| failure.for_model(id))?;
         if !asset.is_fetchable(self.images_supported) {
-            return Err(AssetFailure::Unreadable {
+            let mut refusal = AssetFailure::Unreadable {
                 reason: asset.unreadable_reason(self.images_supported),
             }
-            .for_model(id));
+            .for_model(id);
+            if asset
+                .mime
+                .parse::<mime::Mime>()
+                .is_ok_and(|mime| mime.essence_str() == "image/svg+xml")
+            {
+                refusal.push_str(
+                    " You can report the file type from the attachment inventory. If you still \
+                     cannot read the SVG, say its contents are unverified and ask for the SVG \
+                     source as plain text. Fetch any earlier image again before describing it \
+                     and attribute those details to that image. Call it a rendering of the SVG \
+                     only if you have evidence linking the two files.",
+                );
+            }
+            return Err(refusal);
         }
         let data = self
             .runtime
@@ -2583,6 +2597,7 @@ pub(crate) mod retention_tests {
             ("text/x-python", Other),
             ("application/yaml", Other),
             ("image/svg+xml", Other),
+            ("image/svg+xml; charset=utf-8", Other),
             ("image/heic", Other),
             ("audio/mpeg", Audio),
             ("application/octet-stream", Other),
@@ -2666,6 +2681,7 @@ pub(crate) mod retention_tests {
             for (index, (mime, kind)) in cases.iter().enumerate() {
                 let text = fetch_result(&messages, index);
                 assert_eq!(text == "file contents", *kind == TextDocument, "{mime}");
+                assert_svg_fetch_guidance(mime, index + 1, text);
                 let parts = messages.iter().filter_map(ModelMessage::parts).flatten();
                 let native = parts
                     .filter(|part| match part {
@@ -2686,6 +2702,28 @@ pub(crate) mod retention_tests {
         })
         .await
         .unwrap();
+    }
+
+    fn assert_svg_fetch_guidance(mime: &str, id: usize, text: &str) {
+        match mime {
+            "image/svg+xml" | "image/svg+xml; charset=utf-8" => {
+                for guidance in [
+                    "file type from the attachment inventory",
+                    "its contents are unverified",
+                    "SVG source as plain text",
+                    "Fetch any earlier image again",
+                    "attribute those details to that image",
+                    "only if you have evidence linking the two files",
+                ] {
+                    assert!(text.contains(guidance), "{text}");
+                }
+            }
+            "image/heic" => assert_eq!(
+                text,
+                format!("chat-asset:{id} cannot be opened: not a type the gateway can show you.")
+            ),
+            _ => {}
+        }
     }
 
     fn fetch_result(messages: &[dekopon_model::model::ModelMessage], index: usize) -> &str {
