@@ -9,9 +9,9 @@ use crate::prompt::{PromptError, reject_tool_call};
 pub const IMPROVEMENT_TOOL_NAME: &str = "suggest_improvement";
 
 const MAX_SUGGESTIONS_PER_EXECUTION: usize = 10;
-pub const MAX_SUGGESTION_TARGET_BYTES: usize = 128;
-pub const MAX_SUGGESTION_SUMMARY_BYTES: usize = 512;
-pub const MAX_SUGGESTION_DETAIL_BYTES: usize = 2048;
+pub const MAX_SUGGESTION_TARGET_CODE_POINTS: usize = 128;
+pub const MAX_SUGGESTION_SUMMARY_CODE_POINTS: usize = 512;
+pub const MAX_SUGGESTION_DETAIL_CODE_POINTS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,6 +105,7 @@ pub(crate) fn improvement_tool() -> ModelTool {
             .to_owned(),
         parameters: json!({
             "type": "object",
+            "description": "String length limits count Unicode code points. The tool checks the limits after removing control characters (except newlines and tabs) and trimming surrounding whitespace.",
             "properties": {
                 "category": {
                     "type": "string",
@@ -112,22 +113,22 @@ pub(crate) fn improvement_tool() -> ModelTool {
                 },
                 "target": {
                     "type": "string",
-                    "maxLength": MAX_SUGGESTION_TARGET_BYTES,
+                    "maxLength": MAX_SUGGESTION_TARGET_CODE_POINTS,
                     "description": "What to change: a skill, capability id, `instructions`, limit or builtin."
                 },
                 "summary": {
                     "type": "string",
-                    "maxLength": MAX_SUGGESTION_SUMMARY_BYTES,
+                    "maxLength": MAX_SUGGESTION_SUMMARY_CODE_POINTS,
                     "description": "One sentence."
                 },
                 "evidence": {
                     "type": "string",
-                    "maxLength": MAX_SUGGESTION_DETAIL_BYTES,
+                    "maxLength": MAX_SUGGESTION_DETAIL_CODE_POINTS,
                     "description": "What you saw: an exit code, a refusal, a missing fact."
                 },
                 "proposal": {
                     "type": "string",
-                    "maxLength": MAX_SUGGESTION_DETAIL_BYTES,
+                    "maxLength": MAX_SUGGESTION_DETAIL_CODE_POINTS,
                     "description": "The change to make."
                 },
                 "confidence": {
@@ -260,10 +261,10 @@ fn validate(raw: RawSuggestion) -> Result<ImprovementSuggestion, (&'static str, 
             ));
         }
     };
-    let target = bounded("target", &raw.target, MAX_SUGGESTION_TARGET_BYTES)?;
-    let summary = bounded("summary", &raw.summary, MAX_SUGGESTION_SUMMARY_BYTES)?;
-    let evidence = bounded("evidence", &raw.evidence, MAX_SUGGESTION_DETAIL_BYTES)?;
-    let proposal = bounded("proposal", &raw.proposal, MAX_SUGGESTION_DETAIL_BYTES)?;
+    let target = bounded("target", &raw.target, MAX_SUGGESTION_TARGET_CODE_POINTS)?;
+    let summary = bounded("summary", &raw.summary, MAX_SUGGESTION_SUMMARY_CODE_POINTS)?;
+    let evidence = bounded("evidence", &raw.evidence, MAX_SUGGESTION_DETAIL_CODE_POINTS)?;
+    let proposal = bounded("proposal", &raw.proposal, MAX_SUGGESTION_DETAIL_CODE_POINTS)?;
     Ok(ImprovementSuggestion {
         category,
         target,
@@ -288,13 +289,11 @@ fn bounded(
     if cleaned.is_empty() {
         return Err(("empty-field", format!("`{field}` must not be empty.")));
     }
-    if cleaned.len() > maximum {
+    let length = cleaned.chars().count();
+    if length > maximum {
         return Err((
             "field-too-long",
-            format!(
-                "`{field}` is {} bytes; the maximum is {maximum}.",
-                cleaned.len()
-            ),
+            format!("`{field}` is {length} Unicode code points; the maximum is {maximum}."),
         ));
     }
     Ok(cleaned)
@@ -303,8 +302,8 @@ fn bounded(
 #[cfg(test)]
 mod tests {
     use super::{
-        ImprovementCategory, MAX_SUGGESTION_DETAIL_BYTES, RawSuggestion, SuggestionConfidence,
-        raw_suggestion, validate,
+        ImprovementCategory, MAX_SUGGESTION_DETAIL_CODE_POINTS, RawSuggestion,
+        SuggestionConfidence, raw_suggestion, validate,
     };
 
     fn raw(category: &str, confidence: &str) -> RawSuggestion {
@@ -345,8 +344,11 @@ mod tests {
         let mut empty = raw("tool", "low");
         empty.target = "  \n".to_owned();
         assert_eq!(validate(empty).unwrap_err().0, "empty-field");
+        let mut full = raw("tool", "low");
+        full.proposal = "p".repeat(MAX_SUGGESTION_DETAIL_CODE_POINTS);
+        let full = validate(full).expect("ASCII at the limit");
         let mut long = raw("tool", "low");
-        long.proposal = "p".repeat(MAX_SUGGESTION_DETAIL_BYTES + 1);
+        long.proposal = full.proposal + "p";
         let (reason, message) = validate(long).unwrap_err();
         assert_eq!(reason, "field-too-long");
         assert!(message.contains("proposal"), "{message}");

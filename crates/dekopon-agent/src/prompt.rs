@@ -7013,6 +7013,84 @@ mod tests {
     }
 
     #[test]
+    fn unicode_suggestions_record_cleaned_fields_and_refuse_excess_code_points() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::prelude::*;
+
+        let capture = CaptureLayer::workspace();
+        let _guard = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let target = "界".repeat(128);
+        let summary = "я".repeat(512);
+        let evidence = "𐐀".repeat(2048);
+        let proposal = "я".repeat(962) + &"a".repeat(237);
+        assert_eq!((proposal.chars().count(), proposal.len()), (1199, 2161));
+        let mut args = json!({
+            "category": "tool",
+            "target": target,
+            "summary": format!("  {summary}\u{1b}\n"),
+            "evidence": evidence,
+            "proposal": proposal,
+            "confidence": "high",
+        });
+        let accepted = tool_call("accepted", IMPROVEMENT_TOOL_NAME, args.clone());
+        args["evidence"] = json!(format!("{evidence}界"));
+        let model = ScriptedModel::new([
+            accepted,
+            tool_call("refused", IMPROVEMENT_TOOL_NAME, args),
+            answer("Done."),
+        ]);
+
+        let outcome = run_prompt(
+            &model,
+            &RecordingRuntime::new(0),
+            "Record the notes.",
+            None,
+            limits(3, 2),
+        )
+        .unwrap();
+        let [note] = outcome.suggestions.as_slice() else {
+            panic!("expected one suggestion")
+        };
+        assert_eq!(
+            (&note.target, &note.summary, &note.evidence, &note.proposal),
+            (&target, &summary, &evidence, &proposal)
+        );
+        assert_eq!(
+            last_tool_results(&model),
+            [
+                "Recorded suggestion for the operator. Continue with the task, or finish.",
+                "Suggestion not recorded: `evidence` is 2049 Unicode code points; the maximum is 2048. Fix it and call again, or continue.",
+            ]
+        );
+        let events = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.improvement.suggested")],
+        );
+        let [event] = events.as_slice() else {
+            panic!("expected one suggestion event")
+        };
+        for (field, value) in [
+            ("suggestion.target", target),
+            ("suggestion.summary", summary),
+            ("suggestion.evidence", evidence),
+            ("suggestion.proposal", proposal),
+        ] {
+            assert_eq!(event.field(field), Some(value.as_str()));
+        }
+        let refused = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.improvement.refused")],
+        );
+        let [event] = refused.as_slice() else {
+            panic!("expected one refusal event")
+        };
+        assert_eq!(event.field("gen_ai.tool.call.id"), Some("refused"));
+        assert_eq!(event.field("reason"), Some("field-too-long"));
+    }
+
+    #[test]
     fn suggestions_across_messages_receive_unnumbered_receipts_and_events() {
         use dekopon_test_support::CaptureLayer;
         use tracing_subscriber::prelude::*;
