@@ -1274,11 +1274,7 @@ impl AssetSource for SessionAssets {
                 reason: asset.unreadable_reason(self.images_supported),
             }
             .for_model(id);
-            if asset
-                .mime
-                .parse::<mime::Mime>()
-                .is_ok_and(|mime| mime.essence_str() == "image/svg+xml")
-            {
+            if platform_mime(&asset.mime) == "image/svg+xml" {
                 refusal.push_str(
                     " You can report the file type from the attachment inventory. If you still \
                      cannot read the SVG, say its contents are unverified and ask for the SVG \
@@ -2598,6 +2594,8 @@ pub(crate) mod retention_tests {
             ("application/yaml", Other),
             ("image/svg+xml", Other),
             ("image/svg+xml; charset=utf-8", Other),
+            ("Image/SVG+XML; malformed", Other),
+            ("image/svg+xml-extra", Other),
             ("image/heic", Other),
             ("audio/mpeg", Audio),
             ("application/octet-stream", Other),
@@ -2706,7 +2704,7 @@ pub(crate) mod retention_tests {
 
     fn assert_svg_fetch_guidance(mime: &str, id: usize, text: &str) {
         match mime {
-            "image/svg+xml" | "image/svg+xml; charset=utf-8" => {
+            "image/svg+xml" | "image/svg+xml; charset=utf-8" | "Image/SVG+XML; malformed" => {
                 for guidance in [
                     "file type from the attachment inventory",
                     "its contents are unverified",
@@ -2718,7 +2716,7 @@ pub(crate) mod retention_tests {
                     assert!(text.contains(guidance), "{text}");
                 }
             }
-            "image/heic" => assert_eq!(
+            "image/heic" | "image/svg+xml-extra" => assert_eq!(
                 text,
                 format!("chat-asset:{id} cannot be opened: not a type the gateway can show you.")
             ),
