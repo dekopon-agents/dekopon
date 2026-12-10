@@ -378,7 +378,12 @@ impl ReplyAttachments {
                     }
                     Err(refusal) => refusal,
                 },
-                Ok(None) => continue,
+                Ok(None) => {
+                    note.push_str(&format!(
+                        "[gateway: chat-asset:{id} was not queued again by this call; an earlier send attempt does not confirm delivery]\n"
+                    ));
+                    continue;
+                }
                 Err(error) => {
                     let mut queued = self.queued.lock();
                     // This accepted send spent broker allowance even though no upload can start.

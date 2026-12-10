@@ -4912,7 +4912,10 @@ pub(crate) mod retention_tests {
             Arc::<SessionAssets>::clone(&session),
             "local".to_owned(),
         );
-        next.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-2");
+        assert_eq!(
+            next.receive(vec![], vec![], vec![], vec![id], "asset.send", "send-2"),
+            "[gateway: chat-asset:1 was not queued again by this call; an earlier send attempt does not confirm delivery]\n"
+        );
         assert_eq!(next.remaining(), 4, "duplicate in next turn costs nothing");
         assert!(next.take().is_empty());
         assert_eq!(session.remove(id), Err(BlobError::Unauthorized));
