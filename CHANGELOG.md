@@ -7,6 +7,20 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.117.1] - 2026-12-10
+
+### Fixed
+
+- Slack explains a rejected model tool-call batch without implying earlier work was undone.
+- SVG attachments use their .svg extension in Slack uploads.
+- Followed Slack turns with granted progress notes open one configured progress message only after the agent takes the work.
+
+## [dekopon-chart-0.99.5] - 2026-12-10
+
+### Changed
+
+- Chart 0.99.5 targets core v0.117.1 and renders the `v0.117.1` image tag.
+
 ## [0.117.0] - 2026-12-10
 
 ### Changed
