@@ -23344,7 +23344,11 @@ async fn an_empty_answer_with_a_progress_message_posts_a_fresh_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_progress_finalizes_with_the_rejected_batch_count_and_limit() {
     let directory = temporary();
-    let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![probe_listing(), upper_proposal("unexpected")],
+    )
+    .await;
     let mut runner = runner(broker, ModelScript::forbidden(), 4);
     let mut route = route(model_config());
     route.follow = true;
@@ -23445,8 +23449,11 @@ async fn slack_progress_finalizes_with_the_rejected_batch_count_and_limit() {
         "the broker listed capabilities"
     );
     assert!(
-        observed.try_recv().is_err(),
-        "no rejected tool reached the broker"
+        matches!(
+            observed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "the live broker received no rejected tool"
     );
 }
 
