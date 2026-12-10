@@ -164,13 +164,17 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
         script_call("probe upper --text send"),
         answer("Chart source."),
     ]);
-    run_session(
-        runner(broker, models, 4),
-        route(model_config()),
-        slack_inbound(),
-        crate::tests::slack(&slack.mock.base).driver(),
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        run_session(
+            runner(broker, models, 4),
+            route(model_config()),
+            slack_inbound(),
+            crate::tests::slack(&slack.mock.base).driver(),
+        ),
     )
-    .await;
+    .await
+    .expect("the SVG upload session finishes");
 
     let described = slack.calls_to("/api/files.getUploadURLExternal");
     assert_eq!(
