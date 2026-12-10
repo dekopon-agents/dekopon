@@ -2724,6 +2724,81 @@ pub(crate) mod retention_tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_svg_fetch_preserves_the_specific_refusal_without_exposing_other_assets() {
+        use dekopon_agent::prompt::{PromptLimits, SessionInputs, run_prompt_session};
+        use dekopon_model::model::{ContentPart, ModelMessage};
+
+        let store = store(64);
+        let current = access("current");
+        let other = access("other");
+        let missing_source = PendingAsset {
+            name: "input.svg".into(),
+            mime: "image/svg+xml".into(),
+            size: None,
+            source: None,
+        };
+        let foreign = PendingAsset {
+            name: "other.svg".into(),
+            source: Some(AssetSourceRef::Telegram {
+                file_id: "other".into(),
+            }),
+            ..missing_source.clone()
+        };
+        assert_eq!(
+            store
+                .assets_for_access(&current, vec![missing_source], Instant::now())
+                .arrived,
+            [1]
+        );
+        register(&store, &other);
+        assert_eq!(
+            store
+                .assets_for_access(&other, vec![foreign], Instant::now())
+                .arrived,
+            [2]
+        );
+
+        let session = SessionAssets::new(store, current, None, Handle::current(), true);
+        tokio::task::spawn_blocking(move || {
+            let model = FetchScript {
+                calls: Default::default(),
+                fetches: 2,
+                last: Mutex::new(Vec::new()),
+            };
+            run_prompt_session(
+                &model,
+                &NoScripts,
+                SessionInputs::new(
+                    "read the files",
+                    PromptLimits {
+                        max_steps: 3,
+                        max_capability_calls: 0,
+                    },
+                )
+                .with_assets(&session),
+                &[],
+            )
+            .0
+            .unwrap();
+            let messages = model.last.lock();
+            let missing = fetch_result(&messages, 0);
+            assert!(
+                missing.starts_with("chat-asset:1 cannot be opened: the gateway cannot see this file at all."),
+                "{missing}"
+            );
+            assert_eq!(
+                fetch_result(&messages, 1),
+                "There is no chat-asset:2 in this conversation. The reference lines in the messages above name the ones there are."
+            );
+            assert!(messages.iter().filter_map(ModelMessage::parts).flatten().all(
+                |part| matches!(part, ContentPart::Text(_))
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
     fn fetch_result(messages: &[dekopon_model::model::ModelMessage], index: usize) -> &str {
         use dekopon_model::model::ModelMessage;
         let id = format!("fetch-{index}");
