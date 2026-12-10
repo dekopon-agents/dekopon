@@ -3377,7 +3377,23 @@ async fn session_turn(
         .progress_detail()
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
-    let visibility = if room_follow {
+    let slack_follow_note = is_follow
+        && matches!(
+            message.liveness,
+            Some(crate::transport::LivenessTarget::Slack { .. })
+        )
+        && settings.mode == crate::config::LivenessMode::Native
+        && settings.progress == crate::config::ProgressSurface::Message
+        && leg.is_granted("gateway-actions.progress");
+    let visibility = if slack_follow_note {
+        settings.stream = false;
+        settings.status_text = false;
+        if room_follow {
+            Visibility::FollowNote
+        } else {
+            Visibility::QuietFollowNote
+        }
+    } else if room_follow {
         // Optional ambient replies must never expose speculative model deltas.
         settings.stream = false;
         Visibility::FollowActivity
