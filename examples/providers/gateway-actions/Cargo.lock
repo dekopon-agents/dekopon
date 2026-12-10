@@ -118,7 +118,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "dekopon-capability"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "dekopon-core",
  "serde",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-core"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "libc",
  "rustix",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "dekopon-provider-sdk"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "clap",
  "dekopon-capability",

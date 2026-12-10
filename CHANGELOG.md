@@ -7,6 +7,25 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.117.0] - 2026-12-10
+
+### Changed
+
+- **Breaking Rust API.** In `dekopon_agent::improvement`, the public `MAX_SUGGESTION_TARGET_BYTES`, `MAX_SUGGESTION_SUMMARY_BYTES`, and `MAX_SUGGESTION_DETAIL_BYTES` constants are now `MAX_SUGGESTION_TARGET_CODE_POINTS`, `MAX_SUGGESTION_SUMMARY_CODE_POINTS`, and `MAX_SUGGESTION_DETAIL_CODE_POINTS`. Their values are unchanged and count Unicode code points.
+- A stopped turn keeps the uploads sent with it; they stay bound to its record instead of being reclaimed.
+
+### Fixed
+
+- Operator suggestions accept multibyte text up to the advertised character limits.
+- Give actionable guidance when chat asset fetch cannot show an SVG.
+- After you stop a turn, the next message still has what you asked and the work that finished before the stop, in every conversation, not only Slack rooms.
+
+## [dekopon-chart-0.99.4] - 2026-12-10
+
+### Changed
+
+- Chart 0.99.4 targets core v0.117.0 and renders the `v0.117.0` image tag.
+
 ## [0.116.0] - 2026-12-09
 
 ### Added
