@@ -61,6 +61,12 @@ on ARM64 and x86-64. Nothing starts until you write each daemon its configuratio
 [deploy](docs/deploy.md) covers accounts, credentials, the Slack app and upgrades for both paths.
 Neither the archives nor the formula include providers; each comes from its own release.
 
+## Find your next step
+
+- **Use an agent.** Ask in an enabled chat. Check command help before relying on a verb, and ask the operator about denied capabilities.
+- **Set up or troubleshoot.** Start with [deployment](docs/deploy.md) and check how [authorization](docs/authorization.md) maps the chat sender to a grant.
+- **Recover context.** See what is retained, projected, and available for read-back in [memory](docs/memory.md).
+
 ## Contributing
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md) and [development](docs/development.md) cover changes;
