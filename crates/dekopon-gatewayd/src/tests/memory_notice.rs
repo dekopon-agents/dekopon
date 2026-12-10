@@ -209,7 +209,18 @@ async fn a_whole_window_carries_no_omission_fact() {
     let fixture = Fixture::new(&["cli-probe.upper"]).await;
     fixture.append(&["cli-probe.upper"], "whole conversation");
     fixture.run().await;
-    assert_eq!(fixture.head(0), JOURNAL_FIDELITY_NOTICE);
+    let head = fixture.head(0);
+    assert_eq!(head, JOURNAL_FIDELITY_NOTICE);
+    assert!(head.len() <= 1024);
+    assert_eq!(
+        fixture
+            .models
+            .prompt(0)
+            .iter()
+            .filter(|(_, text)| text.starts_with("[gateway: memory]"))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

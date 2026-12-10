@@ -23341,6 +23341,115 @@ async fn an_empty_answer_with_a_progress_message_posts_a_fresh_reply() {
     assert_eq!(driver.replies(), [crate::session::EMPTY_ANSWER_REPLY]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_progress_finalizes_with_the_rejected_batch_count_and_limit() {
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let mut runner = runner(broker, ModelScript::forbidden(), 4);
+    let mut route = route(model_config());
+    route.follow = true;
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Message,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    let mut inbound = group_turn("u9xyz", "1700000000.000001");
+    inbound.assets.clear();
+    inbound.message_id = MessageId::Follow("1700000000.000001".into(), 0);
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    table
+        .stay_and_write(
+            &route.follow_key(&inbound.conversation),
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
+        .expect("follow is active");
+    Arc::get_mut(&mut runner)
+        .expect("test owns the runner")
+        .follow = Some(table);
+    inbound.reply = ReplyTarget::Slack {
+        channel: "d0123abc".into(),
+        thread_ts: Some("1700000000.000001".into()),
+    };
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1700000000.000001".into(),
+        message_ts: "1700000000.000001".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    let posted = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&posted);
+    let mock = spawn_http_mock(move |path, _| {
+        if path == "/api/chat.postMessage" {
+            signal.notify_one();
+        }
+        json!({"ok":true,"channel":"d0123abc","ts":"1700000000.000002"})
+    });
+    let calls = (0..11)
+        .map(|i| ModelToolCall {
+            id: format!("call-{i}").into(),
+            kind: "function".into(),
+            function: ModelFunctionCall {
+                name: "bash".into(),
+                arguments: json!({"command": "probe upper --text nope"}).to_string(),
+            },
+        })
+        .collect();
+    let (model, session) = begin_parked_turn_with_answer(
+        &mut runner,
+        route,
+        inbound,
+        slack(&mock.base).driver(),
+        AssistantTurn::new(None, calls, None),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), posted.notified())
+        .await
+        .expect("one Slack progress post");
+    model.release_next();
+    session.await.expect("the rejected turn unwinds");
+    let calls = mock.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .count(),
+        1
+    );
+    let edits = calls
+        .iter()
+        .filter(|(path, _)| path == "/api/chat.update")
+        .collect::<Vec<_>>();
+    let [(_, edit)] = edits.as_slice() else {
+        panic!("one terminal edit: {calls:?}")
+    };
+    let edit: Value = serde_json::from_str(edit).expect("Slack update body");
+    assert_eq!(edit["ts"], "1700000000.000002");
+    assert_eq!(
+        edit["text"],
+        "I proposed 11 tool calls in one model turn, but the limit is 10. None of those calls ran."
+    );
+    assert!(
+        observed.try_recv().is_ok(),
+        "the broker listed capabilities"
+    );
+    assert!(
+        observed.try_recv().is_err(),
+        "no rejected tool reached the broker"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wall_clock_stop_names_its_cause_in_chat() {
     let directory = temporary();

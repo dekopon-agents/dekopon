@@ -2614,6 +2614,32 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory() {
+        let model = ScriptedModel::new([answer("one")]);
+        let notice =
+            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let (result, captured) = run_prompt_session(
+            &model,
+            &RecordingRuntime::new(0),
+            SessionInputs::new("msg", limits(1, 1))
+                .with_system(Some("rules"))
+                .with_turn_notice(Some(&notice))
+                .with_optional_reply(),
+            &[],
+        );
+        result.expect("answered");
+
+        let expected = format!("{}{}", notice.text(), super::OPTIONAL_REPLY_INSTRUCTION);
+        let request = model.first_request();
+        assert_eq!(request[1].role(), "system");
+        assert_eq!(request[1].content(), Some(expected.as_str()));
+        assert_eq!(
+            captured.expect("the turn was captured").original[0],
+            Item::Instruction(Kept::new(&expected, usize::MAX))
+        );
+    }
+
+    #[test]
     fn a_pre_cancelled_session_never_reaches_the_model_or_history() {
         let model = ScriptedModel::new([answer("too late")]);
         let runtime = RecordingRuntime::new(0);
@@ -6457,10 +6483,21 @@ mod tests {
                 },
             })
             .collect();
-        let model = ScriptedModel::new([AssistantTurn::new(None, tool_calls, None)]);
+        let earlier = ModelToolCall {
+            id: "earlier".into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: SCRIPT_TOOL_NAME.to_owned(),
+                arguments: json!({ "command": "echo completed" }).to_string(),
+            },
+        };
+        let model = ScriptedModel::new([
+            AssistantTurn::new(None, vec![earlier], None),
+            AssistantTurn::new(None, tool_calls, None),
+        ]);
         let runtime = RecordingRuntime::new(0);
 
-        let error = run_prompt(&model, &runtime, "fan out", None, limits(1, 32))
+        let error = run_prompt(&model, &runtime, "fan out", None, limits(2, 32))
             .expect_err("eleven calls must exceed the per-turn bound");
 
         assert!(matches!(
@@ -6470,7 +6507,7 @@ mod tests {
                 maximum: 10
             }
         ));
-        assert!(runtime.scripts.lock().is_empty());
+        assert_eq!(runtime.scripts.lock().as_slice(), ["echo completed"]);
     }
 
     #[test]
