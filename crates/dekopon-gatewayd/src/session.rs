@@ -4305,6 +4305,11 @@ async fn session_turn(
                         remember_stop(runner, &key, StopCause::MaxSteps)
                     }
                 }
+                SessionError::Prompt(PromptError::TooManyToolCalls { actual, maximum }) => {
+                    Terminal::Failed(format!(
+                        "I proposed {actual} tool calls in one model turn, but the limit is {maximum}. None of those calls ran."
+                    ))
+                }
                 SessionError::BrokerClient(_)
                 | SessionError::BrokerLeg(_)
                 | SessionError::TransportId(_)
@@ -4314,7 +4319,6 @@ async fn session_turn(
                     PromptError::Cancelled
                     | PromptError::ZeroSteps
                     | PromptError::UnknownTool(_)
-                    | PromptError::TooManyToolCalls { .. }
                     | PromptError::EmptyToolCallId
                     | PromptError::InvalidArguments { .. }
                     | PromptError::ArgumentsNotObject { .. }
