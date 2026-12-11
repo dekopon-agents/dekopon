@@ -36,6 +36,7 @@ impl Sender {
                 let task = SlotTask {
                     stem: stem.to_owned(),
                     record: header.id,
+                    turn: header.turn,
                     subject: Subject::Asset(asset.number),
                     part,
                     access: Some(access.clone()),

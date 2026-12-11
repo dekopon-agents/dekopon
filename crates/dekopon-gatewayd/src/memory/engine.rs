@@ -42,6 +42,7 @@ use crate::{
 pub(crate) struct SlotTask {
     pub stem: String,
     pub record: RecordId,
+    pub turn: TurnId,
     pub part: NonZeroU8,
     pub subject: Subject,
     pub access: Option<AssetAccess>,
@@ -52,6 +53,7 @@ impl std::fmt::Debug for SlotTask {
         out.debug_struct("SlotTask")
             .field("stem", &self.stem)
             .field("record", &self.record)
+            .field("turn", &self.turn)
             .field("part", &self.part)
             .field("subject", &self.subject)
             .finish_non_exhaustive()
@@ -159,10 +161,8 @@ enum Next {
     Stop,
 }
 
-type Binding = Arc<parking_lot::Mutex<Option<TurnId>>>;
 struct RunningTask {
     task: SlotTask,
-    binding: Binding,
     span: tracing::Span,
     stage: Stage,
 }
@@ -282,19 +282,33 @@ impl Sender {
             Subject::Asset(_) => return,
             Subject::Record => {}
         }
-        match self.push(Queued {
+        let sender = self.clone();
+        let trace = OffloadTrace::capture(None);
+        let _offloaded = offload(move || {
+            trace.in_scope(|| {
+                let mut overflowed = Vec::new();
+                sender.admit(task, &mut overflowed);
+                sender.overflow_all(overflowed);
+            })
+        })
+        .await
+        .inspect_err(|_failed| overflow_unpersisted());
+    }
+
+    // Validated and pushed under the journal lock, so a rewrite either sees the entry in the queue
+    // or has already moved the record and queued its replacement.
+    pub(crate) fn admit(&self, task: SlotTask, overflowed: &mut Vec<SlotTask>) {
+        let (stem, record, turn) = (task.stem.clone(), task.record, task.turn);
+        let queued = Queued {
             task,
             since: Instant::now(),
-        }) {
-            Push::Accepted | Push::Closed => {}
-            Push::Full(queued) => {
-                let sender = self.clone();
-                let trace =
-                    OffloadTrace::capture(Some(summarize_span(&queued.task, &queued.since)));
-                let _offloaded = offload(move || trace.in_scope(|| sender.overflow(&queued.task)))
-                    .await
-                    .inspect_err(|_failed| overflow_unpersisted());
-            }
+        };
+        match self
+            .journal
+            .while_current(&stem, record, turn, || self.push(queued))
+        {
+            Some(Push::Full(queued)) => overflowed.push(queued.task),
+            Some(Push::Accepted | Push::Closed) | None => {}
         }
     }
 
@@ -328,14 +342,16 @@ impl Sender {
             if waiting.closed {
                 return;
             }
+            let obsolete =
+                |task: &SlotTask| task.stem == stem && invalidated.contains(&task.record);
             waiting.entries.retain(|queued| {
-                let obsolete =
-                    queued.task.stem == stem && invalidated.contains(&queued.task.record);
-                if obsolete {
+                if obsolete(&queued.task) {
                     removed.push(queued.task.clone());
+                    return false;
                 }
-                !obsolete
+                true
             });
+            overflowed.retain(|task| !obsolete(task));
             for task in tasks {
                 if waiting.entries.len() < self.queue.capacity {
                     waiting.entries.push_back(Queued {
@@ -366,7 +382,7 @@ impl Sender {
         match mark_later(
             &self.journal,
             task,
-            None,
+            task.turn,
             SummaryFailure::Overflow,
             "summary queue is full",
         ) {
@@ -433,7 +449,7 @@ async fn dispatch(
                         match (matches!(failure, TaskOutcome::Panicked), &task.stage) {
                             (true, Stage::Summary) => {
                                 let journal = Arc::clone(&resources.journal);
-                                let turn = *task.binding.lock();
+                                let turn = task.task.turn;
                                 let write = task.task.clone();
                                 let trace = OffloadTrace::capture(Some(task.span.clone()));
                                 let cancelled = stopped.clone();
@@ -465,11 +481,10 @@ async fn dispatch(
             }
             queued = receiver.recv(), if running.len() < concurrency.get() => {
                 let task = queued.task.clone();
-                let binding: Binding = Arc::default();
                 let span = summarize_span(&task, &queued.since);
-                let summary = run(Arc::clone(&resources), queued, cancel.0.subscribe(), Arc::clone(&binding), span.clone());
+                let summary = run(Arc::clone(&resources), queued, cancel.0.subscribe(), span.clone());
                 let handle = running.spawn(async move { Ok(summary.await) });
-                tasks.insert(handle.id(), RunningTask { task, binding, span, stage: Stage::Summary });
+                tasks.insert(handle.id(), RunningTask { task, span, stage: Stage::Summary });
             }
         }
     }
@@ -502,7 +517,6 @@ async fn run(
     resources: Arc<Resources>,
     queued: Queued,
     cancel: watch::Receiver<bool>,
-    binding: Binding,
     span: tracing::Span,
 ) -> Next {
     let runtime = tokio::runtime::Handle::current();
@@ -516,7 +530,7 @@ async fn run(
     match thread_owner
         .run(&threads, crate::threads::Work::Memory, move || {
             tracing::dispatcher::with_default(&subscriber, || {
-                blocking_span.in_scope(|| summarize(&resources, &task, runtime, cancel, &binding))
+                blocking_span.in_scope(|| summarize(&resources, &task, runtime, cancel))
             })
         })
         .instrument(span.clone())
@@ -549,7 +563,6 @@ fn summarize(
     task: &SlotTask,
     runtime: tokio::runtime::Handle,
     cancel: watch::Receiver<bool>,
-    binding: &Binding,
 ) -> Next {
     #[cfg(test)]
     assert!(
@@ -567,12 +580,11 @@ fn summarize(
     let Some(head) = snapshot
         .records
         .iter()
-        .find(|head| head.header.id == task.record)
+        .find(|head| head.header.id == task.record && head.header.turn == task.turn)
     else {
         return evicted(resources, task);
     };
-    let expected = Some(head.header.turn);
-    *binding.lock() = expected;
+    let expected = task.turn;
     let part = usize::from(task.part.get() - 1);
     let Some(plan) = &head.header.plan else {
         return Next::Stop;
@@ -717,7 +729,7 @@ fn load(resources: &Resources, task: &SlotTask) -> Result<Snapshot, Next> {
             Err(fail(
                 resources,
                 task,
-                None,
+                task.turn,
                 &Slot::Queued,
                 error_slot(io_failure(error), "could not read summary input"),
                 task.part
@@ -734,7 +746,7 @@ fn finish(
     resources: &Resources,
     task: &SlotTask,
     completed: Completed,
-    expected: Option<TurnId>,
+    expected: TurnId,
     next: Next,
 ) -> Next {
     let journal = &resources.journal;
@@ -1064,15 +1076,13 @@ fn write_slot(
     task: &SlotTask,
     from: &Slot,
     slot: Slot,
-    turn: Option<TurnId>,
+    turn: TurnId,
 ) -> Result<bool, JournalError> {
     let to = slot.clone();
     let line = slot_line(task, slot);
-    let written = match (task.subject, turn) {
-        (Subject::Asset(_), Some(turn)) => journal.write_pending_slot_for(&task.stem, line, turn),
-        (Subject::Record, Some(turn)) => journal.write_slot_for(&task.stem, line, turn),
-        (Subject::Record, None) => journal.write_slot(&task.stem, line),
-        (Subject::Asset(_), None) => return Ok(false),
+    let written = match task.subject {
+        Subject::Asset(_) => journal.write_pending_slot_for(&task.stem, line, turn),
+        Subject::Record => journal.write_slot_for(&task.stem, line, turn),
     }?;
     if written {
         transition(task, from, &to);
@@ -1083,7 +1093,7 @@ fn write_slot(
 fn fail(
     resources: &Resources,
     task: &SlotTask,
-    turn: Option<TurnId>,
+    turn: TurnId,
     from: &Slot,
     failed: Slot,
     next: Next,
@@ -1115,16 +1125,18 @@ fn io_failure(error: JournalError) -> SummaryFailure {
 fn mark_later(
     journal: &Journal,
     task: &SlotTask,
-    turn: Option<TurnId>,
+    turn: TurnId,
     kind: SummaryFailure,
     detail: &str,
 ) -> Result<u64, JournalError> {
     let Some(snapshot) = journal.record_lookup(&task.stem, task.record)? else {
         return Ok(0);
     };
-    let Some(head) = snapshot.records.iter().find(|head| {
-        head.header.id == task.record && turn.is_none_or(|turn| head.header.turn == turn)
-    }) else {
+    let Some(head) = snapshot
+        .records
+        .iter()
+        .find(|head| head.header.id == task.record && head.header.turn == turn)
+    else {
         return Ok(0);
     };
     let Some(slots) = head.slots(task.subject) else {

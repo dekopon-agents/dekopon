@@ -497,7 +497,7 @@ async fn no_reply_waits_on_a_summary() {
     let stem = dev_stem();
     let original = "1 MiB original ".repeat(64 * 1024 / 15 * 16);
     assert!(original.len() >= 1024 * 1024 - 64);
-    let record = journal
+    let header = journal
         .append(
             &stem,
             &crate::journal::Entry {
@@ -513,15 +513,15 @@ async fn no_reply_waits_on_a_summary() {
             },
         )
         .unwrap()
-        .unwrap()
-        .id;
+        .unwrap();
     runner
         .summaries
         .as_ref()
         .unwrap()
         .enqueue(SlotTask {
             stem: stem.clone(),
-            record,
+            record: header.id,
+            turn: header.turn,
             part: std::num::NonZeroU8::MIN,
             subject: crate::memory::record::Subject::Record,
             access: None,
@@ -870,7 +870,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
     );
     assert!(observed.set(Arc::clone(&journal)).is_ok());
     let runner = with_budget(runner, limit, 0);
-    let record = journal
+    let header = journal
         .append(
             &stem,
             &crate::journal::Entry {
@@ -886,8 +886,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
             },
         )
         .unwrap()
-        .unwrap()
-        .id;
+        .unwrap();
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -905,7 +904,8 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
         .unwrap()
         .enqueue(SlotTask {
             stem: stem.clone(),
-            record,
+            record: header.id,
+            turn: header.turn,
             part: std::num::NonZeroU8::MIN,
             subject: crate::memory::record::Subject::Record,
             access: None,

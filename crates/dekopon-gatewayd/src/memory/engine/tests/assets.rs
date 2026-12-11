@@ -175,6 +175,7 @@ impl World {
         SlotTask {
             stem: self.stem.clone(),
             record: header.id,
+            turn: header.turn,
             subject: Subject::Asset(header.arrived[index].number),
             part: 1.try_into().unwrap(),
             access: Some(self.access.clone()),
