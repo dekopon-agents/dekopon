@@ -58,8 +58,8 @@ notice, file list or natively shown fetched file, replays its instruction, messa
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. Slack rooms preserve tool batches. Omitting
-forwarded text, reasoning or intermediate assistant text can still break the match.
+and that last request was not a retry without reasoning. A Slack room keeps no reasoning, so a room
+turn with a tool step, or with forwarded text, replays in another shape and breaks that match.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it

@@ -4863,7 +4863,7 @@ pub(crate) fn append_captured(
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Everything,
                 plan: None,
                 attachments: Default::default(),
                 arrivals: &[],

@@ -94,7 +94,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         AttachmentSummaries,
         Toggle::{Off, Summarize},
     };
-    use crate::journal::Keep::{ExchangesOnly, Journal};
+    use crate::journal::Keep::{Everything, ExchangesOnly};
     use dekopon_core::asset::AssetKind;
     let (capture, _guard) = capture_spans();
     let (dir, journal) = crate::memory::journal::records::tests::journal();
@@ -132,36 +132,35 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         registered.arrived[..2].to_vec(),
         registered.arrived[2..].to_vec(),
     ];
-    let plan = crate::memory::generation::plan(&summarized_route(2));
-    assert!(plan.is_some());
+    let plan = crate::memory::generation::plan(&summarized_route(2)).unwrap();
     let stem = key.journal_stem();
     for (images, documents, plan, keep, expected) in [
-        (Off, Off, plan.clone(), Journal(None), vec![0, 0, 0, 0]),
+        (Off, Off, Some(plan.clone()), Everything, vec![0, 0, 0, 0]),
         (
             Summarize,
             Off,
-            plan.clone(),
-            Journal(None),
+            Some(plan.clone()),
+            Everything,
             vec![2, 0, 0, 0],
         ),
         (
             Off,
             Summarize,
-            plan.clone(),
-            Journal(None),
+            Some(plan.clone()),
+            Everything,
             vec![0, 2, 2, 0],
         ),
         (
             Summarize,
             Summarize,
-            plan.clone(),
-            Journal(None),
+            Some(plan.clone()),
+            Everything,
             vec![2, 2, 2, 0],
         ),
-        (Summarize, Summarize, None, Journal(None), vec![0, 0, 0, 0]),
-        (Summarize, Summarize, plan, ExchangesOnly, vec![]),
+        (Summarize, Summarize, None, Everything, vec![0, 0, 0, 0]),
+        (Summarize, Summarize, Some(plan), ExchangesOnly, vec![]),
     ] {
-        let keeps_everything = matches!(keep, Journal(_));
+        let keeps_everything = matches!(keep, Everything);
         let planned = plan.is_some() && keeps_everything;
         journal
             .append(
@@ -505,7 +504,7 @@ async fn no_reply_waits_on_a_summary() {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured(&original, Some("noted")),
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Everything,
                 plan: crate::memory::generation::plan(&summarized_route(1)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -878,7 +877,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured("an earlier question", Some("an earlier answer")),
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Everything,
                 plan: crate::memory::generation::plan(&summarized_route(1)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -954,7 +953,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured("summarize me", Some("later")),
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Everything,
                 plan: crate::memory::generation::plan(&summarized_route(2)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -2555,7 +2554,7 @@ async fn a_degrade_never_orphans_a_call() {
                         original,
                         model: key.clone(),
                     },
-                    keep: crate::journal::Keep::Journal(None),
+                    keep: crate::journal::Keep::Everything,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -2648,7 +2647,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
                     at: SystemTime::now(),
                     grant,
                     captured: &captured(text, Some("answer")),
-                    keep: crate::journal::Keep::Journal(None),
+                    keep: crate::journal::Keep::Everything,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -2841,7 +2840,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
                 images: Toggle::Summarize,
                 documents: Toggle::Summarize,
             },
-            keep: crate::journal::Keep::Journal(None),
+            keep: crate::journal::Keep::Everything,
             plan,
             recalled,
         }),

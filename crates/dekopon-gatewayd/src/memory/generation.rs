@@ -7,7 +7,7 @@ use tracing::Instrument as _;
 use super::{
     engine::{Sender, SlotTask},
     journal::{self, CorruptStem, Keep},
-    record::{ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage, SummaryPlan, TurnId},
+    record::{ChoiceLine, GrantDigest, PinLine, RecordId, SummaryPlan, TurnId},
 };
 use crate::{
     asset::AssetAccess,
@@ -52,9 +52,9 @@ pub(crate) fn plan(route: &BoundRoute) -> Option<SummaryPlan> {
     })
 }
 
-pub(crate) fn keep(recall: RecallSource, source: Option<RoomMessage>) -> Keep {
+pub(crate) const fn keep(recall: RecallSource) -> Keep {
     match recall {
-        RecallSource::Journal => Keep::Journal(source),
+        RecallSource::Journal => Keep::Everything,
         RecallSource::None | RecallSource::Platform => Keep::ExchangesOnly,
     }
 }
@@ -181,8 +181,8 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             } = reply;
             let stem = key.journal_stem();
             let (next_asset_id, inventory) = match &keep {
-                Keep::Journal(Some(_)) => (1, Vec::new()),
-                Keep::Journal(None) | Keep::ExchangesOnly => {
+                Keep::SlackRoom { .. } => (1, Vec::new()),
+                Keep::Everything | Keep::ExchangesOnly => {
                     (access.next_asset_id(), store.inventory(&access))
                 }
             };

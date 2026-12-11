@@ -989,12 +989,11 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         );
     }
     let failed = rows[0].1.as_array().unwrap();
-    assert_eq!(failed[3], "step");
     assert_eq!(
-        failed[4]["exchange"]["result"]["outcome"],
+        failed[3]["exchange"]["result"]["outcome"],
         json!({"Exit": 0})
     );
-    assert_eq!(failed[5]["assistant"]["text"], replies[0].1);
+    assert_eq!(failed[4]["assistant"]["text"], replies[0].1);
     assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
     assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
 }
@@ -1832,85 +1831,6 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
     json!({"index":0,"id":id,"type":"function","function":{
         "name":name,"arguments":json!({"command":command}).to_string()
     }})
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_shared_turn_keeps_each_tool_batch_across_restart() {
-    let requests = shared_tool_batches(false).await;
-    assert_each_turn_starts_with_the_last(&requests[4..]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_removed() {
-    let requests = shared_tool_batches(true).await;
-    for private in ["unsent-draft", "private-reasoning"] {
-        assert!(
-            requests[4]
-                .messages
-                .iter()
-                .any(|m| m.get().contains(private))
-        );
-        assert!(
-            !requests[5]
-                .messages
-                .iter()
-                .any(|m| m.get().contains(private))
-        );
-    }
-}
-
-async fn shared_tool_batches(private: bool) -> Vec<WireRequest> {
-    let directory = temporary();
-    let journal = temporary();
-    let batches = [7, 9, 1, 1];
-    let steps = batches.into_iter().enumerate().map(|(step, count)| {
-        let calls = (0..count)
-            .map(|index| {
-                let id = format!("call-{step}-{index}");
-                let mut call = router_call(&id, "bash", &format!("printf {id}"));
-                call["index"] = json!(index);
-                call
-            })
-            .collect::<Vec<_>>();
-        let mut delta = json!({"tool_calls": calls});
-        if private && step == 2 {
-            delta["content"] = json!("unsent-draft");
-            delta["reasoning_details"] = json!([{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"private-reasoning"}]);
-        }
-        router_step(delta)
-    });
-    let server = LoopbackServer::sequence(steps.chain([router_answer(), router_answer()]));
-    let (broker, _) = stub_broker(
-        directory.path(),
-        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
-    )
-    .await;
-    let mut route = level_route(MemoryLevel::Thread);
-    route.limits.max_steps = 6;
-    route.limits.max_capability_calls = 40;
-    let root = "1700000000.000001";
-    for (id, text) in [(root, "Review"), ("1700000000.000002", "Follow up")] {
-        let mut inbound = room_message("u1", id, root, text);
-        inbound.assets.clear();
-        inbound.addressed = Some(true);
-        run_session(
-            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
-            route.clone(),
-            inbound,
-            Arc::new(RoomDriver::default()),
-        )
-        .await;
-    }
-    let requests = wire_requests(server);
-    assert_eq!(requests.len(), 6);
-    let replayed = requests[5]
-        .messages
-        .iter()
-        .map(|message| serde_json::from_str::<Value>(message.get()).unwrap())
-        .filter_map(|message| message["tool_calls"].as_array().map(Vec::len))
-        .collect::<Vec<_>>();
-    assert_eq!(replayed, batches);
-    requests
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4087,21 +4007,26 @@ fn legacy_room(
                             dekopon_model::model::Backend::OpenAiCompatible,
                             route.model.vendor_model(),
                         ),
-                        original: vec![
-                            dekopon_agent::memory::Item::User(Kept::new(
-                                &format!("[gateway: authenticated participant: alice]\nedit chat-asset:{number}"),
-                                4096,
-                            )),
-                            dekopon_agent::memory::Item::Assistant(Kept::new(
-                                &format!("Edited chat-asset:{number}."), 4096,
-                            )),
-                        ],
+                        original: Vec::new(),
                     },
-                    keep: crate::journal::Keep::Journal(Some(crate::memory::record::RoomMessage {
-                        author: inbound.subject.name().clone(),
-                        message_id: id.clone(),
-                        native_root: id,
-                    })),
+                    keep: crate::journal::Keep::SlackRoom {
+                        message: crate::memory::record::RoomMessage {
+                            author: inbound.subject.name().clone(),
+                            message_id: id.clone(),
+                            native_root: id,
+                        },
+                        text: Kept::new(
+                            &format!(
+                                "[gateway: authenticated participant: alice]\nedit chat-asset:{number}"
+                            ),
+                            4096,
+                        ),
+                        steers: Vec::new(),
+                        delivered_reply: Some(Kept::new(
+                            &format!("Edited chat-asset:{number}."),
+                            4096,
+                        )),
+                    },
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
