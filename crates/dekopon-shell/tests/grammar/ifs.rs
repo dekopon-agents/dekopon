@@ -356,7 +356,7 @@ fn adjacent_empty_ifs_fields_spend_the_step_budget() {
 fn continued_reads_obey_the_shared_value_budget() {
     use std::io::Write as _;
 
-    for (lines, expected) in [(3, ExitCode::SUCCESS), (1000, ExitCode::SYNTAX)] {
+    for (lines, expected) in [(3, ExitCode::SUCCESS), (200, ExitCode::SYNTAX)] {
         let limits = Limits {
             max_value_bytes: 1024,
             ..Limits::default()

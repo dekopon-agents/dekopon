@@ -1173,6 +1173,57 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     );
 }
 
+#[tokio::test]
+async fn a_private_root_carries_room_text_but_no_follow_and_a_redelivered_root_no_invitation() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["transport"] = json!(TRANSPORT);
+    doc["routes"][0]["conversation"] = json!({"kind": "any"});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+        "assets": {"path": directory.path().join("assets")},
+        "durable": {"path": directory.path().join("state").join("state.sqlite")}});
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let mut thread = native_message(ALICE, FIRST, FIRST, "");
+    thread.conversation.kind = ConversationKind::Thread;
+    let key = routes.routes()[0].follow_key(&thread.conversation);
+    let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
+    table
+        .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+        .unwrap();
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    generation.set_follow(Some(Arc::clone(&table)));
+    let root = |ts, channel_type| {
+        let mut event = group_event(ALICE, ts, None, "<@u0botbot> hello");
+        event["channel_type"] = json!(channel_type);
+        event
+    };
+    let mut public = root(NEXT, "channel");
+    public["channel"] = json!("c0123abc");
+    let (mut slack, _) = slack_events(
+        generation,
+        vec![
+            events_envelope("private", root(SECOND, "group")),
+            events_envelope("public", public),
+            events_envelope("redelivered", root(FIRST, "group")),
+        ],
+    )
+    .await;
+    let private = next_message(&mut slack).await;
+    assert_eq!(private.conversation.kind, ConversationKind::Channel);
+    assert!(!private.slack_private_follow);
+    assert!(private.slack_room_text.is_some());
+    let public = next_message(&mut slack).await;
+    assert!(!public.slack_private_follow);
+    assert!(public.slack_room_text.is_none());
+    let redelivered = next_message(&mut slack).await;
+    assert_eq!(redelivered.conversation.thread.as_deref(), Some(FIRST));
+    assert!(!redelivered.slack_private_follow);
+    assert!(matches!(redelivered.message_id, MessageId::Native(ref id) if id == FIRST));
+}
+
 async fn invite_restart_stop(directory: &Path, broker: ResolvedBroker) {
     let (config, routes) = room_config(directory, false).await;
     let key = routes.routes()[0].follow_key(&native_message(ALICE, FIRST, FIRST, "").conversation);

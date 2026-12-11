@@ -899,7 +899,10 @@ impl SlackTransport {
             text: projection.text,
             control_text: Some(projection.control),
             slack_private_follow,
-            slack_room_text: (kind == ConversationKind::GroupDirectMessage || slack_private_follow)
+            // Any private-channel turn carries its room text, since its turn may start the follow
+            // that makes its thread a room, and that room's journal must begin with it.
+            slack_room_text: (kind == ConversationKind::GroupDirectMessage
+                || posted_in == SlackChannelKind::PrivateChannel)
                 .then(|| bound_inbound(&with_image_lines(decode_slack_text(top_text), event))),
             assets: projection.assets,
             addressed: Some(addressed),
