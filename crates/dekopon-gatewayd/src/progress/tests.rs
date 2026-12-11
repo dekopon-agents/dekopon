@@ -179,7 +179,7 @@ impl Default for Offers {
     }
 }
 
-const SLACK_MAX_CHARS: usize = 4_000;
+use crate::transport::slack::PROGRESS_MAX_CHARS as SLACK_MAX_CHARS;
 const SLACK_CHANNEL: &str = "D0123ABC";
 const SLACK_THREAD: &str = "1700000000.000001";
 
@@ -415,10 +415,20 @@ impl ChatDriver for TestDriver {
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
         }
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            panic!("a Slack reply goes to a Slack target: {target:?}");
+        let thread_ts = match target {
+            ReplyTarget::Slack { channel, thread_ts } => {
+                assert_eq!(channel, SLACK_CHANNEL);
+                thread_ts
+            }
+            ReplyTarget::Fauxlack { .. }
+            | ReplyTarget::Discord { .. }
+            | ReplyTarget::Telegram { .. }
+            | ReplyTarget::WhatsApp { .. }
+            | ReplyTarget::GithubTrace
+            | ReplyTarget::Local { .. } => {
+                panic!("a Slack reply goes to a Slack target: {target:?}")
+            }
         };
-        assert_eq!(channel, SLACK_CHANNEL);
         self.recorder
             .push(Call::SlackReply(Sent::of(&reply, thread_ts.as_deref())));
         self.recorder.refuse_reply.lock().take().map_or(Ok(()), Err)

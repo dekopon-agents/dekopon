@@ -96,7 +96,7 @@ impl SlackStandIn {
     }
 }
 
-async fn run_five_images(slack: &SlackStandIn, models: Arc<ModelScript>) {
+async fn run_five_images(slack: &SlackStandIn, models: Arc<ModelScript>, inbound: InboundMessage) {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker_assets(directory.path(), five_image_broker_replies()).await;
@@ -105,7 +105,7 @@ async fn run_five_images(slack: &SlackStandIn, models: Arc<ModelScript>) {
         run_session(
             runner(broker, models, 4),
             route(model_config()),
-            slack_inbound(),
+            inbound,
             crate::tests::slack(&slack.mock.base).driver(),
         ),
     )
@@ -205,7 +205,12 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
 async fn five_images_are_one_slack_share_with_the_answer() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);
-    run_five_images(&slack, five_image_models(Some("Five kittens, best first."))).await;
+    run_five_images(
+        &slack,
+        five_image_models(Some("Five kittens, best first.")),
+        slack_inbound(),
+    )
+    .await;
 
     let completions = slack.completions();
     assert_eq!(completions.len(), 1, "one file share carries every image");
@@ -225,10 +230,66 @@ async fn five_images_are_one_slack_share_with_the_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slack_image_answer_edits_its_progress_post_and_threads_the_images_under_it() {
+    let (capture, _guard) = capture_spans();
+    let slack = SlackStandIn::start(None);
+    let mut inbound = slack_inbound();
+    inbound.reply = ReplyTarget::Slack {
+        channel: "d0123abc".into(),
+        thread_ts: None,
+    };
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1712345678.000100".into(),
+        message_ts: "1712345678.000100".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    run_five_images(&slack, five_image_models(Some("Five kittens.")), inbound).await;
+
+    let edits = slack.calls_to("/api/chat.update");
+    let [edit] = edits.as_slice() else {
+        panic!("one edit turns the post into the answer: {edits:?}")
+    };
+    let edit: Value = serde_json::from_str(edit).expect("Slack update body");
+    assert_eq!(
+        edit["ts"], "1712345678.000101",
+        "the progress post is edited"
+    );
+    assert_eq!(edit["text"], "Five kittens.");
+    assert_eq!(edit["blocks"][0]["text"], "Five kittens.");
+    assert_eq!(
+        edit["blocks"][1]["type"], "context",
+        "the footer stays on the text"
+    );
+    assert!(slack.calls_to("/api/chat.delete").is_empty());
+    assert_eq!(
+        slack.calls_to("/api/chat.postMessage").len(),
+        1,
+        "only the progress post is posted"
+    );
+    let completions = slack.completions();
+    let [share] = completions.as_slice() else {
+        panic!("one images-only share: {completions:?}")
+    };
+    assert_eq!(
+        share["files"].as_array().map(Vec::len),
+        Some(IMAGES as usize)
+    );
+    assert_eq!(
+        share["thread_ts"], "1712345678.000100",
+        "the images follow in the post's thread, not the unthreaded reply target"
+    );
+    assert!(share.get("initial_comment").is_none(), "{share}");
+    assert!(share.get("blocks").is_none(), "{share}");
+    assert_eq!(dispatched(&capture, "true"), ids(1..=IMAGES));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_model_is_told_a_send_is_queued_not_sent() {
     let slack = SlackStandIn::start(None);
     let models = five_image_models(Some("Five kittens."));
-    run_five_images(&slack, Arc::clone(&models)).await;
+    run_five_images(&slack, Arc::clone(&models), slack_inbound()).await;
 
     let tool = tool_message(&models, 2);
     for id in 1..=IMAGES {
@@ -246,7 +307,7 @@ async fn the_model_is_told_a_send_is_queued_not_sent() {
 async fn an_abandoned_turn_records_no_successful_dispatch() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);
-    run_five_images(&slack, five_image_models(None)).await;
+    run_five_images(&slack, five_image_models(None), slack_inbound()).await;
 
     assert!(slack.completions().is_empty());
     assert!(dispatched(&capture, "true").is_empty());
@@ -257,7 +318,12 @@ async fn an_abandoned_turn_records_no_successful_dispatch() {
 async fn a_failed_upload_mid_group_marks_only_that_asset_undispatched() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(Some(2));
-    run_five_images(&slack, five_image_models(Some("Five kittens."))).await;
+    run_five_images(
+        &slack,
+        five_image_models(Some("Five kittens.")),
+        slack_inbound(),
+    )
+    .await;
 
     let completions = slack.completions();
     assert_eq!(completions.len(), 1);
