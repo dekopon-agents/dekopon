@@ -137,7 +137,7 @@ impl World {
                     at: SystemTime::now(),
                     grant: &fixture().grant,
                     captured: &crate::tests::captured("conversation-canary", Some("reply-canary")),
-                    keep: Keep::Everything,
+                    keep: Keep::Journal(None),
                     plan: Some(plan),
                     attachments: AttachmentSummaries {
                         images: Toggle::Summarize,

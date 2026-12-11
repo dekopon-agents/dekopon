@@ -1579,7 +1579,6 @@ struct Delta {
 }
 
 struct Names {
-    unregistered: BTreeSet<Subject>,
     principals: HashMap<Subject, PrincipalId>,
     shared: bool,
 }
@@ -1781,7 +1780,6 @@ impl Recall<'_> {
     }
 
     async fn names(&self, messages: &[PastMessage], deadline: tokio::time::Instant) -> Names {
-        let mut unregistered = BTreeSet::new();
         let mut principals = HashMap::new();
         if let Some(sender) = self.sender {
             principals.insert(self.message.subject.name().clone(), sender.clone());
@@ -1809,19 +1807,14 @@ impl Recall<'_> {
                         Err(ClientError::SessionRefused(SessionRefusal::AgentDenied {
                             principal,
                         })) => Some(principal),
-                        Err(ClientError::SessionRefused(SessionRefusal::UnmappedSubject)) => None,
                         Err(_) => return None,
                     };
                     Some((subject, principal))
                 })
                 .buffer_unordered(PRINCIPAL_LOOKUPS_IN_FLIGHT)
                 .for_each(|named| {
-                    if let Some((subject, principal)) = named {
-                        if let Some(principal) = principal {
-                            principals.insert(subject, principal);
-                        } else {
-                            unregistered.insert(subject);
-                        }
+                    if let Some((subject, Some(principal))) = named {
+                        principals.insert(subject, principal);
                     }
                     std::future::ready(())
                 });
@@ -1831,7 +1824,6 @@ impl Recall<'_> {
         }
         Names {
             principals,
-            unregistered,
             shared: self.message.conversation.kind != ConversationKind::DirectMessage,
         }
     }
@@ -3177,11 +3169,7 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let mut moved_history = if message.is_slack_group_dm() && room_journal {
-        slack_history::visible_at_move(&recall, window, recalled_journal.as_ref()).await
-    } else {
-        None
-    };
+    let memory_window = window.filter(|_| !room_journal);
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
     let model_config = Arc::clone(&route.model);
@@ -3624,10 +3612,9 @@ async fn session_turn(
     let memory_journal = runner
         .journal
         .as_ref()
-        .filter(|_| window.is_some())
+        .filter(|_| memory_window.is_some())
         .cloned();
     let memory_stem = journal_key.journal_stem();
-    let memory_window = window;
     let memory_seal = sealed.map(|seal| seal.at);
     let journal_age = runner
         .journal
@@ -3679,7 +3666,7 @@ async fn session_turn(
             };
             let mut choice = None;
             let mut native_asset_bytes = 0;
-            let (mut prior, commit, replay_source) = match (&seeded, &recalled_journal) {
+            let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), memory_window) =>
                 {
@@ -3708,9 +3695,7 @@ async fn session_turn(
                             prior,
                             hot_turns: knobs.hot_turns.get(),
                             max_turns: window.limits.max_turns,
-                            max_bytes: window.limits.max_bytes.saturating_sub(
-                                moved_history.as_ref().map_or(0, |(_, text)| text.len()),
-                            ),
+                            max_bytes: window.limits.max_bytes,
                             model: &model_key,
                             assets: match attachment_targets {
                                 dekopon_agent::memory_tools::AttachmentTargets::Off => None,
@@ -3720,17 +3705,7 @@ async fn session_turn(
                             },
                         },
                     ) {
-                        Ok(mut projected) => {
-                            if let Some((id, text)) = moved_history.take() {
-                                let at = projected
-                                    .room_offsets
-                                    .iter()
-                                    .find(|(ts, _)| ts > &id)
-                                    .map_or(projected.messages.len(), |(_, at)| *at);
-                                projected
-                                    .messages
-                                    .insert(at, dekopon_model::model::ModelMessage::user(text));
-                            }
+                        Ok(projected) => {
                             native_asset_bytes = projected.assets.native_bytes as usize;
                             let ids: Vec<String> = projected
                                 .prior
@@ -3822,10 +3797,7 @@ async fn session_turn(
                 (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
                 (Window::Owned(history), _) => (history.replay(), None, ReplaySource::Conversation),
             };
-            if let Some((_, text)) = moved_history.take() {
-                prior.push(dekopon_model::model::ModelMessage::user(text));
-            }
-            if prior.is_empty() && thread_reply && recalled_empty {
+            if !room_journal && prior.is_empty() && thread_reply && recalled_empty {
                 memory_facts.push(MemoryFact::ThreadWithoutMemory);
             }
             let journal_memory = knobs.is_some()
@@ -3833,13 +3805,13 @@ async fn session_turn(
                     RecallSource::Journal => true,
                     RecallSource::None | RecallSource::Platform => false,
                 });
-            if !prior.is_empty() || journal_memory {
+            if room_journal {
                 memory_facts.push(MemoryFact::Fidelity {
-                    source: if room_journal {
-                        ReplaySource::RoomJournal
-                    } else {
-                        replay_source
-                    },
+                    source: ReplaySource::RoomJournal,
+                });
+            } else if !prior.is_empty() || journal_memory {
+                memory_facts.push(MemoryFact::Fidelity {
+                    source: replay_source,
                 });
             }
             if room_journal && slack_group_dm {
@@ -4119,26 +4091,23 @@ async fn session_turn(
         if lease.commit(window, commit, taken, &cache_key, Instant::now())
             && runner.journal.is_some()
         {
-            let keep = room_record.map_or_else(
-                || crate::memory::generation::keep(window.recall),
-                |(source, text)| journal::Keep::SlackRoom {
-                    message: source,
-                    steers: steers
-                        .raw_texts
-                        .lock()
-                        .iter_mut()
-                        .filter_map(|steer| steer.room_text.take())
-                        .map(|text| {
-                            dekopon_agent::memory::Kept::new(
-                                &text,
-                                capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
-                            )
-                        })
-                        .collect(),
-                    delivered_reply: None,
+            let mut captured = captured;
+            let source = room_record.map(|(source, text)| {
+                let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+                let mut raw = steers.raw_texts.lock();
+                slack_history::retain_authored(
+                    &mut captured,
                     text,
-                },
-            );
+                    raw.iter_mut().map(|steer| {
+                        steer
+                            .room_text
+                            .take()
+                            .map(|text| dekopon_agent::memory::Kept::new(&text, cap))
+                    }),
+                );
+                source
+            });
+            let keep = crate::memory::generation::keep(window.recall, source);
             deferred.record = Some(PostReply {
                 key: journal_key,
                 granted,
@@ -4653,23 +4622,34 @@ fn stopped_record(
     cap: usize,
 ) -> dekopon_agent::prompt::CapturedTurn {
     use dekopon_agent::memory::{Item, Kept};
-    let mut original = Vec::with_capacity(captured.original.len() + 1);
-    for item in captured.original {
-        let item = match item {
-            Item::Assistant(_) | Item::Reasoning(_) | Item::Step => Item::Step,
-            kept @ (Item::Instruction(_)
+    retain_completed_work(&mut captured);
+    captured
+        .original
+        .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    captured
+}
+
+fn retain_completed_work(captured: &mut dekopon_agent::prompt::CapturedTurn) {
+    use dekopon_agent::memory::Item;
+    let mut original = Vec::with_capacity(captured.original.len());
+    let mut boundary = false;
+    for item in captured.original.drain(..) {
+        match item {
+            Item::Assistant(_) | Item::Reasoning(_) | Item::Step => {
+                boundary = matches!(original.last(), Some(Item::Exchange(_)));
+                continue;
+            }
+            Item::Exchange(_) if boundary => original.push(Item::Step),
+            Item::Instruction(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Exchange(_)
-            | Item::Asset(_)) => kept,
-        };
-        if item != Item::Step || original.last() != Some(&Item::Step) {
-            original.push(item);
+            | Item::Asset(_) => {}
         }
+        original.push(item);
+        boundary = false;
     }
-    original.extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     captured.original = original;
-    captured
 }
 
 fn route_model_key(route: &BoundRoute) -> Option<dekopon_model::model::ModelKey> {
