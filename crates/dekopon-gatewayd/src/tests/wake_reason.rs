@@ -234,7 +234,7 @@ async fn wake_reason_distinguishes_fresh_follow_messages_from_dequeued_admission
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table

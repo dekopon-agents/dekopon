@@ -86,7 +86,7 @@ impl BoundRoute {
         crate::follow::follow_key(
             &self.transport,
             self.agent.as_str(),
-            &self.conversation,
+            conversation.container.as_deref(),
             &scope,
         )
     }

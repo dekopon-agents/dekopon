@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use dekopon_agent::{CallStart, CallWatch, IdSequence};
+use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
 use dekopon_broker_protocol::{Attestation, SendGate, gateway_control::Scope};
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::TreeContext;
@@ -31,6 +31,7 @@ pub(crate) struct Origin {
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
     pub(crate) routes: Arc<RoutingTable>,
+    pub(crate) progress: Option<Arc<dyn ProgressSink>>,
 }
 
 pub(crate) struct ParentCall {
@@ -132,23 +133,30 @@ impl TurnCalls {
         message: &MessageId,
         identifiers: &IdSequence,
         route: &BoundRoute,
+        progress: &Arc<dyn ProgressSink>,
     ) -> Option<Arc<dyn CallWatch>> {
         match message {
             MessageId::Follow(..) => None,
             MessageId::Native(_)
             | MessageId::Github(_)
             | MessageId::Wake { .. }
-            | MessageId::Job { .. } => Some(self.bound(identifiers, route)),
+            | MessageId::Job { .. } => Some(self.bound(identifiers, route, Some(progress))),
         }
     }
 
-    pub(crate) fn bound(&self, identifiers: &IdSequence, route: &BoundRoute) -> Arc<dyn CallWatch> {
+    pub(crate) fn bound(
+        &self,
+        identifiers: &IdSequence,
+        route: &BoundRoute,
+        progress: Option<&Arc<dyn ProgressSink>>,
+    ) -> Arc<dyn CallWatch> {
         Watch::new(
             Arc::clone(&self.live),
             Arc::new(Origin {
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
+                progress: progress.cloned(),
             }),
         )
     }
@@ -168,6 +176,16 @@ mod tests {
 
     use super::*;
     use crate::children::tests::{claim, direct, route, routes, scope_of};
+
+    struct Quiet;
+
+    impl ProgressSink for Quiet {
+        fn emit(&self, _event: dekopon_agent::ProgressEvent) {}
+    }
+
+    fn progress() -> Arc<dyn ProgressSink> {
+        Arc::new(Quiet)
+    }
 
     struct Observed {
         live: Arc<LiveCalls>,
@@ -222,7 +240,12 @@ mod tests {
         let route = route(&routes, "writer");
         let identifiers = IdSequence::for_session();
         let watch = TurnCalls::new(Arc::clone(&live), routes)
-            .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+            .watch(
+                &MessageId::Native("m1".to_owned()),
+                &identifiers,
+                &route,
+                &progress(),
+            )
             .unwrap();
         let leg = BrokerLeg::connect(
             BrokerClient::new(
@@ -328,6 +351,7 @@ mod tests {
                 &MessageId::Native("m1".to_owned()),
                 &IdSequence::for_session(),
                 &route(&routes, "writer"),
+                &progress(),
             )
             .unwrap();
         let tree = TreeContext::new(
@@ -378,15 +402,26 @@ mod tests {
         let route = route(&routes, "writer");
         let calls = TurnCalls::new(Arc::new(LiveCalls::default()), routes);
         let identifiers = IdSequence::for_session();
+        let progress = progress();
 
         assert!(
             calls
-                .watch(&MessageId::Follow("m1".to_owned(), 7), &identifiers, &route)
+                .watch(
+                    &MessageId::Follow("m1".to_owned(), 7),
+                    &identifiers,
+                    &route,
+                    &progress
+                )
                 .is_none()
         );
         assert!(
             calls
-                .watch(&MessageId::Native("m1".to_owned()), &identifiers, &route)
+                .watch(
+                    &MessageId::Native("m1".to_owned()),
+                    &identifiers,
+                    &route,
+                    &progress
+                )
                 .is_some()
         );
     }

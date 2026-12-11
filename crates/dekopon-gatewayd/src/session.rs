@@ -3623,9 +3623,9 @@ async fn session_turn(
     let mut leg = leg
         .with_progress(Arc::clone(&progress_sink), calls.clone())
         .with_grants(Arc::clone(&grants));
-    let watch = turn_calls
-        .as_ref()
-        .and_then(|turn_calls| turn_calls.watch(&message.message_id, &identifiers, route));
+    let watch = turn_calls.as_ref().and_then(|turn_calls| {
+        turn_calls.watch(&message.message_id, &identifiers, route, &progress_sink)
+    });
     let turn_calls = watch.as_ref().and(turn_calls);
     if let Some(watch) = watch {
         leg = leg.with_call_watch(watch);

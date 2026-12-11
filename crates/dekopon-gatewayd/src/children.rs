@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::{
-    BrokerLeg, ShellRuntime,
+    BrokerLeg, ProgressEvent, ProgressNote, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::BrokerClient;
@@ -180,20 +180,27 @@ impl Children {
         let model_runtime = tokio::runtime::Handle::current();
         let prompt = prompt(task);
         let span = tracing::Span::current();
-        ticket
+        if let Some(progress) = &parent.origin.progress {
+            progress.emit(ProgressEvent::Note {
+                text: ProgressNote::working(config.name()),
+                eta: None,
+            });
+        }
+        let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
                 span.in_scope(|| {
                     let model = models
                         .client_bound(&config, model_runtime, signal.watch())
                         .map_err(failed)?;
                     let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config);
+                    let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())
                         .with_skills(&skills);
                     let (outcome, _captured) =
                         run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
                     outcome
-                        .map(|outcome| bounded(outcome.answer))
+                        .map(|outcome| (bounded(outcome.answer), upstream))
                         .map_err(refusal)
                 })
             })
@@ -205,7 +212,11 @@ impl Children {
             })?
             .await
             .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
-            .map_err(failed)?
+            .map_err(failed)??;
+        if let Some(progress) = &parent.origin.progress {
+            progress.child_answered(&upstream);
+        }
+        Ok(answer)
     }
 }
 
@@ -278,8 +289,8 @@ pub(crate) mod tests {
     use dekopon_model::{
         TurnEvent,
         model::{
-            AssistantTurn, ChatModel, CompletionOptions, ModelFunctionCall, ModelMessage,
-            ModelTool, ModelToolCall,
+            AssistantTurn, Backend, ChatModel, CompletionOptions, ModelFunctionCall, ModelKey,
+            ModelMessage, ModelTool, ModelToolCall,
         },
     };
     use dekopon_model_token_governor::{Budget, ModelUsage};
@@ -349,6 +360,10 @@ pub(crate) mod tests {
     }
 
     impl ChatModel for Bound {
+        fn model_key(&self) -> ModelKey {
+            ModelKey::new(Backend::OpenAiCompatible, "child-upstream")
+        }
+
         fn complete(
             &self,
             messages: &[ModelMessage],
@@ -689,12 +704,23 @@ pub(crate) mod tests {
             tree: &TreeContext,
             gate: Option<&SendGate>,
         ) -> Parent {
+            self.register_reporting(claim, tree, gate, None)
+        }
+
+        pub(crate) fn register_reporting(
+            &self,
+            claim: &Attestation,
+            tree: &TreeContext,
+            gate: Option<&SendGate>,
+            progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
+        ) -> Parent {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
             let origin = Arc::new(Origin {
                 identifiers: identifiers.clone(),
                 route: route(&self.routes, claim.agent.as_str()),
                 routes: Arc::clone(&self.routes),
+                progress,
             });
             let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
                 invocation: &invocation,

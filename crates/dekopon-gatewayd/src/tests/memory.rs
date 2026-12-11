@@ -48,7 +48,7 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
     );
     let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
     let driver = Arc::new(RecordingDriver::default());
-    run_session(
+    run_settled(
         runner,
         route,
         message("persist after delivery"),
@@ -2060,7 +2060,7 @@ fn dev_follow_key(route: &crate::routes::BoundRoute) -> String {
     crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message("").conversation.container.as_deref(),
         &message("").conversation.key(),
     )
 }

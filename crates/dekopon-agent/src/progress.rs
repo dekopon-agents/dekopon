@@ -100,6 +100,16 @@ pub struct ProgressNote(String);
 
 impl ProgressNote {
     pub(crate) fn new(raw: &str) -> Option<Self> {
+        let note = Self::cleaned(raw);
+        (!note.0.is_empty()).then_some(note)
+    }
+
+    #[must_use]
+    pub fn working(model: &str) -> Self {
+        Self::cleaned(&format!("{model} is working on it"))
+    }
+
+    fn cleaned(raw: &str) -> Self {
         let mut text = String::new();
         let mut count = 0;
         let mut separator = false;
@@ -120,13 +130,13 @@ impl ProgressNote {
             if count == MAX_NOTE_CHARS {
                 text.truncate(text.trim_end().len());
                 text.push('…');
-                return Some(Self(text));
+                return Self(text);
             }
             text.push(character);
             count += 1;
             separator = false;
         }
-        (!text.is_empty()).then_some(Self(text))
+        Self(text)
     }
 
     #[must_use]
@@ -240,6 +250,8 @@ pub enum CancelSource {
 // Synchronous so a sink never slows the session: an implementation never blocks, awaits or fails.
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
+
+    fn child_answered(&self, _upstream: &str) {}
 }
 
 #[cfg(test)]

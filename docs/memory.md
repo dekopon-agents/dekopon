@@ -63,7 +63,8 @@ turn with a tool step, or with forwarded text, replays in another shape and brea
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
-lets the model provider link a conversation's turns.
+lets the model provider link a conversation's turns. Every participant's room turns in a Slack room
+thread send one key.
 
 ## Reading back and pinning
 
