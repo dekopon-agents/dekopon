@@ -53,6 +53,27 @@ enum Call {
     StreamFinalize(String),
     StreamDiscard,
     Reply(String),
+    SlackFinalize(Sent),
+    SlackReply(Sent),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Sent {
+    text: String,
+    footer: Option<String>,
+    images: usize,
+    thread_ts: Option<String>,
+}
+
+impl Sent {
+    fn of(reply: &OutboundReply, thread_ts: Option<&str>) -> Self {
+        Self {
+            text: reply.text.clone(),
+            footer: reply.footer.as_ref().map(|footer| footer.line().to_owned()),
+            images: reply.images.len(),
+            thread_ts: thread_ts.map(str::to_owned),
+        }
+    }
 }
 
 const STALL: Duration = Duration::from_secs(60);
@@ -69,6 +90,7 @@ struct Recorder {
     slow_post: AtomicU32,
     post_attempts: AtomicU32,
     posts: AtomicU32,
+    refuse_reply: Mutex<Option<TransportError>>,
 }
 
 impl Recorder {
@@ -139,6 +161,7 @@ struct Offers {
     progress: bool,
     stream: bool,
     cancel_button: bool,
+    slack: bool,
 }
 
 impl Default for Offers {
@@ -151,14 +174,20 @@ impl Default for Offers {
             progress: true,
             stream: false,
             cancel_button: false,
+            slack: false,
         }
     }
 }
+
+const SLACK_MAX_CHARS: usize = 4_000;
+const SLACK_CHANNEL: &str = "D0123ABC";
+const SLACK_THREAD: &str = "1700000000.000001";
 
 struct Surfaces {
     recorder: Arc<Recorder>,
     min_edit_interval: Duration,
     min_stream_interval: Duration,
+    slack: bool,
 }
 
 #[async_trait]
@@ -228,7 +257,7 @@ impl CancelButton for Surfaces {
 impl ProgressMessage for Surfaces {
     fn limits(&self) -> ProgressLimits {
         ProgressLimits {
-            max_chars: 2_000,
+            max_chars: if self.slack { SLACK_MAX_CHARS } else { 2_000 },
             min_edit_interval: self.min_edit_interval,
         }
     }
@@ -283,7 +312,24 @@ impl ProgressMessage for Surfaces {
         if self.recorder.counted(&self.recorder.refuse_finalize) {
             return Err(TransportError::Response);
         }
-        self.recorder.push(Call::Finalize(reply.text.clone()));
+        if !self.slack {
+            self.recorder.push(Call::Finalize(reply.text.clone()));
+            return Ok(());
+        }
+        let refused = if !reply.images.is_empty() {
+            Some("answer-has-attachments")
+        } else if reply.text.chars().count() > SLACK_MAX_CHARS {
+            Some("answer-too-long")
+        } else {
+            None
+        };
+        if let Some(code) = refused {
+            return Err(TransportError::Service {
+                code: code.to_owned(),
+            });
+        }
+        self.recorder
+            .push(Call::SlackFinalize(Sent::of(reply, None)));
         Ok(())
     }
 }
@@ -364,9 +410,18 @@ impl ChatDriver for TestDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        assert!(matches!(target, ReplyTarget::Local { connection: 1 }));
-        self.recorder.push(Call::Reply(reply.text));
-        Ok(())
+        if !self.offers.slack {
+            assert!(matches!(target, ReplyTarget::Local { connection: 1 }));
+            self.recorder.push(Call::Reply(reply.text));
+            return Ok(());
+        }
+        let ReplyTarget::Slack { channel, thread_ts } = target else {
+            panic!("a Slack reply goes to a Slack target: {target:?}");
+        };
+        assert_eq!(channel, SLACK_CHANNEL);
+        self.recorder
+            .push(Call::SlackReply(Sent::of(&reply, thread_ts.as_deref())));
+        self.recorder.refuse_reply.lock().take().map_or(Ok(()), Err)
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -500,6 +555,7 @@ fn test_driver(
             recorder: Arc::clone(&recorder),
             min_edit_interval,
             min_stream_interval: Duration::from_secs(2),
+            slack: offers.slack,
         },
         offers,
     });
@@ -1585,6 +1641,7 @@ async fn auto_selects_existing_indicators_and_only_falls_back_to_supported_messa
                 progress,
                 stream: false,
                 cancel_button: false,
+                slack: false,
             },
             ProgressDetail::Plain,
             config,
@@ -3068,4 +3125,150 @@ fn a_model_stop_names_rate_limits_and_credential_failures_and_templates_the_rest
             (InferenceErrorKind::OverBudget, "Custom failure."),
         ]
     );
+}
+
+fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
+    let offers = Offers {
+        slack: true,
+        ..Offers::default()
+    };
+    let (recorder, driver) = test_driver(offers, Duration::from_secs(3));
+    let mut input = inputs(
+        driver,
+        ProgressDetail::Plain,
+        liveness(false),
+        SessionCancellation::new(),
+        None,
+    );
+    input.target = Some(LivenessTarget::Slack {
+        channel_id: SLACK_CHANNEL.to_owned(),
+        thread_ts: SLACK_THREAD.to_owned(),
+        message_ts: SLACK_THREAD.to_owned(),
+        initiator_user_id: "U9XYZ".to_owned(),
+        conversation_id: "d0123abc".to_owned(),
+    });
+    input.reply = ReplyTarget::Slack {
+        channel: SLACK_CHANNEL.to_owned(),
+        thread_ts: None,
+    };
+    "slack".clone_into(&mut input.transport);
+    let (policy, sink) = ProgressPolicy::start(input);
+    (policy, sink, recorder)
+}
+
+fn image_answer(text: &str, images: usize) -> OutboundReply {
+    let png = b"\x89PNG\r\n\x1a\nslack fidelity sentinel";
+    OutboundReply::with_images(
+        text,
+        (0..images)
+            .map(|_| dekopon_agent::attachment::GeneratedImage::from_png(png.to_vec()).unwrap())
+            .collect(),
+    )
+    .with_footer(Some(answer_footer()))
+}
+
+fn answer_footer() -> crate::progress::Footer {
+    crate::progress::Footer::new(&["model-a".to_owned()], 1, Duration::from_secs(2))
+}
+
+fn finalized_text(text: &str) -> Call {
+    Call::SlackFinalize(Sent {
+        text: text.to_owned(),
+        footer: Some(answer_footer().line().to_owned()),
+        ..Sent::default()
+    })
+}
+
+fn images_in_thread(images: usize) -> Call {
+    Call::SlackReply(Sent {
+        images,
+        thread_ts: Some(SLACK_THREAD.to_owned()),
+        ..Sent::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_answer_becomes_its_progress_post_and_threads_the_images_under_it() {
+    let (mut policy, sink, recorder) = start_slack();
+    sink.emit(started());
+    sink.emit(answered_with_tool(1));
+    settle().await;
+
+    let delivered = policy
+        .terminal(Terminal::Answered(image_answer("done", 1)))
+        .await;
+
+    assert_eq!(delivered, crate::progress::Delivery::Delivered);
+    let writes = recorder.writes();
+    assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
+    assert_eq!(writes[1..], [finalized_text("done"), images_in_thread(1)]);
+    assert_eq!(policy.accepted_text().as_deref(), Some("done"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() {
+    let long = "x".repeat(SLACK_MAX_CHARS + 1);
+    for (steered, text) in [(true, "done"), (false, long.as_str())] {
+        let (mut policy, sink, recorder) = start_slack();
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        if steered {
+            for _ in 0..EVENT_QUEUE {
+                sink.emit(answered_with_tool(1));
+            }
+            sink.emit(ProgressEvent::Steered { turn: 1 });
+        }
+
+        let delivered = policy
+            .terminal(Terminal::Answered(image_answer(text, 1)))
+            .await;
+
+        assert_eq!(delivered, crate::progress::Delivery::Delivered);
+        let below = Call::SlackReply(Sent {
+            text: text.to_owned(),
+            footer: Some(answer_footer().line().to_owned()),
+            images: 1,
+            thread_ts: None,
+        });
+        let writes = recorder.writes();
+        assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
+        assert_eq!(writes[1..], [Call::Delete, below], "steered: {steered}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_images() {
+    for (refusal, missing) in [
+        (
+            TransportError::AttachmentsMissing { failed: vec![1] },
+            vec![1],
+        ),
+        (
+            TransportError::Service {
+                code: "internal_error".to_owned(),
+            },
+            vec![0, 1],
+        ),
+    ] {
+        let (mut policy, sink, recorder) = start_slack();
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        *recorder.refuse_reply.lock() = Some(refusal);
+
+        let delivered = policy
+            .terminal(Terminal::Answered(image_answer("done", 2)))
+            .await;
+
+        assert_eq!(
+            delivered,
+            crate::progress::Delivery::MissingAttachments(missing)
+        );
+        assert_eq!(
+            recorder.writes()[1..],
+            [finalized_text("done"), images_in_thread(2)]
+        );
+        assert_eq!(policy.accepted_text().as_deref(), Some("done"));
+    }
 }

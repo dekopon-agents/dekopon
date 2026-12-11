@@ -1188,9 +1188,12 @@ impl Live {
         self.finalize_in_place(reply, generation).await
     }
 
-    async fn finalize_in_place(&mut self, reply: OutboundReply, generation: u64) -> Delivery {
+    async fn finalize_in_place(&mut self, mut reply: OutboundReply, generation: u64) -> Delivery {
         if let Some(message) = self.message.clone() {
             let driver = Arc::clone(&self.driver);
+            let below = self
+                .images_thread(&message, &reply)
+                .map(|thread| (thread, std::mem::take(&mut reply.images)));
             let finalized = if self.streaming {
                 match driver.stream() {
                     Some(stream) => {
@@ -1215,7 +1218,10 @@ impl Live {
                         outcome = "ok",
                         "gateway.progress.rendered"
                     );
-                    return Delivery::Delivered;
+                    return match below {
+                        Some((thread, images)) => self.deliver_images(&thread, images).await,
+                        None => Delivery::Delivered,
+                    };
                 }
                 Some(Err(category)) => {
                     tracing::debug!(
@@ -1226,6 +1232,9 @@ impl Live {
                         category,
                         "gateway.progress.rendered"
                     );
+                    if let Some((_, images)) = below {
+                        reply.images = images;
+                    }
                     if category == DEADLINE_MISSED {
                         self.message = None;
                         return self.deliver(reply).await;
@@ -1236,6 +1245,46 @@ impl Live {
             self.discard().await;
         }
         self.deliver(reply).await
+    }
+
+    // The images follow in the progress post's own thread, since a classic DM's reply target has none.
+    fn images_thread(&self, message: &MessageRef, reply: &OutboundReply) -> Option<ReplyTarget> {
+        let LivenessTarget::Slack {
+            channel_id,
+            thread_ts,
+            ..
+        } = &message.target
+        else {
+            return None;
+        };
+        let progress = self.driver.progress()?;
+        (!self.streaming
+            && !reply.images.is_empty()
+            && reply.text.chars().count() <= progress.limits().max_chars)
+            .then(|| ReplyTarget::Slack {
+                channel: channel_id.clone(),
+                thread_ts: Some(thread_ts.clone()),
+            })
+    }
+
+    async fn deliver_images(
+        &self,
+        thread: &ReplyTarget,
+        images: Vec<dekopon_agent::attachment::GeneratedImage>,
+    ) -> Delivery {
+        let count = images.len();
+        let sent = self
+            .driver
+            .reply(thread, OutboundReply::with_images(String::new(), images))
+            .await;
+        match Delivery::of(sent) {
+            Delivery::Delivered => Delivery::Delivered,
+            Delivery::MissingAttachments(failed)
+            | Delivery::Partial {
+                failed_attachments: failed,
+            } => Delivery::MissingAttachments(failed),
+            Delivery::NotDelivered => Delivery::MissingAttachments((0..count).collect()),
+        }
     }
 
     async fn discard(&mut self) {
