@@ -284,6 +284,27 @@ impl Entry<'_> {
     }
 }
 
+const DEFAULT_AGENT_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) struct Limits {
+    pub max_age: Duration,
+    pub agent_ages: HashMap<String, Duration>,
+    pub agent_bytes: HashMap<String, u64>,
+    pub max_bytes_per_agent: u64,
+}
+
+impl Limits {
+    #[cfg(test)]
+    pub(crate) fn of_age(max_age: Duration) -> Self {
+        Self {
+            max_age,
+            agent_ages: HashMap::new(),
+            agent_bytes: HashMap::new(),
+            max_bytes_per_agent: DEFAULT_AGENT_BYTES,
+        }
+    }
+}
+
 // Writers hold `lock`; readers open their own descriptor and never take it, because every rewrite
 // renames a new file over the old one and so cannot move bytes under a held inode.
 pub(crate) struct Journal {
@@ -317,7 +338,7 @@ impl Journal {
     ) -> Result<Self, JournalError> {
         Self::boot(
             dir,
-            retention,
+            Limits::of_age(retention),
             retention,
             seal_retention,
             NonZeroUsize::new(64).expect("positive queue"),
@@ -326,18 +347,24 @@ impl Journal {
         .map(|(journal, _boot)| journal)
     }
 
+    // Tasks are built from the files the expiry and cap rewrites leave, so none names a moved id.
     pub fn boot(
         dir: &Path,
-        max_age: Duration,
+        limits: Limits,
         retention: Duration,
         seal_retention: Duration,
         queue: NonZeroUsize,
         now: SystemTime,
     ) -> Result<(Self, Boot), JournalError> {
-        let journal = Self::create(dir, max_age, retention, seal_retention)?;
+        let mut journal = Self::create(dir, limits.max_age, retention, seal_retention)?;
+        journal.agent_ages = limits.agent_ages;
+        journal.agent_bytes = limits.agent_bytes;
+        journal.max_bytes_per_agent = limits.max_bytes_per_agent;
         journal.reset_legacy_files()?;
-        let mut boot = journal.load_summary_tasks(queue)?;
-        journal.expire(now, &mut boot.tasks)?;
+        let mut boot = journal.recover_crashed_load()?;
+        boot.reset = boot.reset.saturating_add(journal.expire(now)?);
+        journal.enforce_caps()?;
+        journal.load_files(queue, &mut boot)?;
         Ok((journal, boot))
     }
 
@@ -353,7 +380,7 @@ impl Journal {
             max_age,
             agent_ages: HashMap::new(),
             agent_bytes: HashMap::new(),
-            max_bytes_per_agent: 64 * 1024 * 1024,
+            max_bytes_per_agent: DEFAULT_AGENT_BYTES,
             retention,
             seal_retention,
             lock: Mutex::new(()),
@@ -739,13 +766,13 @@ impl Journal {
         let mut tasks = Vec::new();
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            self.sweep(SystemTime::now(), false, &mut tasks)?;
+            let _reset = self.sweep(SystemTime::now(), false)?;
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
                 Ok(rewritten) => {
                     expired(&rewritten.evicted, Expiry::RecordAge);
-                    tasks.extend(rewritten.tasks(stem));
+                    rewritten.requeue(stem, &mut tasks);
                 }
                 Err(JournalError::Corrupt) => {
                     remove(&path);
@@ -768,8 +795,7 @@ impl Journal {
         tasks
     }
 
-    // Each rewrite that commits adds its requeued summaries to `tasks` before the next can fail.
-    pub(crate) fn enforce_caps(&self, tasks: &mut Vec<SlotTask>) -> Result<(), JournalError> {
+    fn enforce_caps(&self) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         for entry in fs::read_dir(&self.dir)? {
@@ -777,12 +803,13 @@ impl Journal {
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent, tasks)?;
+                self.enforce_agent_cap(agent, &mut Vec::new())?;
             }
         }
         Ok(())
     }
 
+    // Each rewrite that commits refreshes its stem's tasks in `tasks` before the next can fail.
     fn enforce_agent_cap(
         &self,
         agent: &str,
@@ -841,7 +868,7 @@ impl Journal {
             let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
             expired(&rewritten.evicted, Expiry::AgentCap);
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
-            tasks.extend(rewritten.tasks(&format!("{agent}/{file}")));
+            rewritten.requeue(&format!("{agent}/{file}"), tasks);
             if rewritten.survivors == 0 {
                 remove(path);
             }
@@ -886,18 +913,14 @@ impl Journal {
         Ok(())
     }
 
-    fn expire(&self, now: SystemTime, tasks: &mut Vec<SlotTask>) -> Result<(), JournalError> {
+    fn expire(&self, now: SystemTime) -> Result<u32, JournalError> {
         let _lock = self.lock.lock();
-        self.sweep(now, true, tasks)
+        self.sweep(now, true)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
-    fn sweep(
-        &self,
-        now: SystemTime,
-        records: bool,
-        tasks: &mut Vec<SlotTask>,
-    ) -> Result<(), JournalError> {
+    fn sweep(&self, now: SystemTime, records: bool) -> Result<u32, JournalError> {
+        let mut reset = 0_u32;
         let cutoff = now.checked_sub(self.retention);
         let seal_cutoff = now.checked_sub(self.seal_retention);
         for entry in fs::read_dir(&self.dir)? {
@@ -940,12 +963,11 @@ impl Journal {
                         let horizon =
                             millis(now).saturating_sub(duration_millis(self.age_for(&stem)));
                         match sweep_file(&file_path, horizon) {
-                            Ok(rewritten) => {
-                                expired(&rewritten.evicted, Expiry::RecordAge);
-                                tasks.extend(rewritten.tasks(&stem));
-                            }
+                            Ok(rewritten) => expired(&rewritten.evicted, Expiry::RecordAge),
                             Err(JournalError::Corrupt) => {
-                                remove(&file_path);
+                                if remove(&file_path) {
+                                    reset = reset.saturating_add(1);
+                                }
                                 tracing::warn!(
                                     event = "gateway_journal_reset",
                                     reason = "corrupt",
@@ -993,7 +1015,7 @@ impl Journal {
                 expired(&[], reason);
             }
         }
-        Ok(())
+        Ok(reset)
     }
 }
 

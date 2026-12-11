@@ -1754,6 +1754,94 @@ fn an_adoption_whose_cap_pass_fails_keeps_the_requeues_of_the_records_it_moved()
 }
 
 #[test]
+fn a_record_moved_by_the_age_and_the_cap_rewrites_is_queued_once_under_its_final_id() {
+    let (_dir, mut journal) = journal();
+    for (record, at_ms) in [(1, 200), (2, 10), (3, 150), (4, 300)] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        journal.append_record(STEM, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 5 / 8);
+
+    let requeued = journal.maintain(
+        STEM,
+        UNIX_EPOCH + Duration::from_secs(3600) + Duration::from_millis(100),
+        1,
+    );
+
+    assert_eq!(completed(&journal, STEM), [(3, 200), (4, 300)]);
+    assert_eq!(requeues(&requeued), [(STEM, 3, 1)]);
+}
+
+#[test]
+fn an_adopted_record_the_cap_then_moves_is_queued_once_under_its_final_id() {
+    let (_dir, mut journal) = journal();
+    let from = format!("source/{}", "a".repeat(64));
+    let into = format!("reviewer/{}", "b".repeat(64));
+    for (record, ts, at_ms) in [(1, "1700000000.000010", 150), (2, "1700000000.000030", 50)] {
+        journal
+            .append_record(&from, &room_row(record, ts, at_ms), Vec::new())
+            .unwrap();
+    }
+    let len = std::fs::metadata(journal.path(&from)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 3 / 4);
+    let mut tasks = Vec::new();
+
+    journal
+        .adopt(
+            &from,
+            &into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut tasks,
+        )
+        .unwrap();
+
+    assert_eq!(completed(&journal, &into), [(2, 150)]);
+    assert_eq!(requeues(&tasks), [(into.as_str(), 2, 1)]);
+}
+
+#[test]
+fn successive_adoptions_into_one_stem_queue_each_record_once_under_its_final_id() {
+    for (first, second) in [
+        ("1700000000.000020", "1700000000.000010"),
+        ("1700000000.000010", "1700000000.000020"),
+    ] {
+        let (_dir, journal) = journal();
+        let into = "agent/room-into";
+        journal
+            .append_record("agent/room-a", &room_row(1, first, 20), Vec::new())
+            .unwrap();
+        journal
+            .append_record("agent/room-b", &room_row(1, second, 10), Vec::new())
+            .unwrap();
+        let mut tasks = Vec::new();
+
+        for from in ["agent/room-a", "agent/room-b"] {
+            journal
+                .adopt(from, into, Duration::from_secs(3600), |_| true, &mut tasks)
+                .unwrap();
+        }
+
+        let mut queued = requeues(&tasks);
+        queued.sort_unstable();
+        assert_eq!(
+            queued,
+            [(into, 1, 1), (into, 2, 1)],
+            "{first} then {second}"
+        );
+    }
+}
+
+#[test]
 fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
     let (_dir, journal) = journal();
     let (from, into) = ("agent/room-from", "agent/room-into");

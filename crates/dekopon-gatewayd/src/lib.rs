@@ -698,33 +698,30 @@ async fn open_journal(
     let Some(config) = config else {
         return Ok(None);
     };
-    let max_age = std::time::Duration::from_millis(memory.retention.max_age_ms.get());
-    let agent_ages = memory
-        .agents
-        .iter()
-        .map(|(id, agent)| (id.as_str().to_owned(), agent.max_age))
-        .collect();
-    let agent_bytes = memory
-        .agents
-        .iter()
-        .map(|(id, agent)| (id.as_str().to_owned(), agent.max_bytes.get()))
-        .collect();
-    let max_bytes_per_agent = memory.retention.max_bytes_per_agent.get();
+    let limits = journal::Limits {
+        max_age: std::time::Duration::from_millis(memory.retention.max_age_ms.get()),
+        agent_ages: memory
+            .agents
+            .iter()
+            .map(|(id, agent)| (id.as_str().to_owned(), agent.max_age))
+            .collect(),
+        agent_bytes: memory
+            .agents
+            .iter()
+            .map(|(id, agent)| (id.as_str().to_owned(), agent.max_bytes.get()))
+            .collect(),
+        max_bytes_per_agent: memory.retention.max_bytes_per_agent.get(),
+    };
     let queue = memory.summaries.queue;
     let journal = offload(move || {
-        let (mut journal, mut boot) = journal::Journal::boot(
+        journal::Journal::boot(
             &config.dir,
-            max_age,
+            limits,
             config.retention,
             config.seal_retention,
             queue,
             SystemTime::now(),
-        )?;
-        journal.agent_ages = agent_ages;
-        journal.agent_bytes = agent_bytes;
-        journal.max_bytes_per_agent = max_bytes_per_agent;
-        journal.enforce_caps(&mut boot.tasks)?;
-        Ok::<_, journal::JournalError>((journal, boot))
+        )
     })
     .await
     .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?

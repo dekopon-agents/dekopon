@@ -610,10 +610,7 @@ fn a_summary_that_is_not_generated_is_refused() {
         Err(MemoryRefusal::RecordIneligible)
     ));
     journal
-        .expire(
-            now + 2 * RETENTION + Duration::from_secs(1),
-            &mut Vec::new(),
-        )
+        .expire(now + 2 * RETENTION + Duration::from_secs(1))
         .unwrap();
     assert!(!journal.path(STEM).exists());
     assert!(matches!(
@@ -964,7 +961,7 @@ fn a_v2_file_resets_at_boot() {
     fs::write(&path, format!("{v2}\n")).unwrap();
     let (journal, boot) = Journal::boot(
         dir.path(),
-        RETENTION,
+        Limits::of_age(RETENTION),
         RETENTION,
         RETENTION,
         NonZeroUsize::new(8).unwrap(),
