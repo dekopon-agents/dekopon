@@ -1375,7 +1375,7 @@ impl BrokerWasmProvider {
         let mut commit = executed.is_ok();
         let clock = store.data().stdio.clock.clone();
         record_store_outcome(&mut store, initial_fuel);
-        let mut data = store.into_data();
+        let mut data = Box::new(store.into_data());
         if commit
             && let Some(hold) = hold
             && data.storage.holds_commits()

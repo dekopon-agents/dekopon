@@ -985,7 +985,7 @@ impl Upcaller<'_> {
                 signal = held_signal(held.as_mut()) => {
                     match (signal, held.take()) {
                         (Ok(()), Some(reply)) => {
-                            return self.hold(stream, operation.as_mut(), reply).await;
+                            return Box::pin(self.hold(stream, operation.as_mut(), reply)).await;
                         }
                         (Ok(()) | Err(_), _) => continue,
                     }
@@ -1401,13 +1401,13 @@ mod generation_tests {
         request: BrokerRequest,
     ) -> BrokerResponse {
         let limits = FrameLimits::default();
-        let serve = handle(
+        let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
             &pinned.ready.identities,
             limits,
             Some(coordination),
-        );
+        ));
         let transact = async {
             write_frame(
                 &mut client,
@@ -1449,13 +1449,13 @@ mod generation_tests {
             "chat-agent".parse().unwrap(),
         )
         .bound_to(request.id.clone());
-        let serve = handle(
+        let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
             &pinned.ready.identities,
             limits,
             Some(coordination),
-        );
+        ));
         let transact = async {
             client
                 .write_frame(
@@ -1505,13 +1505,13 @@ mod generation_tests {
         for operation in ["runCommand", "unknownOperation"] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let limits = FrameLimits::default();
-            let serve = handle(
+            let serve = Box::pin(handle(
                 server,
                 &active.ready.broker,
                 &active.ready.identities,
                 limits,
                 None,
-            );
+            ));
             let transact = async {
                 write_frame(&mut client, &serde_json::json!({
                     "apiVersion": "dekopon.dev/broker/v1alpha2",
