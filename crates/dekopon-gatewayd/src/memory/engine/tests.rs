@@ -2169,7 +2169,7 @@ async fn stopping_before_dispatch_starts_joins_without_running_queued_work() {
         1.try_into().unwrap(),
         &mut owned,
     );
-    sender.enqueue(task()).await;
+    sender.admit(task(), &mut Vec::new());
     sender.stop();
     tokio::time::timeout(Duration::from_secs(2), owned.join_next())
         .await
