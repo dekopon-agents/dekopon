@@ -13,6 +13,7 @@ use dekopon_model::model::ModelKey;
 use serde::{Deserialize, Serialize};
 
 use super::{Journal, JournalError};
+use crate::memory::engine::Replacement;
 use crate::memory::record::{
     ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
     Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
@@ -661,12 +662,12 @@ impl Journal {
         into: &str,
         forget_after: std::time::Duration,
         mut take: impl FnMut(&Header) -> bool,
-        tasks: &mut Vec<crate::memory::engine::SlotTask>,
+        requeue: &mut dyn FnMut(Replacement),
     ) -> Result<Adopted, JournalError> {
         let _lock = self.lock.lock();
         let mut adopted = Adopted::default();
         let mut requeued = Vec::new();
-        let mut moved = Vec::new();
+        let mut moved = std::collections::HashSet::new();
         let open = |path: &std::path::Path| match File::open(path) {
             Ok(file) => scan(file, false, None).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -764,7 +765,7 @@ impl Journal {
                     header.summaries.iter_mut().for_each(Slot::requeue);
                 }
                 if !carried && renumbered {
-                    moved.push(head.header.id);
+                    moved.insert(head.header.id);
                 }
                 let mut body = SliceReader {
                     file,
@@ -802,10 +803,13 @@ impl Journal {
             let _removed = std::fs::remove_file(&temporary);
         }
         result?;
-        tasks.retain(|task| task.stem != into || !moved.contains(&task.record));
-        tasks.extend(requeued);
+        requeue(Replacement {
+            stem: into.to_owned(),
+            invalidated: moved,
+            tasks: requeued,
+        });
         if let Some((agent, _)) = into.split_once('/') {
-            self.enforce_agent_cap(agent, tasks)?;
+            self.enforce_agent_cap(agent, requeue)?;
         }
         Ok(adopted)
     }
@@ -820,13 +824,12 @@ pub(super) struct Rewritten {
 }
 
 impl Rewritten {
-    pub(super) fn requeue(&self, stem: &str, tasks: &mut Vec<crate::memory::engine::SlotTask>) {
-        tasks.retain(|task| {
-            task.stem != stem
-                || !(self.evicted.contains(&task.record) || self.moved.contains(&task.record))
-        });
-        tasks.extend(
-            self.requeued
+    pub(super) fn replacement(&self, stem: &str) -> Replacement {
+        Replacement {
+            stem: stem.to_owned(),
+            invalidated: self.evicted.iter().chain(&self.moved).copied().collect(),
+            tasks: self
+                .requeued
                 .iter()
                 .map(|&(record, part)| crate::memory::engine::SlotTask {
                     stem: stem.to_owned(),
@@ -834,8 +837,9 @@ impl Rewritten {
                     part,
                     subject: Subject::Record,
                     access: None,
-                }),
-        );
+                })
+                .collect(),
+        }
     }
 }
 

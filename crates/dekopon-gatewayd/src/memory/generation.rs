@@ -1,11 +1,11 @@
-use std::{num::NonZeroU8, sync::Arc, time::SystemTime};
+use std::{collections::HashSet, num::NonZeroU8, sync::Arc, time::SystemTime};
 
 use dekopon_agent::memory::CapturedTurn;
 use dekopon_core::offload;
 use tracing::Instrument as _;
 
 use super::{
-    engine::SlotTask,
+    engine::{Replacement, Sender, SlotTask},
     journal::{self, CorruptStem, Keep},
     record::{ChoiceLine, GrantDigest, PinLine, RecordId, SummaryPlan},
 };
@@ -103,12 +103,43 @@ pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) {
 }
 
 struct Persisted {
-    record: Option<SlotTask>,
-    requeued: Vec<SlotTask>,
     stem: String,
     access: AssetAccess,
     recalled: Vec<journal::records::Head>,
     appended: Option<journal::records::Header>,
+}
+
+fn maintain(
+    journal: &journal::Journal,
+    summaries: Option<&Sender>,
+    stem: &str,
+    record: Option<RecordId>,
+    next_asset_id: u64,
+) {
+    let mut overflowed = Vec::new();
+    let mut requeue = |replacement| {
+        if let Some(summaries) = summaries {
+            summaries.replace(replacement, &mut overflowed);
+        }
+    };
+    requeue(Replacement {
+        stem: stem.to_owned(),
+        invalidated: HashSet::new(),
+        tasks: record
+            .map(|record| SlotTask {
+                stem: stem.to_owned(),
+                record,
+                part: NonZeroU8::MIN,
+                subject: super::record::Subject::Record,
+                access: None,
+            })
+            .into_iter()
+            .collect(),
+    });
+    journal.maintain(stem, SystemTime::now(), next_asset_id, &mut requeue);
+    if let Some(summaries) = summaries {
+        summaries.overflow_all(overflowed);
+    }
 }
 
 async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
@@ -128,6 +159,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
     let span = tracing::Span::current();
     let store = Arc::clone(&runner.assets);
+    let summaries = runner.summaries.clone();
     let written = offload(move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = span.enter();
@@ -197,20 +229,12 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             {
                 let _written = journal.write_choice(&stem, choice);
             }
-            let requeued = journal.maintain(&stem, SystemTime::now(), next_asset_id);
             let record = appended
                 .as_ref()
                 .filter(|_| planned)
-                .map(|header| SlotTask {
-                    stem: stem.clone(),
-                    record: header.id,
-                    part: NonZeroU8::MIN,
-                    subject: super::record::Subject::Record,
-                    access: None,
-                });
+                .map(|header| header.id);
+            maintain(&journal, summaries.as_ref(), &stem, record, next_asset_id);
             Some(Persisted {
-                record,
-                requeued,
                 stem,
                 access,
                 recalled: recalled.map_or_else(Vec::new, |snapshot| snapshot.records),
@@ -222,9 +246,6 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
     match written {
         Ok(Some(written)) => {
             if let Some(summaries) = runner.summaries.as_ref() {
-                for task in written.record.into_iter().chain(written.requeued) {
-                    summaries.enqueue(task).await;
-                }
                 summaries.sweep(
                     &written.stem,
                     &written.access,

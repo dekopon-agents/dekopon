@@ -30,7 +30,7 @@ use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
-    memory::engine::SlotTask,
+    memory::engine::Replacement,
 };
 
 const EXTENSION: &str = "jsonl";
@@ -760,10 +760,10 @@ impl Journal {
         stem: &str,
         now: SystemTime,
         next_asset_id: u64,
-    ) -> Vec<SlotTask> {
+        requeue: &mut dyn FnMut(Replacement),
+    ) {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
-        let mut tasks = Vec::new();
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
             let _reset = self.sweep(SystemTime::now(), false)?;
@@ -772,7 +772,7 @@ impl Journal {
             match sweep_file(&path, horizon) {
                 Ok(rewritten) => {
                     expired(&rewritten.evicted, Expiry::RecordAge);
-                    rewritten.requeue(stem, &mut tasks);
+                    requeue(rewritten.replacement(stem));
                 }
                 Err(JournalError::Corrupt) => {
                     remove(&path);
@@ -785,14 +785,13 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                self.enforce_agent_cap(agent, &mut tasks)?;
+                self.enforce_agent_cap(agent, requeue)?;
             }
             self.finish_pending_assets(stem, next_asset_id)
         })();
         if let Err(error) = maintained {
             tracing::warn!(reason = error.label(), %error, "gateway.journal.maintain.failed");
         }
-        tasks
     }
 
     fn enforce_caps(&self) -> Result<(), JournalError> {
@@ -803,17 +802,17 @@ impl Journal {
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent, &mut Vec::new())?;
+                self.enforce_agent_cap(agent, &mut |_replacement| {})?;
             }
         }
         Ok(())
     }
 
-    // Each rewrite that commits refreshes its stem's tasks in `tasks` before the next can fail.
+    // Each rewrite that commits hands its replacement to `requeue` before the next can fail.
     fn enforce_agent_cap(
         &self,
         agent: &str,
-        tasks: &mut Vec<SlotTask>,
+        requeue: &mut dyn FnMut(Replacement),
     ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
@@ -868,7 +867,7 @@ impl Journal {
             let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
             expired(&rewritten.evicted, Expiry::AgentCap);
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
-            rewritten.requeue(&format!("{agent}/{file}"), tasks);
+            requeue(rewritten.replacement(&format!("{agent}/{file}")));
             if rewritten.survivors == 0 {
                 remove(path);
             }

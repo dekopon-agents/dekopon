@@ -257,7 +257,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     });
     let len = fs::metadata(&path).unwrap().len();
     journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
     let after: Vec<_> = projected.messages.iter().map(message_text).collect();
     assert_eq!(after, before);
@@ -337,13 +337,13 @@ fn an_evicted_record_leaves_no_side_lines() {
             .unwrap()
     );
     let path = journal.path(STEM);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(header_ids(&path), [evicted.0.get(), kept.0.get()]);
     assert!(!side_records(&path).contains(&swept.0.get()));
     assert!(side_records(&path).contains(&evicted.0.get()));
     let len = fs::metadata(&path).unwrap().len();
     journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(header_ids(&path), [kept.0.get()]);
     assert!(side_records(&path).is_empty());
     assert_eq!(recalled_pins(&journal), [Some(Rung::Native)]);
@@ -391,7 +391,7 @@ fn no_reader_decodes_a_body() {
         );
         ids.push(record);
     }
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     let bodies = |journal: &Journal| -> Vec<(RecordId, Vec<u8>)> {
         let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
         snapshot
@@ -411,7 +411,7 @@ fn no_reader_decodes_a_body() {
     assert_eq!(swept.len(), 3);
     let len = fs::metadata(journal.path(STEM)).unwrap().len();
     journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     let capped = bodies(&journal);
     assert_eq!(capped.as_slice(), &swept[1..]);
     drop(journal);
@@ -821,7 +821,7 @@ fn the_agent_cap_evicts_the_oldest_whole_record_across_conversations() {
     let limit = size(&first);
     let other_before = fs::read(journal.path(&other)).unwrap();
     journal.agent_bytes.insert("reviewer".to_owned(), limit);
-    journal.maintain(&first, now, 1);
+    journal.maintain(&first, now, 1, &mut |_| {});
     assert_eq!(users(&journal.path(&first)), ["middle", "new"]);
     assert!(!journal.path(&second).exists());
     assert_eq!(fs::read(journal.path(&other)).unwrap(), other_before);
@@ -866,7 +866,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
             .unwrap()
             .is_none()
     );
-    journal.maintain(&stem, now, 1);
+    journal.maintain(&stem, now, 1, &mut |_| {});
     let failures = capture.events_where(
         "dekopon_gatewayd",
         &[
@@ -924,7 +924,7 @@ fn a_file_untouched_past_the_retention_is_deleted() {
         .unwrap()
         .set_modified(now - RETENTION - Duration::from_secs(1))
         .unwrap();
-    journal.maintain(&fresh, now, 1);
+    journal.maintain(&fresh, now, 1, &mut |_| {});
     assert!(!journal.path(&stale).exists());
     assert_eq!(users(&journal.path(&fresh)), ["fresh"]);
     let expired = capture.events_where(
@@ -1005,7 +1005,7 @@ fn a_seal_is_private_and_only_maintain_sweeps_a_corrupt_or_oversized_one() {
         ));
         assert!(journal.seal_path(stem).exists());
     }
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert!(!journal.seal_path(&corrupt).exists());
     assert!(!journal.seal_path(&oversized).exists());
     assert!(journal.sealed(STEM, RETENTION).unwrap().is_some());
@@ -1038,10 +1038,10 @@ fn published_and_expired_records_name_their_ids_and_reason() {
     );
     let capped = append_user(&journal, STEM, now - Duration::from_secs(1), "capped");
     let kept = append_user(&journal, STEM, now, "kept");
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     let len = fs::metadata(journal.path(STEM)).unwrap().len();
     journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(header_ids(&journal.path(STEM)), [kept.0.get()]);
 
     let records = capture.records();

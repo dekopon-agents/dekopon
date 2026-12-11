@@ -1,7 +1,7 @@
 mod assets;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     ops::ControlFlow,
     sync::{
@@ -20,7 +20,7 @@ use dekopon_model::{
 };
 use dekopon_model_token_governor::{Call, Estimate, Metering, Outcome, Sizes, Tokens, Via};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, watch},
     task::{AbortHandle, Id, JoinSet},
 };
 use tracing::Instrument as _;
@@ -63,6 +63,62 @@ struct Queued {
     since: Instant,
 }
 
+pub(crate) struct Replacement {
+    pub stem: String,
+    pub invalidated: HashSet<RecordId>,
+    pub tasks: Vec<SlotTask>,
+}
+
+struct Queue {
+    waiting: parking_lot::Mutex<Waiting>,
+    ready: Notify,
+    capacity: usize,
+}
+
+#[derive(Default)]
+struct Waiting {
+    entries: VecDeque<Queued>,
+    closed: bool,
+}
+
+enum Push {
+    Accepted,
+    Full(Box<Queued>),
+    Closed,
+}
+
+impl Queue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            waiting: parking_lot::Mutex::default(),
+            ready: Notify::new(),
+            capacity,
+        })
+    }
+}
+
+struct Receiver(Arc<Queue>);
+
+impl Receiver {
+    async fn recv(&self) -> Queued {
+        loop {
+            let ready = self.0.ready.notified();
+            if let Some(queued) = self.0.waiting.lock().entries.pop_front() {
+                return queued;
+            }
+            ready.await;
+        }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        let mut waiting = self.0.waiting.lock();
+        waiting.closed = true;
+        waiting.entries.clear();
+    }
+}
+
 pub(crate) struct Resources {
     pub journal: Arc<Journal>,
     pub assets: Arc<AssetStore>,
@@ -88,7 +144,7 @@ pub(crate) struct Counts {
 
 #[derive(Clone)]
 pub(crate) struct Sender {
-    queue: mpsc::Sender<Queued>,
+    queue: Arc<Queue>,
     cancel: watch::Sender<bool>,
     journal: Arc<Journal>,
     pub counts: Arc<Counts>,
@@ -134,7 +190,7 @@ impl Drop for CancelOnDrop {
 }
 
 pub(crate) struct Dispatcher {
-    receiver: mpsc::Receiver<Queued>,
+    receiver: Receiver,
     sender: Sender,
     concurrency: NonZeroUsize,
 }
@@ -146,9 +202,10 @@ pub(crate) fn channel(
     queue: NonZeroUsize,
     concurrency: NonZeroUsize,
 ) -> (Sender, Dispatcher) {
-    let (tx, receiver) = mpsc::channel(queue.get());
+    let shared = Queue::new(queue.get());
+    let receiver = Receiver(Arc::clone(&shared));
     let sender = Sender {
-        queue: tx,
+        queue: shared,
         cancel: watch::channel(false).0,
         journal,
         counts,
@@ -225,47 +282,123 @@ impl Sender {
             Subject::Asset(_) => return,
             Subject::Record => {}
         }
-        match self.queue.try_send(Queued {
+        match self.push(Queued {
             task,
             since: Instant::now(),
         }) {
-            Ok(()) => {
-                self.counts.enqueued.fetch_add(1, Ordering::Relaxed);
+            Push::Accepted | Push::Closed => {}
+            Push::Full(queued) => {
+                let sender = self.clone();
+                let trace =
+                    OffloadTrace::capture(Some(summarize_span(&queued.task, &queued.since)));
+                let _offloaded = offload(move || trace.in_scope(|| sender.overflow(&queued.task)))
+                    .await
+                    .inspect_err(|_failed| overflow_unpersisted());
             }
-            Err(mpsc::error::TrySendError::Full(queued)) => {
-                let journal = Arc::clone(&self.journal);
-                let counts = Arc::clone(&self.counts);
-                let span = summarize_span(&queued.task, &queued.since);
-                let trace = OffloadTrace::capture(Some(span));
-                let result = offload(move || {
-                    trace.in_scope(|| {
-                        let count = mark_later(
-                            &journal,
-                            &queued.task,
-                            None,
-                            SummaryFailure::Overflow,
-                            "summary queue is full",
-                        )?;
-                        counts.overflowed.fetch_add(count, Ordering::Relaxed);
-                        Ok::<_, JournalError>(())
-                    })
-                })
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    tracing::warn!(
-                        event = "gateway_memory_summary_write_failed",
-                        "could not persist summary overflow"
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
+
+    fn push(&self, queued: Queued) -> Push {
+        let mut waiting = self.queue.waiting.lock();
+        if waiting.closed {
+            return Push::Closed;
+        }
+        if waiting.entries.len() >= self.queue.capacity {
+            return Push::Full(Box::new(queued));
+        }
+        waiting.entries.push_back(queued);
+        drop(waiting);
+        self.queue.ready.notify_one();
+        self.counts.enqueued.fetch_add(1, Ordering::Relaxed);
+        Push::Accepted
+    }
+
+    // Obsolete entries leave before the replacements are admitted, so they never take the
+    // capacity the replacements need.
+    pub(crate) fn replace(&self, replacement: Replacement, overflowed: &mut Vec<SlotTask>) {
+        let Replacement {
+            stem,
+            invalidated,
+            tasks,
+        } = replacement;
+        let mut removed = Vec::new();
+        let mut admitted = 0;
+        {
+            let mut waiting = self.queue.waiting.lock();
+            if waiting.closed {
+                return;
+            }
+            waiting.entries.retain(|queued| {
+                let obsolete =
+                    queued.task.stem == stem && invalidated.contains(&queued.task.record);
+                if obsolete {
+                    removed.push(queued.task.clone());
+                }
+                !obsolete
+            });
+            for task in tasks {
+                if waiting.entries.len() < self.queue.capacity {
+                    waiting.entries.push_back(Queued {
+                        task,
+                        since: Instant::now(),
+                    });
+                    admitted += 1;
+                } else {
+                    overflowed.push(task);
+                }
+            }
+        }
+        removed.iter().for_each(|task| self.release(task));
+        if admitted > 0 {
+            self.queue.ready.notify_one();
+            self.counts.enqueued.fetch_add(admitted, Ordering::Relaxed);
+        }
+    }
+
+    // Blocking journal writes, run after the journal lock that produced `tasks` is released.
+    pub(crate) fn overflow_all(&self, tasks: Vec<SlotTask>) {
+        for task in tasks {
+            summarize_span(&task, &Instant::now()).in_scope(|| self.overflow(&task));
+        }
+    }
+
+    fn overflow(&self, task: &SlotTask) {
+        match mark_later(
+            &self.journal,
+            task,
+            None,
+            SummaryFailure::Overflow,
+            "summary queue is full",
+        ) {
+            Ok(count) => {
+                self.counts.overflowed.fetch_add(count, Ordering::Relaxed);
+            }
+            Err(_error) => overflow_unpersisted(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> Vec<SlotTask> {
+        self.queue
+            .waiting
+            .lock()
+            .entries
+            .iter()
+            .map(|queued| queued.task.clone())
+            .collect()
+    }
+}
+
+fn overflow_unpersisted() {
+    tracing::warn!(
+        event = "gateway_memory_summary_write_failed",
+        "could not persist summary overflow"
+    );
 }
 
 async fn dispatch(
     resources: Arc<Resources>,
-    mut receiver: mpsc::Receiver<Queued>,
+    receiver: Receiver,
     sender: Sender,
     concurrency: NonZeroUsize,
 ) {
@@ -331,7 +464,6 @@ async fn dispatch(
                 }
             }
             queued = receiver.recv(), if running.len() < concurrency.get() => {
-                let Some(queued) = queued else { break; };
                 let task = queued.task.clone();
                 let binding: Binding = Arc::default();
                 let span = summarize_span(&task, &queued.since);

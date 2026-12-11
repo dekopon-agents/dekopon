@@ -481,10 +481,9 @@ async fn a_panicked_summary_marks_its_later_parts() {
 async fn an_overflowed_part_marks_its_later_parts() {
     let (_dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (tx, _rx) = mpsc::channel(1);
     let sender = Sender {
         cancel: watch::channel(false).0,
-        queue: tx,
+        queue: Queue::new(1),
         journal: Arc::clone(&journal),
         counts: Arc::default(),
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
@@ -499,6 +498,99 @@ async fn an_overflowed_part_marks_its_later_parts() {
             .all(|slot| failed(slot, SummaryFailure::Overflow))
     );
     assert_eq!(sender.counts.overflowed.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn a_record_renumbered_while_its_task_waits_in_a_full_queue_is_still_summarized() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("reviewer/room-from", "reviewer/room-into");
+    let row = |id: u64, ts: Option<&str>, slot: Slot| {
+        let mut row = fixture();
+        row.id = RecordId(std::num::NonZeroU64::new(id).unwrap());
+        row.room_message = ts.map(|ts| crate::memory::record::RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        row.plan.as_mut().unwrap().parts.truncate(1);
+        row.summaries = vec![slot];
+        row
+    };
+    journal
+        .append_record(STEM, &row(1, None, Slot::Queued), Vec::new())
+        .unwrap();
+    journal
+        .append_record(
+            into,
+            &row(1, Some("1700000000.000020"), Slot::Queued),
+            Vec::new(),
+        )
+        .unwrap();
+    journal
+        .append_record(
+            from,
+            &row(
+                1,
+                Some("1700000000.000010"),
+                Slot::Generated("c".to_owned()),
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+    let gate = Gate::new();
+    let (resources, script) = resources(
+        Arc::clone(&journal),
+        [Action::Hold(Arc::clone(&gate)), Action::Text("a")],
+        true,
+    );
+    let mut owned = JoinSet::new();
+    let sender = spawn(resources, NonZeroUsize::MIN, NonZeroUsize::MIN, &mut owned);
+    sender.enqueue(task()).await;
+    gate.started.notified().await;
+    sender
+        .enqueue(SlotTask {
+            stem: into.to_owned(),
+            ..task()
+        })
+        .await;
+    let mut overflowed = Vec::new();
+
+    journal
+        .adopt(
+            from,
+            into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |replacement| sender.replace(replacement, &mut overflowed),
+        )
+        .unwrap();
+    sender.overflow_all(overflowed);
+
+    let summaries = |stem: &str| {
+        journal
+            .record_snapshot(stem, true)
+            .unwrap()
+            .unwrap()
+            .records
+            .iter()
+            .map(|head| (head.header.id.0.get(), head.header.summaries[0].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        summaries(into),
+        [(1, Slot::Generated("c".to_owned())), (2, Slot::Queued)]
+    );
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while summaries(into)[1].1 != Slot::Generated("a".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the renumbered record is summarized");
+    assert_eq!(summaries(STEM), [(1, Slot::Generated("held".to_owned()))]);
+    assert_eq!(script.calls.load(Ordering::Relaxed), 2);
+    owned.shutdown().await;
 }
 
 #[tokio::test]
@@ -1662,10 +1754,9 @@ async fn an_overflowed_part_logs_one_drop_per_later_part() {
     let (capture, _guard) = crate::tests::capture_spans();
     let (_dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (tx, _rx) = mpsc::channel(1);
     let sender = Sender {
         cancel: watch::channel(false).0,
-        queue: tx,
+        queue: Queue::new(1),
         journal: Arc::clone(&journal),
         counts: Arc::default(),
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),

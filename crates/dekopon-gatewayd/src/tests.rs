@@ -25686,7 +25686,7 @@ async fn recall_then_dispatch_records_exactly_one_follow_leave() {
     let (capture, _guard) = capture_spans();
     fixture
         .journal
-        .maintain(&"e".repeat(64), SystemTime::now(), 1);
+        .maintain(&"e".repeat(64), SystemTime::now(), 1, &mut |_| {});
     assert_eq!(
         fixture.table.ticket(&fixture.key, SystemTime::now()),
         crate::follow::FollowTicket::Lapsed

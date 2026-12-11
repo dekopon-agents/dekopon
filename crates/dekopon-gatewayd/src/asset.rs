@@ -3151,7 +3151,7 @@ pub(crate) mod retention_tests {
                 },
             )
             .unwrap();
-        journal.maintain(&stem, at, access.next_asset_id());
+        journal.maintain(&stem, at, access.next_asset_id(), &mut |_| {});
     }
 
     fn generated_row(store: &AssetStore, access: &AssetAccess) -> u64 {

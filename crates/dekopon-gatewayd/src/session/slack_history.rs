@@ -521,9 +521,15 @@ impl Lineage<'_> {
             return Some(journal::records::Adopted::default());
         };
         let forget_after = self.window.forget_after;
+        let summaries = runner.summaries.clone();
         // A stem copied before a later one fails stays copied, so its summaries queue either way.
         let copied = offload(move || {
-            let mut tasks = Vec::new();
+            let mut overflowed = Vec::new();
+            let mut requeue = |replacement| {
+                if let Some(summaries) = &summaries {
+                    summaries.replace(replacement, &mut overflowed);
+                }
+            };
             let copied = (|| {
                 let (mut total, mut corrupt) = (journal::records::Adopted::default(), 0_usize);
                 for (from, into) in pairs {
@@ -539,7 +545,7 @@ impl Lineage<'_> {
                                     .as_ref()
                                     .is_some_and(|room| messages.contains(&room.message_id))
                         },
-                        &mut tasks,
+                        &mut requeue,
                     );
                     let adopted = match adopted {
                         Ok(adopted) => adopted,
@@ -554,21 +560,19 @@ impl Lineage<'_> {
                 }
                 Ok((total, corrupt))
             })();
-            (copied, tasks)
+            if let Some(summaries) = &summaries {
+                summaries.overflow_all(overflowed);
+            }
+            copied
         })
         .await;
-        let (copied, tasks) = match copied {
+        let copied = match copied {
             Ok(copied) => copied,
             Err(source) => {
                 lineage_failed(dekopon_core::TaskOutcome::from(source).category());
                 return None;
             }
         };
-        if let Some(summaries) = &runner.summaries {
-            for task in tasks {
-                summaries.enqueue(task).await;
-            }
-        }
         match copied {
             Ok((adopted, corrupt)) => {
                 if corrupt > 0 {
