@@ -49,8 +49,7 @@ waits for the next repack rather than rewriting a record in place. A repack chan
 with a hot window of four or more turns the quarter of headroom means one never follows another. The
 memory notice before the history describes the route's replay and is the same on every turn. Notes
 about a turn's own memory sit just before its message and replay with that turn when it was recorded
-as sent and replays natively on OpenRouter; in a Slack room any later participant can receive them,
-whatever their grant.
+as sent and replays natively on OpenRouter.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
 models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job
@@ -58,8 +57,7 @@ notice, file list or natively shown fetched file, replays its instruction, messa
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. A Slack room keeps no reasoning, so a room
-turn with a tool step, or with forwarded text, replays in another shape and breaks that match.
+and that last request was not a retry without reasoning. This guarantee excludes Slack rooms.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -95,16 +93,16 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-A direct message's history is its sender's. Everyone in a group DM, channel or thread shares that
-conversation's one history, so one participant's earlier prompt and answer replay to all of them; a
-person who wants a private history DMs the agent. It is never cross-agent or cross-conversation
-memory.
+A direct message's history is its sender's. Channels and threads normally share one history
+across participants. History never crosses agents or conversations.
 
-`level` decides how a journal-recall Slack group DM splits that history. `thread`, the default,
-keeps one history per thread; a top-level post starts its own. `channel` shares one recall window
-across the group DM's threads, so one thread's turn can shift what every other thread's next request
-recalls and make that prefix ineligible for the provider's prompt cache. Other threads already keep
-one history each, and a `kind: [directMessage]` route refuses `level: channel` at load.
+**Slack room replay is suspended.** On journal routes, Slack group DMs and invited or followed
+private threads still record turns. The model gets the current message and live file list without
+prior room messages, tool results, summaries, moved history or journal tools. A follow-up may need
+to repeat a link or other context. Existing records remain subject to retention.
+
+For group DMs, `memory.level` still selects storage per thread (the default) or per channel.
+A direct-message route refuses `level: channel` at load.
 
 ## Durable memory
 

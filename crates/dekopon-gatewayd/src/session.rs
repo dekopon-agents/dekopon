@@ -3177,8 +3177,9 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
+    let memory_window = window.filter(|_| !room_journal);
     let mut moved_history = if message.is_slack_group_dm() && room_journal {
-        slack_history::visible_at_move(&recall, window, recalled_journal.as_ref()).await
+        slack_history::visible_at_move(&recall, memory_window, recalled_journal.as_ref()).await
     } else {
         None
     };
@@ -3624,10 +3625,9 @@ async fn session_turn(
     let memory_journal = runner
         .journal
         .as_ref()
-        .filter(|_| window.is_some())
+        .filter(|_| memory_window.is_some())
         .cloned();
     let memory_stem = journal_key.journal_stem();
-    let memory_window = window;
     let memory_seal = sealed.map(|seal| seal.at);
     let journal_age = runner
         .journal
@@ -3825,7 +3825,7 @@ async fn session_turn(
             if let Some((_, text)) = moved_history.take() {
                 prior.push(dekopon_model::model::ModelMessage::user(text));
             }
-            if prior.is_empty() && thread_reply && recalled_empty {
+            if !room_journal && prior.is_empty() && thread_reply && recalled_empty {
                 memory_facts.push(MemoryFact::ThreadWithoutMemory);
             }
             let journal_memory = knobs.is_some()
@@ -3833,13 +3833,13 @@ async fn session_turn(
                     RecallSource::Journal => true,
                     RecallSource::None | RecallSource::Platform => false,
                 });
-            if !prior.is_empty() || journal_memory {
+            if room_journal {
                 memory_facts.push(MemoryFact::Fidelity {
-                    source: if room_journal {
-                        ReplaySource::RoomJournal
-                    } else {
-                        replay_source
-                    },
+                    source: ReplaySource::RoomJournal,
+                });
+            } else if !prior.is_empty() || journal_memory {
+                memory_facts.push(MemoryFact::Fidelity {
+                    source: replay_source,
                 });
             }
             if room_journal && slack_group_dm {

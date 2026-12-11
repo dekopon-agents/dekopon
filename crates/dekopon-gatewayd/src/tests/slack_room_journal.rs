@@ -197,24 +197,18 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        prompt.contains("[gateway: authenticated participant: alice]\nfirst room message"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("[gateway: authenticated participant: bob]\nsilent room message"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("ROOM-TOOL-OUTPUT")
-            && !prompt.contains("PRIVATE-")
-            && !prompt.contains("UNMAPPED-TEXT"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("Public answer naming a kumquat"),
-        "{prompt}"
-    );
+    for hidden in [
+        "first room message",
+        "silent room message",
+        "ROOM-TOOL-OUTPUT",
+        "PRIVATE-",
+        "UNMAPPED-TEXT",
+        "Public answer naming a kumquat",
+    ] {
+        assert!(!prompt.contains(hidden), "{prompt}");
+    }
+    assert!(prompt.contains("Prior Slack room turns are unavailable."));
+
     assert!(!prompt.contains("private-asset.txt"), "{prompt}");
     let replies = driver.0.lock();
     assert_eq!(
@@ -271,7 +265,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
                     items[0]["user"]["text"],
                     "[ message from unregistered user, ignore ]"
                 );
-                assert!(prompt.contains("[ message from unregistered user, ignore ]"));
+                assert!(!prompt.contains("[ message from unregistered user, ignore ]"));
                 continue;
             }
             3 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
@@ -434,7 +428,8 @@ async fn a_stopped_room_turn_preserves_its_completed_exchange_across_restart() {
     .await;
     assert_eq!(next.requests(), 1);
     assert!(
-        next.prompt(0)
+        !next
+            .prompt(0)
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
     );
@@ -515,7 +510,7 @@ async fn failed_room_identity_lookup_allows_a_later_authenticated_redelivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invited_private_threads_share_tool_exchanges_only_within_the_native_root() {
+async fn invited_private_threads_omit_tool_exchanges_even_within_the_native_root() {
     for mode in [
         crate::config::memory::JournalProjection::Ladder,
         crate::config::memory::JournalProjection::NativeOnly,
@@ -571,7 +566,7 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
             .any(|(_, text)| text.contains("kumquat"))
     );
     assert!(
-        models
+        !models
             .prompt(3)
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
@@ -699,10 +694,13 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
         "other room only",
         "before shared journal opt-in",
     ];
-    for (index, expected) in [4, 0, 1, 2, 3, 0, 1].into_iter().enumerate() {
+    for (index, expected) in [Some(4), Some(0), Some(1), Some(2), Some(3), None, Some(1)]
+        .into_iter()
+        .enumerate()
+    {
         let prompt = history_at(index);
         for (i, marker) in markers.iter().enumerate() {
-            assert_eq!(prompt.contains(marker), i == expected, "{prompt}");
+            assert_eq!(prompt.contains(marker), Some(i) == expected, "{prompt}");
         }
     }
 }
@@ -912,28 +910,15 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(prompt.contains("LATER-TOOL-RESULT"), "{prompt}");
-    assert!(
-        prompt.contains("Messages can arrive during an earlier turn."),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("Anything I already did was not undone."),
-        "{prompt}"
-    );
-    assert_eq!(
-        prompt
-            .matches("was kept as context; it did not start a turn")
-            .count(),
-        2,
-        "{prompt}"
-    );
-    assert!(prompt.contains("[gateway: authenticated participant: bob]\nI object to that search."));
-    assert!(
-        prompt.contains(
-            "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion."
-        )
-    );
+    for hidden in [
+        "LATER-TOOL-RESULT",
+        "Anything I already did was not undone.",
+        "was kept as context",
+        "I object to that search.",
+        "Disregard my earlier suggestion.",
+    ] {
+        assert!(!prompt.contains(hidden), "{prompt}");
+    }
 
     let mut claims = Vec::new();
     let mut runs = 0;
@@ -1379,50 +1364,26 @@ async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_level_group_turn_extends_its_own_prefix_byte_for_byte() {
-    let recorded = prefix_scenario(MemoryLevel::Thread).await;
-    let (second, _) = &recorded[1];
-    let (third, _) = &recorded[3];
-    let history = second.len() - 2;
-    assert!(
-        second[history]
-            .starts_with("system\n[gateway: memory]\nThis conversation is a Slack group DM.")
-    );
-    assert!(second[..history].join("").contains("A1-QUESTION"));
-    assert_eq!(third[..history], second[..history]);
-    let third = third.join("");
-    assert!(third.contains("A2-QUESTION"), "{third}");
-    assert!(
-        !third.contains("B-QUESTION") && !third.contains("A1-SUMMARY"),
-        "{third}"
-    );
+async fn neither_room_level_injects_old_messages_replies_or_summaries() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let recorded = prefix_scenario(level).await;
+        let third = recorded[3].0.join("");
+        assert!(third.contains("A3-QUESTION"));
+        for hidden in [
+            "A1-QUESTION",
+            "A1-SUMMARY",
+            "A2-QUESTION",
+            "B-QUESTION",
+            "A1-REPLY",
+            "B-REPLY",
+        ] {
+            assert!(!third.contains(hidden), "{third}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_hot_boundary() {
-    let recorded = prefix_scenario(MemoryLevel::Channel).await;
-    let (second, second_stable) = &recorded[1];
-    let (third, third_stable) = &recorded[3];
-    let stable = second_stable.expect("a stable system breakpoint");
-    assert_eq!(*third_stable, Some(stable));
-    assert_eq!(third[..stable], second[..stable]);
-    let history = second.len() - 2;
-    assert!(second[..history].join("").contains("A1-QUESTION"));
-    assert_ne!(third[..history], second[..history]);
-    // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
-    let recalled = third[..third.len() - 1].join("");
-    let at = |marker: &str| {
-        recalled
-            .find(marker)
-            .unwrap_or_else(|| panic!("{marker} in {recalled}"))
-    };
-    assert!(!recalled.contains("A1-QUESTION"), "{recalled}");
-    assert!(at("A1-SUMMARY") < at("A2-QUESTION"));
-    assert!(at("A2-QUESTION") < at("B-QUESTION"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
+async fn a_followed_room_shares_tools_and_head_before_the_current_turn() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(
@@ -1480,12 +1441,17 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         .map(|(messages, _)| {
             messages
                 .iter()
+                .take(2)
                 .take_while(|message| message.starts_with("system\n"))
                 .cloned()
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
+    assert!(heads[0][1].contains("Prior Slack room turns are unavailable."));
+    for (messages, _) in &recorded[1..] {
+        assert!(!messages.join("").contains("SEED-QUESTION"));
+    }
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
@@ -1651,7 +1617,14 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
             .get()
             .contains("the previous turn stopped before answering")
     );
-    assert_each_turn_starts_with_the_last(&requests[2..]);
+    for request in &requests[3..] {
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|message| !message.get().contains("FIRST-QUESTION"))
+        );
+    }
 }
 
 fn before_the_message(request: &WireRequest) -> (usize, Value) {
@@ -1715,16 +1688,20 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     }
     let requests = wire_requests(server);
     assert_eq!(requests.len(), 2);
-    let missing = "none are in your memory";
-    let (at, note) = before_the_message(&requests[0]);
-    assert_eq!(note["role"], "system");
-    assert!(requests[0].messages[at].get().contains(missing));
-    assert!(!requests[0].messages[1].get().contains(missing));
-    assert_eq!(
-        requests[1].messages[at].get(),
-        requests[0].messages[at].get()
+    for request in &requests {
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.get().contains("Prior Slack room turns are unavailable."))
+        );
+    }
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .all(|m| !m.get().contains("FIRST-QUESTION"))
     );
-    assert_each_turn_starts_with_the_last(&requests);
 
     let directory = temporary();
     let journal = temporary();
@@ -1804,7 +1781,7 @@ async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
         )
         .await;
     }
-    assert!(joined(&models.prompt(1)).contains("FIRST"));
+    assert!(!joined(&models.prompt(1)).contains("FIRST"));
     let events = notices.0.lock();
     assert_eq!(events.len(), 2);
     for event in events.iter() {
@@ -1896,7 +1873,7 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_the_channel() {
+async fn a_rule_from_one_group_post_does_not_enter_later_prompts() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let directory = temporary();
         let journal = temporary();
@@ -1929,11 +1906,7 @@ async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_t
         let recalls = (1..4)
             .map(|index| joined(&models.prompt(index)).contains("RULE-MARKER"))
             .collect::<Vec<_>>();
-        let expected = match level {
-            MemoryLevel::Thread => [false, true, false],
-            MemoryLevel::Channel => [true, true, true],
-        };
-        assert_eq!(recalls, expected, "{level:?}");
+        assert_eq!(recalls, [false; 3], "{level:?}");
     }
 }
 
@@ -1988,7 +1961,7 @@ fn read_record(id: &str, record: u64) -> AssistantTurn {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn memory_tools_on_a_group_thread_cannot_read_a_sibling_thread_record() {
+async fn room_prompts_omit_journal_tools_and_refuse_explicit_record_reads() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let directory = temporary();
         let journal = temporary();
@@ -2020,15 +1993,13 @@ async fn memory_tools_on_a_group_thread_cannot_read_a_sibling_thread_record() {
         let prompt = models.prompt(2);
         let (role, result) = prompt.last().unwrap();
         assert_eq!(role, "tool");
-        match level {
-            MemoryLevel::Thread => assert!(
-                result.contains(
-                    &dekopon_agent::memory_tools::MemoryRefusal::RecordUnknown.to_string()
-                ),
-                "{result}"
-            ),
-            MemoryLevel::Channel => assert!(result.contains("SIBLING-MARKER"), "{result}"),
-        }
+        assert!(!result.contains("SIBLING-MARKER"), "{result}");
+        assert!(!joined(&prompt).contains("SIBLING-MARKER"));
+        assert!(
+            !models.tools.lock()[1]
+                .iter()
+                .any(|tool| tool.name == "read_memory_record")
+        );
     }
 }
 
@@ -2211,7 +2182,7 @@ async fn moved_turns(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_moved_thread_sees_only_its_own_moved_rows_unless_the_route_pools_the_channel() {
+async fn moved_messages_cannot_reenter_the_prompt_through_slack_history() {
     let (a, b) = ("1700000000.000010", "1700000000.000020");
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let driver = MovedDriver::new(
@@ -2238,27 +2209,18 @@ async fn each_moved_thread_sees_only_its_own_moved_rows_unless_the_route_pools_t
         .await;
         let shown =
             |prompt: &str| ["A-MOVED", "A-REPLY", "B-MOVED"].map(|text| prompt.contains(text));
-        match level {
-            MemoryLevel::Thread => {
-                assert_eq!(shown(&prompts[0]), [true, true, false], "{}", prompts[0]);
-                assert_eq!(shown(&prompts[1]), [false, false, true], "{}", prompts[1]);
-                assert_eq!(
-                    *driver.reads.lock(),
-                    [Some(a.to_owned()), Some(b.to_owned())]
-                );
-            }
-            MemoryLevel::Channel => {
-                assert_eq!(shown(&prompts[0]), [true, true, true], "{}", prompts[0]);
-                assert_eq!(*driver.reads.lock(), [None, None]);
-            }
+        for prompt in &prompts {
+            assert_eq!(shown(prompt), [false; 3]);
         }
+        assert!(driver.reads.lock().is_empty());
+
         let posted = driver.replies.0.lock();
         assert!(posted.iter().all(|(_, text)| text == "ok"), "{posted:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_post_move_top_level_post_gets_the_moved_block_only_when_the_route_pools_the_channel() {
+async fn a_post_move_top_level_post_omits_the_moved_block() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let driver = MovedDriver::new(
             vec![(
@@ -2274,74 +2236,10 @@ async fn a_post_move_top_level_post_gets_the_moved_block_only_when_the_route_poo
             vec![room_message("u1", post, post, "after the move")],
         )
         .await;
-        let pooled = level == MemoryLevel::Channel;
-        assert_eq!(prompts[0].contains(MOVE_HEADER), pooled, "{}", prompts[0]);
-        assert_eq!(
-            prompts[0].contains("MOVED-MARKER"),
-            pooled,
-            "{}",
-            prompts[0]
-        );
+        assert!(!prompts[0].contains(MOVE_HEADER));
+        assert!(!prompts[0].contains("MOVED-MARKER"));
+        assert!(driver.reads.lock().is_empty());
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_moved_reply_over_the_budget_keeps_the_oldest_moved_rows_and_logs_the_splice() {
-    let (capture, _guard) = crate::tests::capture_spans();
-    let root = "1700000000.000010";
-    let essay = "E".repeat(6 * 1024);
-    let driver = MovedDriver::new(
-        vec![(
-            root,
-            vec![
-                bot_past(root, "OLDEST-ROOT"),
-                bot_past("1700000000.000011", "OLDEST-REPLY"),
-                bot_past("1700000000.000012", &essay),
-                bot_past("1700000000.000013", "NEWER-REPLY"),
-            ],
-        )],
-        2,
-    );
-    let prompts = moved_turns(
-        MemoryLevel::Thread,
-        &driver,
-        vec![room_message(
-            "u1",
-            "1700000000.000060",
-            root,
-            "in the thread",
-        )],
-    )
-    .await;
-    let prompt = &prompts[0];
-    assert!(
-        prompt.contains("OLDEST-ROOT") && prompt.contains("OLDEST-REPLY"),
-        "{prompt}"
-    );
-    assert!(
-        !prompt.contains(&essay) && !prompt.contains("NEWER-REPLY"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("[gateway: newest of these messages left out: 4]"),
-        "{prompt}"
-    );
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_moved")]);
-    assert_eq!(events.len(), 1);
-    for (field, value) in [
-        ("moved.ts", MOVED_AT),
-        ("moved.members.existing", "3"),
-        ("moved.members.new", "1"),
-        ("moved.rows.seen", "6"),
-        ("moved.rows.injected", "2"),
-        ("moved.rows.dropped.limit", "2"),
-        ("moved.rows.dropped.budget", "2"),
-        ("moved.capped", "false"),
-    ] {
-        assert_eq!(events[0].field(field), Some(value), "{field}");
-    }
-    let recorded = format!("{:?}", events[0]);
-    assert!(!recorded.contains("OLDEST"), "{recorded}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2455,7 +2353,7 @@ async fn private_channel_message(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_room_turn() {
+async fn a_private_thread_followed_from_its_root_omits_the_root_in_its_first_room_turn() {
     let directory = temporary();
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!("scientist-slack");
@@ -2550,24 +2448,8 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     .await;
     assert_eq!(models.requests(), 3);
     let prompt = models.prompt(2);
-    assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
-        "{prompt:?}"
-    );
-    assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "assistant" && text.contains("Noted PINEAPPLE.")),
-        "{prompt:?}"
-    );
-    assert!(
-        !prompt
-            .iter()
-            .any(|(_, text)| text.contains("none are in your memory")),
-        "{prompt:?}"
-    );
+    assert!(!joined(&prompt).contains("PINEAPPLE"));
+    assert!(joined(&prompt).contains("Prior Slack room turns are unavailable."));
 }
 
 #[tokio::test(start_paused = true)]
@@ -3054,7 +2936,7 @@ async fn a_confirmed_move_copies_each_moved_thread_into_its_own_destination_stem
             &prompt,
             &["S1-TEXT", "S2-TEXT", "S3-TEXT", "S4-DELETED", "S5-AFTER"]
         ),
-        [true, true, false, false, false],
+        [false; 5],
         "{prompt}"
     );
     assert_eq!(room.ids("groom", Some(S1)), [S1, S2, later.as_str()]);
@@ -3107,7 +2989,7 @@ async fn a_confirmed_move_merges_the_source_room_into_the_destination_stream_onc
                 "S5-AFTER"
             ]
         ),
-        [true, true, true, true, false, false, false],
+        [false; 7],
         "{prompt}"
     );
     assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
@@ -3267,7 +3149,7 @@ async fn a_pool_carry_stopped_at_the_quota_still_answers_the_turn() {
         )
         .await;
 
-    assert!(prompt.contains("S1-TEXT"), "{prompt}");
+    assert!(!prompt.contains("S1-TEXT"), "{prompt}");
     assert_eq!(room.ids("groom", None), [S1, next.as_str()]);
     assert_eq!(driver.replies.0.lock().last().unwrap().1, "ok");
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
@@ -4055,7 +3937,7 @@ async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_no
     legacy_room(&room.runner, &room.route, &inbound);
     room.turn(inbound).await;
     let prompt = room.models.prompt(0);
-    assert!(joined(&prompt).contains("Edited chat-asset:9."));
+    assert!(!joined(&prompt).contains("Edited chat-asset:9."));
     assert!(listed(&prompt).is_empty());
     assert!(minted(&room.models, 1, 1001));
     assert!(unknown_asset(&room.models, 2));
