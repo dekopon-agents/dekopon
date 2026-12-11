@@ -22,7 +22,7 @@ models:
 
 routes:
   - transport: github
-    conversation: {kind: [thread], container: acme, ids: [acme.widget]}
+    conversation: {kind: [channel], container: acme, ids: [acme.widget]}
     githubEvents: [pull_request]
     agent: starter
     memory: {mode: oneShot}

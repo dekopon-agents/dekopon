@@ -36,7 +36,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 pub use conversation::{
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem,
+    ConversationMatchProblem, RouteKind,
 };
 use conversation::{
     bounded_scope_part, canonical_meta_decimal, canonical_positive_service_decimal,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::transport::github::GithubTransport;
-use dekopon_broker_protocol::{BrokerRequest, ResponseEnvelope, Trigger};
+use dekopon_broker_protocol::{BrokerRequest, ResponseEnvelope, RouteKind, Trigger};
 use dekopon_test_support::{BrokerFixture, CaptureLayer};
 use tracing_subscriber::prelude::*;
 
@@ -27,7 +27,7 @@ fn github_route() -> crate::routes::BoundRoute {
     crate::routes::BoundRoute {
         transport: "github".into(),
         conversation: ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![ConversationKind::Thread]),
+            kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
             container: Some("owner".into()),
             ids: Some(vec!["owner.repo".into()]),
         },

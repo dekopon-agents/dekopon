@@ -79,7 +79,7 @@ async fn fixture_with_subscriptions(
     doc["routes"][0]["transport"] = json!("github");
     doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
     doc["routes"][0]["conversation"] =
-        json!({"kind":["thread"],"container":"owner","ids":["owner.repo"]});
+        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
     doc["routes"][0]["githubEvents"] = json!([
         "pull_request",
         "workflow_run",
@@ -91,7 +91,7 @@ async fn fixture_with_subscriptions(
     if !anchors.is_empty() {
         doc["sessions"]["wakes"] = json!({});
         doc["transports"].as_array_mut().unwrap().push(json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"}));
-        doc["routes"].as_array_mut().unwrap().push(json!({"transport":"scientist-slack","agent":"reviewer","conversation":{"kind":["thread"]},"memory":{"mode":"oneShot"}}));
+        doc["routes"].as_array_mut().unwrap().push(json!({"transport":"scientist-slack","agent":"reviewer","conversation":{"kind":["channel"]},"memory":{"mode":"oneShot"}}));
     }
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());

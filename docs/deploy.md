@@ -31,7 +31,7 @@ deadlines. It defaults to 330,000 ms and is capped at `minWatchIntervalMs`.
 Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
 and [Slack trigger](../examples/slack/message-trigger.md) examples when replacing route switches.
 Cedar owns actions. Automatic transport indicators only change presentation. Slack conversation IDs
-select the parent channel, and matching its threads also requires the thread kind.
+select the parent channel, and a route's conversation carries its threads.
 
 ## Files
 

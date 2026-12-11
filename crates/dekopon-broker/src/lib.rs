@@ -52,7 +52,7 @@ pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatMemorySurface, ChatScopeClaim, ChatTransportKind,
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
     ConversationMatchProblem, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity,
-    InvocationRequest, Trigger,
+    InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
     AuthorizationError, ChatSlot, ChatSlotValues, DecisionReference, EffectKind, Evidence,

@@ -146,7 +146,7 @@ def configure(root, slack_endpoint, port):
         }],
         "routes": [{
             "transport": "slack",
-            "conversation": {"kind": ["channel", "thread"], "container": TEAM, "ids": [CHANNEL.lower()]},
+            "conversation": {"kind": "any", "container": TEAM, "ids": [CHANNEL.lower()]},
             "agent": "fixture", "model": "stub",
             "limits": {"maxSteps": 4, "maxCapabilityCalls": 1, "maxDurationMs": 30000},
             "memory": {"mode": "persistent", "recall": "journal", "summaries": "off"},
