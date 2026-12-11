@@ -850,6 +850,7 @@ async fn participant_calls_in_one_exported_turn_have_distinct_invocations_and_de
         answer("done"),
     ]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let owner = Arc::clone(&runner.thread_owner);
     let driver = Arc::new(RecordingDriver::default());
     let mut route = shared_route();
     route.limits.max_steps = 6;
@@ -874,6 +875,7 @@ async fn participant_calls_in_one_exported_turn_have_distinct_invocations_and_de
     .await;
     models.release();
     finish(task).await;
+    owner.drain().await;
     stop.send(()).unwrap();
     finish(broker_task).await;
     provider.force_flush().unwrap();

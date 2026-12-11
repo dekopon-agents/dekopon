@@ -229,7 +229,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         );
         let mut bound = route(model_config());
         bound.transport = "scientist-slack".into();
-        run_session(running, bound, subscription_wake(), transport.driver()).await;
+        run_settled(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), 0);
         assert!(http.calls().is_empty());
         let records = capture.events_where("dekopon_gatewayd", &[("event", event)]);

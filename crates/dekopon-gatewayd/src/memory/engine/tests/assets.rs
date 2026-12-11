@@ -476,6 +476,7 @@ async fn asset_parts_never_take_more_than_half_the_queue() {
     }
     assert_eq!(sender.counts.overflowed.load(Ordering::Relaxed), 0);
     let (resources, script) = world.resources((0..26).map(|_| Action::Text("done")));
+    let owner = Arc::clone(&resources.thread_owner);
     let mut owned = JoinSet::new();
     dispatcher.start(
         resources.current,
@@ -485,11 +486,13 @@ async fn asset_parts_never_take_more_than_half_the_queue() {
         &mut owned,
     );
     idle(&sender).await;
+    owner.drain().await;
     for _ in 0..6 {
         world.sweep(&sender);
         other.sweep(&sender);
         assert!(sender.in_flight.lock().len() <= 4);
         idle(&sender).await;
+        owner.drain().await;
     }
     assert_eq!(sender.counts.asset_enqueued.load(Ordering::Relaxed), 24);
     assert!(sender.counts.asset_deferred.load(Ordering::Relaxed) > 0);
