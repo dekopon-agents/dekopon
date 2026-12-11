@@ -3323,7 +3323,7 @@ fn record_fates() -> (Fates, tracing::subscriber::DefaultGuard) {
 }
 
 #[derive(Default)]
-struct MarkingDriver(Mutex<Vec<String>>, Option<Fates>);
+struct MarkingDriver(Mutex<Vec<String>>, Option<Fates>, bool);
 
 impl MarkingDriver {
     fn log(&self) -> Vec<String> {
@@ -3391,6 +3391,11 @@ impl crate::transport::KeptMark for MarkingDriver {
             fates.0.lock().sequence.push(mark.clone());
         }
         self.0.lock().push(mark);
+        if self.2 {
+            return Err(TransportError::Service {
+                code: "ratelimited".to_owned(),
+            });
+        }
         Ok(())
     }
 }
@@ -3812,7 +3817,7 @@ async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow
             crate::config::SeenReaction::On,
         ),
     );
-    let driver = Arc::new(MarkingDriver(Mutex::default(), Some(fates.clone())));
+    let driver = Arc::new(MarkingDriver(Mutex::default(), Some(fates.clone()), false));
     let (kept, successor, addressed) = (
         "1700000001.000001",
         "1700000001.000002",
@@ -3945,57 +3950,209 @@ fn admit_on(
     )
 }
 
-#[test]
-fn a_memory_level_reload_queues_a_group_dm_behind_the_other_scope_until_it_drains() {
+fn reload_routes() -> (crate::routes::BoundRoute, crate::routes::BoundRoute) {
     let native = crate::config::LivenessMode::Native;
     let off = crate::config::SeenReaction::Off;
-    let thread = followed_route(MemoryLevel::Thread, native, off);
-    let channel = followed_route(MemoryLevel::Channel, native, off);
-    let (queued, other) = ("1700000001.000001", "1700000002.000001");
-    for (before, after) in [(&thread, &channel), (&channel, &thread)] {
-        let gate = SessionGate::new(4);
-        let crate::session::Admit::Admitted(holder, _, _) = admit_on(
-            &gate,
-            before,
-            room_message("u1", THREAD_ONE, THREAD_ONE, "first"),
-        ) else {
-            panic!("the first message runs");
-        };
-        assert!(matches!(
-            admit_on(
-                &gate,
-                before,
-                room_message("u1", queued, THREAD_ONE, "queued")
-            ),
-            crate::session::Admit::Queued
-        ));
-        assert!(matches!(
-            admit_on(
-                &gate,
-                after,
-                room_message("u2", other, other, "other thread")
-            ),
-            crate::session::Admit::Queued
-        ));
-        let resolve = |_: &InboundMessage, _: &crate::routes::BoundRoute| Some(after.clone());
-        let (holder, next) = holder.next_or_release_resolving(resolve).unwrap();
-        assert_eq!(next.message.message_id.native_id(), Some(queued));
-        let scope = match after.memory.window().map(|window| window.level) {
-            Some(MemoryLevel::Channel) => crate::transport::slack::group_scope(
-                next.message.conversation.container.as_deref().unwrap(),
-                &next.message.conversation.id,
-            ),
-            Some(MemoryLevel::Thread) | None => next.message.conversation.key(),
-        };
-        assert_eq!(
-            gate.turn_ids_for_test(&(next.message.transport.clone(), scope)),
-            [queued],
-            "the dequeued turn runs under its new scope"
-        );
-        let (holder, next) = holder.next_or_release_resolving(resolve).unwrap();
-        assert_eq!(next.message.message_id.native_id(), Some(other));
-        assert!(holder.next_or_release_resolving(resolve).is_none());
+    (
+        followed_route(MemoryLevel::Thread, native, off),
+        followed_route(MemoryLevel::Channel, native, off),
+    )
+}
+
+fn drain_ids(
+    holder: crate::session::SessionAdmission,
+    route: &crate::routes::BoundRoute,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut holder = Some(holder);
+    while let Some((next, followup)) = holder
+        .take()
+        .and_then(|held| held.next_or_release_resolving(|_, _| Some(route.clone())))
+    {
+        ids.push(followup.message.message_id.native_id().unwrap().to_owned());
+        holder = Some(next);
     }
+    ids
+}
+
+#[test]
+fn a_channel_to_thread_reload_drains_the_room_queue_before_any_thread_overtakes_it() {
+    let (thread, channel) = reload_routes();
+    let gate = SessionGate::new(4);
+    let (thread_two, a, b, e, f) = (
+        "1700000002.000001",
+        "1700000002.000002",
+        "1700000001.000002",
+        "1700000001.000003",
+        "1700000003.000001",
+    );
+    let crate::session::Admit::Admitted(room, _, _) = admit_on(
+        &gate,
+        &channel,
+        room_message("u1", THREAD_ONE, THREAD_ONE, "m0"),
+    ) else {
+        panic!("the room turn runs");
+    };
+    for message in [
+        room_message("u2", a, thread_two, "a"),
+        room_message("u1", b, THREAD_ONE, "b"),
+    ] {
+        assert!(matches!(
+            admit_on(&gate, &channel, message),
+            crate::session::Admit::Queued
+        ));
+    }
+    let (room, next) = room
+        .next_or_release_resolving(|_, _| Some(thread.clone()))
+        .unwrap();
+    assert_eq!(next.message.message_id.native_id(), Some(a));
+    assert_eq!(
+        gate.turn_ids_for_test(&(
+            next.message.transport.clone(),
+            next.message.conversation.key()
+        )),
+        [a],
+        "the dequeued turn runs under its thread scope"
+    );
+    for message in [
+        room_message("u1", e, THREAD_ONE, "e"),
+        room_message("u3", f, f, "f"),
+    ] {
+        assert!(
+            matches!(
+                admit_on(&gate, &thread, message),
+                crate::session::Admit::Queued
+            ),
+            "a fresh thread message waits behind the room's older work"
+        );
+    }
+    assert_eq!(drain_ids(room, &thread), [b, e, f]);
+    assert!(matches!(
+        admit_on(
+            &gate,
+            &thread,
+            room_message("u1", "1700000009.000001", THREAD_ONE, "g")
+        ),
+        crate::session::Admit::Admitted(..)
+    ));
+}
+
+#[test]
+fn a_thread_to_channel_reload_moves_older_thread_work_ahead_of_newer_room_work() {
+    let (thread, channel) = reload_routes();
+    let gate = SessionGate::new(4);
+    let thread_two = "1700000002.000001";
+    let (y1, y2, s) = (
+        "1700000001.000002",
+        "1700000002.000002",
+        "1700000002.000003",
+    );
+    let crate::session::Admit::Admitted(first, _, _) = admit_on(
+        &gate,
+        &thread,
+        room_message("u1", THREAD_ONE, THREAD_ONE, "m1"),
+    ) else {
+        panic!("thread one runs");
+    };
+    let crate::session::Admit::Admitted(second, _, _) = admit_on(
+        &gate,
+        &thread,
+        room_message("u2", thread_two, thread_two, "m2"),
+    ) else {
+        panic!("thread two runs beside it");
+    };
+    for message in [
+        room_message("u1", y1, THREAD_ONE, "y1"),
+        room_message("u4", y2, thread_two, "y2"),
+    ] {
+        assert!(matches!(
+            admit_on(&gate, &thread, message),
+            crate::session::Admit::Queued
+        ));
+    }
+    let parked = room_message("u2", s, thread_two, "s");
+    let stop = crate::transport::CancelRequest {
+        transport: parked.transport.clone(),
+        conversation_id: parked.conversation.key(),
+        subject: parked.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    };
+    assert!(matches!(
+        admit_on(&gate, &channel, parked.clone()),
+        crate::session::Admit::Queued
+    ));
+    assert!(
+        gate.enrich(Box::new(room_message("u2", s, thread_two, "late")))
+            .is_ok(),
+        "a late forward finds the parked message"
+    );
+    assert!(gate.cancel(&stop).dropped, "stop finds the parked message");
+    assert!(matches!(
+        admit_on(&gate, &channel, parked),
+        crate::session::Admit::Queued
+    ));
+    let (first, next) = first
+        .next_or_release_resolving(|_, _| Some(channel.clone()))
+        .unwrap();
+    assert_eq!(next.message.message_id.native_id(), Some(y1));
+    assert!(
+        second
+            .next_or_release_resolving(|_, _| Some(channel.clone()))
+            .is_none(),
+        "thread two's queued work moves to the room holder"
+    );
+    assert_eq!(drain_ids(first, &channel), [y2, s]);
+}
+
+#[test]
+fn a_reload_transfer_into_a_full_room_is_refused_and_the_room_stays_capped() {
+    let (_fates, _guard) = record_fates();
+    let (thread, channel) = reload_routes();
+    let gate = SessionGate::new(4);
+    let thread_two = "1700000002.000001";
+    let crate::session::Admit::Admitted(first, _, _) = admit_on(
+        &gate,
+        &thread,
+        room_message("u1", THREAD_ONE, THREAD_ONE, "m1"),
+    ) else {
+        panic!("thread one runs");
+    };
+    let crate::session::Admit::Admitted(second, _, _) = admit_on(
+        &gate,
+        &thread,
+        room_message("u2", thread_two, thread_two, "m2"),
+    ) else {
+        panic!("thread two runs");
+    };
+    assert!(matches!(
+        admit_on(
+            &gate,
+            &thread,
+            room_message("u2", "1700000002.000002", thread_two, "y2")
+        ),
+        crate::session::Admit::Queued
+    ));
+    for index in 0..100 {
+        let id = format!("1700000005.{index:06}");
+        assert!(matches!(
+            admit_on(&gate, &channel, room_message("u3", &id, &id, "fill")),
+            crate::session::Admit::Queued
+        ));
+    }
+    assert!(matches!(
+        admit_on(
+            &gate,
+            &channel,
+            room_message("u3", "1700000006.000001", "1700000006.000001", "over")
+        ),
+        crate::session::Admit::Full(..)
+    ));
+    assert!(
+        second
+            .next_or_release_resolving(|_, _| Some(channel.clone()))
+            .is_none()
+    );
+    assert_eq!(drain_ids(first, &channel).len(), 100);
 }
 
 #[test]
@@ -4038,4 +4195,53 @@ fn a_late_forward_finds_its_group_dm_message_under_either_admission_scope() {
         gate.enrich(Box::new(room_message("u1", THREAD_ONE, THREAD_ONE, "late")))
             .is_ok()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kept_mark_is_attempted_once_even_when_slack_rate_limits() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        (0..8).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let models = ModelScript::new([answer("First answer."), answer("Carrying answer.")]);
+    let (parked, unblock) = ParkFirstCall::new(&models);
+    let room = FollowedRoom::new(
+        broker,
+        Arc::new(Arc::clone(&parked)),
+        journal.path(),
+        followed_route(
+            MemoryLevel::Thread,
+            crate::config::LivenessMode::Native,
+            crate::config::SeenReaction::On,
+        ),
+    );
+    let driver = Arc::new(MarkingDriver(Mutex::default(), None, true));
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn(room.run(first, &driver));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
+    let kept: Vec<String> = (1..=6)
+        .map(|index| format!("1700000001.{index:06}"))
+        .collect();
+    for id in &kept {
+        room.run(room.ambient("u1", id, THREAD_ONE, id, true), &driver)
+            .await;
+    }
+    room.run(
+        room.ambient("u1", "1700000001.000007", THREAD_ONE, "carrier", false),
+        &driver,
+    )
+    .await;
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut marked = driver.marks("kept:");
+    marked.sort();
+    assert_eq!(marked, kept);
 }

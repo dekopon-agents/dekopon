@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -128,34 +128,86 @@ fn admission_key(route: &BoundRoute, message: &InboundMessage) -> AdmissionKey {
     }
 }
 
-// A memory-level reload leaves holders under the other scope; work joins them until they drain, so
-// one group DM never runs a room-scope turn beside a thread-scope one.
+// A scope whose pending work waits in another scope's holder after a memory-level reload. Locked
+// only while `in_flight` is held.
+type Aliases = BTreeMap<AdmissionKey, AdmissionKey>;
+
+fn owner_key(
+    entries: &BTreeMap<AdmissionKey, Holder>,
+    aliases: &Aliases,
+    key: &AdmissionKey,
+) -> Option<AdmissionKey> {
+    if entries.contains_key(key) {
+        return Some(key.clone());
+    }
+    aliases.get(key).cloned()
+}
+
+// After a memory-level reload, a group DM's work stays with the holders that already own any of
+// its scopes until they drain, so each thread's messages run in admission order and no two
+// room-scope turns run at once.
 fn holding_key(
     entries: &BTreeMap<AdmissionKey, Holder>,
-    key: AdmissionKey,
+    aliases: &Aliases,
+    key: &AdmissionKey,
     message: &InboundMessage,
-) -> AdmissionKey {
-    if entries.contains_key(&key) || !message.is_slack_group_dm() {
-        return key;
+) -> Option<AdmissionKey> {
+    if let Some(owner) = owner_key(entries, aliases, key) {
+        return Some(owner);
+    }
+    if !message.is_slack_group_dm() {
+        return None;
     }
     let room = room_admission_key(message);
-    if key != room {
-        return if entries.contains_key(&room) {
-            room
-        } else {
-            key
-        };
+    if *key != room {
+        return owner_key(entries, aliases, &room);
     }
     let prefix = format!("{}:", message.conversation.id);
+    let threads = |(transport, scope): &&AdmissionKey| {
+        *transport == message.transport && scope.starts_with(&prefix)
+    };
+    let start = (message.transport.clone(), prefix.clone());
     entries
-        .range((message.transport.clone(), prefix.clone())..)
+        .range(start.clone()..)
         .map(|(held, _)| held)
-        .take_while(|(transport, scope)| {
-            *transport == message.transport && scope.starts_with(&prefix)
-        })
-        .next()
+        .take_while(threads)
+        .find(|held| matches!(entries.get(*held), Some(Holder::Session(_))))
         .cloned()
-        .unwrap_or(key)
+        .or_else(|| {
+            aliases
+                .range(start..)
+                .take_while(|(scope, _)| threads(scope))
+                .map(|(_, owner)| owner.clone())
+                .next()
+        })
+}
+
+fn rekey(
+    entries: &mut BTreeMap<AdmissionKey, Holder>,
+    aliases: &mut Aliases,
+    from: &AdmissionKey,
+    to: &AdmissionKey,
+) {
+    let Some(holder) = entries.remove(from) else {
+        return;
+    };
+    for owner in aliases.values_mut() {
+        if owner == from {
+            owner.clone_from(to);
+        }
+    }
+    aliases.remove(to);
+    aliases.insert(from.clone(), to.clone());
+    entries.insert(to.clone(), holder);
+}
+
+fn release(
+    entries: &mut BTreeMap<AdmissionKey, Holder>,
+    aliases: &mut Aliases,
+    key: &AdmissionKey,
+) {
+    entries.remove(key);
+    aliases.retain(|_, owner| owner != key);
 }
 
 fn room_admission_key(message: &InboundMessage) -> AdmissionKey {
@@ -479,6 +531,8 @@ pub(crate) struct SessionGate {
     permits: Arc<Capacity>,
     refusals: Arc<Capacity>,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
+    aliases: Arc<Mutex<Aliases>>,
+    admitted: Arc<AtomicU64>,
 }
 
 struct Capacity {
@@ -559,6 +613,7 @@ struct Running {
     steers: VecDeque<Queued>,
     follow_ups: VecDeque<FollowUp>,
     turn: VecDeque<TurnId>,
+    due_marks: Vec<crate::transport::LivenessTarget>,
 }
 
 struct TurnId {
@@ -677,6 +732,7 @@ impl Running {
             steers: VecDeque::new(),
             follow_ups: VecDeque::new(),
             turn: turn_ids(message),
+            due_marks: Vec::new(),
         }
     }
 }
@@ -689,18 +745,25 @@ enum FollowUpKind {
 
 pub(crate) struct FollowUp {
     kind: FollowUpKind,
+    seq: u64,
     pub route: BoundRoute,
     pub message: InboundMessage,
     pub receipts: Dispositions,
+    kept: Vec<crate::transport::LivenessTarget>,
 }
 
 impl FollowUp {
-    fn route_lost(mut self) {
+    fn settle(mut self, outcome: MessageOutcome) -> Vec<crate::transport::LivenessTarget> {
         for receipt in receipts_or_arrival(&self.receipts.spans, &self.message) {
-            crate::collection::disposition(receipt, MessageOutcome::RouteLost.label());
+            crate::collection::disposition(receipt, outcome.label());
         }
         self.receipts.spans.clear();
+        self.kept
     }
+}
+
+fn depth(running: &Running) -> usize {
+    running.steers.len() + running.follow_ups.len() + running.authorizing
 }
 
 fn receipts_or_arrival<'a>(
@@ -840,6 +903,8 @@ impl SessionGate {
             permits: Arc::new(Capacity::new(max_concurrent)),
             refusals: Arc::new(Capacity::new(max_concurrent)),
             in_flight: Arc::default(),
+            aliases: Arc::default(),
+            admitted: Arc::default(),
         }
     }
 
@@ -859,13 +924,24 @@ impl SessionGate {
         mut receipts: Dispositions,
     ) -> Admit {
         let mut entries = self.in_flight.lock();
-        let key = holding_key(&entries, admission_key(route, &message), &message);
+        let mut aliases = self.aliases.lock();
+        let scope = admission_key(route, &message);
+        let key = match holding_key(&entries, &aliases, &scope, &message) {
+            Some(owner) => {
+                if owner != scope {
+                    aliases.entry(scope).or_insert_with(|| owner.clone());
+                }
+                owner
+            }
+            None => scope,
+        };
+        drop(aliases);
         if let Some(holder) = entries.get_mut(&key) {
             let Holder::Session(running) = holder else {
                 record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
                 return Admit::Saturated(message, receipts);
             };
-            let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
+            let depth = depth(running);
             if let MessageId::Github(incoming) = &mut message.message_id
                 && let Some(tail) = running.follow_ups.back_mut()
                 && let MessageId::Github(batch) = &mut tail.message.message_id
@@ -875,7 +951,7 @@ impl SessionGate {
                 record_admission(&tail.message, "queued", depth, None);
                 return Admit::Queued;
             }
-            if depth == MAILBOX_CAPACITY {
+            if depth >= MAILBOX_CAPACITY {
                 record_admission(
                     &message,
                     MessageOutcome::Busy.label(),
@@ -945,9 +1021,11 @@ impl SessionGate {
             };
             running.follow_ups.push_back(FollowUp {
                 kind,
+                seq: self.admitted.fetch_add(1, Ordering::Relaxed),
                 route: route.clone(),
                 message,
                 receipts,
+                kept: Vec::new(),
             });
             return Admit::Queued;
         }
@@ -965,6 +1043,7 @@ impl SessionGate {
                 _permit: permit,
                 key,
                 in_flight: Arc::clone(&self.in_flight),
+                aliases: Arc::clone(&self.aliases),
                 cancellation,
                 route: Box::new(route.clone()),
             },
@@ -1016,8 +1095,13 @@ impl SessionGate {
         let mut entries = self.in_flight.lock();
         let thread = (late.transport.clone(), late.conversation.key());
         let room = late.is_slack_group_dm().then(|| room_admission_key(&late));
+        let mut owners: Vec<AdmissionKey> = std::iter::once(thread)
+            .chain(room)
+            .filter_map(|key| owner_key(&entries, &self.aliases.lock(), &key))
+            .collect();
+        owners.dedup();
         let mut late = late;
-        for key in std::iter::once(thread).chain(room) {
+        for key in owners {
             let Some(Holder::Session(running)) = entries.get_mut(&key) else {
                 continue;
             };
@@ -1107,10 +1191,19 @@ impl SessionGate {
                 Some(crate::transport::slack::group_scope(team, room))
             });
         let mut entries = self.in_flight.lock();
-        for conversation_id in std::iter::once(request.conversation_id.clone()).chain(group) {
-            let Some(Holder::Session(running)) =
-                entries.get_mut(&(request.transport.clone(), conversation_id))
-            else {
+        let mut owners: Vec<AdmissionKey> = std::iter::once(request.conversation_id.clone())
+            .chain(group)
+            .filter_map(|scope| {
+                owner_key(
+                    &entries,
+                    &self.aliases.lock(),
+                    &(request.transport.clone(), scope),
+                )
+            })
+            .collect();
+        owners.dedup();
+        for key in owners {
+            let Some(Holder::Session(running)) = entries.get_mut(&key) else {
                 continue;
             };
             let stop = running.stop_native(request, scope);
@@ -1192,6 +1285,7 @@ impl Running {
             }
             keep
         });
+        let mut stopped_marks = Vec::new();
         self.follow_ups.retain_mut(|followup| {
             let keep = !accepts(&followup.message)
                 || followup.message.subject.name().canonical() != request.subject
@@ -1201,9 +1295,11 @@ impl Running {
                     crate::collection::disposition(receipt, "stopped");
                 }
                 followup.receipts.spans.clear();
+                stopped_marks.append(&mut followup.kept);
             }
             keep
         });
+        self.due_marks.append(&mut stopped_marks);
         let own_root = scope.includes(
             self.received_at.into_std(),
             self.follow_invitation.is_some(),
@@ -1283,53 +1379,44 @@ struct TurnStart {
     calls: Option<TurnCalls>,
 }
 
-const KEPT_MARKS_HELD: usize = MAILBOX_CAPACITY;
 const KEPT_MARKS_IN_FLIGHT: usize = 4;
-const KEPT_MARK_DEADLINE: Duration = Duration::from_secs(2);
 
-// A message kept as context is marked once, when the turn that carries it starts or when the queue
-// moves on without one.
+// The queued acknowledgement is a liveness indicator, so the indicator mode gates it; the kept mark
+// is a disposition, so only `seen` does.
+fn acknowledges_queued(route: &BoundRoute, kind: ConversationKind) -> bool {
+    route.indicators.get(&kind).is_some_and(|resolved| {
+        resolved.settings.mode == crate::config::LivenessMode::Native
+            && resolved.settings.seen == SeenReaction::On
+    })
+}
+
+fn marks_kept(route: &BoundRoute, kind: ConversationKind) -> bool {
+    route
+        .indicators
+        .get(&kind)
+        .is_some_and(|resolved| resolved.settings.seen == SeenReaction::On)
+}
+
+// Marks owed by context-only messages travel with their successor's follow-up and are sent when
+// that successor's turn starts or when it resolves without one.
 #[derive(Default)]
 struct KeptMarks(Vec<crate::transport::LivenessTarget>);
 
 impl KeptMarks {
-    async fn keep(
-        &mut self,
-        driver: &dyn ChatDriver,
-        route: &BoundRoute,
-        message: &InboundMessage,
-    ) {
-        if route
-            .indicators
-            .get(&message.conversation.kind)
-            .is_some_and(|resolved| resolved.settings.seen == SeenReaction::On)
-            && let Some(target) = &message.liveness
-        {
-            self.0.push(target.clone());
-        }
-        if self.0.len() >= KEPT_MARKS_HELD {
-            self.mark(driver, route).await;
-        }
-    }
-
     async fn mark(&mut self, driver: &dyn ChatDriver, route: &BoundRoute) {
         let targets = std::mem::take(&mut self.0);
         let Some(mark) = driver.kept_mark().filter(|_| !targets.is_empty()) else {
             return;
         };
         futures_util::stream::iter(targets)
-            .map(|target| async move {
-                tokio::time::timeout(KEPT_MARK_DEADLINE, mark.kept(&target)).await
-            })
+            .map(|target| async move { crate::progress::bounded(mark.kept(&target)).await })
             .buffer_unordered(KEPT_MARKS_IN_FLIGHT)
-            .take_while(|attempt| {
-                let throttled = matches!(attempt, Ok(Err(TransportError::Service { code })) if code == "ratelimited");
-                if let Ok(Err(error)) = attempt {
-                    tracing::debug!(event = "gateway_kept_mark_failed", transport = %route.transport, error = %error, "gateway.kept.mark.failed");
+            .for_each(|attempt| {
+                if let Err(cause) = attempt {
+                    tracing::debug!(event = "gateway_kept_mark_failed", transport = %route.transport, error = cause, "gateway.kept.mark.failed");
                 }
-                std::future::ready(!throttled)
+                std::future::ready(())
             })
-            .for_each(|_| std::future::ready(()))
             .await;
     }
 }
@@ -1345,6 +1432,7 @@ pub(crate) struct SessionAdmission {
     _permit: OwnedSemaphorePermit,
     key: AdmissionKey,
     in_flight: Arc<Mutex<BTreeMap<AdmissionKey, Holder>>>,
+    aliases: Arc<Mutex<Aliases>>,
     cancellation: SessionCancellation,
     route: Box<BoundRoute>,
 }
@@ -1360,6 +1448,18 @@ impl SessionAdmission {
         self.cancellation.clone()
     }
 
+    fn carry(&self, marks: Vec<crate::transport::LivenessTarget>) {
+        if marks.is_empty() {
+            return;
+        }
+        if let Some(Holder::Session(running)) = self.in_flight.lock().get_mut(&self.key) {
+            match running.follow_ups.front_mut() {
+                Some(successor) => successor.kept.extend(marks),
+                None => running.due_marks.extend(marks),
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn next_or_release(self) -> Option<(Self, FollowUp)> {
         self.next_or_release_resolving(|_, queued| Some(queued.clone()))
@@ -1370,21 +1470,24 @@ impl SessionAdmission {
         self,
         resolve: impl Fn(&InboundMessage, &BoundRoute) -> Option<BoundRoute>,
     ) -> Option<(Self, FollowUp)> {
-        self.next_or_release_with(&|message, queued| {
-            resolve(message, queued).map(|route| (route, ()))
-        })
+        self.next_or_release_with(
+            &|message, queued| resolve(message, queued).map(|route| (route, ())),
+            &mut Vec::new(),
+        )
         .map(|resolved| (resolved.admission, resolved.followup))
     }
 
     fn next_or_release_with<T>(
         mut self,
         resolve: &impl Fn(&InboundMessage, &BoundRoute) -> Option<(BoundRoute, T)>,
+        due: &mut Vec<crate::transport::LivenessTarget>,
     ) -> Option<ResolvedFollowUp<T>> {
         let next = {
             let mut entries = self.in_flight.lock();
             let Some(Holder::Session(running)) = entries.get_mut(&self.key) else {
                 return None;
             };
+            due.append(&mut running.due_marks);
             // Fold before changing subject: leftover steers must never drain into another sender's run.
             let mut requests = VecDeque::with_capacity(running.steers.len());
             for queued in running.steers.drain(..) {
@@ -1411,6 +1514,8 @@ impl SessionAdmission {
                 }
                 leftovers.push(FollowUp {
                     kind: FollowUpKind::Turn,
+                    seq: 0,
+                    kept: Vec::new(),
                     route: (*self.route).clone(),
                     receipts: crate::collection::Dispositions::new(message.constituents.clone()),
                     message,
@@ -1425,7 +1530,7 @@ impl SessionAdmission {
                     break;
                 };
                 let Some((route, evidence)) = resolve(&next.message, &next.route) else {
-                    next.route_lost();
+                    due.append(&mut next.settle(MessageOutcome::RouteLost));
                     continue;
                 };
                 let eligible = match &next.message.message_id {
@@ -1434,28 +1539,40 @@ impl SessionAdmission {
                     MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
                 };
                 if !eligible {
-                    next.route_lost();
+                    due.append(&mut next.settle(MessageOutcome::RouteLost));
                     continue;
                 }
                 let effective = admission_key(&route, &next.message);
                 if effective != self.key {
-                    match entries.get_mut(&effective) {
-                        Some(Holder::Session(holder)) => {
+                    let mut aliases = self.aliases.lock();
+                    match owner_key(&entries, &aliases, &effective) {
+                        Some(owner) if owner != self.key => {
                             next.route = route;
-                            holder.follow_ups.push_back(next);
+                            match entries.get_mut(&owner) {
+                                Some(Holder::Session(holder))
+                                    if depth(holder) < MAILBOX_CAPACITY =>
+                                {
+                                    let at = holder
+                                        .follow_ups
+                                        .iter()
+                                        .position(|queued| queued.seq > next.seq)
+                                        .unwrap_or(holder.follow_ups.len());
+                                    holder.follow_ups.insert(at, next);
+                                }
+                                Some(Holder::Session(_) | Holder::Probe) | None => {
+                                    due.append(&mut next.settle(MessageOutcome::Busy));
+                                }
+                            }
                             continue;
                         }
-                        Some(Holder::Probe) => {}
-                        None => {
-                            if let Some(holder) = entries.remove(&self.key) {
-                                entries.insert(effective.clone(), holder);
-                            }
+                        Some(_) | None => {
+                            rekey(&mut entries, &mut aliases, &self.key, &effective);
                             self.key = effective;
                         }
                     }
                 }
                 let Some(Holder::Session(running)) = entries.get_mut(&self.key) else {
-                    next.route_lost();
+                    due.append(&mut next.settle(MessageOutcome::RouteLost));
                     break;
                 };
                 if !independent_follow_thread(&route, &next.message) && folds_in(&next.message) {
@@ -1464,6 +1581,7 @@ impl SessionAdmission {
                         folds_in(&queued.message) && queued.message.subject == next.message.subject
                     }) {
                         next.receipts.absorb(&mut same.receipts);
+                        next.kept.append(&mut same.kept);
                         grouped.push(same.message);
                     }
                     if !grouped.is_empty() {
@@ -1497,7 +1615,7 @@ impl SessionAdmission {
                 break;
             }
             if found.is_none() {
-                entries.remove(&self.key);
+                release(&mut entries, &mut self.aliases.lock(), &self.key);
             }
             found
         };
@@ -1540,7 +1658,7 @@ impl Drop for SessionAdmission {
         if matches!(entries.get(&self.key), Some(Holder::Session(running))
             if Arc::ptr_eq(&running.cancellation.state, &self.cancellation.state))
         {
-            entries.remove(&self.key);
+            release(&mut entries, &mut self.aliases.lock(), &self.key);
         }
     }
 }
@@ -2302,18 +2420,30 @@ pub(crate) fn run_session_serving(
     let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
     async move {
         let mut held_by = dekopon_telemetry::span_trace_context(&span);
-        let mut kept = KeptMarks::default();
-        let mut admission = execute(&runner, &route, admitting, &driver, (&serving, &mut kept))
-            .instrument(span)
-            .await;
-        while let Some(resolved) =
-            admission.and_then(|admission| admission.next_or_release_with(&resolve))
-        {
-            let ResolvedFollowUp {
+        let mut admission = execute(
+            &runner,
+            &route,
+            admitting,
+            &driver,
+            (&serving, &mut KeptMarks::default()),
+        )
+        .instrument(span)
+        .await;
+        let mut due = Vec::new();
+        while let Some(current) = admission {
+            let resolved = current.next_or_release_with(&resolve, &mut due);
+            KeptMarks(std::mem::take(&mut due))
+                .mark(driver.as_ref(), &route)
+                .await;
+            let Some(ResolvedFollowUp {
                 admission: next,
-                followup,
+                mut followup,
                 evidence: serving,
-            } = resolved;
+            }) = resolved
+            else {
+                break;
+            };
+            let mut kept = KeptMarks(std::mem::take(&mut followup.kept));
             let span = message_span(&followup.route, &followup.message, &followup.receipts);
             if let Some(parts) = held_by {
                 dekopon_telemetry::link_remote(&span, parts);
@@ -2332,7 +2462,6 @@ pub(crate) fn run_session_serving(
                 .await,
             );
         }
-        kept.mark(driver.as_ref(), &route).await;
         drop(route);
         runner.models.retire();
     }
@@ -2468,10 +2597,8 @@ async fn acknowledge_steer(
     route: &BoundRoute,
     kind: dekopon_broker_protocol::ConversationKind,
 ) {
-    if route.indicators.get(&kind).is_some_and(|resolved| {
-        resolved.settings.mode == crate::config::LivenessMode::Native
-            && resolved.settings.seen == SeenReaction::On
-    }) && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
+    if acknowledges_queued(route, kind)
+        && let (Some(ack), Some(target)) = (driver.steer_ack(), target)
         && let Err(error) = crate::progress::bounded(ack.seen(target)).await
     {
         tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = %error, "gateway.steer.ack.failed");
@@ -2536,10 +2663,28 @@ async fn run_admitted(
         .settle(crate::wake::DeliveryDisposition::Handled)
         .await;
     receipts.finish(outcome);
-    if outcome == MessageOutcome::ContextOnly {
-        kept.keep(driver.as_ref(), route, &message).await;
-    } else {
-        kept.mark(driver.as_ref(), route).await;
+    match outcome {
+        MessageOutcome::ContextOnly => {
+            if marks_kept(route, message.conversation.kind)
+                && let Some(target) = &message.liveness
+            {
+                kept.0.push(target.clone());
+            }
+            admission.carry(std::mem::take(&mut kept.0));
+        }
+        MessageOutcome::Answered
+        | MessageOutcome::Declined
+        | MessageOutcome::Refused
+        | MessageOutcome::Failed
+        | MessageOutcome::ReplyFailed
+        | MessageOutcome::Cancelled
+        | MessageOutcome::Sealed
+        | MessageOutcome::Unauthorized
+        | MessageOutcome::FollowInactive
+        | MessageOutcome::Steered
+        | MessageOutcome::Queued
+        | MessageOutcome::Busy
+        | MessageOutcome::RouteLost => kept.mark(driver.as_ref(), route).await,
     }
     crate::memory::generation::drain(runner, deferred).await;
     admission
