@@ -13,6 +13,7 @@ use dekopon_model::model::ModelKey;
 use serde::{Deserialize, Serialize};
 
 use super::{Journal, JournalError};
+use crate::memory::engine::Replacement;
 use crate::memory::record::{
     ArrivedAsset, AssetRow, AssetSideLine, ChoiceLine, GrantDigest, PinLine, RecordId, RoomMessage,
     Slot, SlotLine, Subject, SummaryError, SummaryFailure, SummaryPlan, TurnId, TurnRecord,
@@ -561,6 +562,7 @@ impl Journal {
         scan(file, strict, wanted).map(Some)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_slot(&self, stem: &str, line: SlotLine) -> Result<bool, JournalError> {
         self.write_record_side(stem, line.record, None, None, &SummaryLine { s: line })
     }
@@ -593,6 +595,25 @@ impl Journal {
             Some((line.subject, line.part)),
             &SummaryLine { s: line },
         )
+    }
+
+    pub(crate) fn while_current<R>(
+        &self,
+        stem: &str,
+        record: RecordId,
+        turn: TurnId,
+        then: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _lock = self.lock.lock();
+        let replaced = match self.record_lookup(stem, record) {
+            Ok(Some(snapshot)) => !snapshot
+                .records
+                .first()
+                .is_some_and(|head| head.header.id == record && head.header.turn == turn),
+            Ok(None) => true,
+            Err(_unread) => false,
+        };
+        (!replaced).then(then)
     }
 
     pub(crate) fn write_pin(&self, stem: &str, line: PinLine) -> Result<bool, JournalError> {
@@ -644,21 +665,243 @@ impl Journal {
         keep: impl FnMut(&Header) -> bool,
     ) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
-        rewrite_path(&self.path(stem), keep)
+        rewrite_path(&self.path(stem), keep).map(|_rewritten| ())
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Adopted {
+    pub copied: usize,
+    pub skipped: usize,
+}
+
+impl Journal {
+    pub(crate) fn adopt(
+        &self,
+        from: &str,
+        into: &str,
+        forget_after: std::time::Duration,
+        mut take: impl FnMut(&Header) -> bool,
+        requeue: &mut dyn FnMut(Replacement),
+    ) -> Result<Adopted, JournalError> {
+        let _lock = self.lock.lock();
+        let mut adopted = Adopted::default();
+        let mut requeued = Vec::new();
+        let mut moved = std::collections::HashSet::new();
+        let open = |path: &std::path::Path| match File::open(path) {
+            Ok(file) => scan(file, false, None).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(JournalError::from(error)),
+        };
+        let Some(source) = open(&self.path(from))? else {
+            return Ok(adopted);
+        };
+        let sealed_ms = self
+            .read_seal(from, forget_after)?
+            .map(|seal| super::millis(seal.at));
+        let path = self.path(into);
+        let held = match open(&path) {
+            Err(JournalError::Corrupt) => {
+                super::reset_file(&path);
+                None
+            }
+            held => held?,
+        };
+        let held_rows = held.iter().flat_map(|snapshot| {
+            snapshot
+                .records
+                .iter()
+                .map(move |head| (&snapshot.file, head))
+        });
+        let known = held_rows
+            .clone()
+            .filter_map(|(_, head)| head.header.room_message.as_ref())
+            .map(|room| room.message_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let mut rows = held_rows.collect::<Vec<_>>();
+        for head in &source.records {
+            if head
+                .header
+                .room_message
+                .as_ref()
+                .is_some_and(|room| !known.contains(room.message_id.as_str()))
+                && sealed_ms.is_none_or(|seal| head.header.at_ms > seal)
+                && take(&head.header)
+            {
+                rows.push((&source.file, head));
+                adopted.copied += 1;
+            } else {
+                adopted.skipped += 1;
+            }
+        }
+        if adopted.copied == 0 {
+            return Ok(adopted);
+        }
+        // Room records carry no assets; their side lines name record ids this renumbering moves.
+        if rows
+            .iter()
+            .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
+        {
+            return Err(JournalError::Corrupt);
+        }
+        rows.sort_by_cached_key(|(_, head)| {
+            head.header
+                .room_message
+                .as_ref()
+                .map(|room| room.message_id.clone())
+        });
+        let first = held
+            .as_ref()
+            .and_then(|snapshot| snapshot.records.first())
+            .map_or(NonZeroU64::MIN, |head| head.header.id.0);
+        let temporary = path.with_extension("tmp");
+        let result = (|| -> Result<(), JournalError> {
+            if let Some(parent) = path.parent() {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            let mut out = io::BufWriter::with_capacity(
+                BUFFER,
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&temporary)?,
+            );
+            for (index, (file, head)) in rows.iter().enumerate() {
+                let id = first
+                    .checked_add(index as u64)
+                    .ok_or(JournalError::Corrupt)?;
+                let mut header = head.header.clone();
+                header.id = RecordId(id);
+                header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
+                let carried = std::ptr::eq(*file, &source.file);
+                let renumbered = carried || header.id != head.header.id;
+                if renumbered {
+                    header.summaries.iter_mut().for_each(Slot::requeue);
+                }
+                if !carried && renumbered {
+                    moved.insert(head.header.id);
+                }
+                let mut body = SliceReader {
+                    file,
+                    offset: head.body_at,
+                    left: header.body_len,
+                };
+                if io::copy(&mut body, &mut out)? != header.body_len {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                }
+                serde_json::to_writer(&mut out, &HeaderLine { h: &header }).map_err(corrupt)?;
+                out.write_all(b"\n")?;
+                if let Some(part) = header
+                    .summaries
+                    .iter()
+                    .position(Slot::is_pending)
+                    .filter(|_| renumbered)
+                {
+                    requeued.push(crate::memory::engine::SlotTask {
+                        stem: into.to_owned(),
+                        record: header.id,
+                        turn: header.turn,
+                        part: NonZeroU8::new(u8::try_from(part + 1).unwrap_or(u8::MAX))
+                            .unwrap_or(NonZeroU8::MIN),
+                        subject: Subject::Record,
+                        access: None,
+                    });
+                }
+            }
+            out.into_inner()
+                .map_err(io::IntoInnerError::into_error)?
+                .sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _removed = std::fs::remove_file(&temporary);
+        }
+        result?;
+        requeue(Replacement {
+            stem: into.to_owned(),
+            invalidated: moved,
+            tasks: requeued,
+        });
+        if let Some((agent, _)) = into.split_once('/') {
+            self.enforce_agent_cap(agent, requeue)?;
+        }
+        Ok(adopted)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Rewritten {
+    pub evicted: Vec<RecordId>,
+    pub moved: Vec<RecordId>,
+    pub requeued: Vec<(RecordId, TurnId, NonZeroU8)>,
+    pub survivors: usize,
+}
+
+impl Rewritten {
+    pub(super) fn replacement(&self, stem: &str) -> Replacement {
+        Replacement {
+            stem: stem.to_owned(),
+            invalidated: self.evicted.iter().chain(&self.moved).copied().collect(),
+            tasks: self
+                .requeued
+                .iter()
+                .map(|&(record, turn, part)| crate::memory::engine::SlotTask {
+                    stem: stem.to_owned(),
+                    record,
+                    turn,
+                    part,
+                    subject: Subject::Record,
+                    access: None,
+                })
+                .collect(),
+        }
+    }
+}
+
+// A record dropped from the middle moves every older survivor up one id, so ids stay contiguous
+// and the next record's id is unchanged.
 pub(super) fn rewrite_path(
     path: &std::path::Path,
     mut keep: impl FnMut(&Header) -> bool,
-) -> Result<(), JournalError> {
+) -> Result<Rewritten, JournalError> {
     {
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Rewritten::default());
+            }
             Err(error) => return Err(error.into()),
         };
         let snapshot = scan(file, true, None)?;
+        let kept = snapshot
+            .records
+            .iter()
+            .map(|head| keep(&head.header))
+            .collect::<Vec<_>>();
+        let mut rewritten = Rewritten {
+            evicted: snapshot
+                .records
+                .iter()
+                .zip(&kept)
+                .filter(|(_, kept)| !**kept)
+                .map(|(head, _)| head.header.id)
+                .collect(),
+            moved: Vec::new(),
+            requeued: Vec::new(),
+            survivors: kept.iter().filter(|kept| **kept).count(),
+        };
+        let last = snapshot
+            .records
+            .last()
+            .map_or(NonZeroU64::MIN, |head| head.header.id.0);
+        let mut newer = rewritten.survivors as u64;
         let path = path.to_path_buf();
         let temporary = path.with_extension("tmp");
         match std::fs::remove_file(&temporary) {
@@ -672,9 +915,15 @@ pub(super) fn rewrite_path(
                 .write(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            for mut head in snapshot.records {
-                if !keep(&head.header) {
+            for (mut head, kept) in snapshot.records.into_iter().zip(kept) {
+                if !kept {
                     continue;
+                }
+                newer -= 1;
+                let id = NonZeroU64::new(last.get() - newer).ok_or(JournalError::Corrupt)?;
+                if id != head.header.id.0 {
+                    rewritten.moved.push(head.header.id);
+                    renumber(&mut head, RecordId(id), &mut rewritten.requeued)?;
                 }
                 let mut body = SliceReader {
                     file: &snapshot.file,
@@ -706,8 +955,54 @@ pub(super) fn rewrite_path(
         if result.is_err() {
             let _removed = std::fs::remove_file(temporary);
         }
-        result
+        result.map(|()| rewritten)
     }
+}
+
+// A summary in flight under the old id is refused at write-back, so its slot is queued afresh:
+// record slots by a returned task, asset slots by the next turn's asset sweep.
+fn renumber(
+    head: &mut Head,
+    id: RecordId,
+    requeued: &mut Vec<(RecordId, TurnId, NonZeroU8)>,
+) -> Result<(), JournalError> {
+    head.header.id = id;
+    head.header.next_record_id = id.0.checked_add(1).ok_or(JournalError::Corrupt)?;
+    head.header.summaries.iter_mut().for_each(Slot::requeue);
+    if let Some(part) = head.header.summaries.iter().position(Slot::is_pending) {
+        requeued.push((
+            id,
+            head.header.turn,
+            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
+                .ok_or(JournalError::Corrupt)?,
+        ));
+    }
+    head.raw_asset_lines = head
+        .asset_lines
+        .iter()
+        .map(|line| {
+            let mut bytes = match line {
+                AssetSideLine::Slot(line) => {
+                    let mut line = SlotLine {
+                        record: id,
+                        ..line.clone()
+                    };
+                    line.slot.requeue();
+                    serde_json::to_vec(&SummaryLine { s: line })
+                }
+                AssetSideLine::Pin(line) => serde_json::to_vec(&PinEnvelope {
+                    p: PinLine {
+                        record: id,
+                        ..line.clone()
+                    },
+                }),
+            }
+            .map_err(corrupt)?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        })
+        .collect::<Result<_, JournalError>>()?;
+    Ok(())
 }
 
 fn validate_header(header: &Header, body_len: u64) -> Result<(), JournalError> {
@@ -876,45 +1171,6 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
 
 pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError> {
     scan(File::open(path)?, true, None)
-}
-
-pub(crate) fn first_header(path: &std::path::Path) -> Result<Option<Header>, JournalError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut reader = BufReader::with_capacity(BUFFER, file);
-    let mut tag = [0; 5];
-    match reader.read_exact(&mut tag) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    if &tag != b"{\"b\":" {
-        return Err(JournalError::Corrupt);
-    }
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(None);
-        }
-        if let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
-            reader.consume(index + 1);
-            break;
-        }
-        let len = buffer.len();
-        reader.consume(len);
-    }
-    let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
-        return Ok(None);
-    }
-    if !line.starts_with(b"{\"h\":") {
-        return Err(JournalError::Corrupt);
-    }
-    Ok(Some(decode_line::<HeaderLine>(&line)?.h))
 }
 
 #[derive(Clone, Debug)]
@@ -1352,6 +1608,8 @@ mod boot_io;
 #[cfg(test)]
 pub(crate) mod tests;
 
+const LOADING_MARKER: &str = "loading.marker";
+
 #[derive(Default)]
 pub(crate) struct Boot {
     pub reset: u32,
@@ -1375,11 +1633,19 @@ impl Journal {
         Ok((journal, boot))
     }
 
+    #[cfg(test)]
     pub(crate) fn load_summary_tasks(&self, queue: NonZeroUsize) -> Result<Boot, JournalError> {
+        let mut boot = self.recover_crashed_load()?;
+        self.load_files(queue, &mut boot)?;
+        Ok(boot)
+    }
+
+    // A file whose load crashed the last boot goes before any rewrite reads it again.
+    pub(super) fn recover_crashed_load(&self) -> Result<Boot, JournalError> {
         use std::fs;
         let _lock = self.lock.lock();
         let mut boot = Boot::default();
-        let marker = self.dir.join("loading.marker");
+        let marker = self.dir.join(LOADING_MARKER);
         if marker.exists() {
             if fs::metadata(&marker)?.len() <= 4096 {
                 let previous = fs::read_to_string(&marker)?;
@@ -1394,6 +1660,17 @@ impl Journal {
             }
             fs::remove_file(&marker)?;
         }
+        Ok(boot)
+    }
+
+    pub(super) fn load_files(
+        &self,
+        queue: NonZeroUsize,
+        boot: &mut Boot,
+    ) -> Result<(), JournalError> {
+        use std::fs;
+        let _lock = self.lock.lock();
+        let marker = self.dir.join(LOADING_MARKER);
         let mut agents = fs::read_dir(&self.dir)?.collect::<Result<Vec<_>, _>>()?;
         agents.sort_by_key(std::fs::DirEntry::file_name);
         for agent in agents {
@@ -1435,7 +1712,7 @@ impl Journal {
                     .map_err(JournalError::from)
                     .and_then(|()| self.record_snapshot(&stem, true));
                 let booted = match loaded {
-                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, &mut boot),
+                    Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot),
                     Ok(None) => Ok(()),
                     Err(JournalError::Corrupt) => {
                         fs::remove_file(&path)?;
@@ -1451,7 +1728,7 @@ impl Journal {
                 fs::remove_file(&marker)?;
             }
         }
-        Ok(boot)
+        Ok(())
     }
 }
 
@@ -1538,6 +1815,7 @@ fn boot_record(
             boot.tasks.push(crate::memory::engine::SlotTask {
                 stem: stem.to_owned(),
                 record: head.header.id,
+                turn: head.header.turn,
                 part,
                 subject: Subject::Record,
                 access: None,

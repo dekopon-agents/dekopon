@@ -1,7 +1,7 @@
 mod assets;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     ops::ControlFlow,
     sync::{
@@ -20,7 +20,7 @@ use dekopon_model::{
 };
 use dekopon_model_token_governor::{Call, Estimate, Metering, Outcome, Sizes, Tokens, Via};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, watch},
     task::{AbortHandle, Id, JoinSet},
 };
 use tracing::Instrument as _;
@@ -42,6 +42,7 @@ use crate::{
 pub(crate) struct SlotTask {
     pub stem: String,
     pub record: RecordId,
+    pub turn: TurnId,
     pub part: NonZeroU8,
     pub subject: Subject,
     pub access: Option<AssetAccess>,
@@ -52,6 +53,7 @@ impl std::fmt::Debug for SlotTask {
         out.debug_struct("SlotTask")
             .field("stem", &self.stem)
             .field("record", &self.record)
+            .field("turn", &self.turn)
             .field("part", &self.part)
             .field("subject", &self.subject)
             .finish_non_exhaustive()
@@ -61,6 +63,62 @@ impl std::fmt::Debug for SlotTask {
 struct Queued {
     task: SlotTask,
     since: Instant,
+}
+
+pub(crate) struct Replacement {
+    pub stem: String,
+    pub invalidated: HashSet<RecordId>,
+    pub tasks: Vec<SlotTask>,
+}
+
+struct Queue {
+    waiting: parking_lot::Mutex<Waiting>,
+    ready: Notify,
+    capacity: usize,
+}
+
+#[derive(Default)]
+struct Waiting {
+    entries: VecDeque<Queued>,
+    closed: bool,
+}
+
+enum Push {
+    Accepted,
+    Full(Box<Queued>),
+    Closed,
+}
+
+impl Queue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            waiting: parking_lot::Mutex::default(),
+            ready: Notify::new(),
+            capacity,
+        })
+    }
+}
+
+struct Receiver(Arc<Queue>);
+
+impl Receiver {
+    async fn recv(&self) -> Queued {
+        loop {
+            let ready = self.0.ready.notified();
+            if let Some(queued) = self.0.waiting.lock().entries.pop_front() {
+                return queued;
+            }
+            ready.await;
+        }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        let mut waiting = self.0.waiting.lock();
+        waiting.closed = true;
+        waiting.entries.clear();
+    }
 }
 
 pub(crate) struct Resources {
@@ -88,7 +146,7 @@ pub(crate) struct Counts {
 
 #[derive(Clone)]
 pub(crate) struct Sender {
-    queue: mpsc::Sender<Queued>,
+    queue: Arc<Queue>,
     cancel: watch::Sender<bool>,
     journal: Arc<Journal>,
     pub counts: Arc<Counts>,
@@ -103,10 +161,8 @@ enum Next {
     Stop,
 }
 
-type Binding = Arc<parking_lot::Mutex<Option<TurnId>>>;
 struct RunningTask {
     task: SlotTask,
-    binding: Binding,
     span: tracing::Span,
     stage: Stage,
 }
@@ -134,7 +190,7 @@ impl Drop for CancelOnDrop {
 }
 
 pub(crate) struct Dispatcher {
-    receiver: mpsc::Receiver<Queued>,
+    receiver: Receiver,
     sender: Sender,
     concurrency: NonZeroUsize,
 }
@@ -146,9 +202,10 @@ pub(crate) fn channel(
     queue: NonZeroUsize,
     concurrency: NonZeroUsize,
 ) -> (Sender, Dispatcher) {
-    let (tx, receiver) = mpsc::channel(queue.get());
+    let shared = Queue::new(queue.get());
+    let receiver = Receiver(Arc::clone(&shared));
     let sender = Sender {
-        queue: tx,
+        queue: shared,
         cancel: watch::channel(false).0,
         journal,
         counts,
@@ -225,47 +282,139 @@ impl Sender {
             Subject::Asset(_) => return,
             Subject::Record => {}
         }
-        match self.queue.try_send(Queued {
+        let sender = self.clone();
+        let trace = OffloadTrace::capture(None);
+        let _offloaded = offload(move || {
+            trace.in_scope(|| {
+                let mut overflowed = Vec::new();
+                sender.admit(task, &mut overflowed);
+                sender.overflow_all(overflowed);
+            })
+        })
+        .await
+        .inspect_err(|_failed| overflow_unpersisted());
+    }
+
+    // Validated and pushed under the journal lock, so a rewrite either sees the entry in the queue
+    // or has already moved the record and queued its replacement.
+    pub(crate) fn admit(&self, task: SlotTask, overflowed: &mut Vec<SlotTask>) {
+        let (stem, record, turn) = (task.stem.clone(), task.record, task.turn);
+        let queued = Queued {
             task,
             since: Instant::now(),
-        }) {
-            Ok(()) => {
-                self.counts.enqueued.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(mpsc::error::TrySendError::Full(queued)) => {
-                let journal = Arc::clone(&self.journal);
-                let counts = Arc::clone(&self.counts);
-                let span = summarize_span(&queued.task, &queued.since);
-                let trace = OffloadTrace::capture(Some(span));
-                let result = offload(move || {
-                    trace.in_scope(|| {
-                        let count = mark_later(
-                            &journal,
-                            &queued.task,
-                            None,
-                            SummaryFailure::Overflow,
-                            "summary queue is full",
-                        )?;
-                        counts.overflowed.fetch_add(count, Ordering::Relaxed);
-                        Ok::<_, JournalError>(())
-                    })
-                })
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    tracing::warn!(
-                        event = "gateway_memory_summary_write_failed",
-                        "could not persist summary overflow"
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        };
+        match self
+            .journal
+            .while_current(&stem, record, turn, || self.push(queued))
+        {
+            Some(Push::Full(queued)) => overflowed.push(queued.task),
+            Some(Push::Accepted | Push::Closed) | None => {}
         }
     }
+
+    fn push(&self, queued: Queued) -> Push {
+        let mut waiting = self.queue.waiting.lock();
+        if waiting.closed {
+            return Push::Closed;
+        }
+        if waiting.entries.len() >= self.queue.capacity {
+            return Push::Full(Box::new(queued));
+        }
+        waiting.entries.push_back(queued);
+        drop(waiting);
+        self.queue.ready.notify_one();
+        self.counts.enqueued.fetch_add(1, Ordering::Relaxed);
+        Push::Accepted
+    }
+
+    // Obsolete entries leave before the replacements are admitted, so they never take the
+    // capacity the replacements need.
+    pub(crate) fn replace(&self, replacement: Replacement, overflowed: &mut Vec<SlotTask>) {
+        let Replacement {
+            stem,
+            invalidated,
+            tasks,
+        } = replacement;
+        let mut removed = Vec::new();
+        let mut admitted = 0;
+        {
+            let mut waiting = self.queue.waiting.lock();
+            if waiting.closed {
+                return;
+            }
+            let obsolete =
+                |task: &SlotTask| task.stem == stem && invalidated.contains(&task.record);
+            waiting.entries.retain(|queued| {
+                if obsolete(&queued.task) {
+                    removed.push(queued.task.clone());
+                    return false;
+                }
+                true
+            });
+            overflowed.retain(|task| !obsolete(task));
+            for task in tasks {
+                if waiting.entries.len() < self.queue.capacity {
+                    waiting.entries.push_back(Queued {
+                        task,
+                        since: Instant::now(),
+                    });
+                    admitted += 1;
+                } else {
+                    overflowed.push(task);
+                }
+            }
+        }
+        removed.iter().for_each(|task| self.release(task));
+        if admitted > 0 {
+            self.queue.ready.notify_one();
+            self.counts.enqueued.fetch_add(admitted, Ordering::Relaxed);
+        }
+    }
+
+    // Blocking journal writes, run after the journal lock that produced `tasks` is released.
+    pub(crate) fn overflow_all(&self, tasks: Vec<SlotTask>) {
+        for task in tasks {
+            summarize_span(&task, &Instant::now()).in_scope(|| self.overflow(&task));
+        }
+    }
+
+    fn overflow(&self, task: &SlotTask) {
+        match mark_later(
+            &self.journal,
+            task,
+            task.turn,
+            SummaryFailure::Overflow,
+            "summary queue is full",
+        ) {
+            Ok(count) => {
+                self.counts.overflowed.fetch_add(count, Ordering::Relaxed);
+            }
+            Err(_error) => overflow_unpersisted(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> Vec<SlotTask> {
+        self.queue
+            .waiting
+            .lock()
+            .entries
+            .iter()
+            .map(|queued| queued.task.clone())
+            .collect()
+    }
+}
+
+fn overflow_unpersisted() {
+    tracing::warn!(
+        event = "gateway_memory_summary_write_failed",
+        "could not persist summary overflow"
+    );
 }
 
 async fn dispatch(
     resources: Arc<Resources>,
-    mut receiver: mpsc::Receiver<Queued>,
+    receiver: Receiver,
     sender: Sender,
     concurrency: NonZeroUsize,
 ) {
@@ -300,7 +449,7 @@ async fn dispatch(
                         match (matches!(failure, TaskOutcome::Panicked), &task.stage) {
                             (true, Stage::Summary) => {
                                 let journal = Arc::clone(&resources.journal);
-                                let turn = *task.binding.lock();
+                                let turn = task.task.turn;
                                 let write = task.task.clone();
                                 let trace = OffloadTrace::capture(Some(task.span.clone()));
                                 let cancelled = stopped.clone();
@@ -331,13 +480,11 @@ async fn dispatch(
                 }
             }
             queued = receiver.recv(), if running.len() < concurrency.get() => {
-                let Some(queued) = queued else { break; };
                 let task = queued.task.clone();
-                let binding: Binding = Arc::default();
                 let span = summarize_span(&task, &queued.since);
-                let summary = run(Arc::clone(&resources), queued, cancel.0.subscribe(), Arc::clone(&binding), span.clone());
+                let summary = run(Arc::clone(&resources), queued, cancel.0.subscribe(), span.clone());
                 let handle = running.spawn(async move { Ok(summary.await) });
-                tasks.insert(handle.id(), RunningTask { task, binding, span, stage: Stage::Summary });
+                tasks.insert(handle.id(), RunningTask { task, span, stage: Stage::Summary });
             }
         }
     }
@@ -370,7 +517,6 @@ async fn run(
     resources: Arc<Resources>,
     queued: Queued,
     cancel: watch::Receiver<bool>,
-    binding: Binding,
     span: tracing::Span,
 ) -> Next {
     let runtime = tokio::runtime::Handle::current();
@@ -384,7 +530,7 @@ async fn run(
     match thread_owner
         .run(&threads, crate::threads::Work::Memory, move || {
             tracing::dispatcher::with_default(&subscriber, || {
-                blocking_span.in_scope(|| summarize(&resources, &task, runtime, cancel, &binding))
+                blocking_span.in_scope(|| summarize(&resources, &task, runtime, cancel))
             })
         })
         .instrument(span.clone())
@@ -417,7 +563,6 @@ fn summarize(
     task: &SlotTask,
     runtime: tokio::runtime::Handle,
     cancel: watch::Receiver<bool>,
-    binding: &Binding,
 ) -> Next {
     #[cfg(test)]
     assert!(
@@ -435,12 +580,11 @@ fn summarize(
     let Some(head) = snapshot
         .records
         .iter()
-        .find(|head| head.header.id == task.record)
+        .find(|head| head.header.id == task.record && head.header.turn == task.turn)
     else {
         return evicted(resources, task);
     };
-    let expected = Some(head.header.turn);
-    *binding.lock() = expected;
+    let expected = task.turn;
     let part = usize::from(task.part.get() - 1);
     let Some(plan) = &head.header.plan else {
         return Next::Stop;
@@ -585,7 +729,7 @@ fn load(resources: &Resources, task: &SlotTask) -> Result<Snapshot, Next> {
             Err(fail(
                 resources,
                 task,
-                None,
+                task.turn,
                 &Slot::Queued,
                 error_slot(io_failure(error), "could not read summary input"),
                 task.part
@@ -602,7 +746,7 @@ fn finish(
     resources: &Resources,
     task: &SlotTask,
     completed: Completed,
-    expected: Option<TurnId>,
+    expected: TurnId,
     next: Next,
 ) -> Next {
     let journal = &resources.journal;
@@ -932,15 +1076,13 @@ fn write_slot(
     task: &SlotTask,
     from: &Slot,
     slot: Slot,
-    turn: Option<TurnId>,
+    turn: TurnId,
 ) -> Result<bool, JournalError> {
     let to = slot.clone();
     let line = slot_line(task, slot);
-    let written = match (task.subject, turn) {
-        (Subject::Asset(_), Some(turn)) => journal.write_pending_slot_for(&task.stem, line, turn),
-        (Subject::Record, Some(turn)) => journal.write_slot_for(&task.stem, line, turn),
-        (Subject::Record, None) => journal.write_slot(&task.stem, line),
-        (Subject::Asset(_), None) => return Ok(false),
+    let written = match task.subject {
+        Subject::Asset(_) => journal.write_pending_slot_for(&task.stem, line, turn),
+        Subject::Record => journal.write_slot_for(&task.stem, line, turn),
     }?;
     if written {
         transition(task, from, &to);
@@ -951,7 +1093,7 @@ fn write_slot(
 fn fail(
     resources: &Resources,
     task: &SlotTask,
-    turn: Option<TurnId>,
+    turn: TurnId,
     from: &Slot,
     failed: Slot,
     next: Next,
@@ -983,16 +1125,18 @@ fn io_failure(error: JournalError) -> SummaryFailure {
 fn mark_later(
     journal: &Journal,
     task: &SlotTask,
-    turn: Option<TurnId>,
+    turn: TurnId,
     kind: SummaryFailure,
     detail: &str,
 ) -> Result<u64, JournalError> {
     let Some(snapshot) = journal.record_lookup(&task.stem, task.record)? else {
         return Ok(0);
     };
-    let Some(head) = snapshot.records.iter().find(|head| {
-        head.header.id == task.record && turn.is_none_or(|turn| head.header.turn == turn)
-    }) else {
+    let Some(head) = snapshot
+        .records
+        .iter()
+        .find(|head| head.header.id == task.record && head.header.turn == turn)
+    else {
         return Ok(0);
     };
     let Some(slots) = head.slots(task.subject) else {

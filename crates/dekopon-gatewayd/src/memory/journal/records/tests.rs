@@ -3,7 +3,7 @@ use dekopon_agent::memory::{Call as CapturedCall, Exchange, ToolResult};
 use dekopon_model::model::{Backend, OpaqueReasoning};
 use std::{
     num::{NonZeroU8, NonZeroU32},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 pub(crate) fn fixture() -> TurnRecord {
@@ -1262,7 +1262,7 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
     let (count, arrived, lines, body) = raw_of(&journal);
     assert_eq!(count, 3);
     assert!(arrived.starts_with("[  {"));
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(
         raw_of(&journal),
         (2, arrived.clone(), lines.clone(), body.clone())
@@ -1272,8 +1272,52 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
         .unwrap()
         .agent_bytes
         .insert("reviewer".to_owned(), len - 1);
-    journal.maintain(STEM, now, 1);
+    journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(raw_of(&journal), (1, arrived, lines, body));
+}
+
+#[test]
+fn a_renumbered_record_leaves_its_running_asset_summary_queued_for_the_next_sweep() {
+    use std::time::SystemTime;
+    let (_dir, journal) = journal();
+    let now = SystemTime::now();
+    let now_ms = super::super::millis(now);
+    for (number, at_ms) in [
+        (1, now_ms - 1000),
+        (2, now_ms - 2 * 3600 * 1000),
+        (3, now_ms),
+    ] {
+        let mut record = fixture();
+        record.id = RecordId(NonZeroU64::new(number).unwrap());
+        record.turn = TurnId(number);
+        record.at_ms = at_ms;
+        record.original.push(Item::Asset(1.try_into().unwrap()));
+        let mut asset = arrival(1, 1);
+        asset.summaries = vec![Slot::Queued];
+        journal.append_record(STEM, &record, vec![asset]).unwrap();
+    }
+    journal
+        .write_slot(
+            STEM,
+            SlotLine {
+                at_ms: 3,
+                record: RecordId(NonZeroU64::MIN),
+                part: NonZeroU8::MIN,
+                slot: Slot::Running,
+                subject: Subject::Asset(1.try_into().unwrap()),
+            },
+        )
+        .unwrap();
+
+    journal.maintain(STEM, now, 1, &mut |_| {});
+
+    let snapshot = journal.record_snapshot(STEM, true).unwrap().unwrap();
+    let moved = &snapshot.records[0];
+    assert_eq!((moved.header.id.0.get(), moved.header.turn), (2, TurnId(1)));
+    assert_eq!(
+        moved.slots(Subject::Asset(1.try_into().unwrap())).unwrap()[0],
+        Slot::Queued
+    );
 }
 
 #[test]
@@ -1422,4 +1466,482 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         }
         file.set_len(original).unwrap();
     }
+}
+
+#[test]
+fn an_adopted_record_is_renumbered_into_ts_order_with_its_running_slot_requeued() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    let room = |record: u64, ts: &str, running: bool| {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.room_message = Some(RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        row.summaries = vec![
+            Slot::Generated("kept".to_owned()),
+            Slot::Queued,
+            Slot::Queued,
+        ];
+        if running {
+            row.summaries[1] = Slot::Running;
+        }
+        row
+    };
+    journal
+        .append_record(from, &room(1, "1700000000.000010", true), Vec::new())
+        .unwrap();
+    journal
+        .append_record(from, &room(2, "1700000000.000030", false), Vec::new())
+        .unwrap();
+    journal
+        .append_record(into, &room(1, "1700000000.000020", false), Vec::new())
+        .unwrap();
+
+    let (queue, _dispatcher) = summary_queue(&journal);
+    let adopted = journal
+        .adopt(
+            from,
+            into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+        )
+        .unwrap();
+
+    assert_eq!((adopted.copied, adopted.skipped), (2, 0));
+    let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
+    let rows = snapshot
+        .records
+        .iter()
+        .map(|head| {
+            (
+                head.header.id.0.get(),
+                head.header
+                    .room_message
+                    .as_ref()
+                    .unwrap()
+                    .message_id
+                    .as_str(),
+                head.header.summaries[1].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (1, "1700000000.000010", Slot::Queued),
+            (2, "1700000000.000020", Slot::Queued),
+            (3, "1700000000.000030", Slot::Queued),
+        ]
+    );
+    assert_eq!(
+        snapshot.records[0].header.summaries[0],
+        Slot::Generated("kept".to_owned())
+    );
+    assert_eq!(
+        queue
+            .waiting()
+            .iter()
+            .map(|task| (task.record.0.get(), task.part.get()))
+            .collect::<Vec<_>>(),
+        [(1, 2), (2, 2), (3, 2)]
+    );
+    assert_eq!(
+        journal
+            .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+            .unwrap()
+            .copied,
+        0,
+        "a ts already held is not copied again"
+    );
+}
+
+fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
+    let mut row = fixture();
+    row.id = RecordId(NonZeroU64::new(record).unwrap());
+    row.at_ms = at_ms;
+    row.room_message = Some(RoomMessage {
+        author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+        message_id: ts.to_owned(),
+        native_root: ts.to_owned(),
+    });
+    row
+}
+
+fn completed(journal: &Journal, stem: &str) -> Vec<(u64, u64)> {
+    journal
+        .record_snapshot(stem, true)
+        .unwrap()
+        .unwrap()
+        .records
+        .iter()
+        .map(|head| (head.header.id.0.get(), head.header.at_ms))
+        .collect()
+}
+
+#[test]
+fn a_merged_room_keeps_completion_times_and_ages_out_only_expired_records() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    for (stem, record, ts, at_ms) in [
+        (from, 1, "1700000000.000010", 10),
+        (from, 2, "1700000000.000030", 50),
+        (into, 1, "1700000000.000020", 100),
+        (into, 2, "1700000000.000040", 110),
+    ] {
+        journal
+            .append_record(stem, &room_row(record, ts, at_ms), Vec::new())
+            .unwrap();
+    }
+    journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        completed(&journal, into),
+        [(1, 10), (2, 100), (3, 50), (4, 110)]
+    );
+    let now = UNIX_EPOCH + Duration::from_secs(3600) + Duration::from_millis(60);
+    let window = crate::config::MemoryWindow {
+        level: crate::config::MemoryLevel::Channel,
+        idle_timeout: Duration::from_secs(300),
+        limits: dekopon_agent::prompt::HistoryLimits {
+            max_turns: 8,
+            max_bytes: 64 * 1024,
+        },
+        recall: crate::config::RecallSource::Journal,
+        forget_after: Duration::from_secs(3600),
+    };
+    let recalled = |journal: &Journal| {
+        journal
+            .recall(into, &Audience::SlackRoom, window, now)
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .records
+            .iter()
+            .map(|head| (head.header.id.0.get(), head.header.at_ms))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recalled(&journal), [(2, 100), (4, 110)]);
+
+    let (queue, _dispatcher) = summary_queue(&journal);
+    journal.maintain(into, now, 1, &mut |replacement| {
+        queue.replace(replacement, &mut Vec::new())
+    });
+
+    assert_eq!(completed(&journal, into), [(3, 100), (4, 110)]);
+    assert_eq!(recalled(&journal), [(3, 100), (4, 110)]);
+    assert_eq!(
+        queue
+            .waiting()
+            .iter()
+            .map(|task| (task.stem.as_str(), task.record.0.get(), task.part.get()))
+            .collect::<Vec<_>>(),
+        [(into, 3, 1)]
+    );
+}
+
+#[test]
+fn the_agent_cap_cuts_the_earliest_completion_wherever_it_sits() {
+    let (_dir, mut journal) = journal();
+    for (record, at_ms) in [(1, 100), (2, 50), (3, 110)] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        journal.append_record(STEM, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len - 1);
+
+    let (queue, _dispatcher) = summary_queue(&journal);
+    journal.maintain(
+        STEM,
+        UNIX_EPOCH + Duration::from_secs(1),
+        1,
+        &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+    );
+
+    assert_eq!(completed(&journal, STEM), [(2, 100), (3, 110)]);
+    assert_eq!(
+        queue
+            .waiting()
+            .iter()
+            .map(|task| (task.record.0.get(), task.part.get()))
+            .collect::<Vec<_>>(),
+        [(2, 1)]
+    );
+}
+
+// A directory where the rewrite's temporary file goes fails that rewrite after its scan.
+fn block_rewrite(journal: &Journal, stem: &str) {
+    std::fs::create_dir(journal.path(stem).with_extension("tmp")).unwrap();
+}
+
+fn summary_queue(
+    journal: &Arc<Journal>,
+) -> (
+    crate::memory::engine::Sender,
+    crate::memory::engine::Dispatcher,
+) {
+    crate::memory::engine::channel(
+        Arc::clone(journal),
+        Arc::new(crate::asset::AssetStore::new(16, Duration::from_secs(3600))),
+        Arc::default(),
+        std::num::NonZeroUsize::new(64).unwrap(),
+        std::num::NonZeroUsize::MIN,
+    )
+}
+
+fn requeues(tasks: &[crate::memory::engine::SlotTask]) -> Vec<(&str, u64, u8)> {
+    tasks
+        .iter()
+        .map(|task| (task.stem.as_str(), task.record.0.get(), task.part.get()))
+        .collect()
+}
+
+#[test]
+fn a_cap_rewrite_that_fails_keeps_the_requeues_of_the_files_already_rewritten() {
+    let (_dir, mut journal) = journal();
+    let later = format!("reviewer/{}", "f".repeat(64));
+    for (stem, record, at_ms) in [
+        (STEM, 1, 100),
+        (STEM, 2, 50),
+        (STEM, 3, 110),
+        (later.as_str(), 1, 40),
+    ] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        journal.append_record(stem, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 5 / 6);
+    block_rewrite(&journal, &later);
+
+    let (queue, _dispatcher) = summary_queue(&journal);
+    journal.maintain(
+        STEM,
+        UNIX_EPOCH + Duration::from_secs(1),
+        1,
+        &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+    );
+
+    assert_eq!(completed(&journal, STEM), [(2, 100), (3, 110)]);
+    assert_eq!(
+        completed(&journal, &later),
+        [(1, 40)],
+        "the cut file failed"
+    );
+    assert_eq!(requeues(&queue.waiting()), [(STEM, 2, 1)]);
+}
+
+#[test]
+fn an_adoption_whose_cap_pass_fails_keeps_the_requeues_of_the_records_it_moved() {
+    let (_dir, mut journal) = journal();
+    let from = format!("source/{}", "a".repeat(64));
+    let into = format!("reviewer/{}", "b".repeat(64));
+    journal
+        .append_record(&from, &room_row(1, "1700000000.000010", 150), Vec::new())
+        .unwrap();
+    journal
+        .append_record(STEM, &room_row(1, "1700000000.000001", 40), Vec::new())
+        .unwrap();
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 3 / 2);
+    block_rewrite(&journal, STEM);
+    let (queue, _dispatcher) = summary_queue(&journal);
+
+    let adopted = journal.adopt(
+        &from,
+        &into,
+        Duration::from_secs(3600),
+        |_| true,
+        &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+    );
+
+    assert!(
+        matches!(adopted, Err(JournalError::Io { .. })),
+        "{adopted:?}"
+    );
+    assert_eq!(completed(&journal, &into), [(1, 150)]);
+    assert_eq!(completed(&journal, STEM), [(1, 40)], "the cut file failed");
+    assert_eq!(requeues(&queue.waiting()), [(into.as_str(), 1, 1)]);
+}
+
+#[test]
+fn a_record_moved_by_the_age_and_the_cap_rewrites_is_queued_once_under_its_final_id() {
+    let (_dir, mut journal) = journal();
+    for (record, at_ms) in [(1, 200), (2, 10), (3, 150), (4, 300)] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        journal.append_record(STEM, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::metadata(journal.path(STEM)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 5 / 8);
+
+    let (queue, _dispatcher) = summary_queue(&journal);
+    journal.maintain(
+        STEM,
+        UNIX_EPOCH + Duration::from_secs(3600) + Duration::from_millis(100),
+        1,
+        &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+    );
+
+    assert_eq!(completed(&journal, STEM), [(3, 200), (4, 300)]);
+    assert_eq!(requeues(&queue.waiting()), [(STEM, 3, 1)]);
+}
+
+#[test]
+fn an_adopted_record_the_cap_then_moves_is_queued_once_under_its_final_id() {
+    let (_dir, mut journal) = journal();
+    let from = format!("source/{}", "a".repeat(64));
+    let into = format!("reviewer/{}", "b".repeat(64));
+    for (record, ts, at_ms) in [(1, "1700000000.000010", 150), (2, "1700000000.000030", 50)] {
+        journal
+            .append_record(&from, &room_row(record, ts, at_ms), Vec::new())
+            .unwrap();
+    }
+    let len = std::fs::metadata(journal.path(&from)).unwrap().len();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len * 3 / 4);
+    let (queue, _dispatcher) = summary_queue(&journal);
+
+    journal
+        .adopt(
+            &from,
+            &into,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+        )
+        .unwrap();
+
+    assert_eq!(completed(&journal, &into), [(2, 150)]);
+    assert_eq!(requeues(&queue.waiting()), [(into.as_str(), 2, 1)]);
+}
+
+#[test]
+fn successive_adoptions_into_one_stem_queue_each_record_once_under_its_final_id() {
+    for (first, second) in [
+        ("1700000000.000020", "1700000000.000010"),
+        ("1700000000.000010", "1700000000.000020"),
+    ] {
+        let (_dir, journal) = journal();
+        let into = "agent/room-into";
+        journal
+            .append_record("agent/room-a", &room_row(1, first, 20), Vec::new())
+            .unwrap();
+        journal
+            .append_record("agent/room-b", &room_row(1, second, 10), Vec::new())
+            .unwrap();
+        let (queue, _dispatcher) = summary_queue(&journal);
+
+        for from in ["agent/room-a", "agent/room-b"] {
+            journal
+                .adopt(
+                    from,
+                    into,
+                    Duration::from_secs(3600),
+                    |_| true,
+                    &mut |replacement| queue.replace(replacement, &mut Vec::new()),
+                )
+                .unwrap();
+        }
+
+        let waiting = queue.waiting();
+        let mut queued = requeues(&waiting);
+        queued.sort_unstable();
+        assert_eq!(
+            queued,
+            [(into, 1, 1), (into, 2, 1)],
+            "{first} then {second}"
+        );
+    }
+}
+
+#[test]
+fn an_adopted_record_keeps_its_reply_mode_instruction_as_sent() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    let mut row = room_row(1, "1700000000.000010", 10);
+    row.original = vec![
+        Item::Instruction(Kept::new("This message was not addressed to you.", 1024)),
+        Item::User(Kept::new("U1: lunch?", 1024)),
+    ];
+    journal.append_record(from, &row, Vec::new()).unwrap();
+    let source = journal.record_snapshot(from, true).unwrap().unwrap();
+
+    journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+        .unwrap();
+
+    let carried = journal.record_snapshot(into, true).unwrap().unwrap();
+    assert_eq!(read_body(&carried, 0), read_body(&source, 0));
+    assert!(matches!(
+        carried.records[0].header.spans[0].field,
+        Field::Instruction { .. }
+    ));
+}
+
+#[test]
+fn an_adoption_leaves_behind_what_the_sources_seal_cut() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    for (record, ts, at_ms) in [
+        (1, "1700000000.000010", 1_000),
+        (2, "1700000000.000030", 3_000),
+    ] {
+        let mut row = fixture();
+        row.id = RecordId(NonZeroU64::new(record).unwrap());
+        row.at_ms = at_ms;
+        row.room_message = Some(RoomMessage {
+            author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+            message_id: ts.to_owned(),
+            native_root: ts.to_owned(),
+        });
+        journal.append_record(from, &row, Vec::new()).unwrap();
+    }
+    journal
+        .seal(from, UNIX_EPOCH + Duration::from_secs(2))
+        .unwrap();
+
+    let adopted = journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+        .unwrap();
+
+    assert_eq!((adopted.copied, adopted.skipped), (1, 1));
+    let kept = journal
+        .record_snapshot(into, true)
+        .unwrap()
+        .unwrap()
+        .records
+        .iter()
+        .map(|head| {
+            head.header
+                .room_message
+                .as_ref()
+                .unwrap()
+                .message_id
+                .clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(kept, ["1700000000.000030"]);
 }

@@ -2587,6 +2587,7 @@ mod tests {
                     } => (attestation, invocation),
                     other @ (BrokerRequest::Capabilities { .. }
                     | BrokerRequest::RecordDeliveredTurn { .. }
+                    | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::PrepareGeneration { .. }
                     | BrokerRequest::CommitGeneration { .. }

@@ -175,6 +175,7 @@ impl World {
         SlotTask {
             stem: self.stem.clone(),
             record: header.id,
+            turn: header.turn,
             subject: Subject::Asset(header.arrived[index].number),
             part: 1.try_into().unwrap(),
             access: Some(self.access.clone()),
@@ -404,13 +405,13 @@ async fn a_stale_task_panic_never_overwrites_a_generated_part() {
         .in_flight
         .lock()
         .insert((task.stem.clone(), task.record, header.arrived[0].number));
-    sender
-        .queue
-        .try_send(Queued {
+    assert!(matches!(
+        sender.push(Queued {
             task,
             since: Instant::now(),
-        })
-        .unwrap_or_else(|_| panic!("queue has room"));
+        }),
+        Push::Accepted
+    ));
     idle(&sender).await;
     let slots = world.slots(&header, 0);
     assert_eq!(slots[0], Slot::Generated("kept".into()));
@@ -791,9 +792,12 @@ async fn a_restart_mid_asset_summary_resumes_on_the_next_turn() {
     );
     assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
     let bytes = asset_lines(&world);
-    world
-        .journal
-        .maintain(&world.stem, SystemTime::now(), world.access.next_asset_id());
+    world.journal.maintain(
+        &world.stem,
+        SystemTime::now(),
+        world.access.next_asset_id(),
+        &mut |_| {},
+    );
     assert_eq!(asset_lines(&world), bytes);
     assert_eq!(
         serde_json::to_value(&world.snapshot().records[0].header.arrived).unwrap(),
@@ -835,7 +839,7 @@ async fn a_running_asset_part_at_boot_is_written_queued() {
         matches!(snapshot.records[0].asset_lines.last(), Some(AssetSideLine::Slot(line)) if line.slot == Slot::Queued)
     );
     assert_eq!(world.slots(&header, 0), [Slot::Queued]);
-    let (sender, mut dispatcher) = channel(
+    let (sender, _dispatcher) = channel(
         Arc::clone(&world.journal),
         Arc::clone(&world.store),
         Arc::default(),
@@ -843,12 +847,9 @@ async fn a_running_asset_part_at_boot_is_written_queued() {
         1.try_into().unwrap(),
     );
     world.sweep(&sender);
-    let queued = dispatcher.receiver.try_recv().unwrap();
-    assert_eq!(
-        queued.task.subject,
-        Subject::Asset(header.arrived[0].number)
-    );
-    assert_eq!(queued.task.part.get(), 1);
+    let [queued] = sender.waiting().try_into().unwrap();
+    assert_eq!(queued.subject, Subject::Asset(header.arrived[0].number));
+    assert_eq!(queued.part.get(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -863,13 +864,13 @@ async fn a_failed_asset_send_releases_its_reservation() {
         1.try_into().unwrap(),
     );
     for _ in 0..2 {
-        sender
-            .queue
-            .try_send(Queued {
+        assert!(matches!(
+            sender.push(Queued {
                 task: world.task(&header, 0),
                 since: Instant::now(),
-            })
-            .unwrap_or_else(|_| panic!("queue has room"));
+            }),
+            Push::Accepted
+        ));
     }
     world.sweep(&sender);
     assert!(sender.in_flight.lock().is_empty());

@@ -14,7 +14,7 @@ use std::{
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use dekopon_capability::{
@@ -22,10 +22,10 @@ use dekopon_capability::{
     StorageScope,
 };
 use dekopon_storage_host::{
-    ContinuityPolicy, EntryKind, Failure, FsConfig, OverrideMatch, Pool, PoolIsolation, PoolLimits,
-    PoolOverride, QuotaLimit, QuotaRefusal, RetentionPolicies, StageFrom, StorageConfigError,
-    StorageGrantRequest, StorageHost, StorageHostError, StorageLimits, WorkspaceError,
-    WorkspaceSession,
+    Carried, ContinuityPolicy, EntryKind, Failure, FsConfig, OverrideMatch, Pool, PoolCarry,
+    PoolIsolation, PoolLimits, PoolOverride, QuotaLimit, QuotaRefusal, RetentionPolicies,
+    StageFrom, StorageConfigError, StorageGrantRequest, StorageHost, StorageHostError,
+    StorageLimits, WorkspaceError, WorkspaceSession,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -904,4 +904,205 @@ fn staging_onto_a_directory_is_refused_at_stage() {
     }
     assert_eq!(held(&pool), (0, 1));
     assert_eq!(stage_files(&fixture), 0);
+}
+
+const MOVED_TO: &str = "c0moved";
+
+fn carry(
+    host: &StorageHost,
+    level: ConversationLevel,
+    threads: &[String],
+    moved_at: SystemTime,
+) -> Result<Carried, WorkspaceError> {
+    host.carry_pools(&PoolCarry {
+        agent: AT.agent,
+        level,
+        transport_kind: AT.kind,
+        transport: "scientist-slack",
+        from: AT.channel,
+        to: MOVED_TO,
+        threads,
+        moved_at,
+    })
+}
+
+fn modified(pool: &Pool, path: &str) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(pool.stat(path).unwrap().unwrap().modified_ms)
+}
+
+#[test]
+fn a_carry_copies_files_from_before_the_move_and_keeps_the_destinations_own() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let channel = At {
+        level: ConversationLevel::Channel,
+        ..AT
+    };
+    let source = session(&host, channel).pool();
+    let destination = session(
+        &host,
+        At {
+            channel: MOVED_TO,
+            ..channel
+        },
+    )
+    .pool();
+    source.create_directory("notes").unwrap();
+    put(&source, "notes/plan.md", b"moved plan").unwrap();
+    put(&source, "clash.txt", b"source copy").unwrap();
+    put(&destination, "clash.txt", b"destination's own").unwrap();
+    let moved_at = modified(&source, "clash.txt") + Duration::from_millis(1);
+    thread::sleep(Duration::from_millis(20));
+    put(&source, "notes/after.md", b"written after the move").unwrap();
+
+    let carried = carry(&host, ConversationLevel::Channel, &[], moved_at).unwrap();
+
+    assert_eq!(
+        carried,
+        Carried {
+            pools: 1,
+            files: 1,
+            newer: 1,
+            present: 1,
+        }
+    );
+    assert_eq!(
+        read_all(&destination, "notes/plan.md").unwrap(),
+        b"moved plan"
+    );
+    assert_eq!(
+        read_all(&destination, "clash.txt").unwrap(),
+        b"destination's own"
+    );
+    assert_eq!(
+        destination.stat("notes/after.md").unwrap(),
+        None,
+        "a file modified after the move stays behind"
+    );
+    assert_eq!(
+        destination
+            .stat("notes/plan.md")
+            .unwrap()
+            .unwrap()
+            .modified_ms,
+        source.stat("notes/plan.md").unwrap().unwrap().modified_ms
+    );
+    assert_eq!(read_all(&source, "notes/plan.md").unwrap(), b"moved plan");
+    assert_eq!(held(&destination), (10 + 17, 3));
+}
+
+#[test]
+fn a_carry_over_the_destination_pool_quota_stops_at_the_limit_and_names_it() {
+    let fixture = Fixture::new();
+    let host = fixture.open(small(64 * MIB, 3 * MIB, 2 * MIB, 50));
+    let channel = At {
+        level: ConversationLevel::Channel,
+        ..AT
+    };
+    let source = session(&host, channel).pool();
+    let destination = session(
+        &host,
+        At {
+            channel: MOVED_TO,
+            ..channel
+        },
+    )
+    .pool();
+    put(&source, "big.bin", &text(2 * MIB as usize, 1)).unwrap();
+    put(&destination, "own.bin", &text(2 * MIB as usize, 2)).unwrap();
+
+    let error = carry(
+        &host,
+        ConversationLevel::Channel,
+        &[],
+        SystemTime::now() + Duration::from_secs(60),
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().contains(QuotaLimit::PoolBytes.label()),
+        "{error}"
+    );
+    assert_eq!(refusal(error).limit, QuotaLimit::PoolBytes);
+    assert_eq!(destination.stat("big.bin").unwrap(), None);
+    assert_eq!(held(&destination), (2 * MIB, 1));
+    assert_eq!(stage_files(&fixture), 0);
+    assert_eq!(
+        read_all(&destination, "own.bin").unwrap(),
+        text(2 * MIB as usize, 2)
+    );
+}
+
+#[test]
+fn a_thread_level_carry_moves_only_the_named_threads_pools_whatever_their_isolation() {
+    let fixture = Fixture::new();
+    let host = fixture.open(FsConfig::default());
+    let (moved, stayed) = ("1765100000.000100", "1765100000.000200");
+    let pool = |channel: &'static str, thread: &'static str, isolation: StorageIsolation| {
+        session(
+            &host,
+            At {
+                channel,
+                thread: Some(thread),
+                isolation,
+                ..AT
+            },
+        )
+        .pool()
+    };
+    put(
+        &pool(AT.channel, moved, StorageIsolation::Shared),
+        "shared.txt",
+        b"s",
+    )
+    .unwrap();
+    put(
+        &pool(AT.channel, moved, StorageIsolation::Provider),
+        "own.txt",
+        b"p",
+    )
+    .unwrap();
+    put(
+        &pool(AT.channel, stayed, StorageIsolation::Shared),
+        "left.txt",
+        b"l",
+    )
+    .unwrap();
+
+    let carried = carry(
+        &host,
+        ConversationLevel::Thread,
+        &[moved.to_owned()],
+        SystemTime::now() + Duration::from_secs(60),
+    )
+    .unwrap();
+
+    assert_eq!((carried.pools, carried.files), (2, 2));
+    assert_eq!(
+        read_all(
+            &pool(MOVED_TO, moved, StorageIsolation::Shared),
+            "shared.txt"
+        )
+        .unwrap(),
+        b"s"
+    );
+    assert_eq!(
+        read_all(
+            &pool(MOVED_TO, moved, StorageIsolation::Provider),
+            "own.txt"
+        )
+        .unwrap(),
+        b"p"
+    );
+    assert_eq!(
+        pool(MOVED_TO, stayed, StorageIsolation::Shared)
+            .stat("left.txt")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        carry(&host, ConversationLevel::Channel, &[], SystemTime::now()).unwrap(),
+        Carried::default(),
+        "a channel-level move never takes a thread pool"
+    );
 }

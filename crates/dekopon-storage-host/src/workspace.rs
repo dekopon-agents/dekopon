@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::{
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
     io,
@@ -20,7 +20,7 @@ use crate::{
     fs_quota::{BrokerLedger, FsConfig, PoolLedger, PoolUsage, QuotaLimit, QuotaRefusal},
     key::{DOMAIN_DECISION_EVIDENCE, commitment},
     path_lock::{LockSnapshot, LockStats, PathLocks},
-    pool_identity::PoolIdentity,
+    pool_identity::{PoolCarry, PoolIdentity},
     workspace_path::{WsPath, decode_component},
 };
 
@@ -167,6 +167,14 @@ pub(crate) struct Workspace {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Carried {
+    pub pools: u64,
+    pub files: u64,
+    pub newer: u64,
+    pub present: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WorkspaceSweep {
     pub(crate) examined: u64,
     pub(crate) deleted: u64,
@@ -268,6 +276,63 @@ impl Workspace {
         ));
         pools.insert(identity.clone(), Arc::clone(&pool));
         Ok(pool)
+    }
+
+    pub(crate) fn carry(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
+        let threads = carry
+            .threads
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let mut sources = self
+            .pools
+            .lock()
+            .iter()
+            .filter_map(|(identity, pool)| {
+                identity
+                    .carried_to(carry, &threads)
+                    .map(|into| (identity.components(), Arc::clone(pool), into))
+            })
+            .collect::<Vec<_>>();
+        sources.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut carried = Carried::default();
+        let result = sources.into_iter().try_for_each(|(_, from, into)| {
+            let into = self.pool(&into).map_err(|error| {
+                let source = if let StorageHostError::RootIo { source, .. } = &error {
+                    Some(source)
+                } else {
+                    None
+                };
+                tracing::warn!(
+                    event = "storage_fs_carry_pool_failed",
+                    error.kind = source.map(|source| tracing::field::debug(source.kind())),
+                    "{error}"
+                );
+                WorkspaceError::at("/", source.map_or(Failure::Io, failure_of))
+            })?;
+            into.touch();
+            carried.pools += 1;
+            carry_tree(&from, &into, carry.moved_at, &mut carried)
+        });
+        match &result {
+            Ok(()) => tracing::info!(
+                event = "storage_fs_carried",
+                storage.fs.pools = carried.pools,
+                storage.fs.files.copied = carried.files,
+                storage.fs.files.skipped.newer = carried.newer,
+                storage.fs.files.skipped.present = carried.present,
+                "storage.fs.carried"
+            ),
+            Err(error) => tracing::warn!(
+                event = "storage_fs_carry_stopped",
+                storage.fs.pools = carried.pools,
+                storage.fs.files.copied = carried.files,
+                storage.fs.files.skipped.newer = carried.newer,
+                storage.fs.files.skipped.present = carried.present,
+                "{error}"
+            ),
+        }
+        result.map(|()| carried)
     }
 
     pub(crate) fn lock_stats(&self) -> LockSnapshot {
@@ -407,6 +472,81 @@ fn recount(dir: &Path) -> io::Result<(u64, u64)> {
         }
     }
     Ok((bytes, entries))
+}
+
+fn carry_tree(
+    from: &Pool,
+    into: &Arc<Pool>,
+    moved_at: SystemTime,
+    carried: &mut Carried,
+) -> Result<(), WorkspaceError> {
+    let mut directories = vec![String::new()];
+    while let Some(directory) = directories.pop() {
+        let mut cursor = None;
+        loop {
+            let listing = from.list(&directory, cursor.as_deref(), MAX_LIST_ENTRIES)?;
+            for entry in listing.entries {
+                let raw = format!("{directory}/{}", entry.name);
+                match entry.stat.kind {
+                    EntryKind::Directory => directories.push(raw),
+                    EntryKind::File => carry_file(from, into, &raw, moved_at, carried)?,
+                }
+            }
+            match listing.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok(())
+}
+
+// The mtime and the bytes come from one descriptor: a turn may replace the source file meanwhile.
+fn carry_file(
+    from: &Pool,
+    into: &Arc<Pool>,
+    raw: &str,
+    moved_at: SystemTime,
+    carried: &mut Carried,
+) -> Result<(), WorkspaceError> {
+    let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
+    let mut source = match File::open(from.host_path(&path)) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            carried.newer += 1;
+            return Ok(());
+        }
+        Err(error) => return Err(WorkspaceError::io(&path, &error)),
+    };
+    let meta = source.metadata().map_err(host_failure(&path))?;
+    let modified = meta.modified().map_err(host_failure(&path))?;
+    if meta.is_dir() || modified > moved_at {
+        carried.newer += 1;
+        return Ok(());
+    }
+    if !into.make_parents(&path)? || into.stat(raw)?.is_some() {
+        carried.present += 1;
+        return Ok(());
+    }
+    #[cfg(test)]
+    tests::CARRY_GAP.with_borrow_mut(|gap| {
+        if let Some(gap) = gap.as_mut() {
+            gap();
+        }
+    });
+    let mut staged = into.stage(raw, StageFrom::Empty)?;
+    staged.staging.copy_open(&mut source)?;
+    staged
+        .staging
+        .file
+        .set_modified(modified)
+        .map_err(host_failure(&path))?;
+    if staged.publish_absent()? {
+        carried.files += 1;
+    } else {
+        carried.present += 1;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -627,6 +767,32 @@ impl Pool {
             })
     }
 
+    fn make_parents(&self, path: &WsPath) -> Result<bool, WorkspaceError> {
+        let mut ancestors = path.with_ancestors().collect::<Vec<_>>();
+        ancestors.pop();
+        for ancestor in ancestors {
+            match self.stat(&ancestor.to_string())? {
+                Some(EntryStat {
+                    kind: EntryKind::Directory,
+                    ..
+                }) => {}
+                Some(EntryStat {
+                    kind: EntryKind::File,
+                    ..
+                }) => return Ok(false),
+                None => match self.create_directory(&ancestor.to_string()) {
+                    Ok(()) => {}
+                    Err(WorkspaceError {
+                        failure: Failure::AlreadyExists,
+                        ..
+                    }) => {}
+                    Err(error) => return Err(error),
+                },
+            }
+        }
+        Ok(true)
+    }
+
     pub fn remove(&self, raw: &str) -> Result<(), WorkspaceError> {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         if path.is_root() {
@@ -817,20 +983,23 @@ impl Staging {
         Ok(())
     }
 
+    fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
+        match File::open(dest) {
+            Ok(mut source) => self.copy_open(&mut source),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(WorkspaceError::io(&self.path, &error)),
+        }
+    }
+
     // Committed files are only ever replaced, never written in place, so the open handle's
     // bytes can't change after its length is reserved.
-    fn copy_from(&mut self, dest: &Path) -> Result<(), WorkspaceError> {
-        let mut source = match File::open(dest) {
-            Ok(source) => source,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(WorkspaceError::io(&self.path, &error)),
-        };
+    fn copy_open(&mut self, source: &mut File) -> Result<(), WorkspaceError> {
         let meta = source.metadata().map_err(host_failure(&self.path))?;
         if meta.is_dir() {
             return Err(WorkspaceError::new(&self.path, Failure::IsADirectory));
         }
         let _hold = self.reserve_write(0, meta.len())?;
-        let copied = io::copy(&mut source, &mut self.file);
+        let copied = io::copy(source, &mut self.file);
         self.reconcile()?;
         copied.map(drop).map_err(host_failure(&self.path))
     }
@@ -986,6 +1155,33 @@ impl StagedFile {
         publish_all(&pool, vec![self.staging])
     }
 
+    // Under the path lock every publisher takes, so nothing lands between the check and the rename.
+    fn publish_absent(self) -> Result<bool, WorkspaceError> {
+        let mut staging = self.staging;
+        staging.reconcile()?;
+        staging
+            .file
+            .sync_data()
+            .map_err(host_failure(&staging.path))?;
+        let pool = Arc::clone(&staging.pool);
+        let _guard = pool.locks.lock(&[&staging.path], &pool.shared.lock_stats);
+        let dest = pool.host_path(&staging.path);
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => return Ok(false),
+            Err(error) => return Err(WorkspaceError::io(&staging.path, &error)),
+        }
+        match fs::rename(&staging.temp, &dest) {
+            Ok(()) => {
+                staging.published = true;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => Ok(false),
+            Err(error) => Err(WorkspaceError::io(&staging.path, &error)),
+        }
+    }
+
     pub fn discard(self) {}
 }
 
@@ -1131,6 +1327,11 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const FLOOR: u64 = 1024 * MIB;
 
+    thread_local! {
+        pub(super) static CARRY_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     fn pool(workspace: &Workspace) -> Arc<Pool> {
         let identity = PoolIdentity::new(
             "ergo",
@@ -1204,5 +1405,111 @@ mod tests {
         );
         sparse.write_at(0, &vec![4; 4 * MIB as usize]).unwrap();
         assert_eq!(pool.usage().headroom_bytes, 4 * MIB);
+    }
+
+    fn channel_pool(workspace: &Workspace, channel: &str) -> Arc<Pool> {
+        let identity = PoolIdentity::new(
+            "ergo",
+            ConversationLevel::Channel,
+            PoolIsolation::Shared,
+            &AttestedConversation {
+                transport_kind: "local".to_owned(),
+                transport: "local".to_owned(),
+                channel: channel.to_owned(),
+                thread: None,
+            },
+        );
+        workspace.pool(&identity).unwrap()
+    }
+
+    fn put(pool: &Arc<Pool>, raw: &str, bytes: &[u8]) {
+        let mut staged = pool.stage(raw, StageFrom::Empty).unwrap();
+        staged.write_at(0, bytes).unwrap();
+        staged.publish().unwrap();
+    }
+
+    fn host(pool: &Pool, raw: &str) -> PathBuf {
+        pool.host_path(&WsPath::parse(raw).unwrap())
+    }
+
+    fn carry_through_gap(workspace: &Workspace, gap: impl FnMut() + 'static) -> Carried {
+        CARRY_GAP.set(Some(Box::new(gap)));
+        let carried = workspace.carry(&PoolCarry {
+            agent: "ergo",
+            level: ConversationLevel::Channel,
+            transport_kind: "local",
+            transport: "local",
+            from: "c",
+            to: "moved",
+            threads: &[],
+            moved_at: SystemTime::now() + Duration::from_secs(60),
+        });
+        CARRY_GAP.set(None);
+        carried.unwrap()
+    }
+
+    #[test]
+    fn a_carry_copies_the_bytes_of_the_source_file_whose_mtime_it_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        let source = channel_pool(&workspace, "c");
+        put(&source, "plan.md", b"before the move");
+        let checked = fs::metadata(host(&source, "plan.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let replacing = Arc::clone(&source);
+
+        let carried = carry_through_gap(&workspace, move || {
+            std::thread::sleep(Duration::from_millis(20));
+            put(&replacing, "plan.md", b"after the move");
+        });
+
+        assert_eq!(
+            carried,
+            Carried {
+                pools: 1,
+                files: 1,
+                ..Carried::default()
+            }
+        );
+        let copy = host(&channel_pool(&workspace, "moved"), "plan.md");
+        assert_eq!(fs::read(&copy).unwrap(), b"before the move");
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), checked);
+        assert_eq!(
+            fs::read(host(&source, "plan.md")).unwrap(),
+            b"after the move"
+        );
+    }
+
+    #[test]
+    fn a_destination_file_published_after_the_carry_checked_its_path_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::boot(dir.path(), FsConfig::default()).unwrap();
+        put(&channel_pool(&workspace, "c"), "plan.md", b"source copy");
+        let destination = channel_pool(&workspace, "moved");
+        let publishing = Arc::clone(&destination);
+
+        let carried = carry_through_gap(&workspace, move || {
+            put(&publishing, "plan.md", b"destination's own");
+        });
+
+        assert_eq!(
+            carried,
+            Carried {
+                pools: 1,
+                present: 1,
+                ..Carried::default()
+            }
+        );
+        assert_eq!(
+            fs::read(host(&destination, "plan.md")).unwrap(),
+            b"destination's own"
+        );
+        assert_eq!(
+            destination.usage().used_bytes,
+            b"destination's own".len() as u64,
+            "the unpublished copy returns its quota"
+        );
     }
 }

@@ -106,6 +106,13 @@ impl Slot {
             Self::Generated(_) | Self::Error(_) => false,
         }
     }
+
+    pub(crate) fn requeue(&mut self) {
+        match self {
+            Self::Running => *self = Self::Queued,
+            Self::Queued | Self::Generated(_) | Self::Error(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

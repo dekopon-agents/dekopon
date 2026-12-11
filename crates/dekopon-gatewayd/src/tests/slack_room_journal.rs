@@ -956,6 +956,7 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
             }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
+            | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
@@ -2550,6 +2551,935 @@ async fn another_speaker_in_a_timed_out_private_thread_hits_the_seal() {
             crate::session::SEALED_THREAD_REPLY
         );
     }
+}
+
+const SOURCE: &str = "gsource";
+const SOURCE_B: &str = "gsourceb";
+
+fn in_group(mut inbound: InboundMessage, channel: &str) -> InboundMessage {
+    inbound.conversation.id = channel.into();
+    inbound.reply = ReplyTarget::Slack {
+        channel: channel.to_ascii_uppercase(),
+        thread_ts: inbound.conversation.thread.clone(),
+    };
+    inbound
+}
+
+fn slack_ts(at: SystemTime) -> String {
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap();
+    format!("{}.{:06}", since.as_secs(), since.subsec_micros())
+}
+
+// Waits past the millisecond the last record was written in, so the marker sorts after it.
+async fn marker_now() -> (String, u64) {
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let at = SystemTime::now();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let micros = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros();
+    (slack_ts(at), u64::try_from(micros).unwrap())
+}
+
+struct Moved {
+    marker: crate::transport::MoveMarker,
+    source: Option<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
+}
+
+fn moved(
+    at: &str,
+    history: crate::transport::MoveHistory,
+    source: Option<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
+) -> Moved {
+    Moved {
+        marker: crate::transport::MoveMarker {
+            at: at.to_owned(),
+            actor: "U1".to_owned(),
+            history,
+            existing: vec!["U1".to_owned(), "U2".to_owned(), "UBOT".to_owned()],
+            new: vec!["U4".to_owned()],
+        },
+        source,
+    }
+}
+
+struct LineageDriver {
+    replies: RoomDriver,
+    moves: Vec<Moved>,
+    scans: Mutex<Vec<Option<String>>>,
+    resolved: Mutex<Vec<String>>,
+    unanswered: std::sync::atomic::AtomicUsize,
+}
+
+impl LineageDriver {
+    fn new(moves: Vec<Moved>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: RoomDriver::default(),
+            moves,
+            scans: Mutex::new(Vec::new()),
+            resolved: Mutex::new(Vec::new()),
+            unanswered: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl ChatDriver for LineageDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        self.replies.attachments_per_reply()
+    }
+
+    async fn reply(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        self.replies.reply(target, reply).await
+    }
+
+    fn history(&self) -> Option<&dyn crate::transport::ChatHistory> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl crate::transport::ChatHistory for LineageDriver {
+    async fn recent(
+        &self,
+        _conversation: &Conversation,
+        _after: Option<&str>,
+        _before: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<crate::transport::PastMessage>, TransportError> {
+        Ok(Vec::new())
+    }
+
+    async fn group_moves(
+        &self,
+        conversation: &Conversation,
+        _after: SystemTime,
+        through: Option<&str>,
+        before: &str,
+    ) -> Result<crate::transport::MoveScan, TransportError> {
+        assert_eq!(conversation.thread, None, "markers are read channel-wide");
+        self.scans.lock().push(through.map(str::to_owned));
+        Ok(crate::transport::MoveScan {
+            markers: self
+                .moves
+                .iter()
+                .map(|moved| moved.marker.clone())
+                .filter(|marker| {
+                    through.is_none_or(|through| marker.at.as_str() > through)
+                        && marker.at.as_str() < before
+                })
+                .collect(),
+            capped: false,
+        })
+    }
+
+    async fn moved_from(
+        &self,
+        _conversation: &Conversation,
+        marker: &crate::transport::MoveMarker,
+        _after: SystemTime,
+        _deadline: tokio::time::Instant,
+    ) -> Result<crate::transport::MoveLookup, TransportError> {
+        self.resolved.lock().push(marker.at.clone());
+        if self
+            .unanswered
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(TransportError::Service {
+                code: "internal_error".to_owned(),
+            });
+        }
+        let found = self
+            .moves
+            .iter()
+            .find(|moved| moved.marker.at == marker.at)
+            .and_then(|moved| moved.source.as_ref());
+        Ok(found.map_or_else(
+            || crate::transport::MoveLookup::Unconfirmed("no-source".to_owned()),
+            |(source, messages, roots)| {
+                crate::transport::MoveLookup::Moved(crate::transport::MovedFrom {
+                    source: (*source).to_owned(),
+                    messages: messages.iter().map(|id| (*id).to_owned()).collect(),
+                    roots: roots.iter().map(|id| (*id).to_owned()).collect(),
+                    capped: false,
+                })
+            },
+        ))
+    }
+}
+
+struct Lineage {
+    runner: Arc<SessionRunner>,
+    models: Arc<ModelScript>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<RequestEnvelope>,
+    route: crate::routes::BoundRoute,
+    journal: tempfile::TempDir,
+    _broker: tempfile::TempDir,
+    turns: usize,
+}
+
+impl Lineage {
+    async fn new(level: MemoryLevel, responses: Vec<ResponseEnvelope>) -> Self {
+        let directory = temporary();
+        let journal = temporary();
+        let answers = responses
+            .iter()
+            .filter(|response| {
+                matches!(
+                    response.response,
+                    dekopon_broker_protocol::BrokerResponse::Capabilities { .. }
+                )
+            })
+            .count();
+        let (broker, requests) = stub_broker(directory.path(), responses).await;
+        let models = ModelScript::new((0..answers).map(|_| answer("ok")));
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        Self {
+            runner,
+            models,
+            requests,
+            route: level_route(level),
+            journal,
+            _broker: directory,
+            turns: 0,
+        }
+    }
+
+    async fn turn(&mut self, driver: Arc<dyn ChatDriver>, inbound: InboundMessage) -> String {
+        run_session(
+            Arc::clone(&self.runner),
+            self.route.clone(),
+            inbound,
+            driver,
+        )
+        .await;
+        self.turns += 1;
+        joined(&self.models.prompt(self.turns - 1))
+    }
+
+    async fn post(&mut self, channel: &str, id: &str, root: &str, text: &str) {
+        let driver = Arc::new(RoomDriver::default());
+        self.turn(
+            driver,
+            in_group(room_message("u1", id, root, text), channel),
+        )
+        .await;
+    }
+
+    fn ids(&self, channel: &str, root: Option<&str>) -> Vec<String> {
+        let probe = in_group(
+            room_message("u1", "1700000000.000001", "1700000000.000001", ""),
+            channel,
+        );
+        let path = self
+            .journal
+            .path()
+            .join(room_stem(&self.route, &probe, root))
+            .with_extension("jsonl");
+        if !path.exists() {
+            return Vec::new();
+        }
+        let records = journal_records(&path);
+        let numbered = records
+            .iter()
+            .map(|(header, _)| header["id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            numbered,
+            (1..=records.len() as u64).collect::<Vec<_>>(),
+            "record ids stay contiguous"
+        );
+        records
+            .iter()
+            .map(|(header, _)| {
+                header["roomMessage"]["messageId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn completions(&self, channel: &str) -> Vec<u64> {
+        let probe = in_group(
+            room_message("u1", "1700000000.000001", "1700000000.000001", ""),
+            channel,
+        );
+        let path = self
+            .journal
+            .path()
+            .join(room_stem(&self.route, &probe, None))
+            .with_extension("jsonl");
+        journal_records(&path)
+            .iter()
+            .map(|(header, _)| header["atMs"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn carries(&mut self) -> Vec<(String, u64, Vec<String>)> {
+        let mut carries = Vec::new();
+        while let Ok(observed) = self.requests.try_recv() {
+            if let BrokerRequest::CarryWorkspace {
+                from,
+                moved_at_micros,
+                threads,
+                attestation,
+                ..
+            } = observed.request
+            {
+                let scope = attestation.scope.unwrap();
+                assert_eq!(scope.conversation.id, "groom");
+                carries.push((from, moved_at_micros, threads));
+            }
+        }
+        carries
+    }
+}
+
+fn texts_in(prompt: &str, texts: &[&str]) -> Vec<bool> {
+    texts.iter().map(|text| prompt.contains(text)).collect()
+}
+
+const S1: &str = "1700000000.000010";
+const S2: &str = "1700000000.000011";
+const S3: &str = "1700000000.000020";
+const S4: &str = "1700000000.000021";
+const S5: &str = "1700000000.000030";
+
+async fn seed_source(room: &mut Lineage) -> (String, u64) {
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    room.post(SOURCE, S2, S1, "S2-TEXT").await;
+    room.post(SOURCE, S3, S3, "S3-TEXT").await;
+    room.post(SOURCE, S4, S3, "S4-DELETED").await;
+    let marker = marker_now().await;
+    room.post(SOURCE, S5, S5, "S5-AFTER").await;
+    marker
+}
+
+fn all_history(at: &str) -> Moved {
+    moved(
+        at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1, S2, S3, S5], vec![S1, S3, S5])),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_move_copies_each_moved_thread_into_its_own_destination_stem() {
+    let mut responses = (0..6)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.insert(6, ResponseEnvelope::carried());
+    responses.push(mapped("alice", "cli-probe.upper"));
+    let mut room = Lineage::new(MemoryLevel::Thread, responses).await;
+    let (at, at_us) = seed_source(&mut room).await;
+    let driver = LineageDriver::new(vec![all_history(&at)]);
+    let fresh = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &fresh, &fresh, "a new thread"), "groom"),
+    )
+    .await;
+
+    assert_eq!(room.ids("groom", Some(S1)), [S1, S2]);
+    assert_eq!(room.ids("groom", Some(S3)), [S3]);
+    assert_eq!(room.ids("groom", Some(S5)), Vec::<String>::new());
+    assert_eq!(room.ids("groom", Some(&fresh)), [fresh.as_str()]);
+    assert_eq!(
+        room.ids(SOURCE, Some(S1)),
+        [S1, S2],
+        "the source keeps its records"
+    );
+    assert_eq!(room.ids(SOURCE, Some(S5)), [S5]);
+    assert_eq!(
+        room.carries(),
+        [(
+            SOURCE.to_owned(),
+            at_us,
+            vec![S1.to_owned(), S3.to_owned(), S5.to_owned()]
+        )]
+    );
+
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    let prompt = room
+        .turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(
+                room_message("u1", &later, S1, "back in the moved thread"),
+                "groom",
+            ),
+        )
+        .await;
+    assert_eq!(
+        texts_in(
+            &prompt,
+            &["S1-TEXT", "S2-TEXT", "S3-TEXT", "S4-DELETED", "S5-AFTER"]
+        ),
+        [true, true, false, false, false],
+        "{prompt}"
+    );
+    assert_eq!(room.ids("groom", Some(S1)), [S1, S2, later.as_str()]);
+    assert!(room.carries().is_empty(), "a second turn carries nothing");
+    assert_eq!(*driver.resolved.lock(), [at]);
+    assert_eq!(*driver.scans.lock(), [None, Some(fresh)]);
+    let posted = driver.replies.0.lock();
+    assert!(posted.iter().all(|(_, text)| text == "ok"), "{posted:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_move_merges_the_source_room_into_the_destination_stream_once_per_ts() {
+    let mut responses = (0..8)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::carried());
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post("groom", S2, S1, "DEST-HELD-S2").await;
+    room.post(
+        "groom",
+        "1700000000.000015",
+        "1700000000.000015",
+        "DEST-OWN",
+    )
+    .await;
+    let (at, at_us) = seed_source(&mut room).await;
+    let driver = LineageDriver::new(vec![all_history(&at)]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let prompt = room
+        .turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+    assert_eq!(
+        room.ids("groom", None),
+        [S1, S2, "1700000000.000015", S3, next.as_str()]
+    );
+    assert_eq!(
+        texts_in(
+            &prompt,
+            &[
+                "S1-TEXT",
+                "DEST-HELD-S2",
+                "DEST-OWN",
+                "S3-TEXT",
+                "S2-TEXT",
+                "S4-DELETED",
+                "S5-AFTER"
+            ]
+        ),
+        [true, true, true, true, false, false, false],
+        "{prompt}"
+    );
+    assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_move_copies_nothing_posts_nothing_and_keeps_the_destination() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let responses = (0..5)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(
+        "groom",
+        "1700000000.000015",
+        "1700000000.000015",
+        "DEST-OWN",
+    )
+    .await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    room.post(SOURCE, S2, S1, "S2-TEXT").await;
+    room.post(SOURCE, S3, S3, "S3-TEXT").await;
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(&at, crate::transport::MoveHistory::All, None)]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let prompt = room
+        .turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+    assert_eq!(
+        room.ids("groom", None),
+        ["1700000000.000015", next.as_str()]
+    );
+    assert!(!prompt.contains("S1-TEXT"), "{prompt}");
+    assert!(room.carries().is_empty());
+    assert_eq!(
+        driver
+            .replies
+            .0
+            .lock()
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["ok"]
+    );
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("lineage.outcome"), Some("unconfirmed"));
+    assert_eq!(events[0].field("lineage.reason"), Some("no-source"));
+    assert_eq!(events[0].field("moved.ts"), Some(at.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_move_copies_only_the_records_the_destination_shows_and_no_pool() {
+    let responses = (0..6)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    let (at, _) = seed_source(&mut room).await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::Partial,
+        Some((SOURCE, vec![S3], vec![S3])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    assert_eq!(room.ids("groom", None), [S3, next.as_str()]);
+    assert!(room.carries().is_empty(), "a partial move leaves the pool");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_moves_before_one_turn_are_each_carried_once_oldest_first() {
+    let mut responses = (0..3)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.extend([ResponseEnvelope::carried(), ResponseEnvelope::carried()]);
+    responses.push(mapped("alice", "cli-probe.upper"));
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "FROM-A").await;
+    room.post(SOURCE_B, S3, S3, "FROM-B").await;
+    let (first, first_us) = marker_now().await;
+    let (second, second_us) = marker_now().await;
+    let driver = LineageDriver::new(vec![
+        moved(
+            &second,
+            crate::transport::MoveHistory::All,
+            Some((SOURCE_B, vec![S3], vec![S3])),
+        ),
+        moved(
+            &first,
+            crate::transport::MoveHistory::All,
+            Some((SOURCE, vec![S1], vec![S1])),
+        ),
+    ]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(
+            room_message("u1", &next, &next, "after both moves"),
+            "groom",
+        ),
+    )
+    .await;
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &later, &later, "and again"), "groom"),
+    )
+    .await;
+
+    assert_eq!(
+        room.ids("groom", None),
+        [S1, S3, next.as_str(), later.as_str()]
+    );
+    assert_eq!(*driver.resolved.lock(), [first, second]);
+    assert_eq!(
+        room.carries(),
+        [
+            (SOURCE.to_owned(), first_us, Vec::new()),
+            (SOURCE_B.to_owned(), second_us, Vec::new())
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_carry_stopped_at_the_quota_still_answers_the_turn() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let limit = "workspace carry stopped at storage.fs perPool.maxBytes: 3145728 against 3145728, needed 2097152 more";
+    let mut responses = (0..2)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::error(
+        dekopon_broker_protocol::ERROR_STORAGE_QUOTA,
+        limit,
+    ));
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let prompt = room
+        .turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+    assert!(prompt.contains("S1-TEXT"), "{prompt}");
+    assert_eq!(room.ids("groom", None), [S1, next.as_str()]);
+    assert_eq!(driver.replies.0.lock().last().unwrap().1, "ok");
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("lineage.pool"), Some("quota"));
+    assert_eq!(events[0].field("lineage.records.copied"), Some("1"));
+    let stopped = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_pool_stopped")],
+    );
+    assert_eq!(stopped.len(), 1);
+    assert!(format!("{:?}", stopped[0]).contains("perPool.maxBytes"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_ending_in_the_markers_millisecond_stays_and_the_pool_cutoff_keeps_microseconds() {
+    let mut responses = (0..2)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::carried());
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let [completed] = room.completions(SOURCE)[..] else {
+        panic!("one source record");
+    };
+    let at = format!("{}.{:06}", completed / 1000, completed % 1000 * 1000 + 999);
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    assert_eq!(room.ids("groom", None), [next.as_str()]);
+    assert_eq!(
+        room.carries(),
+        [(SOURCE.to_owned(), completed * 1000 + 999, Vec::new())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_level_move_asks_for_every_moved_roots_pool() {
+    let mut responses = vec![mapped("alice", "cli-probe.upper")];
+    responses.push(ResponseEnvelope::carried());
+    let mut room = Lineage::new(MemoryLevel::Thread, responses).await;
+    let roots = (0..300)
+        .map(|second| &*format!("1600000{second:03}.000001").leak())
+        .collect::<Vec<&'static str>>();
+    let (at, at_us) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, roots.clone(), roots.clone())),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    assert_eq!(
+        room.carries(),
+        [(
+            SOURCE.to_owned(),
+            at_us,
+            roots.iter().map(|root| (*root).to_owned()).collect()
+        )]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let answers = [
+        (
+            dekopon_broker_protocol::ERROR_UNAUTHENTICATED,
+            "the attestation does not admit this workspace carry: not a group DM",
+        ),
+        (
+            dekopon_broker_protocol::ERROR_STORAGE_CORRUPT,
+            "workspace carry failed: InvalidPath",
+        ),
+        (
+            dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE,
+            "broker could not durably complete the request",
+        ),
+    ];
+    for (index, (code, message)) in answers.into_iter().enumerate() {
+        let mut responses = (0..2)
+            .map(|_| mapped("alice", "cli-probe.upper"))
+            .collect::<Vec<_>>();
+        responses.push(ResponseEnvelope::error(code, message));
+        let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+        room.post(SOURCE, S1, S1, "S1-TEXT").await;
+        let (at, _) = marker_now().await;
+        let driver = LineageDriver::new(vec![moved(
+            &at,
+            crate::transport::MoveHistory::All,
+            Some((SOURCE, vec![S1], vec![S1])),
+        )]);
+        let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+        room.turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+        )
+        .await;
+
+        assert_eq!(room.ids("groom", None), [S1, next.as_str()], "{code}");
+        let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+        assert_eq!(events.len(), index + 1, "{code}");
+        assert_eq!(
+            events[index].field("lineage.pool"),
+            Some("failed"),
+            "{code}"
+        );
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_room_lineage_pool_failed")],
+        );
+        assert_eq!(failed.len(), index + 1, "{code}");
+        assert_eq!(failed[index].field("reason"), Some(code));
+        assert_eq!(
+            failed[index].field("lineage.retry"),
+            Some("false"),
+            "{code}"
+        );
+        assert!(format!("{:?}", failed[index]).contains(message), "{code}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let mut responses = (0..2)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::carried());
+    responses.push(mapped("alice", "cli-probe.upper"));
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let probe = in_group(room_message("u1", S1, S1, ""), SOURCE);
+    std::fs::write(
+        room.journal
+            .path()
+            .join(room_stem(&room.route, &probe, None))
+            .with_extension("jsonl"),
+        b"{\"x\":1}\n",
+    )
+    .unwrap();
+    let (at, at_us) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    for id in [&next, &later] {
+        room.turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", id, id, "after the move"), "groom"),
+        )
+        .await;
+    }
+
+    assert_eq!(room.ids("groom", None), [next.as_str(), later.as_str()]);
+    assert_eq!(*driver.resolved.lock(), [at]);
+    assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
+    let dropped = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_records_dropped")],
+    );
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].field("reason"), Some("corrupt"));
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("lineage.outcome"), Some("carried"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_copied_before_a_later_one_fails_still_queues_its_summaries() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let responses = (0..3)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    let mut room = Lineage::new(MemoryLevel::Thread, responses).await;
+    let counts = Arc::new(crate::memory::engine::Counts::default());
+    let (sender, _dispatcher) = crate::memory::engine::channel(
+        Arc::clone(room.runner.journal.as_ref().unwrap()),
+        Arc::clone(&room.runner.assets),
+        Arc::clone(&counts),
+        16.try_into().unwrap(),
+        1.try_into().unwrap(),
+    );
+    Arc::get_mut(&mut room.runner).unwrap().summaries = Some(sender);
+    room.route.memory_knobs.as_mut().unwrap().summaries =
+        Some(crate::config::memory::ResolvedSummaries {
+            model: crate::config::memory::SummaryModel::Named("summary".to_owned()),
+            parts: vec![std::num::NonZeroU32::new(64).unwrap()],
+            max_input_bytes: std::num::NonZeroU32::new(2 * 1024 * 1024).unwrap(),
+            attachments: Default::default(),
+        });
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    room.post(SOURCE, S3, S3, "S3-TEXT").await;
+    room.route.memory_knobs.as_mut().unwrap().summaries = None;
+    let probe = in_group(room_message("u1", S1, S1, ""), "groom");
+    std::fs::create_dir(
+        room.journal
+            .path()
+            .join(room_stem(&room.route, &probe, Some(S3)))
+            .with_extension("tmp"),
+    )
+    .unwrap();
+    let posted = counts.enqueued.load(std::sync::atomic::Ordering::Relaxed);
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1, S3], vec![S1, S3])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+
+    assert_eq!(posted, 2);
+    assert_eq!(room.ids("groom", Some(S1)), [S1]);
+    assert_eq!(room.ids("groom", Some(S3)), Vec::<String>::new());
+    assert_eq!(
+        counts.enqueued.load(std::sync::atomic::Ordering::Relaxed) - posted,
+        1,
+        "the copied thread's pending summary is queued under its new stem"
+    );
+    assert!(room.carries().is_empty());
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("reason"), Some("io"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_carry_that_may_pass_leaves_the_move_for_the_next_turn() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let mut responses = (0..2)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::error(
+        dekopon_broker_protocol::ERROR_STORAGE_IO,
+        "workspace carry failed: Io",
+    ));
+    responses.push(mapped("alice", "cli-probe.upper"));
+    responses.push(ResponseEnvelope::carried());
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let (at, at_us) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    for id in [&next, &later] {
+        room.turn(
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            in_group(room_message("u1", id, id, "after the move"), "groom"),
+        )
+        .await;
+    }
+
+    assert_eq!(room.ids("groom", None), [S1, next.as_str(), later.as_str()]);
+    assert_eq!(*driver.resolved.lock(), [at.clone(), at]);
+    assert_eq!(
+        room.carries(),
+        [
+            (SOURCE.to_owned(), at_us, Vec::new()),
+            (SOURCE.to_owned(), at_us, Vec::new())
+        ]
+    );
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    let outcomes = events
+        .iter()
+        .map(|event| {
+            (
+                event.field("lineage.outcome"),
+                event.field("lineage.records.copied"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outcomes,
+        [(Some("retry"), Some("1")), (Some("carried"), Some("0"))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_answer_that_may_pass_leaves_the_move_for_the_next_turn() {
+    let (capture, _guard) = crate::tests::capture_spans();
+    let mut responses = (0..3)
+        .map(|_| mapped("alice", "cli-probe.upper"))
+        .collect::<Vec<_>>();
+    responses.push(ResponseEnvelope::carried());
+    let mut room = Lineage::new(MemoryLevel::Channel, responses).await;
+    room.post(SOURCE, S1, S1, "S1-TEXT").await;
+    let (at, _) = marker_now().await;
+    let driver = LineageDriver::new(vec![moved(
+        &at,
+        crate::transport::MoveHistory::All,
+        Some((SOURCE, vec![S1], vec![S1])),
+    )]);
+    driver.unanswered.store(1, Ordering::SeqCst);
+    let next = slack_ts(SystemTime::now() + Duration::from_secs(60));
+    let later = slack_ts(SystemTime::now() + Duration::from_secs(61));
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &next, &next, "after the move"), "groom"),
+    )
+    .await;
+    assert_eq!(room.ids("groom", None), [next.as_str()]);
+    room.turn(
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        in_group(room_message("u1", &later, &later, "again"), "groom"),
+    )
+    .await;
+
+    assert_eq!(room.ids("groom", None), [S1, next.as_str(), later.as_str()]);
+    assert_eq!(*driver.resolved.lock(), [at.clone(), at]);
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_room_lineage_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("reason"), Some("internal_error"));
 }
 
 const ALICE_SENT: &[u8] = b"\x89PNG\r\n\x1a\nalice-sent";

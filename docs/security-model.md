@@ -68,20 +68,20 @@ probe can only read.
 
 [Memory](memory.md) extends how long inputs persist and who can recall them.
 
-- **Time.** One-shot inputs expire with the session. History survives until a window, idle timeout
-  or retention limit drops it. Agent storage spans people and sessions. Instance storage spans
-  one person's transports and sessions with that agent.
-- **Audience.** Every conversation but a direct message replays dialogue across speakers. A Discord
-  conversation outside a thread spans its channel. In journal-recall Slack group DMs and invited or
-  followed private threads, registered speakers also recall tool arguments and results obtained
-  under others’ grants. A group DM shares this per thread, or across threads under
-  `memory.level: channel`. Fresh calls use the current speaker’s authority. Slack supplies visible
-  history across group DM IDs.
+- **Time.** One-shot inputs expire with the session. A window, idle timeout or retention limit ends
+  history. Agent storage spans people and sessions. Instance storage spans one person's transports
+  and sessions with that agent.
+- **Audience.** Every conversation but a direct message replays dialogue across speakers. An
+  unthreaded Discord conversation spans its channel. In journal-recall Slack group DMs and invited
+  or followed private threads, registered speakers also recall tool arguments and results from
+  others’ grants. A group DM shares this per thread, or channel-wide under `memory.level: channel`.
+  Fresh calls use the current speaker’s authority. Members added by a Slack group DM move recall its
+  earlier tool exchanges and workspace files.
 - **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
-  capability names, so tighter constraints alone preserve earlier results. Chat transcripts and
-  telemetry retain their own copies.
-- **Residence.** The gateway UID owns resident history and 0600 journal files. Processes running
-  under that UID can read them.
+  capability names, so tighter constraints alone preserve earlier results. Transcripts and telemetry
+  keep their own copies.
+- **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
+  that UID can read them.
 
 ## Signed downloads
 

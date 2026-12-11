@@ -69,9 +69,11 @@ pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, Po
 use dekopon_policy::{
     PolicyContext, PolicyConversation, PolicyDecision, PolicyRequest, PolicyTarget, SecretSelection,
 };
+pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
-    ContinuityPolicy, MemoryContinuity, PoolIsolation, RetentionPolicies, StorageEvidence,
-    StorageFailureClass, StorageGrantPreparation, StorageGrantRequest, StorageScopeCommitment,
+    ContinuityPolicy, Failure, MemoryContinuity, PoolCarry, PoolIsolation, QuotaRefusal,
+    RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
+    StorageGrantRequest, StorageScopeCommitment,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -2890,6 +2892,89 @@ impl Broker {
         .await
     }
 
+    pub async fn carry_workspace(
+        &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
+        attestation: &Attestation,
+        carry: WorkspaceCarry,
+    ) -> Result<Carried, CarryError> {
+        let (context, refusal) = self.resolve_context(peer, grant, attestation);
+        if let Some(refusal) = refusal {
+            report_inspection_refusal(
+                &refusal,
+                peer,
+                attestation.subjects.name(),
+                &attestation.agent,
+            );
+            return Err(CarryError::Refused("attestation refused"));
+        }
+        let (Some(scope), Actor::Agent { agent }) = (context.chat_scope(), context.actor()) else {
+            return Err(CarryError::Refused("not an agent's chat scope"));
+        };
+        let source = Conversation {
+            id: carry.from,
+            thread: None,
+            ..scope.conversation.clone()
+        };
+        let refused = if scope.conversation.kind != ConversationKind::GroupDirectMessage {
+            Some("not a group DM")
+        } else if source.id == scope.conversation.id {
+            Some("source is the destination")
+        } else if carry.threads.len() > dekopon_broker_protocol::MAX_CARRIED_THREADS {
+            Some("too many threads")
+        } else if !source.is_bounded()
+            || carry.threads.iter().any(|thread| {
+                !Conversation {
+                    thread: Some(thread.clone()),
+                    ..source.clone()
+                }
+                .is_bounded()
+            })
+        {
+            Some("unbounded id")
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            return Err(CarryError::Refused(reason));
+        }
+        let Some(host) = self.registry.storage_host() else {
+            return Ok(Carried::default());
+        };
+        let (agent, level, kind, transport, to) = (
+            agent.to_string(),
+            scope.level.unwrap_or_default(),
+            scope.kind.to_string(),
+            scope.transport.to_string(),
+            scope.conversation.id.clone(),
+        );
+        let span = tracing::Span::current();
+        offload(move || {
+            span.in_scope(|| {
+                host.carry_pools(&PoolCarry {
+                    agent: &agent,
+                    level,
+                    transport_kind: &kind,
+                    transport: &transport,
+                    from: &source.id,
+                    to: &to,
+                    threads: &carry.threads,
+                    moved_at: carry.moved_at,
+                })
+            })
+        })
+        .await
+        .map_err(|source| CarryError::Task(dekopon_core::TaskOutcome::from(source)))?
+        .map_err(|error| {
+            if let Failure::QuotaExceeded(refusal) = error.failure {
+                CarryError::Quota(refusal)
+            } else {
+                CarryError::Failed(error.failure)
+            }
+        })
+    }
+
     pub fn resolve_context(
         &self,
         peer: &AuthenticatedContext,
@@ -5644,6 +5729,50 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::Describe { .. }
         | BrokerHostError::InvalidManifest { .. }
         | BrokerHostError::Manifest { .. } => "broker-host-failure",
+    }
+}
+
+pub struct WorkspaceCarry {
+    pub from: String,
+    pub moved_at: std::time::SystemTime,
+    pub threads: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum CarryError {
+    #[error("the attestation does not admit this workspace carry: {0}")]
+    Refused(&'static str),
+    #[error("workspace carry did not complete: {}", .0.category())]
+    Task(dekopon_core::TaskOutcome),
+    #[error(
+        "workspace carry stopped at storage.fs {}: {} against {}, needed {} more",
+        .0.limit.label(),
+        .0.used,
+        .0.cap,
+        .0.requested
+    )]
+    Quota(QuotaRefusal),
+    #[error("workspace carry failed: {0:?}")]
+    Failed(Failure),
+}
+
+impl CarryError {
+    // A fault, a closing host or a race can clear; a name or file type the destination refuses
+    // or a panic comes back on every attempt.
+    #[must_use]
+    pub const fn may_pass(&self) -> bool {
+        match self {
+            Self::Task(outcome) => matches!(outcome, dekopon_core::TaskOutcome::Cancelled),
+            Self::Failed(failure) => matches!(
+                failure,
+                Failure::Io
+                    | Failure::Closed
+                    | Failure::NotFound
+                    | Failure::AlreadyExists
+                    | Failure::NotEmpty
+            ),
+            Self::Refused(_) | Self::Quota(_) => false,
+        }
     }
 }
 

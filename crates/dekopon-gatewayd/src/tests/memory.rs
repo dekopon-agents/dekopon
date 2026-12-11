@@ -497,7 +497,7 @@ async fn no_reply_waits_on_a_summary() {
     let stem = dev_stem();
     let original = "1 MiB original ".repeat(64 * 1024 / 15 * 16);
     assert!(original.len() >= 1024 * 1024 - 64);
-    let record = journal
+    let header = journal
         .append(
             &stem,
             &crate::journal::Entry {
@@ -513,15 +513,15 @@ async fn no_reply_waits_on_a_summary() {
             },
         )
         .unwrap()
-        .unwrap()
-        .id;
+        .unwrap();
     runner
         .summaries
         .as_ref()
         .unwrap()
         .enqueue(SlotTask {
             stem: stem.clone(),
-            record,
+            record: header.id,
+            turn: header.turn,
             part: std::num::NonZeroU8::MIN,
             subject: crate::memory::record::Subject::Record,
             access: None,
@@ -628,7 +628,7 @@ async fn shutdown_aborts_summaries_within_the_drain() {
     drop(summarizing);
     let (journal, boot) = crate::journal::Journal::boot(
         journal_dir.path(),
-        Duration::from_secs(3600),
+        crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
         64.try_into().unwrap(),
@@ -870,7 +870,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
     );
     assert!(observed.set(Arc::clone(&journal)).is_ok());
     let runner = with_budget(runner, limit, 0);
-    let record = journal
+    let header = journal
         .append(
             &stem,
             &crate::journal::Entry {
@@ -886,8 +886,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
             },
         )
         .unwrap()
-        .unwrap()
-        .id;
+        .unwrap();
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -905,7 +904,8 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
         .unwrap()
         .enqueue(SlotTask {
             stem: stem.clone(),
-            record,
+            record: header.id,
+            turn: header.turn,
             part: std::num::NonZeroU8::MIN,
             subject: crate::memory::record::Subject::Record,
             access: None,
@@ -992,7 +992,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
     let (capture, _guard) = capture_spans();
     let (journal, boot) = crate::journal::Journal::boot(
         directory.path(),
-        Duration::from_secs(3600),
+        crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
         Duration::from_secs(3600),
         Duration::from_secs(3600),
         64.try_into().unwrap(),
@@ -1025,6 +1025,105 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
         assert_eq!(startup[0].field(field), Some(value), "{field}");
     }
     assert_eq!(sender.counts.enqueued.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boot_cap_cut_leaves_one_task_per_surviving_pending_record_for_a_one_slot_queue() {
+    let pending_slots = vec![Slot::Queued; 3];
+    for (rows, survivors) in [
+        (
+            [(1, 1000, true), (2, 5000, false), (3, 500, false)],
+            [(2, 1000), (3, 500)],
+        ),
+        (
+            [(1, 5000, true), (2, 1000, true), (3, 500, false)],
+            [(2, 1000), (3, 500)],
+        ),
+    ] {
+        let directory = temporary();
+        let stem = "reviewer/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let (journal, _boot) = crate::journal::Journal::boot(
+            directory.path(),
+            crate::memory::journal::Limits::of_age(Duration::from_secs(3600)),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            64.try_into().unwrap(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        for (record, ago, pending) in rows {
+            let mut row = crate::memory::journal::records::tests::fixture();
+            row.id = crate::memory::record::RecordId(record.try_into().unwrap());
+            row.at_ms = now_ms - ago;
+            if !pending {
+                row.summaries = vec![Slot::Generated("done".to_owned()); 3];
+            }
+            journal.append_record(stem, &row, Vec::new()).unwrap();
+        }
+        drop(journal);
+        let len = fs::metadata(journal_path(directory.path(), stem))
+            .unwrap()
+            .len();
+        let settings = crate::config::ResolvedSettings {
+            retention: crate::config::memory::Retention {
+                max_age_ms: std::num::NonZeroU64::new(24 * 3600 * 1000).unwrap(),
+                max_bytes_per_agent: std::num::NonZeroU64::new(len * 5 / 6).unwrap(),
+            },
+            summaries: crate::config::memory::SummaryEngine {
+                queue: 1.try_into().unwrap(),
+                ..crate::config::memory::SummaryEngine::default()
+            },
+            agents: std::collections::BTreeMap::new(),
+        };
+
+        let (journal, boot) = crate::open_journal(
+            Some(crate::config::ResolvedJournal {
+                dir: directory.path().to_owned(),
+                retention: Duration::from_secs(3600),
+                seal_retention: Duration::from_secs(3600),
+            }),
+            &settings,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let snapshot = journal.record_snapshot(stem, true).unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .records
+                .iter()
+                .map(|head| (head.header.id.0.get(), now_ms - head.header.at_ms))
+                .collect::<Vec<_>>(),
+            survivors
+        );
+        assert_eq!(
+            boot.tasks
+                .iter()
+                .map(|task| (task.stem.as_str(), task.record.0.get(), task.part.get()))
+                .collect::<Vec<_>>(),
+            [(stem, 2, 1)],
+            "{rows:?}"
+        );
+        assert_eq!(boot.overflowed, 0, "{rows:?}");
+        let (sender, _dispatcher) = crate::memory::engine::channel(
+            Arc::clone(&journal),
+            Arc::new(asset_store()),
+            Arc::default(),
+            1.try_into().unwrap(),
+            1.try_into().unwrap(),
+        );
+        crate::enqueue_boot(&sender, boot).await;
+        assert_eq!(sender.counts.overflowed.load(Ordering::Relaxed), 0);
+        assert_eq!(record_slots(&journal, stem)[0], pending_slots, "{rows:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

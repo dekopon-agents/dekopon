@@ -540,7 +540,8 @@ pub(crate) mod tests {
                     | BrokerRequest::PrepareGeneration { .. }
                     | BrokerRequest::CommitGeneration { .. }
                     | BrokerRequest::AbortGeneration { .. }
-                    | BrokerRequest::ObserveGeneration => None,
+                    | BrokerRequest::ObserveGeneration
+                    | BrokerRequest::CarryWorkspace { .. } => None,
                 })
                 .collect()
         }

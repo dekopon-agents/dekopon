@@ -73,11 +73,11 @@ pub use handle::StorageHandle;
 pub use jsonl::JsonlChunk;
 pub use namespace::{StorageCopyError, copy_agent_database};
 pub use path_lock::LockSnapshot;
-pub use pool_identity::{AttestedConversation, PoolIdentity, PoolIsolation};
+pub use pool_identity::{AttestedConversation, PoolCarry, PoolIdentity, PoolIsolation};
 pub use sweep::{RetentionPolicies, SweepSummary};
 pub use vfs::{Durability, FileStat, OpenOptions};
 pub use workspace::{
-    DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, StageFrom,
+    Carried, DirEntry, EntryKind, EntryStat, Failure, Listing, MAX_LIST_ENTRIES, Pool, StageFrom,
     StagedFile, WorkspaceError, WorkspaceFile, WorkspaceSession,
 };
 
@@ -853,6 +853,10 @@ impl StorageHost {
             base_token,
             grant.limits,
         ))
+    }
+
+    pub fn carry_pools(&self, carry: &PoolCarry<'_>) -> Result<Carried, WorkspaceError> {
+        self.inner.workspace.carry(carry)
     }
 
     #[must_use]

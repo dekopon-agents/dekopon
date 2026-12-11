@@ -5,7 +5,7 @@ pub(crate) use tools::JournalMemoryTools;
 
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     num::{NonZeroU64, NonZeroUsize},
@@ -30,12 +30,20 @@ use crate::{
     asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
+    memory::engine::Replacement,
 };
 
 const EXTENSION: &str = "jsonl";
 const SEAL_EXTENSION: &str = "sealed";
+const MOVED_EXTENSION: &str = "moved";
 const MAX_SEAL_BYTES: u64 = 4096;
 const WHATSAPP_MEDIA_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MovedThrough {
+    through: String,
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum JournalError {
@@ -276,6 +284,27 @@ impl Entry<'_> {
     }
 }
 
+const DEFAULT_AGENT_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) struct Limits {
+    pub max_age: Duration,
+    pub agent_ages: HashMap<String, Duration>,
+    pub agent_bytes: HashMap<String, u64>,
+    pub max_bytes_per_agent: u64,
+}
+
+impl Limits {
+    #[cfg(test)]
+    pub(crate) fn of_age(max_age: Duration) -> Self {
+        Self {
+            max_age,
+            agent_ages: HashMap::new(),
+            agent_bytes: HashMap::new(),
+            max_bytes_per_agent: DEFAULT_AGENT_BYTES,
+        }
+    }
+}
+
 // Writers hold `lock`; readers open their own descriptor and never take it, because every rewrite
 // renames a new file over the old one and so cannot move bytes under a held inode.
 pub(crate) struct Journal {
@@ -309,7 +338,7 @@ impl Journal {
     ) -> Result<Self, JournalError> {
         Self::boot(
             dir,
-            retention,
+            Limits::of_age(retention),
             retention,
             seal_retention,
             NonZeroUsize::new(64).expect("positive queue"),
@@ -318,18 +347,24 @@ impl Journal {
         .map(|(journal, _boot)| journal)
     }
 
+    // Tasks are built from the files the expiry and cap rewrites leave, so none names a moved id.
     pub fn boot(
         dir: &Path,
-        max_age: Duration,
+        limits: Limits,
         retention: Duration,
         seal_retention: Duration,
         queue: NonZeroUsize,
         now: SystemTime,
     ) -> Result<(Self, Boot), JournalError> {
-        let journal = Self::create(dir, max_age, retention, seal_retention)?;
+        let mut journal = Self::create(dir, limits.max_age, retention, seal_retention)?;
+        journal.agent_ages = limits.agent_ages;
+        journal.agent_bytes = limits.agent_bytes;
+        journal.max_bytes_per_agent = limits.max_bytes_per_agent;
         journal.reset_legacy_files()?;
-        let boot = journal.load_summary_tasks(queue)?;
-        journal.expire(now)?;
+        let mut boot = journal.recover_crashed_load()?;
+        boot.reset = boot.reset.saturating_add(journal.expire(now)?);
+        journal.enforce_caps()?;
+        journal.load_files(queue, &mut boot)?;
         Ok((journal, boot))
     }
 
@@ -345,7 +380,7 @@ impl Journal {
             max_age,
             agent_ages: HashMap::new(),
             agent_bytes: HashMap::new(),
-            max_bytes_per_agent: 64 * 1024 * 1024,
+            max_bytes_per_agent: DEFAULT_AGENT_BYTES,
             retention,
             seal_retention,
             lock: Mutex::new(()),
@@ -451,6 +486,58 @@ impl Journal {
         self.read_seal(stem, forget_after)
     }
 
+    // The newest Slack history read for group-move markers, so each marker is carried once.
+    pub(crate) fn moved_through(&self, stem: &str) -> Result<Option<String>, JournalError> {
+        match fs::read(self.dir.join(format!("{stem}.{MOVED_EXTENSION}"))) {
+            Ok(bytes) => match serde_json::from_slice::<MovedThrough>(&bytes) {
+                Ok(moved) => Ok(Some(moved.through)),
+                Err(error) => {
+                    tracing::warn!(
+                        event = "gateway_room_lineage_watermark_reset",
+                        reason = ?error.classify(),
+                        "gateway.room.lineage.watermark.reset"
+                    );
+                    Ok(None)
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn carried_through(&self, stem: &str, through: &str) -> Result<(), JournalError> {
+        let _lock = self.lock.lock();
+        if self
+            .moved_through(stem)?
+            .is_some_and(|current| current.as_str() > through)
+        {
+            return Ok(());
+        }
+        let path = self.dir.join(format!("{stem}.{MOVED_EXTENSION}"));
+        if let Some(parent) = path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        let temporary = path.with_extension("moved.tmp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer(
+            &mut file,
+            &MovedThrough {
+                through: through.to_owned(),
+            },
+        )
+        .map_err(io::Error::from)?;
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
     fn seal_path(&self, stem: &str) -> PathBuf {
         let name = Path::new(stem).file_name().unwrap_or_default();
         self.dir.join(name).with_extension(SEAL_EXTENSION)
@@ -511,21 +598,23 @@ impl Journal {
             }
             Err(error) => return Err(failed(error.into())),
         };
-        let admitted = snapshot
+        let current = |header: &records::Header| {
+            audience.admits(header, horizon_ms.max(age_horizon_ms), seal_ms)
+        };
+        let heard = snapshot
             .records
             .iter()
-            .rev()
-            .take_while(|head| {
-                audience.admits(&head.header, horizon_ms.max(age_horizon_ms), seal_ms)
-            })
-            .count();
-        let grant_boundary = snapshot
-            .records
-            .len()
-            .checked_sub(admitted + 1)
-            .is_some_and(|index| !audience.matches(&snapshot.records[index].header));
-        snapshot.records.drain(..snapshot.records.len() - admitted);
-        let (assets, next_asset_id) = snapshot.records.last().map_or((Vec::new(), 1), |newest| {
+            .rposition(|head| !audience.matches(&head.header))
+            .map_or(0, |index| index + 1);
+        let grant_boundary = heard > 0
+            && snapshot.records[heard..]
+                .iter()
+                .all(|head| current(&head.header));
+        snapshot.records.drain(..heard);
+        // A merged room keeps message order, not completion order, so an expired record can sit
+        // between current ones.
+        let newest = snapshot.records.last().filter(|head| current(&head.header));
+        let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
             let assets = newest
                 .header
                 .assets
@@ -551,6 +640,7 @@ impl Journal {
                 .collect();
             (assets, newest.header.next_asset_id)
         });
+        snapshot.records.retain(|head| current(&head.header));
         Ok(Recalled {
             snapshot: Some(snapshot),
             assets,
@@ -665,16 +755,25 @@ impl Journal {
         Ok(Some(header))
     }
 
-    pub(crate) fn maintain(&self, stem: &str, now: SystemTime, next_asset_id: u64) {
+    pub(crate) fn maintain(
+        &self,
+        stem: &str,
+        now: SystemTime,
+        next_asset_id: u64,
+        requeue: &mut dyn FnMut(Replacement),
+    ) {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         let maintained = (|| -> Result<(), JournalError> {
             // File mtimes are wall-clock, so the directory sweep never runs on a caller's clock.
-            self.sweep(SystemTime::now(), false)?;
+            let _reset = self.sweep(SystemTime::now(), false)?;
             let path = self.path(stem);
             let horizon = millis(now).saturating_sub(duration_millis(self.age_for(stem)));
             match sweep_file(&path, horizon) {
-                Ok(evicted) => expired(&evicted, Expiry::RecordAge),
+                Ok(rewritten) => {
+                    expired(&rewritten.evicted, Expiry::RecordAge);
+                    requeue(rewritten.replacement(stem));
+                }
                 Err(JournalError::Corrupt) => {
                     remove(&path);
                     tracing::warn!(
@@ -686,7 +785,7 @@ impl Journal {
                 Err(error) => return Err(error),
             }
             if let Some((agent, _)) = stem.split_once('/') {
-                self.enforce_agent_cap(agent)?;
+                self.enforce_agent_cap(agent, requeue)?;
             }
             self.finish_pending_assets(stem, next_asset_id)
         })();
@@ -695,7 +794,7 @@ impl Journal {
         }
     }
 
-    pub(crate) fn enforce_caps(&self) -> Result<(), JournalError> {
+    fn enforce_caps(&self) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         let _assets = AssetSync(self);
         for entry in fs::read_dir(&self.dir)? {
@@ -703,13 +802,18 @@ impl Journal {
             if is_agent_directory(&path)
                 && let Some(agent) = path.file_name().and_then(|name| name.to_str())
             {
-                self.enforce_agent_cap(agent)?;
+                self.enforce_agent_cap(agent, &mut |_replacement| {})?;
             }
         }
         Ok(())
     }
 
-    fn enforce_agent_cap(&self, agent: &str) -> Result<(), JournalError> {
+    // Each rewrite that commits hands its replacement to `requeue` before the next can fail.
+    fn enforce_agent_cap(
+        &self,
+        agent: &str,
+        requeue: &mut dyn FnMut(Replacement),
+    ) -> Result<(), JournalError> {
         let limit = self.agent_cap(agent);
         let directory = self.dir.join(agent);
         if !directory.exists() {
@@ -728,6 +832,7 @@ impl Journal {
         if total <= limit {
             return Ok(());
         }
+        files.sort();
         let mut heads = Vec::new();
         for (index, (path, size)) in files.iter().enumerate() {
             let snapshot = match records::scan_path(path) {
@@ -749,26 +854,21 @@ impl Journal {
             }
         }
         heads.sort_by(|left, right| (left.0, &files[left.1].0).cmp(&(right.0, &files[right.1].0)));
-        let mut cut: BTreeMap<usize, RecordId> = BTreeMap::new();
+        let mut cut: BTreeMap<usize, BTreeSet<RecordId>> = BTreeMap::new();
         for (_, index, id, cost) in heads {
             if total <= limit {
                 break;
             }
             total = total.saturating_sub(cost);
-            cut.insert(index, id);
+            cut.entry(index).or_default().insert(id);
         }
-        for (index, last_cut) in cut {
+        for (index, ids) in cut {
             let path = &files[index].0;
-            let mut evicted = Vec::new();
-            records::rewrite_path(path, |header| {
-                let kept = header.id > last_cut;
-                if !kept {
-                    evicted.push(header.id);
-                }
-                kept
-            })?;
-            expired(&evicted, Expiry::AgentCap);
-            if fs::metadata(path).is_ok_and(|metadata| metadata.len() == 0) {
+            let rewritten = records::rewrite_path(path, |header| !ids.contains(&header.id))?;
+            expired(&rewritten.evicted, Expiry::AgentCap);
+            let file = path.file_stem().unwrap_or_default().to_string_lossy();
+            requeue(rewritten.replacement(&format!("{agent}/{file}")));
+            if rewritten.survivors == 0 {
                 remove(path);
             }
         }
@@ -812,13 +912,14 @@ impl Journal {
         Ok(())
     }
 
-    fn expire(&self, now: SystemTime) -> Result<(), JournalError> {
+    fn expire(&self, now: SystemTime) -> Result<u32, JournalError> {
         let _lock = self.lock.lock();
         self.sweep(now, true)
     }
 
     // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
-    fn sweep(&self, now: SystemTime, records: bool) -> Result<(), JournalError> {
+    fn sweep(&self, now: SystemTime, records: bool) -> Result<u32, JournalError> {
+        let mut reset = 0_u32;
         let cutoff = now.checked_sub(self.retention);
         let seal_cutoff = now.checked_sub(self.seal_retention);
         for entry in fs::read_dir(&self.dir)? {
@@ -828,14 +929,22 @@ impl Journal {
                 for file in fs::read_dir(&path)? {
                     let file = file?;
                     let file_path = file.path();
-                    if !is_journal_file(&file_path) {
-                        continue;
-                    }
-                    if cutoff.is_some_and(|limit| {
+                    let modified_before = |limit: SystemTime| {
                         file.metadata()
                             .and_then(|m| m.modified())
                             .is_ok_and(|modified| modified < limit)
-                    }) {
+                    };
+                    if file_path
+                        .extension()
+                        .is_some_and(|extension| extension == MOVED_EXTENSION)
+                        && cutoff.is_some_and(modified_before)
+                    {
+                        remove(&file_path);
+                    }
+                    if !is_journal_file(&file_path) {
+                        continue;
+                    }
+                    if cutoff.is_some_and(modified_before) {
                         let evicted: Vec<RecordId> = records::scan_path(&file_path)
                             .map(|snapshot| {
                                 snapshot.records.iter().map(|head| head.header.id).collect()
@@ -845,16 +954,19 @@ impl Journal {
                             expired(&evicted, Expiry::FileAge);
                         }
                     } else if records {
-                        let age = self.age_for(&format!(
+                        let stem = format!(
                             "{}/{}",
                             path.file_name().unwrap_or_default().to_string_lossy(),
                             file_path.file_stem().unwrap_or_default().to_string_lossy()
-                        ));
-                        let horizon = millis(now).saturating_sub(duration_millis(age));
+                        );
+                        let horizon =
+                            millis(now).saturating_sub(duration_millis(self.age_for(&stem)));
                         match sweep_file(&file_path, horizon) {
-                            Ok(evicted) => expired(&evicted, Expiry::RecordAge),
+                            Ok(rewritten) => expired(&rewritten.evicted, Expiry::RecordAge),
                             Err(JournalError::Corrupt) => {
-                                remove(&file_path);
+                                if remove(&file_path) {
+                                    reset = reset.saturating_add(1);
+                                }
                                 tracing::warn!(
                                     event = "gateway_journal_reset",
                                     reason = "corrupt",
@@ -902,7 +1014,7 @@ impl Journal {
                 expired(&[], reason);
             }
         }
-        Ok(())
+        Ok(reset)
     }
 }
 
@@ -1016,22 +1128,25 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn sweep_file(path: &Path, horizon: u64) -> Result<Vec<RecordId>, JournalError> {
-    let mut evicted = Vec::new();
-    if records::first_header(path)?.is_none_or(|header| header.at_ms >= horizon) {
-        return Ok(evicted);
+fn sweep_file(path: &Path, horizon: u64) -> Result<records::Rewritten, JournalError> {
+    let current = match records::scan_path(path) {
+        Ok(snapshot) => snapshot
+            .records
+            .iter()
+            .all(|head| head.header.at_ms >= horizon),
+        Err(JournalError::Io {
+            kind: io::ErrorKind::NotFound,
+        }) => true,
+        Err(error) => return Err(error),
+    };
+    if current {
+        return Ok(records::Rewritten::default());
     }
-    records::rewrite_path(path, |header| {
-        let kept = header.at_ms >= horizon;
-        if !kept {
-            evicted.push(header.id);
-        }
-        kept
-    })?;
-    if fs::metadata(path)?.len() == 0 {
+    let rewritten = records::rewrite_path(path, |header| header.at_ms >= horizon)?;
+    if rewritten.survivors == 0 {
         remove(path);
     }
-    Ok(evicted)
+    Ok(rewritten)
 }
 
 #[derive(Clone, Copy)]

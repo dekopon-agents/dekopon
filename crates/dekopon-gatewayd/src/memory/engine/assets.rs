@@ -36,21 +36,19 @@ impl Sender {
                 let task = SlotTask {
                     stem: stem.to_owned(),
                     record: header.id,
+                    turn: header.turn,
                     subject: Subject::Asset(asset.number),
                     part,
                     access: Some(access.clone()),
                 };
-                match self.queue.try_send(Queued {
+                match self.push(Queued {
                     task,
                     since: Instant::now(),
                 }) {
-                    Ok(()) => {
-                        self.counts.enqueued.fetch_add(1, Ordering::Relaxed);
+                    Push::Accepted => {
                         self.counts.asset_enqueued.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(
-                        mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_),
-                    ) => {
+                    Push::Full(_) | Push::Closed => {
                         self.in_flight.lock().remove(&key);
                     }
                 }

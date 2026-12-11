@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf, time::SystemTime};
 
 use dekopon_capability::ConversationLevel;
 use dekopon_core::ProviderId;
@@ -18,6 +18,19 @@ pub struct AttestedConversation {
     pub transport: String,
     pub channel: String,
     pub thread: Option<String>,
+}
+
+// The broker takes the gateway's word that `from` is the source the chat platform moved to `to`.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolCarry<'a> {
+    pub agent: &'a str,
+    pub level: ConversationLevel,
+    pub transport_kind: &'a str,
+    pub transport: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub threads: &'a [String],
+    pub moved_at: SystemTime,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -98,6 +111,32 @@ impl PoolIdentity {
     #[must_use]
     pub const fn isolation(&self) -> &PoolIsolation {
         &self.isolation
+    }
+
+    pub(crate) fn carried_to(
+        &self,
+        carry: &PoolCarry<'_>,
+        threads: &HashSet<&str>,
+    ) -> Option<Self> {
+        let conversation = &self.conversation;
+        let eligible = match &conversation.thread {
+            None => true,
+            Some(Some(thread)) => threads.contains(thread.as_str()),
+            Some(None) => false,
+        };
+        (eligible
+            && self.level == carry.level
+            && self.agent == carry.agent
+            && conversation.transport_kind == carry.transport_kind
+            && conversation.transport == carry.transport
+            && conversation.channel == carry.from)
+            .then(|| Self {
+                conversation: ConversationKey {
+                    channel: carry.to.to_owned(),
+                    ..conversation.clone()
+                },
+                ..self.clone()
+            })
     }
 
     // Level and isolation come first and fix the depth, so the path parses back unambiguously.
