@@ -103,7 +103,6 @@ pub(crate) struct Recalled {
     pub snapshot: Option<Snapshot>,
     pub assets: Vec<RecalledAsset>,
     pub next_asset_id: u64,
-    pub grant_boundary: bool,
 }
 
 pub(crate) enum Keep {
@@ -593,7 +592,6 @@ impl Journal {
                     snapshot: None,
                     assets: Vec::new(),
                     next_asset_id: 1,
-                    grant_boundary: false,
                 });
             }
             Err(error) => return Err(failed(error.into())),
@@ -601,20 +599,13 @@ impl Journal {
         let current = |header: &records::Header| {
             audience.admits(header, horizon_ms.max(age_horizon_ms), seal_ms)
         };
-        let heard = snapshot
-            .records
-            .iter()
-            .rposition(|head| !audience.matches(&head.header))
-            .map_or(0, |index| index + 1);
-        let grant_boundary = heard > 0
-            && snapshot.records[heard..]
-                .iter()
-                .all(|head| current(&head.header));
-        snapshot.records.drain(..heard);
         // A merged room keeps message order, not completion order, so an expired record can sit
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
+            if matches!(audience, Audience::Conversation(grant) if *grant != newest.header.grant) {
+                return (Vec::new(), newest.header.next_asset_id);
+            }
             let assets = newest
                 .header
                 .assets
@@ -645,7 +636,6 @@ impl Journal {
             snapshot: Some(snapshot),
             assets,
             next_asset_id,
-            grant_boundary,
         })
     }
 

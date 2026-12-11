@@ -756,7 +756,7 @@ async fn a_restart_mid_asset_summary_resumes_on_the_next_turn() {
         .journal
         .recall(
             &world.stem,
-            &crate::memory::journal::records::Audience::Grant(fixture().grant),
+            &crate::memory::journal::records::Audience::Conversation(fixture().grant),
             retention_tests::durable_window(),
             SystemTime::now(),
         )

@@ -2627,7 +2627,7 @@ async fn a_degrade_never_orphans_a_call() {
 }
 
 #[test]
-fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
+fn only_a_seal_stops_replay_and_record_reads_across_a_grant_change() {
     use dekopon_agent::memory_tools::{MemoryRefusal, MemoryTools as _, Rung, Target};
     let journal_dir = temporary();
     let journal = crate::journal::Journal::open(
@@ -2686,7 +2686,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
         journal
             .recall(
                 &stem,
-                &crate::memory::journal::records::Audience::Grant(grant.clone()),
+                &crate::memory::journal::records::Audience::Conversation(grant.clone()),
                 recall_window(RecallSource::Journal),
                 SystemTime::now(),
             )
@@ -2697,7 +2697,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             &journal,
             stem.clone(),
             crate::memory::journal::tools::Admission {
-                audience: crate::memory::journal::records::Audience::Grant(grant.clone()),
+                audience: crate::memory::journal::records::Audience::Conversation(grant.clone()),
                 horizon_ms: 0,
                 sealed_at_ms,
             },
@@ -2709,25 +2709,17 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
     side_lines(narrow_record);
     let after_narrowing = recalled(&narrow);
     let records = &after_narrowing.snapshot.as_ref().unwrap().records;
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].header.id, narrow_record);
-    assert_eq!(records[0].header.pin, Some(Rung::Metadata));
-    assert!(after_narrowing.grant_boundary);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].header.id, wide_record);
+    assert_eq!(records[1].header.id, narrow_record);
     let narrowed = tools(&narrow, None);
-    assert!(matches!(
-        narrowed.read(Target::Record(wide_record.0.get()), "native", None),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
-    assert!(matches!(
-        narrowed.set_pin(Target::Record(wide_record.0.get()), "metadata"),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
-    assert!(
-        narrowed
-            .read(Target::Record(narrow_record.0.get()), "native", None)
-            .is_ok()
-    );
-    assert!(narrowed.into_pins().is_empty());
+    for head in records {
+        assert_eq!(head.header.pin, Some(Rung::Metadata));
+        let target = Target::Record(head.header.id.0.get());
+        assert!(narrowed.read(target, "native", None).is_ok());
+        assert!(narrowed.set_pin(target, "native").is_ok());
+    }
+    assert_eq!(narrowed.into_pins().len(), 2);
 
     let sealed_at = SystemTime::now();
     journal.seal(&stem, sealed_at).unwrap();
@@ -2743,7 +2735,6 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             .collect::<Vec<_>>(),
         [resumed]
     );
-    assert!(!after_seal.grant_boundary);
     let sealed = tools(&narrow, Some(crate::journal::millis(sealed_at)));
     assert!(matches!(
         sealed.read(Target::Record(narrow_record.0.get()), "native", None),
@@ -2956,7 +2947,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         &world.journal,
         world.stem.clone(),
         Admission {
-            audience: crate::memory::journal::records::Audience::Grant(fixture().grant),
+            audience: crate::memory::journal::records::Audience::Conversation(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

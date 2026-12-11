@@ -2596,8 +2596,8 @@ mod tests {
     #[test]
     fn the_memory_notice_follows_the_stable_system_prefix() {
         let model = ScriptedModel::new([answer("one")]);
-        let notice =
-            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let notice = super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory], None)
+            .expect("notice");
         run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
@@ -2616,8 +2616,8 @@ mod tests {
     #[test]
     fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory() {
         let model = ScriptedModel::new([answer("one")]);
-        let notice =
-            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let notice = super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory], None)
+            .expect("notice");
         let (result, captured) = run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
@@ -5872,8 +5872,8 @@ mod tests {
     fn reply_modes_share_the_tools_and_the_prefix_before_history() {
         let (_root, skill) = mounted_skill();
         let skills = vec![skill];
-        let notice =
-            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let notice = super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory], None)
+            .expect("notice");
         let prior = [
             ModelMessage::user("earlier ask"),
             super::assistant_message(&answer("earlier answer")),

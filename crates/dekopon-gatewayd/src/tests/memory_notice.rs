@@ -163,16 +163,70 @@ async fn a_thread_reply_with_no_recalled_turns_tells_the_model_earlier_messages_
 }
 
 #[tokio::test]
-async fn a_recall_that_ends_at_a_grant_change_says_so() {
-    let fixture = Fixture::new(&["cli-probe.upper"]).await;
-    fixture.append(&["other.grant"], "older grant");
-    fixture.append(&["cli-probe.upper"], "current grant");
-    fixture.run().await;
-    assert!(
-        fixture
-            .turn_notice(0)
-            .contains("different capability grant")
-    );
+async fn history_survives_grant_changes_while_tools_follow_the_current_turn() {
+    use dekopon_agent::prompt::{AGENT_CONFIG_TOOL_NAME, INSPECT_AGENT_CONFIG_CAPABILITY};
+
+    for recall in [RecallSource::Journal, RecallSource::None] {
+        let directory = temporary();
+        let journal = temporary();
+        let narrow = listings(1, &["cli-probe.upper"]);
+        let wide = listings(1, &["cli-probe.upper", INSPECT_AGENT_CONFIG_CAPABILITY]);
+        let (broker, _) =
+            stub_broker(directory.path(), [narrow.clone(), wide, narrow].concat()).await;
+        let models = ModelScript::new([
+            answer("first answer"),
+            answer("second answer"),
+            answer("third answer"),
+        ]);
+        let route = persistent_route(model_config(), recall_window(recall));
+        let start = || {
+            journaled_runner(
+                broker.clone(),
+                Arc::new(Arc::clone(&models)),
+                journal.path(),
+            )
+        };
+        let mut runner = start();
+        for (index, text) in ["first question", "second question", "third question"]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 2 && recall == RecallSource::Journal {
+                drop(runner);
+                runner = start();
+            }
+            let mut inbound = owned_slack_message(text, false);
+            inbound.message_id = MessageId::Native(format!("1700000000.{:06}", index + 2));
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::new(RecordingDriver::default()),
+            )
+            .await;
+            assert_eq!(
+                models
+                    .tool_names(index)
+                    .iter()
+                    .any(|name| name == AGENT_CONFIG_TOOL_NAME),
+                index == 1
+            );
+            let prompt = models.prompt(index);
+            assert!(
+                !prompt
+                    .iter()
+                    .any(|(_, text)| text.contains("different capability grant"))
+            );
+            for previous in &["first answer", "second answer"][..index] {
+                assert!(
+                    prompt
+                        .iter()
+                        .any(|(role, text)| role == "assistant" && text == previous),
+                    "{recall:?} turn {index}: {prompt:?}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

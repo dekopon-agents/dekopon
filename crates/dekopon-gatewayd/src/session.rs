@@ -1626,9 +1626,6 @@ impl Recall<'_> {
                 match recalled {
                     Ok(Ok(recalled)) => {
                         span.record("conversation.recall_source", "journal");
-                        if recalled.grant_boundary {
-                            facts.push(MemoryFact::GrantBoundary);
-                        }
                         tracing::info!(
                             event = "gateway_recalled",
                             source = "journal",
@@ -2614,7 +2611,6 @@ fn leads_history(fact: &MemoryFact) -> bool {
         MemoryFact::WindowOmission { .. }
         | MemoryFact::Omitted { .. }
         | MemoryFact::Replaced { .. }
-        | MemoryFact::GrantBoundary
         | MemoryFact::SlackGroupDm
         | MemoryFact::ThreadWithoutMemory
         | MemoryFact::RecallFailed { .. } => false,
@@ -2914,9 +2910,6 @@ async fn session_turn(
     }
     // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
-    // Removing the entry, not just refusing further calls, matters because a revoked subject's
-    // exchange left resident for its idle timeout would hold exactly the text the revocation was
-    // about.
     if room_journal && leg.principal().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
         return MessageOutcome::Unauthorized.into();
@@ -3011,12 +3004,12 @@ async fn session_turn(
             Audience::SlackRoom,
         )
     } else {
-        (key.clone(), Audience::Grant(GrantDigest::of(&granted)))
+        (
+            key.clone(),
+            Audience::Conversation(GrantDigest::of(&granted)),
+        )
     };
-    let room = match audience {
-        Audience::SlackRoom => Some(&journal_key),
-        Audience::Grant(_) => None,
-    };
+    let room = room_message.as_ref().map(|_| &journal_key);
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
             transport_kind: message.transport_kind,

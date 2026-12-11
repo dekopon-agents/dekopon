@@ -71,15 +71,13 @@ probe can only read.
 - **Time.** One-shot inputs expire with the session. A window, idle timeout or retention limit ends
   history. Agent storage spans people and sessions. Instance storage spans one person's transports
   and sessions with that agent.
-- **Audience.** Every conversation but a direct message replays dialogue across speakers. An
-  unthreaded Discord conversation spans its channel. In journal-recall Slack group DMs and invited
-  or followed private threads, registered speakers also recall tool arguments and results from
-  others’ grants. A group DM shares this per thread, or channel-wide under `memory.level: channel`.
-  Fresh calls use the current speaker’s authority. Members added by a Slack group DM move recall its
-  earlier tool exchanges and workspace files.
-- **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
-  capability names, so tighter constraints alone preserve earlier results. Transcripts and telemetry
-  keep their own copies.
+- **Audience.** Direct messages stay private to the sender. Other conversations replay retained
+  dialogue, tool arguments and results across participants, even when their grants differ. An
+  unthreaded Discord conversation spans its channel. Members added by a Slack group DM move can
+  recall earlier tool exchanges and workspace files.
+- **Revocation.** Removing a capability leaves earlier output visible, including records written
+  before an upgrade. Every fresh call needs current authority. A denied turn cannot read history
+  or erase it. Transcripts and telemetry keep their own copies.
 - **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
   that UID can read them.
 

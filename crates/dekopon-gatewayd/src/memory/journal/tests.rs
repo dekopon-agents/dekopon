@@ -119,7 +119,7 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
         journal,
         STEM.to_owned(),
         Admission {
-            audience: Audience::Grant(grant),
+            audience: Audience::Conversation(grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -134,7 +134,12 @@ fn persist_pins(journal: &Journal, tools: JournalMemoryTools<'_>) {
 
 fn recalled_pins(journal: &Journal) -> Vec<Option<Rung>> {
     journal
-        .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
+        .recall(
+            STEM,
+            &Audience::Conversation(grant()),
+            window(),
+            SystemTime::now(),
+        )
         .unwrap()
         .snapshot
         .unwrap()
@@ -179,7 +184,12 @@ fn an_unlocked_reader_never_resets_a_journal() {
                 let lookup = journal.record_lookup(STEM, first).unwrap().unwrap();
                 assert_eq!(lookup.records[0].header.id, first);
                 let recalled = journal
-                    .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
+                    .recall(
+                        STEM,
+                        &Audience::Conversation(grant()),
+                        window(),
+                        SystemTime::now(),
+                    )
                     .unwrap();
                 assert_eq!(recalled.snapshot.unwrap().records[0].header.id, first);
                 reads.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +223,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let path = journal.path(STEM);
     let inode = fs::metadata(&path).unwrap().ino();
     let snapshot = journal
-        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .recall(STEM, &Audience::Conversation(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -238,7 +248,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         let reader = &journal;
         let worker = scope.spawn(move || {
             let recalled = reader
-                .recall(STEM, &Audience::Grant(grant()), window(), now)
+                .recall(STEM, &Audience::Conversation(grant()), window(), now)
                 .is_ok();
             let sealed = reader.sealed(STEM, RETENTION).is_ok();
             let read = tools_for(reader, grant()).read(
@@ -262,7 +272,7 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let after: Vec<_> = projected.messages.iter().map(message_text).collect();
     assert_eq!(after, before);
     let fresh = journal
-        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .recall(STEM, &Audience::Conversation(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -417,7 +427,7 @@ fn no_reader_decodes_a_body() {
     drop(journal);
     let journal = open(dir.path());
     let recalled = journal
-        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .recall(STEM, &Audience::Conversation(grant()), window(), now)
         .unwrap()
         .snapshot
         .unwrap();
@@ -597,18 +607,9 @@ fn a_summary_that_is_not_generated_is_refused() {
         Err(MemoryRefusal::RecordUnknown)
     ));
     let changed = tools_for(&journal, GrantDigest::of(&["probe.write".to_owned()]));
-    assert!(matches!(
-        changed.read(
-            dekopon_agent::memory_tools::Target::Record(id),
-            "native",
-            None
-        ),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
-    assert!(matches!(
-        changed.set_pin(dekopon_agent::memory_tools::Target::Record(id), "native"),
-        Err(MemoryRefusal::RecordIneligible)
-    ));
+    let target = dekopon_agent::memory_tools::Target::Record(id);
+    assert!(changed.read(target, "native", None).is_ok());
+    assert!(changed.set_pin(target, "native").is_ok());
     journal
         .expire(now + 2 * RETENTION + Duration::from_secs(1))
         .unwrap();
@@ -757,7 +758,7 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
             drop(journal);
             let journal = open(dir.path());
             let recalled = journal
-                .recall(&stem, &Audience::Grant(grant()), window, at)
+                .recall(&stem, &Audience::Conversation(grant()), window, at)
                 .unwrap();
             assert_eq!(recalled.next_asset_id, 3);
             assert_eq!(recalled.assets.len(), 1);
@@ -972,7 +973,12 @@ fn a_v2_file_resets_at_boot() {
     assert!(!path.exists());
     assert!(
         journal
-            .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
+            .recall(
+                STEM,
+                &Audience::Conversation(grant()),
+                window(),
+                SystemTime::now()
+            )
             .unwrap()
             .snapshot
             .is_none()
@@ -1090,7 +1096,7 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
     for turn in 0..12 {
         append_user(&journal, STEM, now, &format!("turn {turn}"));
         let snapshot = journal
-            .recall(STEM, &Audience::Grant(grant()), limits, now)
+            .recall(STEM, &Audience::Conversation(grant()), limits, now)
             .unwrap()
             .snapshot
             .unwrap();
@@ -1123,7 +1129,12 @@ fn a_warm_window_repacks_down_to_max_turns_on_count_alone() {
 
 fn project_native(journal: &Journal) -> Vec<ModelMessage> {
     let snapshot = journal
-        .recall(STEM, &Audience::Grant(grant()), window(), SystemTime::now())
+        .recall(
+            STEM,
+            &Audience::Conversation(grant()),
+            window(),
+            SystemTime::now(),
+        )
         .unwrap()
         .snapshot
         .unwrap();

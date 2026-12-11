@@ -36,7 +36,6 @@ pub enum MemoryFact {
         record: u64,
         omitted_bytes: u64,
     },
-    GrantBoundary,
     SlackGroupDm,
     ThreadWithoutMemory,
     RecallFailed {
@@ -53,7 +52,6 @@ impl MemoryFact {
             Self::WindowOmission { .. } => "window-omission",
             Self::Omitted { .. } => "omitted",
             Self::Replaced { .. } => "replaced",
-            Self::GrantBoundary => "grant-boundary",
             Self::SlackGroupDm => "slack-group-dm",
             Self::ThreadWithoutMemory => "thread-without-memory",
             Self::RecallFailed { .. } => "recall-failed",
@@ -99,7 +97,6 @@ impl MemoryNotice {
                     replaced.push((*record, *omitted_bytes));
                     continue;
                 }
-                MemoryFact::GrantBoundary => "Earlier turns were recorded under a different capability grant and are not shown.\n".into(),
                 MemoryFact::SlackGroupDm => "This conversation is a Slack group DM.\n".into(),
                 MemoryFact::ThreadWithoutMemory => "This message replies in a thread with earlier messages; none are in your memory.\n".into(),
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
@@ -198,7 +195,6 @@ mod tests {
                     max_bytes: usize::MAX,
                 },
             },
-            MemoryFact::GrantBoundary,
             MemoryFact::ThreadWithoutMemory,
             MemoryFact::RecallFailed { reason: "corrupt" },
             MemoryFact::Fidelity {
@@ -220,7 +216,7 @@ mod tests {
         }
         let notice = MemoryNotice::new(&facts, None).expect("all facts fit");
         assert!(notice.text().len() <= MemoryNotice::MAX_BYTES);
-        assert_eq!(notice.kinds().len(), 7);
+        assert_eq!(notice.kinds().len(), 6);
         assert_eq!(notice.omitted(), 2997);
         assert!(notice.text().contains("999 records"));
         for reason in [
@@ -242,7 +238,6 @@ mod tests {
                     max_bytes: usize::MAX,
                 },
             },
-            MemoryFact::GrantBoundary,
             MemoryFact::ThreadWithoutMemory,
             MemoryFact::RecallFailed { reason: "corrupt" },
             MemoryFact::Fidelity {

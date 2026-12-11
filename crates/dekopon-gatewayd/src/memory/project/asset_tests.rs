@@ -40,7 +40,7 @@ fn memory_tools(world: &World, images: bool) -> JournalMemoryTools<'_> {
         &world.journal,
         world.stem.clone(),
         Admission {
-            audience: Audience::Grant(fixture().grant),
+            audience: Audience::Conversation(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -397,7 +397,7 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
         &world.journal,
         world.stem.clone(),
         Admission {
-            audience: Audience::Grant(fixture().grant),
+            audience: Audience::Conversation(fixture().grant),
             horizon_ms: 0,
             sealed_at_ms: None,
         },

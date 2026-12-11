@@ -71,7 +71,7 @@ thread send one key.
 `read_memory_record` returns any rung of a retained record, the original included, in bounded byte
 ranges. `set_memory_pin` fixes the rung a record or attachment replays at; `clear_memory_pin`
 removes it. A pin survives restarts but forces nothing: a repack can still step a pinned record
-down. Reads are refused once a record has expired or its grant changed.
+down. Expiration and conversation seals still block reads.
 
 ## The decider
 
@@ -95,10 +95,10 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-A direct message's history is its sender's. Everyone in a group DM, channel or thread shares that
-conversation's one history, so one participant's earlier prompt and answer replay to all of them; a
-person who wants a private history DMs the agent. It is never cross-agent or cross-conversation
-memory.
+A direct message stays with its sender. Everyone in a group DM, channel or thread shares that
+conversation’s history with the agent. Grant changes preserve replay, record reads and pins.
+Participants can recall results they could no longer fetch themselves. The broker’s durable
+memory policy is separate.
 
 `level` decides how a journal-recall Slack group DM splits that history. `thread`, the default,
 keeps one history per thread; a top-level post starts its own. `channel` shares one recall window

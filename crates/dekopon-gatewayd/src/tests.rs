@@ -8929,9 +8929,7 @@ async fn shared_participant_attribution_counts_against_the_history_byte_window()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_narrowed_grant_drops_the_history_it_was_built_under() {
-    // Narrowing a subject's grant must also drop history fetched under the wider one, or revoked
-    // output would keep being replayed from the window.
+async fn a_narrowed_grant_keeps_the_dialogue_and_retires_the_file_inventory() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(
         directory.path(),
@@ -8969,13 +8967,16 @@ async fn a_narrowed_grant_drops_the_history_it_was_built_under() {
         .await;
     }
 
-    assert_eq!(
-        models.prompt(1),
-        transcript(&[
-            ("system", &expected_instructions()),
-            ("user", "[gateway: unmapped participant]\nand now?")
-        ]),
-        "a changed grant set starts with neither the old transcript nor attachment metadata"
+    let prompt = models.prompt(1);
+    assert!(
+        prompt
+            .iter()
+            .any(|(_, text)| text == "Pull request 12 is open.")
+    );
+    assert!(
+        !prompt
+            .iter()
+            .any(|(role, text)| role == "system" && text.contains("wider-grant.png"))
     );
 }
 
@@ -9031,55 +9032,35 @@ async fn history_records_a_file_by_its_arrival_line_and_only_the_current_prompt_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_empty_grant_removes_the_conversation_rather_than_only_refusing_the_message() {
+async fn an_empty_grant_refuses_the_message_and_keeps_the_conversation() {
     let directory = temporary();
-    let (broker, _observed) = stub_broker(
+    let allowed = listings(1, &["cli-probe.upper"]);
+    let (broker, _) = stub_broker(
         directory.path(),
-        vec![
-            ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            ),
-            ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
-        ],
+        [allowed.clone(), listings(1, &[]), allowed].concat(),
     )
     .await;
-    let models = ModelScript::new([answer("Here is the secret plan.")]);
-    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([answer("kept reply"), answer("continued")]);
     let runner = runner(broker, Arc::clone(&models), 4);
+    let driver = Arc::new(RecordingDriver::default());
     let route = persistent_route(model_config(), window());
-
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        message("what is the plan?"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(runner.conversations.tracked(), 1);
-
-    run_session(
-        Arc::clone(&runner),
-        route,
-        message("remind me"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(
-        driver.replies().last().map(String::as_str),
-        Some(UNAUTHORIZED_REPLY)
-    );
-    assert_eq!(
-        models.requests(),
-        1,
-        "a revoked subject costs no model call"
-    );
-    assert_eq!(
-        runner.conversations.tracked(),
-        0,
-        "a revoked subject must not leave their exchange resident"
+    for text in ["first", "denied question", "again"] {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies()[1], UNAUTHORIZED_REPLY);
+    assert_eq!(models.requests(), 2);
+    let prompt = models.prompt(1);
+    assert!(prompt.iter().any(|(_, text)| text == "kept reply"));
+    assert!(
+        !prompt
+            .iter()
+            .any(|(_, text)| text.contains("denied question"))
     );
 }
 
@@ -9410,7 +9391,7 @@ fn a_stale_wider_grant_commit_cannot_overwrite_its_replacement_generation() {
 
     let stale = begin_owned(&store, &key, &wide, now + Duration::from_secs(1));
     let fresh = begin_owned(&store, &key, &narrow, now + Duration::from_secs(2));
-    assert!(fresh.history().is_empty(), "the changed grant starts clean");
+    assert_eq!(fresh.history().turns()[0].user(), "old question");
     let fresh_cache_key = fresh.cache_key.clone();
     commit_owned(
         fresh.lease,
@@ -9426,13 +9407,14 @@ fn a_stale_wider_grant_commit_cannot_overwrite_its_replacement_generation() {
     );
 
     let resumed = begin_owned(&store, &key, &narrow, now + Duration::from_secs(5));
-    assert_eq!(resumed.history().len(), 1);
-    assert_eq!(resumed.history().turns()[0].user(), "fresh question");
+    assert_eq!(resumed.history().len(), 2);
+    assert_eq!(resumed.history().turns()[0].user(), "old question");
+    assert_eq!(resumed.history().turns()[1].user(), "fresh question");
     assert_eq!(resumed.cache_key, fresh_cache_key);
 }
 
 #[test]
-fn a_stale_commit_cannot_recreate_history_after_an_empty_grant_removes_it() {
+fn a_stale_commit_cannot_extend_history_after_an_empty_grant() {
     let store = ConversationStore::new(8);
     let key = private_conversation_key("dev", "dev", SUBJECT);
     let allowed = granted(&["cli-probe.upper"]);
@@ -9456,10 +9438,11 @@ fn a_stale_commit_cannot_recreate_history_after_an_empty_grant_removes_it() {
         now + Duration::from_secs(2),
     );
 
-    assert_eq!(store.tracked(), 0);
-    let cold = begin_owned(&store, &key, &allowed, now + Duration::from_secs(3));
-    assert!(cold.history().is_empty());
-    assert_eq!(cold.cache_key, stale_cache_key);
+    assert_eq!(store.tracked(), 1);
+    let next = begin_owned(&store, &key, &allowed, now + Duration::from_secs(3));
+    assert_eq!(next.history().len(), 1);
+    assert_eq!(next.history().turns()[0].user(), "old question");
+    assert_eq!(next.cache_key, stale_cache_key);
 }
 
 #[test]
@@ -23904,7 +23887,7 @@ async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
             .unwrap()
             .recall(
                 &key.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(
+                &crate::memory::journal::records::Audience::Conversation(
                     crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 ),
                 recall_window(RecallSource::Journal),
@@ -24072,7 +24055,7 @@ async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_c
         runner.journal.as_ref().unwrap(),
         key.journal_stem(),
         crate::memory::journal::tools::Admission {
-            audience: crate::memory::journal::records::Audience::Grant(
+            audience: crate::memory::journal::records::Audience::Conversation(
                 crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
             ),
             horizon_ms: 0,
@@ -24635,7 +24618,7 @@ async fn a_recalled_conversation_numbers_every_attachment() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
+async fn shared_replay_keeps_the_window_with_or_without_space_grants() {
     for space in [true, false] {
         let directory = temporary();
         let responses = ["cli-probe.upper", "cli-probe.reverse"].map(|id| {
@@ -24669,12 +24652,11 @@ async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
             )
             .await;
         }
-        assert_eq!(
+        assert!(
             models
                 .prompt(1)
                 .iter()
-                .any(|(_, text)| text == "first answer"),
-            space
+                .any(|(_, text)| text == "first answer")
         );
         let grant_changes = capture.events_where(
             "dekopon_gatewayd::conversation",
@@ -24683,7 +24665,7 @@ async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
                 ("reason", "grant-changed"),
             ],
         );
-        assert_eq!(grant_changes.len(), usize::from(!space));
+        assert!(grant_changes.is_empty());
         assert_eq!(models.cache_key(0), models.cache_key(1));
         assert_eq!(runner.conversations.tracked(), 1);
     }
@@ -24725,7 +24707,7 @@ async fn a_direct_message_keeps_its_senders_journal_stem() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_senders_in_a_thread_share_one_journal_and_replay_only_under_matching_grants() {
+async fn two_senders_in_a_thread_share_one_journal_even_with_different_grants() {
     for same_grants in [true, false] {
         let directory = temporary();
         let journal = temporary();
@@ -24771,9 +24753,8 @@ async fn two_senders_in_a_thread_share_one_journal_and_replay_only_under_matchin
         );
         let replayed = models.prompt(1);
         for earlier in ["first question", "first answer"] {
-            assert_eq!(
+            assert!(
                 replayed.iter().any(|(_, text)| text.contains(earlier)),
-                same_grants,
                 "{replayed:?}"
             );
         }

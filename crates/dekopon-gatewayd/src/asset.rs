@@ -3824,7 +3824,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -3956,7 +3956,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -4098,7 +4098,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &first.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -4124,7 +4124,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &second.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -4341,7 +4341,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -4474,7 +4474,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )
@@ -4492,6 +4492,37 @@ pub(crate) mod retention_tests {
             Err(BlobError::Reclaimed)
         );
         assert!(store.pin(&access, second, Recency::Keep).unwrap().is_some());
+    }
+
+    #[test]
+    fn changing_grants_replays_the_record_without_restoring_its_file_or_reusing_its_number() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = crate::memory::journal::Journal::open(
+            directory.path(),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let store = AssetStore::new(8, Duration::from_secs(3600));
+        let access = access("same-conversation");
+        let old = register(&store, &access);
+        journal_inventory(
+            &journal,
+            &access,
+            &store.inventory(&access),
+            SystemTime::now(),
+        );
+        let recalled = journal
+            .recall(
+                &access.key.conversation.journal_stem(),
+                &crate::memory::journal::records::Audience::Conversation(other_grant()),
+                durable_window(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        assert_eq!(recalled.snapshot.unwrap().records.len(), 1);
+        assert!(recalled.assets.is_empty());
+        assert!(recalled.next_asset_id > old);
     }
 
     #[test]
@@ -4624,7 +4655,7 @@ pub(crate) mod retention_tests {
         let recalled = journal
             .recall(
                 &access.key.conversation.journal_stem(),
-                &crate::memory::journal::records::Audience::Grant(test_grant()),
+                &crate::memory::journal::records::Audience::Conversation(test_grant()),
                 durable_window(),
                 SystemTime::now(),
             )

@@ -39,6 +39,9 @@ The model proposes; a separate broker authorizes and executes provider effects.
 - The owner manages Cedar policy. Explain how new inputs can influence actions and credentials
   already granted to the authenticated sender. Leave grant changes to the owner. Effect and risk
   labels do not add a separate authorization class or confirmation step.
+- Keep gateway history across capability changes. Test an existing conversation through grant
+  addition, revocation and restart. Retain prior tool output, authorize fresh calls for the
+  current speaker and keep direct messages and unrelated conversations separate.
 - Keep one ordered history per Slack group DM thread (per group DM under `memory.level: channel`)
   and per invited private thread. Registered speakers share authored messages, delivered replies
   and captured tool calls and results across grants. Journal an unregistered human as

@@ -270,6 +270,26 @@ struct Slot {
     live: Option<Conversation>,
 }
 
+impl Slot {
+    fn new(
+        generation: u64,
+        room: Option<&ConversationKey>,
+        granted: &[String],
+        live: Option<Conversation>,
+    ) -> Self {
+        Self {
+            generation,
+            asset_fence: Arc::new(
+                AssetFence::new().with_grant(crate::memory::journal::grant_digest(granted)),
+            ),
+            room: room.cloned(),
+            granted: granted.to_vec(),
+            pending: 0,
+            live,
+        }
+    }
+}
+
 struct Room {
     generation: u64,
     asset_fence: Arc<AssetFence>,
@@ -479,7 +499,7 @@ impl ConversationStore {
         let live = state
             .slots
             .get(key)
-            .filter(|slot| slot.granted == granted)
+            .filter(|slot| slot.granted == granted || slot.room.is_none())
             .and_then(|slot| slot.live.as_ref())
             .filter(|conversation| !expired(conversation, window.idle_timeout, now));
         match live {
@@ -524,20 +544,25 @@ impl ConversationStore {
                 .is_some_and(|conversation| expired(conversation, window.idle_timeout, now))
             {
                 Some(EvictionReason::Idle)
-            } else if slot.granted != granted {
-                Some(EvictionReason::GrantChanged)
             } else if slot.room.as_ref() != room {
                 Some(EvictionReason::RoomChanged)
+            } else if slot.granted != granted {
+                Some(EvictionReason::GrantChanged)
             } else {
                 None
             }
         });
 
+        let mut retained = None;
         if let Some(reason) = stale
             && let Some(slot) = state.remove_slot(key)
-            && slot.live.is_some()
+            && let Some(live) = slot.live
         {
-            evicted(reason);
+            if reason == EvictionReason::GrantChanged && room.is_none() {
+                retained = Some(live);
+            } else {
+                evicted(reason);
+            }
         }
 
         let (recalled, empty) = match seed {
@@ -566,16 +591,12 @@ impl ConversationStore {
             }
             slots.insert(
                 key.clone(),
-                Slot {
-                    generation: allocate_generation(next_generation),
-                    asset_fence: Arc::new(
-                        AssetFence::new().with_grant(crate::memory::journal::grant_digest(granted)),
-                    ),
-                    room: room.cloned(),
-                    granted: granted.to_vec(),
-                    pending: 0,
-                    live: None,
-                },
+                Slot::new(
+                    allocate_generation(next_generation),
+                    room,
+                    granted,
+                    retained,
+                ),
             );
         }
         let cache_key = self.cache_keys.for_conversation(&key.cache_projection());
@@ -638,9 +659,17 @@ impl ConversationStore {
 
     pub fn remove(&self, key: &ConversationKey, reason: EvictionReason) -> bool {
         let mut state = self.state.lock();
-        let had_history = state
-            .remove_slot(key)
-            .is_some_and(|slot| slot.live.is_some());
+        let Some(slot) = state.remove_slot(key) else {
+            return false;
+        };
+        let had_history = slot.live.is_some();
+        if had_history && reason == EvictionReason::GrantChanged && slot.room.is_none() {
+            let generation = allocate_generation(&mut state.next_generation);
+            state
+                .slots
+                .insert(key.clone(), Slot::new(generation, None, &[], slot.live));
+            return true;
+        }
         drop(state);
         if had_history {
             evicted(reason);
