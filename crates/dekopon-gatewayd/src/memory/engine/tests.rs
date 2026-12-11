@@ -15,7 +15,7 @@ use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 
 async fn run(resources: Arc<Resources>, queued: Queued, cancel: watch::Receiver<bool>) -> Next {
     let span = summarize_span(&queued.task, &queued.since);
-    super::run(resources, queued, cancel, Arc::default(), span).await
+    super::run(resources, queued, cancel, span).await
 }
 
 const STEM: &str = "reviewer/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -210,6 +210,7 @@ fn task() -> SlotTask {
     SlotTask {
         stem: STEM.to_owned(),
         record: fixture().id,
+        turn: fixture().turn,
         part: NonZeroU8::new(1).unwrap(),
         subject: Subject::Record,
         access: None,
@@ -591,6 +592,321 @@ async fn a_record_renumbered_while_its_task_waits_in_a_full_queue_is_still_summa
     assert_eq!(summaries(STEM), [(1, Slot::Generated("held".to_owned()))]);
     assert_eq!(script.calls.load(Ordering::Relaxed), 2);
     owned.shutdown().await;
+}
+
+fn room_row(
+    id: u64,
+    turn: u64,
+    ts: &str,
+    at_ms: u64,
+    summaries: Vec<Slot>,
+) -> super::super::record::TurnRecord {
+    let mut row = fixture();
+    row.id = RecordId(id.try_into().unwrap());
+    row.turn = TurnId(turn);
+    row.at_ms = at_ms;
+    row.room_message = Some(crate::memory::record::RoomMessage {
+        author: dekopon_core::Subject::slack_user("T1", "U1").unwrap(),
+        message_id: ts.to_owned(),
+        native_root: ts.to_owned(),
+    });
+    row.plan.as_mut().unwrap().parts.truncate(summaries.len());
+    row.summaries = summaries;
+    row
+}
+
+fn summaries_in(journal: &Journal, stem: &str) -> Vec<(u64, Vec<Slot>)> {
+    journal
+        .record_snapshot(stem, true)
+        .unwrap()
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|head| (head.header.id.0.get(), head.header.summaries))
+        .collect()
+}
+
+async fn wait_for_summaries(journal: &Journal, stem: &str, expected: &[(u64, Vec<Slot>)]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while summaries_in(journal, stem) != expected {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{:?}", summaries_in(journal, stem)));
+}
+
+fn one_part_held(journal: &Journal) {
+    let mut held = fixture();
+    held.summaries = vec![Slot::Queued];
+    held.plan.as_mut().unwrap().parts.truncate(1);
+    journal.append_record(STEM, &held, Vec::new()).unwrap();
+}
+
+const FROM: &str = "source/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER: &str = "agent/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const INTO: &str = "agent/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[tokio::test]
+async fn a_rejection_deferred_by_an_adoption_never_fails_the_record_its_cap_cut_moves_into_its_id()
+{
+    let (dir, mut journal) = journal();
+    one_part_held(&journal);
+    for row in [
+        room_row(1, 10, "1700000000.000010", 150, vec![Slot::Queued]),
+        room_row(2, 30, "1700000000.000030", 50, vec![Slot::Queued]),
+    ] {
+        journal.append_record(FROM, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::read_dir(dir.path().join("source"))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum::<u64>();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("agent".to_owned(), len * 3 / 4);
+    let gate = Gate::new();
+    let (resources, script) = resources(
+        Arc::clone(&journal),
+        [Action::Hold(Arc::clone(&gate)), Action::Text("a")],
+        true,
+    );
+    let mut owned = JoinSet::new();
+    let sender = spawn(resources, NonZeroUsize::MIN, NonZeroUsize::MIN, &mut owned);
+    sender.enqueue(task()).await;
+    gate.started.notified().await;
+    let mut overflowed = Vec::new();
+
+    journal
+        .adopt(
+            FROM,
+            INTO,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |replacement| sender.replace(replacement, &mut overflowed),
+        )
+        .unwrap();
+    assert!(overflowed.is_empty(), "{overflowed:?}");
+    sender.overflow_all(overflowed);
+
+    assert_eq!(summaries_in(&journal, INTO), [(2, vec![Slot::Queued])]);
+    gate.release();
+    wait_for_summaries(
+        &journal,
+        INTO,
+        &[(2, vec![Slot::Generated("a".to_owned())])],
+    )
+    .await;
+    assert_eq!(slots(&journal), [Slot::Generated("held".to_owned())]);
+    assert_eq!(script.calls.load(Ordering::Relaxed), 2);
+    owned.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_overflow_written_after_another_rewrite_moved_its_id_marks_nothing() {
+    let (dir, mut journal) = journal();
+    one_part_held(&journal);
+    for row in [
+        room_row(1, 10, "1700000000.000010", 150, vec![Slot::Queued]),
+        room_row(2, 30, "1700000000.000030", 50, vec![Slot::Queued]),
+    ] {
+        journal.append_record(FROM, &row, Vec::new()).unwrap();
+    }
+    let len = std::fs::read_dir(dir.path().join("source"))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum::<u64>();
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("agent".to_owned(), len * 5 / 4);
+    let gate = Gate::new();
+    let (resources, script) = resources(
+        Arc::clone(&journal),
+        [Action::Hold(Arc::clone(&gate)), Action::Text("a")],
+        true,
+    );
+    let mut owned = JoinSet::new();
+    let sender = spawn(resources, NonZeroUsize::MIN, NonZeroUsize::MIN, &mut owned);
+    sender.enqueue(task()).await;
+    gate.started.notified().await;
+    let mut deferred = Vec::new();
+    journal
+        .adopt(
+            FROM,
+            INTO,
+            Duration::from_secs(3600),
+            |_| true,
+            &mut |replacement| sender.replace(replacement, &mut deferred),
+        )
+        .unwrap();
+    assert_eq!(
+        deferred
+            .iter()
+            .map(|task| (task.record.0.get(), task.turn))
+            .collect::<Vec<_>>(),
+        [(2, TurnId(30))]
+    );
+    journal
+        .append_record(
+            OTHER,
+            &room_row(
+                1,
+                40,
+                "1700000000.000040",
+                200,
+                vec![Slot::Generated("o".to_owned())],
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+    let mut overflowed = Vec::new();
+
+    journal.maintain(
+        OTHER,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        1,
+        &mut |replacement| sender.replace(replacement, &mut overflowed),
+    );
+    sender.overflow_all(overflowed);
+    sender.overflow_all(deferred);
+
+    assert_eq!(summaries_in(&journal, INTO), [(2, vec![Slot::Queued])]);
+    gate.release();
+    wait_for_summaries(
+        &journal,
+        INTO,
+        &[(2, vec![Slot::Generated("a".to_owned())])],
+    )
+    .await;
+    assert_eq!(script.calls.load(Ordering::Relaxed), 2);
+    owned.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_continuation_returned_before_a_move_neither_overflows_nor_runs_under_its_old_id() {
+    for capacity in [2, 3] {
+        let (_dir, journal) = journal();
+        journal
+            .append_record(
+                FROM,
+                &room_row(
+                    1,
+                    5,
+                    "1700000000.000010",
+                    100,
+                    vec![Slot::Generated("c1".to_owned()), Slot::Queued],
+                ),
+                Vec::new(),
+            )
+            .unwrap();
+        journal
+            .append_record(
+                INTO,
+                &room_row(1, 20, "1700000000.000020", 200, vec![Slot::Queued; 2]),
+                Vec::new(),
+            )
+            .unwrap();
+        let gate = Gate::new();
+        let (resources, script) = resources(
+            Arc::clone(&journal),
+            [
+                Action::Hold(Arc::clone(&gate)),
+                Action::Text("c2"),
+                Action::Text("a2"),
+            ],
+            true,
+        );
+        let mut owned = JoinSet::new();
+        let sender = spawn(
+            resources,
+            NonZeroUsize::new(capacity).unwrap(),
+            NonZeroUsize::MIN,
+            &mut owned,
+        );
+        sender
+            .enqueue(SlotTask {
+                stem: INTO.to_owned(),
+                turn: TurnId(20),
+                ..task()
+            })
+            .await;
+        gate.started.notified().await;
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while summaries_in(&journal, INTO)[0].1[0] != Slot::Generated("held".to_owned()) {
+            assert!(Instant::now() < deadline, "part 1 finished");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut overflowed = Vec::new();
+
+        journal
+            .adopt(
+                FROM,
+                INTO,
+                Duration::from_secs(3600),
+                |_| true,
+                &mut |replacement| sender.replace(replacement, &mut overflowed),
+            )
+            .unwrap();
+        assert!(overflowed.is_empty(), "{overflowed:?}");
+
+        wait_for_summaries(
+            &journal,
+            INTO,
+            &[
+                (
+                    1,
+                    vec![
+                        Slot::Generated("c1".to_owned()),
+                        Slot::Generated("c2".to_owned()),
+                    ],
+                ),
+                (
+                    2,
+                    vec![
+                        Slot::Generated("held".to_owned()),
+                        Slot::Generated("a2".to_owned()),
+                    ],
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(script.calls.load(Ordering::Relaxed), 3, "{capacity}");
+        assert_eq!(
+            sender.counts.evicted.load(Ordering::Relaxed),
+            0,
+            "{capacity}"
+        );
+        owned.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_task_for_a_turn_no_longer_at_its_id_runs_nothing() {
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (resources, script) = resources(Arc::clone(&journal), [], true);
+    let resources = Arc::new(resources);
+
+    let next = run(
+        Arc::clone(&resources),
+        Queued {
+            task: SlotTask {
+                turn: TurnId(2),
+                ..task()
+            },
+            since: Instant::now(),
+        },
+        watch::channel(false).1,
+    )
+    .await;
+
+    assert!(matches!(next, Next::Stop));
+    assert_eq!(resources.counts.evicted.load(Ordering::Relaxed), 1);
+    assert_eq!(slots(&journal), vec![Slot::Queued; 3]);
+    assert_eq!(script.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -1128,7 +1444,7 @@ fn runtime_overflow_preserves_terminal_slots_and_counts_only_changed_slots() {
         mark_later(
             &journal,
             &task(),
-            Some(record.turn),
+            record.turn,
             SummaryFailure::Overflow,
             "overflow"
         )
@@ -1144,7 +1460,7 @@ fn runtime_overflow_preserves_terminal_slots_and_counts_only_changed_slots() {
         mark_later(
             &journal,
             &task(),
-            Some(record.turn),
+            record.turn,
             SummaryFailure::Overflow,
             "overflow"
         )
@@ -1329,6 +1645,7 @@ async fn run_part(resources: &Arc<Resources>, record: u64, part: u8) -> Next {
         Queued {
             task: SlotTask {
                 record: RecordId(record.try_into().unwrap()),
+                turn: TurnId(record),
                 part: NonZeroU8::new(part).unwrap(),
                 ..task()
             },
@@ -1852,7 +2169,7 @@ async fn stopping_before_dispatch_starts_joins_without_running_queued_work() {
         1.try_into().unwrap(),
         &mut owned,
     );
-    sender.enqueue(task()).await;
+    sender.admit(task(), &mut Vec::new());
     sender.stop();
     tokio::time::timeout(Duration::from_secs(2), owned.join_next())
         .await

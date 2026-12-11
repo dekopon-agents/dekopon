@@ -1,13 +1,13 @@
-use std::{collections::HashSet, num::NonZeroU8, sync::Arc, time::SystemTime};
+use std::{num::NonZeroU8, sync::Arc, time::SystemTime};
 
 use dekopon_agent::memory::CapturedTurn;
 use dekopon_core::offload;
 use tracing::Instrument as _;
 
 use super::{
-    engine::{Replacement, Sender, SlotTask},
+    engine::{Sender, SlotTask},
     journal::{self, CorruptStem, Keep},
-    record::{ChoiceLine, GrantDigest, PinLine, RecordId, SummaryPlan},
+    record::{ChoiceLine, GrantDigest, PinLine, RecordId, SummaryPlan, TurnId},
 };
 use crate::{
     asset::AssetAccess,
@@ -113,29 +113,28 @@ fn maintain(
     journal: &journal::Journal,
     summaries: Option<&Sender>,
     stem: &str,
-    record: Option<RecordId>,
+    record: Option<(RecordId, TurnId)>,
     next_asset_id: u64,
 ) {
     let mut overflowed = Vec::new();
+    if let (Some(summaries), Some((record, turn))) = (summaries, record) {
+        summaries.admit(
+            SlotTask {
+                stem: stem.to_owned(),
+                record,
+                turn,
+                part: NonZeroU8::MIN,
+                subject: super::record::Subject::Record,
+                access: None,
+            },
+            &mut overflowed,
+        );
+    }
     let mut requeue = |replacement| {
         if let Some(summaries) = summaries {
             summaries.replace(replacement, &mut overflowed);
         }
     };
-    requeue(Replacement {
-        stem: stem.to_owned(),
-        invalidated: HashSet::new(),
-        tasks: record
-            .map(|record| SlotTask {
-                stem: stem.to_owned(),
-                record,
-                part: NonZeroU8::MIN,
-                subject: super::record::Subject::Record,
-                access: None,
-            })
-            .into_iter()
-            .collect(),
-    });
     journal.maintain(stem, SystemTime::now(), next_asset_id, &mut requeue);
     if let Some(summaries) = summaries {
         summaries.overflow_all(overflowed);
@@ -232,7 +231,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             let record = appended
                 .as_ref()
                 .filter(|_| planned)
-                .map(|header| header.id);
+                .map(|header| (header.id, header.turn));
             maintain(&journal, summaries.as_ref(), &stem, record, next_asset_id);
             Some(Persisted {
                 stem,

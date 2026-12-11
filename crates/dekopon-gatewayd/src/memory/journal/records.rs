@@ -562,6 +562,7 @@ impl Journal {
         scan(file, strict, wanted).map(Some)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_slot(&self, stem: &str, line: SlotLine) -> Result<bool, JournalError> {
         self.write_record_side(stem, line.record, None, None, &SummaryLine { s: line })
     }
@@ -594,6 +595,25 @@ impl Journal {
             Some((line.subject, line.part)),
             &SummaryLine { s: line },
         )
+    }
+
+    pub(crate) fn while_current<R>(
+        &self,
+        stem: &str,
+        record: RecordId,
+        turn: TurnId,
+        then: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let _lock = self.lock.lock();
+        let replaced = match self.record_lookup(stem, record) {
+            Ok(Some(snapshot)) => !snapshot
+                .records
+                .first()
+                .is_some_and(|head| head.header.id == record && head.header.turn == turn),
+            Ok(None) => true,
+            Err(_unread) => false,
+        };
+        (!replaced).then(then)
     }
 
     pub(crate) fn write_pin(&self, stem: &str, line: PinLine) -> Result<bool, JournalError> {
@@ -786,6 +806,7 @@ impl Journal {
                     requeued.push(crate::memory::engine::SlotTask {
                         stem: into.to_owned(),
                         record: header.id,
+                        turn: header.turn,
                         part: NonZeroU8::new(u8::try_from(part + 1).unwrap_or(u8::MAX))
                             .unwrap_or(NonZeroU8::MIN),
                         subject: Subject::Record,
@@ -819,7 +840,7 @@ impl Journal {
 pub(super) struct Rewritten {
     pub evicted: Vec<RecordId>,
     pub moved: Vec<RecordId>,
-    pub requeued: Vec<(RecordId, NonZeroU8)>,
+    pub requeued: Vec<(RecordId, TurnId, NonZeroU8)>,
     pub survivors: usize,
 }
 
@@ -831,9 +852,10 @@ impl Rewritten {
             tasks: self
                 .requeued
                 .iter()
-                .map(|&(record, part)| crate::memory::engine::SlotTask {
+                .map(|&(record, turn, part)| crate::memory::engine::SlotTask {
                     stem: stem.to_owned(),
                     record,
+                    turn,
                     part,
                     subject: Subject::Record,
                     access: None,
@@ -942,7 +964,7 @@ pub(super) fn rewrite_path(
 fn renumber(
     head: &mut Head,
     id: RecordId,
-    requeued: &mut Vec<(RecordId, NonZeroU8)>,
+    requeued: &mut Vec<(RecordId, TurnId, NonZeroU8)>,
 ) -> Result<(), JournalError> {
     head.header.id = id;
     head.header.next_record_id = id.0.checked_add(1).ok_or(JournalError::Corrupt)?;
@@ -950,6 +972,7 @@ fn renumber(
     if let Some(part) = head.header.summaries.iter().position(Slot::is_pending) {
         requeued.push((
             id,
+            head.header.turn,
             NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
                 .ok_or(JournalError::Corrupt)?,
         ));
@@ -1792,6 +1815,7 @@ fn boot_record(
             boot.tasks.push(crate::memory::engine::SlotTask {
                 stem: stem.to_owned(),
                 record: head.header.id,
+                turn: head.header.turn,
                 part,
                 subject: Subject::Record,
                 access: None,
