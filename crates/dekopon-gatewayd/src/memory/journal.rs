@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_agent::memory::{CapturedTurn, Item, Kept};
+use dekopon_agent::memory::{CapturedTurn, Item};
 use dekopon_core::{AgentId, AssetNumber, asset::AssetKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,14 +107,8 @@ pub(crate) struct Recalled {
 }
 
 pub(crate) enum Keep {
-    Everything,
+    Journal(Option<RoomMessage>),
     ExchangesOnly,
-    SlackRoom {
-        message: RoomMessage,
-        text: Kept,
-        steers: Vec<Kept>,
-        delivered_reply: Option<Kept>,
-    },
 }
 
 pub(crate) struct Entry<'a> {
@@ -131,16 +125,16 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
-        let plan = match &self.keep {
-            Keep::Everything | Keep::SlackRoom { .. } => self.plan.clone(),
-            Keep::ExchangesOnly => None,
+        let (plan, room_message) = match &self.keep {
+            Keep::Journal(source) => (self.plan.clone(), source.clone()),
+            Keep::ExchangesOnly => (None, None),
         };
         let mut record = TurnRecord {
             id,
             turn: TurnId(mint_turn_id()),
             at_ms: millis(self.at),
             grant: self.grant.clone(),
-            room_message: None,
+            room_message,
             model: self.captured.model.clone(),
             original: Vec::new(),
             summaries: plan
@@ -150,52 +144,7 @@ impl Entry<'_> {
             assets: Vec::new(),
             next_asset_id: 1,
         };
-        let exchanges_only = match &self.keep {
-            Keep::Everything => false,
-            Keep::ExchangesOnly => true,
-            Keep::SlackRoom {
-                message,
-                text,
-                steers,
-                delivered_reply,
-            } => {
-                record.room_message = Some(message.clone());
-                record
-                    .original
-                    .extend(self.captured.original.iter().filter_map(|item| match item {
-                        Item::Instruction(text) => Some(Item::Instruction(text.clone())),
-                        Item::User(_)
-                        | Item::Steer(_)
-                        | Item::Assistant(_)
-                        | Item::Reasoning(_)
-                        | Item::Exchange(_)
-                        | Item::Asset(_)
-                        | Item::Step => None,
-                    }));
-                record.original.push(Item::User(text.clone()));
-                let mut steers = steers.iter();
-                for item in &self.captured.original {
-                    match item {
-                        Item::Exchange(exchange) => {
-                            record.original.push(Item::Exchange(exchange.clone()))
-                        }
-                        Item::Steer(_) => record
-                            .original
-                            .extend(steers.next().cloned().map(Item::Steer)),
-                        Item::Instruction(_)
-                        | Item::User(_)
-                        | Item::Assistant(_)
-                        | Item::Reasoning(_)
-                        | Item::Asset(_)
-                        | Item::Step => {}
-                    }
-                }
-                if let Some(reply) = delivered_reply {
-                    record.original.push(Item::Assistant(reply.clone()));
-                }
-                return Ok((record, Vec::new()));
-            }
-        };
+        let exchanges_only = matches!(self.keep, Keep::ExchangesOnly);
         let inbound: HashMap<_, _> = self
             .inventory
             .iter()

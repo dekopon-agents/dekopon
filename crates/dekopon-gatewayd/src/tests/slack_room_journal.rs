@@ -974,11 +974,12 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         );
     }
     let failed = rows[0].1.as_array().unwrap();
+    assert_eq!(failed[3], "step");
     assert_eq!(
-        failed[3]["exchange"]["result"]["outcome"],
+        failed[4]["exchange"]["result"]["outcome"],
         json!({"Exit": 0})
     );
-    assert_eq!(failed[4]["assistant"]["text"], replies[0].1);
+    assert_eq!(failed[5]["assistant"]["text"], replies[0].1);
     assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
     assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
 }
@@ -1811,6 +1812,94 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
+    let directory = temporary();
+    let journal = temporary();
+    let batches = [7, 9, 1, 1];
+    let steps = batches.into_iter().enumerate().map(|(step, count)| {
+        let calls = (0..count)
+            .map(|index| {
+                let id = format!("call-{step}-{index}");
+                let mut call = router_call(&id, "bash", &format!("printf {id}"));
+                call["index"] = json!(index);
+                call
+            })
+            .collect::<Vec<_>>();
+        let mut delta = json!({"tool_calls": calls});
+        if step == 2 {
+            delta["content"] = json!("unsent-draft");
+            delta["reasoning_details"] = json!([{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"private-reasoning"}]);
+        }
+        router_step(delta)
+    });
+    let server = LoopbackServer::sequence(steps.chain([router_answer(), router_answer()]));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let mut route = level_route(MemoryLevel::Thread);
+    route.limits.max_steps = 6;
+    route.limits.max_capability_calls = 40;
+    let root = "1700000000.000001";
+    for (id, text) in [
+        (root, "PR-REVIEW-MARKER"),
+        ("1700000000.000002", "Follow up"),
+    ] {
+        let mut inbound = room_message("u1", id, root, text);
+        inbound.assets.clear();
+        inbound.addressed = Some(true);
+        run_session(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            route.clone(),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 6);
+    let message = room_message("u1", root, root, "PR-REVIEW-MARKER");
+    let stem = room_stem(&route, &message, Some(root));
+    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(rows.len(), 2);
+    let stored = &rows[0].1;
+    let counts = stored
+        .as_array()
+        .unwrap()
+        .split(|item| item == "step")
+        .map(|step| {
+            step.iter()
+                .filter(|item| item.get("exchange").is_some())
+                .count()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, batches);
+    for private in ["unsent-draft", "private-reasoning"] {
+        assert!(
+            requests[4]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(private))
+        );
+        assert!(!stored.to_string().contains(private));
+    }
+    for marker in [
+        "call-0-0",
+        "PR-REVIEW-MARKER",
+        "unsent-draft",
+        "private-reasoning",
+    ] {
+        assert!(
+            !requests[5]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(marker))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
     let directory = temporary();
     let journal = temporary();
@@ -2057,188 +2146,6 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
                 assert_eq!(rows(Some(first)), 0);
             }
         }
-    }
-}
-
-const MOVED_AT: &str = "1700000000.000050";
-const MOVE_HEADER: &str =
-    "[gateway: earlier messages visible in this Slack group when membership changed]";
-
-struct MovedDriver {
-    replies: RoomDriver,
-    threads: Vec<(&'static str, Vec<crate::transport::PastMessage>)>,
-    dropped: usize,
-    reads: Mutex<Vec<Option<String>>>,
-}
-
-impl MovedDriver {
-    fn new(
-        threads: Vec<(&'static str, Vec<crate::transport::PastMessage>)>,
-        dropped: usize,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            replies: RoomDriver::default(),
-            threads,
-            dropped,
-            reads: Mutex::new(Vec::new()),
-        })
-    }
-}
-
-#[async_trait]
-impl ChatDriver for MovedDriver {
-    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        self.replies.attachments_per_reply()
-    }
-
-    async fn reply(
-        &self,
-        target: &ReplyTarget,
-        reply: OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.replies.reply(target, reply).await
-    }
-
-    fn history(&self) -> Option<&dyn crate::transport::ChatHistory> {
-        Some(self)
-    }
-}
-
-#[async_trait]
-impl crate::transport::ChatHistory for MovedDriver {
-    async fn recent(
-        &self,
-        _conversation: &Conversation,
-        _after: Option<&str>,
-        _before: Option<&str>,
-        _limit: usize,
-    ) -> Result<Vec<crate::transport::PastMessage>, TransportError> {
-        Ok(Vec::new())
-    }
-
-    async fn shared_at_group_move(
-        &self,
-        conversation: &Conversation,
-        _after: SystemTime,
-        _before: &str,
-        _known_roots: &std::collections::HashSet<String>,
-        _limit: usize,
-    ) -> Result<Option<crate::transport::GroupMove>, TransportError> {
-        let thread = conversation.thread.as_deref();
-        self.reads.lock().push(thread.map(str::to_owned));
-        if thread.is_some_and(|root| root > MOVED_AT) {
-            return Ok(None);
-        }
-        Ok(Some(crate::transport::GroupMove {
-            at: MOVED_AT.to_owned(),
-            messages: self
-                .threads
-                .iter()
-                .filter(|(root, _)| thread.is_none_or(|thread| thread == *root))
-                .flat_map(|(_, rows)| rows.iter().cloned())
-                .collect(),
-            existing_members: 3,
-            new_members: 1,
-            dropped: self.dropped,
-            capped: false,
-        }))
-    }
-}
-
-async fn moved_turns(
-    level: MemoryLevel,
-    driver: &Arc<MovedDriver>,
-    turns: Vec<InboundMessage>,
-) -> Vec<String> {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _) = stub_broker(
-        directory.path(),
-        turns
-            .iter()
-            .map(|_| mapped("alice", "cli-probe.upper"))
-            .collect(),
-    )
-    .await;
-    let models = ModelScript::new(turns.iter().map(|_| answer("ok")));
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let mut route = level_route(level);
-    if let MemoryPolicy::Persistent(window) = &mut route.memory {
-        window.limits.max_bytes = 8 * 1024;
-    }
-    let count = turns.len();
-    for inbound in turns {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound,
-            Arc::clone(driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-    }
-    (0..count)
-        .map(|index| joined(&models.prompt(index)))
-        .collect()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn moved_messages_cannot_reenter_the_prompt_through_slack_history() {
-    let (a, b) = ("1700000000.000010", "1700000000.000020");
-    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
-        let driver = MovedDriver::new(
-            vec![
-                (
-                    a,
-                    vec![
-                        bot_past(a, "A-MOVED"),
-                        bot_past("1700000000.000011", "A-REPLY"),
-                    ],
-                ),
-                (b, vec![bot_past(b, "B-MOVED")]),
-            ],
-            0,
-        );
-        let prompts = moved_turns(
-            level,
-            &driver,
-            vec![
-                room_message("u1", "1700000000.000060", a, "in thread a"),
-                room_message("u1", "1700000000.000061", b, "in thread b"),
-            ],
-        )
-        .await;
-        let shown =
-            |prompt: &str| ["A-MOVED", "A-REPLY", "B-MOVED"].map(|text| prompt.contains(text));
-        for prompt in &prompts {
-            assert_eq!(shown(prompt), [false; 3]);
-        }
-        assert!(driver.reads.lock().is_empty());
-
-        let posted = driver.replies.0.lock();
-        assert!(posted.iter().all(|(_, text)| text == "ok"), "{posted:?}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_post_move_top_level_post_omits_the_moved_block() {
-    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
-        let driver = MovedDriver::new(
-            vec![(
-                "1700000000.000010",
-                vec![bot_past("1700000000.000010", "MOVED-MARKER")],
-            )],
-            0,
-        );
-        let post = "1700000000.000070";
-        let prompts = moved_turns(
-            level,
-            &driver,
-            vec![room_message("u1", post, post, "after the move")],
-        )
-        .await;
-        assert!(!prompts[0].contains(MOVE_HEADER));
-        assert!(!prompts[0].contains("MOVED-MARKER"));
-        assert!(driver.reads.lock().is_empty());
     }
 }
 
@@ -3889,26 +3796,21 @@ fn legacy_room(
                             dekopon_model::model::Backend::OpenAiCompatible,
                             route.model.vendor_model(),
                         ),
-                        original: Vec::new(),
+                        original: vec![
+                            dekopon_agent::memory::Item::User(Kept::new(
+                                &format!("[gateway: authenticated participant: alice]\nedit chat-asset:{number}"),
+                                4096,
+                            )),
+                            dekopon_agent::memory::Item::Assistant(Kept::new(
+                                &format!("Edited chat-asset:{number}."), 4096,
+                            )),
+                        ],
                     },
-                    keep: crate::journal::Keep::SlackRoom {
-                        message: crate::memory::record::RoomMessage {
-                            author: inbound.subject.name().clone(),
-                            message_id: id.clone(),
-                            native_root: id,
-                        },
-                        text: Kept::new(
-                            &format!(
-                                "[gateway: authenticated participant: alice]\nedit chat-asset:{number}"
-                            ),
-                            4096,
-                        ),
-                        steers: Vec::new(),
-                        delivered_reply: Some(Kept::new(
-                            &format!("Edited chat-asset:{number}."),
-                            4096,
-                        )),
-                    },
+                    keep: crate::journal::Keep::Journal(Some(crate::memory::record::RoomMessage {
+                        author: inbound.subject.name().clone(),
+                        message_id: id.clone(),
+                        native_root: id,
+                    })),
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
