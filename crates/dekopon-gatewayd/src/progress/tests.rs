@@ -2546,6 +2546,157 @@ fn a_finished_footer_survives_a_full_progress_queue() {
     assert!(adapter.take_footer().is_none());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_child_names_its_model_once_and_joins_the_parents_footer() {
+    use std::ops::ControlFlow;
+
+    use dekopon_agent::prompt::{PromptLimits, ScriptRuntime, SessionInputs, run_prompt_session};
+    use dekopon_broker_protocol::ChatTransportKind;
+    use dekopon_model::{
+        TurnEvent,
+        error::InferenceError,
+        model::{
+            AssistantTurn, Backend, ChatModel, CompletionOptions, ModelFunctionCall, ModelKey,
+            ModelMessage, ModelTool, ModelToolCall,
+        },
+    };
+
+    use crate::{
+        calls::ParentCall,
+        children::{
+            Children,
+            tests::{Fixture, claim, direct, task},
+        },
+    };
+
+    struct Parent;
+
+    impl ChatModel for Parent {
+        fn model_key(&self) -> ModelKey {
+            ModelKey::new(Backend::OpenAiCompatible, "parent-upstream")
+        }
+
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            _tools: &[ModelTool],
+            _options: &CompletionOptions,
+            _on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            if messages
+                .iter()
+                .any(|message| matches!(message, ModelMessage::ToolResults { .. }))
+            {
+                return Ok(AssistantTurn::new(
+                    Some("done".to_owned()),
+                    Vec::new(),
+                    None,
+                ));
+            }
+            Ok(AssistantTurn::new(
+                None,
+                vec![ModelToolCall {
+                    id: "spawn-call".into(),
+                    kind: "function".to_owned(),
+                    function: ModelFunctionCall {
+                        name: "bash".to_owned(),
+                        arguments: serde_json::json!({"command": "dekopon agent spawn"})
+                            .to_string(),
+                    },
+                }],
+                None,
+            ))
+        }
+    }
+
+    struct Spawner {
+        children: Arc<Children>,
+        parent: Arc<ParentCall>,
+        runtime: tokio::runtime::Handle,
+    }
+
+    impl ScriptRuntime for Spawner {
+        fn run_script(
+            &self,
+            _script: &str,
+            _participant: Option<&str>,
+        ) -> dekopon_shell::ScriptOutcome {
+            let output = self
+                .runtime
+                .block_on(
+                    self.children
+                        .run(Arc::clone(&self.parent), "local-qwen", task("say hi")),
+                )
+                .unwrap();
+            dekopon_shell::ScriptOutcome {
+                output,
+                exit_code: 0.into(),
+                truncated: false,
+                capability_calls: 0,
+                steps: 1,
+            }
+        }
+
+        fn capability_calls_used(&self) -> u32 {
+            0
+        }
+    }
+
+    let fixture = Fixture::new(false, Vec::new(), 1).await;
+    let (adapter, mut events, _counters) = note_adapter();
+    let adapter = Arc::new(adapter);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register_reporting(
+        &claim("writer", ChatTransportKind::Local, direct("second"), None),
+        &tree,
+        None,
+        Some(Arc::clone(&adapter) as Arc<dyn ProgressSink>),
+    );
+    let spawner = Spawner {
+        children: Arc::clone(&fixture.children),
+        parent: fixture.call(&parent),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let sink = Arc::clone(&adapter) as Arc<dyn ProgressSink>;
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_prompt_session(
+            &Parent,
+            &spawner,
+            SessionInputs::new(
+                "ask a child",
+                PromptLimits {
+                    max_steps: 4,
+                    max_capability_calls: 4,
+                },
+            )
+            .with_progress(sink),
+            &[],
+        )
+        .0
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(outcome.answer, "done");
+    let mut notes = Vec::new();
+    while let Ok(QueuedEvent { event, .. }) = events.try_recv() {
+        if let ProgressEvent::Note { text, .. } = event {
+            notes.push(text.as_str().to_owned());
+        }
+    }
+    assert_eq!(notes, ["local-qwen is working on it"]);
+    let footer = adapter.take_footer().unwrap();
+    assert!(
+        footer
+            .line()
+            .starts_with("parent-upstream + child-upstream · 2 steps · "),
+        "{}",
+        footer.line()
+    );
+}
+
 #[test]
 fn cancelled_failed_and_declined_turns_have_no_footer() {
     for event in [

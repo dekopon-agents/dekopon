@@ -39,6 +39,7 @@ pub(crate) struct ProgressAdapter {
     notes: AtomicU32,
     counters: Arc<ProgressCounters>,
     footer: Mutex<Option<Footer>>,
+    children: Mutex<Vec<String>>,
 }
 
 impl ProgressAdapter {
@@ -56,6 +57,7 @@ impl ProgressAdapter {
             notes: AtomicU32::new(0),
             counters,
             footer: Mutex::new(None),
+            children: Mutex::new(Vec::new()),
         }
     }
 }
@@ -67,15 +69,24 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn emit(&self, event: ProgressEvent) {
+    fn child_answered(&self, upstream: &str) {
+        self.children.lock().push(upstream.to_owned());
+    }
+
+    fn emit(&self, mut event: ProgressEvent) {
         if let ProgressEvent::Finished {
             models,
             outcome,
             turns,
             elapsed,
             ..
-        } = &event
+        } = &mut event
         {
+            for child in self.children.lock().drain(..) {
+                if !models.contains(&child) {
+                    models.push(child);
+                }
+            }
             *self.footer.lock() = match outcome {
                 SessionOutcome::Answered => Some(Footer::new(models, *turns, *elapsed)),
                 SessionOutcome::Declined => None,
