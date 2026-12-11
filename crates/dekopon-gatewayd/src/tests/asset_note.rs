@@ -121,25 +121,36 @@ fn an_application_yaml_file_is_command_only() {
 }
 
 #[test]
-fn the_cat_predicate_matches_provider_asset_030_operations_cat() {
+fn the_cat_predicate_matches_the_provider_asset_cat_and_its_label_limits() {
+    let long_svg = format!(
+        "image/svg+xml; x={}",
+        "a".repeat(256 - "image/svg+xml; x=".len())
+    );
+    assert_eq!(long_svg.len(), 256);
     for (mime, expected) in [
         ("text/x-python", true),
         ("text/yaml", true),
         ("application/ld+json", true),
         ("Text/Plain; charset=utf-8", true),
         ("application/yaml", false),
-        ("image/svg+xml", false),
+        ("image/svg+xml", true),
+        ("image/svg+xml; charset=utf-8", true),
+        ("image/svg+xml-extra", false),
+        ("image/svg", false),
+        ("image/png", false),
+        ("image/heic", false),
+        ("image/svg+xml; x=*", false),
+        ("text/plain; x=*", false),
+        ("text/plain; x=\u{7f}", false),
+        ("text/plain; x=\u{e9}", false),
+        (long_svg.as_str(), false),
         ("application/xml", true),
         ("application/javascript", true),
         ("application/x-www-form-urlencoded", true),
         ("application/soap+xml", true),
         ("invalid", false),
     ] {
-        assert_eq!(
-            cat_reads(mime),
-            expected,
-            "provider a1da68db src/operations.rs:183-190: {mime}"
-        );
+        assert_eq!(cat_reads(mime), expected, "{mime}");
     }
     assert_eq!(
         NoteLine::for_asset(
@@ -157,6 +168,42 @@ fn the_cat_predicate_matches_provider_asset_030_operations_cat() {
         ),
         NoteLine::Cat
     );
+}
+
+#[test]
+fn an_svg_is_read_with_asset_cat_only_when_the_leg_holds_it_and_the_label_is_in_limits() {
+    let svg = |label: &str| Registered {
+        inventory: vec![asset(2, "dekopon-diagram.svg", label, Some(19 * 1024))],
+        arrived: vec![2],
+    };
+    let line = |label: &str, reader| {
+        reference_note(&svg(label), true, reader, MAX_INBOUND_TEXT_BYTES).text
+    };
+    for label in ["image/svg+xml", "image/svg+xml; charset=utf-8"] {
+        assert!(line(label, TextReader::AssetCat).contains(&format!(
+            "chat-asset:2 — dekopon-diagram.svg ({label}, 19 KB) — read with `asset cat chat-asset:2` — attached to this message"
+        )));
+        assert!(line(label, TextReader::Absent).contains(&format!(
+            "chat-asset:2 — dekopon-diagram.svg ({label}, 19 KB) — not readable here; a command can take it as chat-asset:2 — attached to this message"
+        )));
+    }
+    let long = format!(
+        "image/svg+xml; x={}",
+        "a".repeat(256 - "image/svg+xml; x=".len())
+    );
+    for label in [
+        "image/svg+xml; x=*",
+        long.as_str(),
+        "image/svg+xml-extra",
+        "image/heic",
+    ] {
+        let text = line(label, TextReader::AssetCat);
+        assert!(
+            text.contains("not readable here; a command can take it as chat-asset:2"),
+            "{text}"
+        );
+        assert!(!text.contains("asset cat"), "{text}");
+    }
 }
 
 #[test]

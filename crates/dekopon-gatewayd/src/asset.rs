@@ -676,8 +676,16 @@ pub(crate) struct RecalledAsset {
     pub arrived: SystemTime,
 }
 
-// Mirrors dekopon-provider-asset v0.3.0 operations::cat (a1da68db:183-190).
+// Mirrors operations::cat and media_type in the dekopon-provider-asset release that adds SVG
+// source reads; the gateway sees only the grant, so an older provider still refuses SVG.
 fn cat_reads(content_type: &str) -> bool {
+    if content_type.len() > 255
+        || !content_type.is_ascii()
+        || content_type.bytes().any(|byte| byte.is_ascii_control())
+        || content_type.contains('*')
+    {
+        return false;
+    }
     let Ok(parsed) = content_type.parse::<mime::Mime>() else {
         return false;
     };
@@ -689,6 +697,9 @@ fn cat_reads(content_type: &str) -> bool {
             ) || parsed
                 .suffix()
                 .is_some_and(|suffix| matches!(suffix.as_str(), "json" | "xml"))))
+        || (parsed.type_() == mime::IMAGE
+            && parsed.subtype() == mime::SVG
+            && parsed.suffix() == Some(mime::XML))
 }
 
 pub(crate) fn is_readable(mime: &str) -> bool {
@@ -1276,11 +1287,14 @@ impl AssetSource for SessionAssets {
             .for_model(id);
             if platform_mime(&asset.mime) == "image/svg+xml" {
                 refusal.push_str(
-                    " You can report the file type from the attachment inventory. If you still \
-                     cannot read the SVG, say its contents are unverified and ask for the SVG \
-                     source as plain text. Fetch any earlier image again before describing it \
-                     and attribute those details to that image. Call it a rendering of the SVG \
-                     only if you have evidence linking the two files.",
+                    " You can report the file type from the attachment inventory. If its line \
+                     there says `read with asset cat`, read the SVG source that way; if you \
+                     cannot read it, say its contents are unverified. Titles, revisions and any \
+                     other contents come only from a read of that file that succeeded: a \
+                     filename, a type, a replay receipt or an earlier answer is not a read. Fetch \
+                     any earlier image again before describing it and attribute those details to \
+                     that image. Call it a rendering of the SVG only if you have evidence linking \
+                     the two files.",
                 );
             }
             return Err(refusal);
@@ -2707,8 +2721,11 @@ pub(crate) mod retention_tests {
             "image/svg+xml" | "image/svg+xml; charset=utf-8" | "Image/SVG+XML; malformed" => {
                 for guidance in [
                     "file type from the attachment inventory",
+                    "If its line there says `read with asset cat`, read the SVG source that way",
                     "its contents are unverified",
-                    "SVG source as plain text",
+                    "Titles, revisions and any other contents come only from a read of that file \
+                     that succeeded: a filename, a type, a replay receipt or an earlier answer is \
+                     not a read.",
                     "Fetch any earlier image again",
                     "attribute those details to that image",
                     "only if you have evidence linking the two files",
@@ -2797,6 +2814,575 @@ pub(crate) mod retention_tests {
         })
         .await
         .unwrap();
+    }
+
+    const SVG_SOURCE: &str = "<?xml version=\"1.0\"?>\n<!DOCTYPE svg [<!ENTITY rev \"bbbbbbbbbbbb\">]>\n<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n<title>Title B</title>\n<desc>revision &rev;</desc>\n<script>alert(1)</script>\n<image href=\"https://example.invalid/remote.png\"/>\n</svg>\n";
+
+    #[derive(Clone, Copy, Debug)]
+    enum CatProvider {
+        Absent,
+        Denied,
+        ReadsSvg,
+        RefusesSvg,
+    }
+
+    struct AssetCat {
+        provider: CatProvider,
+        session: Arc<SessionAssets>,
+        runtime: Handle,
+    }
+
+    impl AssetCat {
+        fn cat(&self, content_type: &str, bytes: Vec<u8>) -> Result<String, String> {
+            let svg = content_type
+                .parse::<mime::Mime>()
+                .is_ok_and(|parsed| parsed.type_() == mime::IMAGE);
+            let reads = match self.provider {
+                CatProvider::ReadsSvg => cat_reads(content_type),
+                CatProvider::RefusesSvg => cat_reads(content_type) && !svg,
+                CatProvider::Absent | CatProvider::Denied => unreachable!("never invoked"),
+            };
+            if !reads {
+                return Err(format!(
+                    "binary-content: asset cat refuses content type {content_type}"
+                ));
+            }
+            if bytes.len() > 131_072 {
+                return Err("too-large: asset cat exceeds 131072 decoded bytes".to_owned());
+            }
+            let text = String::from_utf8(bytes).map_err(|_invalid| {
+                "invalid-text: asset cat requires UTF-8; no transcoding is performed".to_owned()
+            })?;
+            Ok(format!(
+                "{}\n",
+                json!({"text": text, "content_type": content_type})
+            ))
+        }
+    }
+
+    impl dekopon_shell::CapabilityInvoker for AssetCat {
+        fn granted(&self) -> Vec<String> {
+            match self.provider {
+                CatProvider::ReadsSvg | CatProvider::RefusesSvg => vec!["asset.cat".to_owned()],
+                CatProvider::Absent | CatProvider::Denied => vec![],
+            }
+        }
+
+        fn command_words(&self) -> Vec<String> {
+            match self.provider {
+                CatProvider::Absent => vec![],
+                CatProvider::Denied | CatProvider::ReadsSvg | CatProvider::RefusesSvg => {
+                    vec!["asset".to_owned()]
+                }
+            }
+        }
+
+        fn run(
+            &self,
+            call: dekopon_shell::RunCall,
+            streams: dekopon_shell::Streams,
+            _tree: &dekopon_process::TreeContext,
+        ) -> dekopon_shell::RunResult {
+            use dekopon_agent::attachment::ChatAssetSource as _;
+            use dekopon_shell::{Arg, CapabilityCallResult, RunResult, render_command};
+            if !self.has_command_word(&call.word) {
+                return dekopon_shell::render_run(call, None, streams);
+            }
+            if !self.is_granted("asset.cat") {
+                return render_command(
+                    streams,
+                    "",
+                    "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session\n".to_owned(),
+                    127,
+                );
+            }
+            let [Arg::Text(verb), Arg::Asset(number)] = call.argv.as_slice() else {
+                panic!("this provider only runs `asset cat chat-asset:N`");
+            };
+            assert_eq!(verb, "cat");
+            let input = json!({"source": format!("chat-asset:{}", number.get())});
+            let resolved = match self
+                .runtime
+                .block_on(self.session.resolve_input(number.get()))
+            {
+                Ok(resolved) => resolved,
+                Err(refusal) => {
+                    return RunResult::Returned(CapabilityCallResult::Denied {
+                        reason: format!(
+                            "the gateway refused this call before it reached the broker: {}",
+                            refusal.note()
+                        ),
+                    });
+                }
+            };
+            let result = match self.cat(&resolved.row.content_type, resolved.blob.read().unwrap()) {
+                Ok(stdout) => match render_command(streams, &stdout, String::new(), 0) {
+                    RunResult::Returned(result) => result,
+                    RunResult::Invoked { .. } | RunResult::Uncertain(_) => unreachable!(),
+                },
+                Err(error) => CapabilityCallResult::Failed {
+                    error,
+                    detail: None,
+                },
+            };
+            RunResult::Invoked {
+                capability: "asset.cat".to_owned(),
+                input,
+                secret_use: None,
+                result,
+            }
+        }
+
+        fn invoke(
+            &self,
+            proposal: dekopon_shell::CommandProposal,
+            _: dekopon_shell::Streams,
+            _: &dekopon_process::TreeContext,
+        ) -> dekopon_shell::CapabilityCallResult {
+            panic!(
+                "{} runs only as the asset command word",
+                proposal.capability
+            )
+        }
+    }
+
+    struct ToolScript {
+        calls: Vec<(&'static str, serde_json::Value)>,
+        made: std::sync::atomic::AtomicUsize,
+        last: Mutex<Vec<dekopon_model::model::ModelMessage>>,
+        tools: Mutex<Vec<dekopon_model::model::ModelTool>>,
+    }
+
+    impl ToolScript {
+        fn new(calls: Vec<(&'static str, serde_json::Value)>) -> Self {
+            Self {
+                calls,
+                made: Default::default(),
+                last: Mutex::new(Vec::new()),
+                tools: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl dekopon_model::model::ChatModel for ToolScript {
+        fn complete(
+            &self,
+            messages: &[dekopon_model::model::ModelMessage],
+            tools: &[dekopon_model::model::ModelTool],
+            _options: &dekopon_model::model::CompletionOptions,
+            _on_event: &mut (
+                     dyn FnMut(dekopon_model::TurnEvent) -> std::ops::ControlFlow<()> + Send
+                 ),
+        ) -> Result<dekopon_model::model::AssistantTurn, dekopon_model::error::InferenceError>
+        {
+            use dekopon_model::model::{AssistantTurn, ModelFunctionCall, ModelToolCall};
+            let made = self.made.fetch_add(1, Ordering::Relaxed);
+            *self.last.lock() = messages.to_vec();
+            *self.tools.lock() = tools.to_vec();
+            Ok(match self.calls.get(made) {
+                Some((name, arguments)) => AssistantTurn::new(
+                    None,
+                    vec![ModelToolCall {
+                        id: format!("call-{made}").into(),
+                        kind: "function".into(),
+                        function: ModelFunctionCall {
+                            name: (*name).into(),
+                            arguments: arguments.to_string(),
+                        },
+                    }],
+                    None,
+                ),
+                None => AssistantTurn::new(Some("answered".into()), vec![], None),
+            })
+        }
+    }
+
+    fn tool_result(messages: &[dekopon_model::model::ModelMessage], index: usize) -> &str {
+        use dekopon_model::model::ModelMessage;
+        let id = format!("call-{index}");
+        messages
+            .iter()
+            .find_map(|message| match message {
+                ModelMessage::ToolResults {
+                    tool_call_id,
+                    content,
+                } if tool_call_id.as_str() == id => Some(content.as_str()),
+                ModelMessage::ToolResults { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::System { .. }
+                | ModelMessage::Journal { .. } => None,
+            })
+            .unwrap()
+    }
+
+    fn pending(name: &str, mime: &str, size: usize) -> PendingAsset {
+        PendingAsset {
+            name: name.into(),
+            mime: mime.into(),
+            size: Some(size as u64),
+            source: Some(AssetSourceRef::Telegram {
+                file_id: name.into(),
+            }),
+        }
+    }
+
+    struct Turn {
+        session: Arc<SessionAssets>,
+        prompt: String,
+    }
+
+    fn svg_turn(
+        store: Arc<AssetStore>,
+        access: AssetAccess,
+        files: Vec<(PendingAsset, Vec<u8>)>,
+        reader: TextReader,
+    ) -> Turn {
+        let mut registered = Registered::empty();
+        for (file, bytes) in files {
+            registered = store.assets_for_access(&access, vec![file], Instant::now());
+            drop(store.admit(&access, registered.arrived[0], &bytes).unwrap());
+        }
+        let note = reference_note(
+            &registered,
+            true,
+            reader,
+            crate::transport::MAX_INBOUND_TEXT_BYTES,
+        );
+        Turn {
+            session: Arc::new(SessionAssets::new(
+                store,
+                access,
+                None,
+                Handle::current(),
+                true,
+            )),
+            prompt: format!(
+                "What type and title does this file have?{}\n\n{}",
+                arrival_markers(&registered),
+                note.text
+            ),
+        }
+    }
+
+    fn run_turn(
+        turn: &Turn,
+        provider: CatProvider,
+        model: &ToolScript,
+        prior: &[dekopon_model::model::ModelMessage],
+    ) {
+        use dekopon_agent::prompt::{PromptLimits, SessionInputs, run_prompt_session};
+        let runtime = dekopon_agent::ShellRuntime {
+            invoker: AssetCat {
+                provider,
+                session: Arc::clone(&turn.session),
+                runtime: Handle::current(),
+            },
+            limits: dekopon_process::Limits::default(),
+            calls: dekopon_process::CallBudget::new(8),
+            threads: dekopon_test_support::shell_threads(),
+        };
+        run_prompt_session(
+            model,
+            &runtime,
+            SessionInputs::new(
+                &turn.prompt,
+                PromptLimits {
+                    max_steps: model.calls.len() as u32 + 1,
+                    max_capability_calls: 8,
+                },
+            )
+            .with_assets(&*turn.session),
+            prior,
+        )
+        .0
+        .unwrap();
+    }
+
+    fn bash(script: &str) -> (&'static str, serde_json::Value) {
+        ("bash", json!({"command": script}))
+    }
+
+    fn exit_code(result: &str) -> u8 {
+        result
+            .rsplit_once("[exit code: ")
+            .and_then(|(_, code)| code.strip_suffix(']'))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_granted_svg_read_reaches_the_model_and_the_earlier_png_stays_unreplayed() {
+        use dekopon_model::model::{
+            AssistantTurn, ContentPart, ModelFunctionCall, ModelMessage, ModelToolCall,
+        };
+        let png = b"\x89PNG\r\n\x1a\n<title>Title A</title> revision aaaaaaaaaaaa".to_vec();
+        let turn = svg_turn(
+            store(1024 * 1024),
+            access("replay"),
+            vec![
+                (pending("earlier.png", "image/png", png.len()), png),
+                (
+                    pending("dekopon-diagram.svg", "image/svg+xml", SVG_SOURCE.len()),
+                    SVG_SOURCE.as_bytes().to_vec(),
+                ),
+            ],
+            TextReader::AssetCat,
+        );
+        let prior = [
+            ModelMessage::user("What is this? [gateway: attached chat-asset:1 — earlier.png]"),
+            ModelMessage::Assistant {
+                turn: AssistantTurn::new(
+                    None,
+                    vec![ModelToolCall {
+                        id: "earlier-fetch".into(),
+                        kind: "function".into(),
+                        function: ModelFunctionCall {
+                            name: "fetch_chat_asset".into(),
+                            arguments: json!({"id": 1}).to_string(),
+                        },
+                    }],
+                    None,
+                ),
+            },
+            ModelMessage::tool(
+                "earlier-fetch",
+                "chat-asset:1 was shown when it was fetched and is not replayed; call fetch_chat_asset to see it again.",
+            ),
+            ModelMessage::Assistant {
+                turn: AssistantTurn::new(
+                    Some("It is an architecture diagram.".into()),
+                    vec![],
+                    None,
+                ),
+            },
+        ];
+        let model = ToolScript::new(vec![bash("asset cat chat-asset:2 | head -n 60")]);
+        tokio::task::spawn_blocking(move || {
+            run_turn(&turn, CatProvider::ReadsSvg, &model, &prior);
+            let messages = model.last.lock();
+            assert!(turn.prompt.contains(
+                "chat-asset:2 — dekopon-diagram.svg (image/svg+xml, 287 B) — read with `asset cat chat-asset:2` — attached to this message"
+            ), "{}", turn.prompt);
+            let result = tool_result(&messages, 0);
+            assert_eq!(exit_code(result), 0, "{result}");
+            let (stdout, _) = result.rsplit_once("[exit code: ").unwrap();
+            let envelope: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+            assert_eq!(
+                envelope,
+                json!({"text": SVG_SOURCE, "content_type": "image/svg+xml"})
+            );
+            let prompt = serde_json::to_string(&*messages).unwrap();
+            assert!(prompt.contains("Title B"));
+            for earlier in ["Title A", "aaaaaaaaaaaa"] {
+                assert!(!prompt.contains(earlier), "{prompt}");
+            }
+            assert!(
+                messages
+                    .iter()
+                    .filter_map(ModelMessage::parts)
+                    .flatten()
+                    .all(|part| matches!(part, ContentPart::Text(_)))
+            );
+            let tools = model.tools.lock();
+            let script = tools.iter().find(|tool| tool.name == "bash").unwrap();
+            assert!(
+                script
+                    .description
+                    .contains("Name and type come from the list, contents only from a read that succeeded."),
+                "{}",
+                script.description
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_svg_read_reaches_the_model_in_every_pipeline_form_without_content() {
+        let forms = [
+            ("asset cat chat-asset:1 | head -n 60", true),
+            ("asset cat chat-asset:1", false),
+            (
+                "set -o pipefail\nasset cat chat-asset:1 | head -n 60",
+                false,
+            ),
+        ];
+        for (provider, reader, line, refusal) in [
+            (
+                CatProvider::Absent,
+                TextReader::Absent,
+                "not readable here; a command can take it as chat-asset:1",
+                "dekopon-shell: asset: command not found",
+            ),
+            (
+                CatProvider::Denied,
+                TextReader::Absent,
+                "not readable here; a command can take it as chat-asset:1",
+                "dekopon-shell: asset: requires capability asset.cat, which is not granted in this session",
+            ),
+            (
+                CatProvider::RefusesSvg,
+                TextReader::AssetCat,
+                "read with `asset cat chat-asset:1`",
+                "asset.cat: failed: binary-content: asset cat refuses content type image/svg+xml",
+            ),
+        ] {
+            let turn = svg_turn(
+                store(1024 * 1024),
+                access("refused"),
+                vec![(
+                    pending("dekopon-diagram.svg", "image/svg+xml", SVG_SOURCE.len()),
+                    SVG_SOURCE.as_bytes().to_vec(),
+                )],
+                reader,
+            );
+            assert!(turn.prompt.contains(line), "{provider:?}: {}", turn.prompt);
+            let model = ToolScript::new(forms.iter().map(|(script, _)| bash(script)).collect());
+            let results = tokio::task::spawn_blocking(move || {
+                run_turn(&turn, provider, &model, &[]);
+                let messages = model.last.lock();
+                (0..forms.len())
+                    .map(|index| tool_result(&messages, index).to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap();
+            for (result, (script, exits_zero)) in results.iter().zip(forms) {
+                assert!(result.contains(refusal), "{provider:?} {script}: {result}");
+                assert_eq!(
+                    exit_code(result) == 0,
+                    exits_zero,
+                    "{provider:?} {script}: {result}"
+                );
+                assert!(
+                    !result.contains("Title B"),
+                    "{provider:?} {script}: {result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_failed_read_shows_its_file_line_and_refusal_and_no_content() {
+        let svg = || {
+            (
+                pending("dekopon-diagram.svg", "image/svg+xml", SVG_SOURCE.len()),
+                SVG_SOURCE.as_bytes().to_vec(),
+            )
+        };
+        let invalid = vec![b'<', 0xff, 0xfe, b'>'];
+        let oversized = vec![b'a'; 131_073];
+        for (case, files, reclaimed, line, refusal) in [
+            (
+                "reclaimed",
+                vec![svg()],
+                true,
+                "chat-asset:1 — dekopon-diagram.svg (image/svg+xml, 287 B) — read with `asset cat chat-asset:1`",
+                "asset: denied: the gateway refused this call before it reached the broker: the attachment's bytes could not be read",
+            ),
+            (
+                "invalid UTF-8",
+                vec![(
+                    pending("broken.svg", "image/svg+xml", invalid.len()),
+                    invalid.clone(),
+                )],
+                false,
+                "chat-asset:1 — broken.svg (image/svg+xml, 4 B) — read with `asset cat chat-asset:1`",
+                "asset.cat: failed: invalid-text: asset cat requires UTF-8; no transcoding is performed",
+            ),
+            (
+                "over the cap",
+                vec![(
+                    pending("large.svg", "image/svg+xml", oversized.len()),
+                    oversized.clone(),
+                )],
+                false,
+                "read with `asset cat chat-asset:1`",
+                "asset.cat: failed: too-large: asset cat exceeds 131072 decoded bytes",
+            ),
+            (
+                "image/heic",
+                vec![(pending("photo.heic", "image/heic", 4), b"heic".to_vec())],
+                false,
+                "chat-asset:1 — photo.heic (image/heic, 4 B) — not readable here; a command can take it as chat-asset:1",
+                "asset.cat: failed: binary-content: asset cat refuses content type image/heic",
+            ),
+        ] {
+            let store = store(1024 * 1024);
+            let access = access("failed");
+            let turn = svg_turn(
+                Arc::clone(&store),
+                access.clone(),
+                files,
+                TextReader::AssetCat,
+            );
+            if reclaimed {
+                reclaim(&store, &access, 1);
+            }
+            assert!(turn.prompt.contains(line), "{case}: {}", turn.prompt);
+            let model = ToolScript::new(vec![bash("asset cat chat-asset:1")]);
+            let result = tokio::task::spawn_blocking(move || {
+                run_turn(&turn, CatProvider::ReadsSvg, &model, &[]);
+                tool_result(&model.last.lock(), 0).to_owned()
+            })
+            .await
+            .unwrap();
+            assert!(result.contains(refusal), "{case}: {result}");
+            assert_ne!(exit_code(&result), 0, "{case}: {result}");
+            for content in ["\"text\"", "Title B", "aaaa"] {
+                assert!(!result.contains(content), "{case}: {result}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_conversations_svg_has_no_line_here_and_no_read() {
+        let other = access("other");
+        let store = store(1024 * 1024);
+        for name in ["first.svg", "foreign.svg"] {
+            let id = store
+                .assets_for_access(
+                    &other,
+                    vec![pending(name, "image/svg+xml", SVG_SOURCE.len())],
+                    Instant::now(),
+                )
+                .arrived[0];
+            drop(store.admit(&other, id, SVG_SOURCE.as_bytes()).unwrap());
+        }
+        let turn = svg_turn(
+            store,
+            access("current"),
+            vec![(pending("mine.txt", "text/plain", 2), b"hi".to_vec())],
+            TextReader::AssetCat,
+        );
+        assert!(!turn.prompt.contains("chat-asset:2"), "{}", turn.prompt);
+        assert!(!turn.prompt.contains("foreign.svg"), "{}", turn.prompt);
+        let model = ToolScript::new(vec![
+            bash("asset cat chat-asset:2"),
+            ("fetch_chat_asset", json!({"id": 2})),
+        ]);
+        let (read, fetched) = tokio::task::spawn_blocking(move || {
+            run_turn(&turn, CatProvider::ReadsSvg, &model, &[]);
+            let messages = model.last.lock();
+            (
+                tool_result(&messages, 0).to_owned(),
+                tool_result(&messages, 1).to_owned(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            read.contains("asset: denied: the gateway refused this call before it reached the broker: the conversation has no attachment with that number"),
+            "{read}"
+        );
+        assert_ne!(exit_code(&read), 0, "{read}");
+        assert_eq!(
+            fetched,
+            "There is no chat-asset:2 in this conversation. The reference lines in the messages above name the ones there are."
+        );
+        assert!(!read.contains("Title B") && !fetched.contains("Title B"));
     }
 
     fn fetch_result(messages: &[dekopon_model::model::ModelMessage], index: usize) -> &str {
