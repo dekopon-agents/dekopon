@@ -1812,6 +1812,94 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
+    let directory = temporary();
+    let journal = temporary();
+    let batches = [7, 9, 1, 1];
+    let steps = batches.into_iter().enumerate().map(|(step, count)| {
+        let calls = (0..count)
+            .map(|index| {
+                let id = format!("call-{step}-{index}");
+                let mut call = router_call(&id, "bash", &format!("printf {id}"));
+                call["index"] = json!(index);
+                call
+            })
+            .collect::<Vec<_>>();
+        let mut delta = json!({"tool_calls": calls});
+        if step == 2 {
+            delta["content"] = json!("unsent-draft");
+            delta["reasoning_details"] = json!([{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"private-reasoning"}]);
+        }
+        router_step(delta)
+    });
+    let server = LoopbackServer::sequence(steps.chain([router_answer(), router_answer()]));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+    )
+    .await;
+    let mut route = level_route(MemoryLevel::Thread);
+    route.limits.max_steps = 6;
+    route.limits.max_capability_calls = 40;
+    let root = "1700000000.000001";
+    for (id, text) in [
+        (root, "PR-REVIEW-MARKER"),
+        ("1700000000.000002", "Follow up"),
+    ] {
+        let mut inbound = room_message("u1", id, root, text);
+        inbound.assets.clear();
+        inbound.addressed = Some(true);
+        run_session(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            route.clone(),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 6);
+    let message = room_message("u1", root, root, "PR-REVIEW-MARKER");
+    let stem = room_stem(&route, &message, Some(root));
+    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(rows.len(), 2);
+    let stored = &rows[0].1;
+    let counts = stored
+        .as_array()
+        .unwrap()
+        .split(|item| item == "step")
+        .map(|step| {
+            step.iter()
+                .filter(|item| item.get("exchange").is_some())
+                .count()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, batches);
+    for private in ["unsent-draft", "private-reasoning"] {
+        assert!(
+            requests[4]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(private))
+        );
+        assert!(!stored.to_string().contains(private));
+    }
+    for marker in [
+        "call-0-0",
+        "PR-REVIEW-MARKER",
+        "unsent-draft",
+        "private-reasoning",
+    ] {
+        assert!(
+            !requests[5]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(marker))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
     let directory = temporary();
     let journal = temporary();
