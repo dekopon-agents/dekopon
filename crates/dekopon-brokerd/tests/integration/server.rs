@@ -58,6 +58,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 mod parked_component;
 #[path = "../fixture/spawn_component.rs"]
 mod spawn_component;
+#[path = "../../../dekopon-broker-host/tests/fixture/workspace_component.rs"]
+mod workspace_component;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
@@ -2766,4 +2768,161 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
     assert_eq!(calls.used(), 0);
     assert!(harness.audit_records().is_empty());
     harness.stop().await;
+}
+
+fn published(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name() == Some(workspace_component::PATH.as_ref()) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+    use dekopon_capability::{
+        StorageAccess, StorageConstraints, StorageInterface, StorageIsolation, StorageScope,
+    };
+    use workspace_component::{CAPABILITY, PROVIDER};
+    dekopon_broker_host::enable_test_component_memoization();
+    let uid = current_uid();
+    let directory = private_directory();
+    let socket = directory.path().join("workspace.sock");
+    let listener = bind_fixture(&socket);
+    let component = directory.path().join("ws-probe.wasm");
+    fs::write(
+        &component,
+        wat::parse_str(workspace_component::wat()).unwrap(),
+    )
+    .unwrap();
+    let root = directory.path().canonicalize().unwrap().join("storage");
+    let registry = BrokerProviderRegistry::load_with_storage(
+        [&component],
+        BrokerHostLimits::default(),
+        Some(
+            dekopon_storage_host::StorageHost::open(
+                &root,
+                dekopon_storage_host::StorageLimits::default(),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let set = ConstraintSet {
+        egress_profile: None,
+        default_secret_use: None,
+        route: CapabilityRoute::Generic,
+        provider: PROVIDER.parse().unwrap(),
+        effect: EffectKind::LocalWrite,
+        risk: RiskLevel::Low,
+        constraints: ExecutionConstraints {
+            storage: Some(StorageConstraints {
+                isolation: StorageIsolation::Shared,
+                interface: StorageInterface::Workspace,
+                access: StorageAccess::ReadWrite,
+                scope: StorageScope::SharedConversation,
+                namespace: None,
+                retention: Default::default(),
+            }),
+            ..ExecutionConstraints::default()
+        },
+    };
+    let world = PolicyWorld::new(
+        ["caller", "cpetersen"]
+            .into_iter()
+            .map(|name| name.parse().unwrap()),
+        [(CAPABILITY.parse().unwrap(), PROVIDER.parse().unwrap())],
+    )
+    .unwrap();
+    let policy = format!(
+        r#"
+@id("chat-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"chat-agent")
+when {{ context.via == "caller" }};
+
+@id("chat-agent-put")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"{CAPABILITY}",
+       resource == Dekopon::Provider::"{PROVIDER}")
+when {{ context.via == "caller" && context.agent == "chat-agent" }};
+"#
+    );
+    install_capture();
+    let broker = Broker::new(
+        registry,
+        "broker-held-commit".parse().unwrap(),
+        PolicyEngine::new(&policy, &world).unwrap(),
+        ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
+        identities(),
+        BrokerLimits::default(),
+    )
+    .unwrap();
+    let peers = BTreeMap::from([(
+        uid,
+        MappedPeer {
+            context: context("caller"),
+            attestor: Some(attestor_grant()),
+        },
+    )]);
+    let limits = server_limits();
+    let server = BrokerServer::new(Arc::new(broker), peers, limits).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
+    let claim = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(subject()).unwrap(),
+        agent("chat-agent"),
+        ChatScopeClaim {
+            level: None,
+            participant: None,
+            github: None,
+            transport: "scientist-slack".parse().unwrap(),
+            kind: ChatTransportKind::Slack,
+            conversation: Conversation {
+                kind: ConversationKind::Thread,
+                container: Some("t0123abc".to_owned()),
+                id: "c0123abc".to_owned(),
+                thread: Some("1712345678.000100".to_owned()),
+            },
+            trigger: Trigger::Message,
+            delivery: None,
+        },
+    );
+    let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
+    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let run = |script: &'static str| {
+        let leg = Arc::clone(&leg);
+        tokio::task::spawn_blocking(move || {
+            Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
+                .run(script, &leg)
+        })
+    };
+
+    let failed = run("{ echo first; exit 7; } | put; echo ${PIPESTATUS[@]}")
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.output,
+        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n7 0")
+    );
+    assert!(published(&root).is_empty());
+
+    let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
+        .await
+        .unwrap();
+    assert_eq!(succeeded.output, "0 0");
+    assert_eq!(published(&root).len(), 1);
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

@@ -1,0 +1,115 @@
+use serde_json::json;
+
+pub const PROVIDER: &str = "ws-probe";
+pub const CAPABILITY: &str = "ws-probe.put";
+pub const WORD: &str = "put";
+pub const PATH: &str = "out";
+pub const RUN_TEXT: &str = "new";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
+}
+
+pub fn wat() -> String {
+    let manifest = json!({
+        "apiVersion": "dekopon.dev/provider/v1alpha1",
+        "id": PROVIDER,
+        "description": "Commits its input JSON to a workspace file",
+        "commandWords": [WORD],
+        "capabilities": [{
+            "id": CAPABILITY,
+            "description": "Stages, writes and commits one file",
+            "effect": "local-write",
+            "risk": "Low",
+            "inputSchema": {"type": "object"}
+        }]
+    })
+    .to_string();
+    let proposal = json!({
+        "outcome": "proposed",
+        "capability": CAPABILITY,
+        "input": {"text": RUN_TEXT}
+    })
+    .to_string();
+    assert!(manifest.len() < 960 && proposal.len() < 512);
+    let descriptor = hex(&[64_u32.to_le_bytes(), (manifest.len() as u32).to_le_bytes()].concat());
+    format!(
+        r#"(component
+    (import "dekopon:storage/workspace@0.1.2" (instance $ws
+        (type $ql (enum "file-bytes" "pool-bytes" "pool-files" "total-bytes" "free-disk"))
+        (export "quota-limit" (type $quota-limit (eq $ql)))
+        (type $qr (record (field "limit" $quota-limit) (field "used" u64) (field "cap" u64) (field "requested" u64)))
+        (export "quota-refusal" (type $quota-refusal (eq $qr)))
+        (type $f (variant (case "not-found") (case "already-exists") (case "invalid-path") (case "name-too-long") (case "not-a-directory") (case "is-a-directory") (case "not-empty") (case "permission-denied") (case "quota-exceeded" $quota-refusal) (case "closed") (case "io")))
+        (export "failure" (type $failure (eq $f)))
+        (type $se (record (field "path" string) (field "failure" $failure)))
+        (export "storage-error" (type $storage-error (eq $se)))
+        (type $sf (enum "empty" "current"))
+        (export "stage-from" (type $stage-from (eq $sf)))
+        (export "staged-file" (type $staged-file (sub resource)))
+        (export "[method]staged-file.write-at" (func (param "self" (borrow $staged-file)) (param "offset" u64) (param "bytes" (list u8)) (result (result (error $storage-error)))))
+        (export "[method]staged-file.commit" (func (param "self" (borrow $staged-file)) (result (result (error $storage-error)))))
+        (export "stage" (func (param "path" string) (param "start" $stage-from) (result (result (own $staged-file) (error $storage-error)))))
+    ))
+    (core module $libc
+        (memory (export "memory") 4)
+        (global $next (mut i32) (i32.const 65536))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $at i32)
+            global.get $next
+            local.get 2 i32.const 1 i32.sub i32.add
+            local.get 2 i32.const 1 i32.sub i32.const -1 i32.xor i32.and
+            local.tee $at
+            local.get 3 i32.add
+            global.set $next
+            local.get $at))
+    (core instance $libc (instantiate $libc))
+    (alias core export $libc "memory" (core memory $memory))
+    (alias core export $libc "realloc" (core func $realloc))
+    (core func $stage (canon lower (func $ws "stage") (memory $memory) (realloc $realloc)))
+    (core func $write (canon lower (func $ws "[method]staged-file.write-at") (memory $memory) (realloc $realloc)))
+    (core func $commit (canon lower (func $ws "[method]staged-file.commit") (memory $memory) (realloc $realloc)))
+    (core module $guest
+        (import "libc" "memory" (memory 4))
+        (import "host" "stage" (func $stage (param i32 i32 i32 i32)))
+        (import "host" "write" (func $write (param i32 i64 i32 i32 i32)))
+        (import "host" "commit" (func $commit (param i32 i32)))
+        (data (i32.const 0) "{descriptor}")
+        (data (i32.const 64) "{manifest}")
+        (data (i32.const 1024) "{path}")
+        (data (i32.const 3072) "{proposal}")
+        (func $failed (param i32) (result i32)
+            i32.const 16 i32.const 1 i32.store8
+            i32.const 17 local.get 0 i32.store8
+            i32.const 16)
+        (func (export "describe") (result i32) i32.const 0)
+        (func (export "run-command") (param i32 i32 i32) (result i32)
+            i32.const 128 i32.const 3072 i32.store
+            i32.const 132 i32.const {proposal_len} i32.store
+            i32.const 128)
+        (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+            i32.const 1024 i32.const {path_len} i32.const 0 i32.const 2048 call $stage
+            i32.const 2048 i32.load8_u if i32.const 3 call $failed return end
+            i32.const 2056 i32.load i64.const 0 local.get 2 local.get 3 i32.const 2112 call $write
+            i32.const 2112 i32.load8_u if i32.const 4 call $failed return end
+            i32.const 2056 i32.load i32.const 2176 call $commit
+            i32.const 2176 i32.load8_u if i32.const 5 call $failed return end
+            i32.const 16 i32.const 0 i32.store8
+            i32.const 16))
+    (core instance $guest (instantiate $guest
+        (with "libc" (instance $libc))
+        (with "host" (instance (export "stage" (func $stage)) (export "write" (func $write)) (export "commit" (func $commit))))))
+    (func (export "describe") (result string)
+        (canon lift (core func $guest "describe") (memory $memory)))
+    (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+        (canon lift (core func $guest "run-command") (memory $memory) (realloc $realloc)))
+    (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+        (canon lift (core func $guest "invoke") (memory $memory) (realloc $realloc)))
+)"#,
+        manifest = hex(manifest.as_bytes()),
+        path = hex(PATH.as_bytes()),
+        path_len = PATH.len(),
+        proposal = hex(proposal.as_bytes()),
+        proposal_len = proposal.len(),
+    )
+}

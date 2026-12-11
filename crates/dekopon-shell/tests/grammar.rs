@@ -4115,6 +4115,148 @@ fn exit_in_a_non_final_stage_ends_only_that_stage() {
     );
 }
 
+#[derive(Default)]
+struct Workspace {
+    file: Mutex<String>,
+    settled: Mutex<Vec<dekopon_shell::Settle>>,
+}
+
+impl Workspace {
+    fn seeded() -> Self {
+        Self {
+            file: Mutex::new("old".to_owned()),
+            settled: Mutex::default(),
+        }
+    }
+
+    fn run(&self, script: &str) -> (String, String, Vec<dekopon_shell::Settle>) {
+        let output = Interpreter::new(Limits::default(), shell_threads())
+            .run(script, self)
+            .output;
+        (
+            output,
+            self.file.lock().clone(),
+            self.settled.lock().clone(),
+        )
+    }
+
+    fn put(streams: dekopon_shell::Streams) -> (dekopon_shell::RunResult, String) {
+        let mut bytes = String::new();
+        if let Some(stdin) = streams.stdin {
+            std::io::Read::read_to_string(
+                &mut std::os::unix::net::UnixStream::from(stdin),
+                &mut bytes,
+            )
+            .unwrap();
+        }
+        let ran = dekopon_shell::RunResult::Invoked {
+            capability: "fs.put".to_owned(),
+            input: json!({}),
+            secret_use: None,
+            result: CapabilityCallResult::Succeeded,
+        };
+        (ran, bytes)
+    }
+}
+
+impl CapabilityInvoker for Workspace {
+    fn granted(&self) -> Vec<String> {
+        vec!["fs.put".to_owned()]
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        vec!["put".to_owned()]
+    }
+
+    fn run(
+        &self,
+        _call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        _tree: &TreeContext,
+    ) -> dekopon_shell::RunResult {
+        let (ran, bytes) = Self::put(streams);
+        *self.file.lock() = bytes;
+        ran
+    }
+
+    fn run_holding_commit(
+        &self,
+        _call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        _tree: &TreeContext,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        let (ran, bytes) = Self::put(streams);
+        let held = dekopon_shell::HeldCommit::new(move |settle| {
+            self.settled.lock().push(settle);
+            if settle == dekopon_shell::Settle::Commit {
+                *self.file.lock() = bytes;
+            }
+            CapabilityCallResult::Succeeded
+        });
+        (ran, Some(held))
+    }
+
+    fn invoke(
+        &self,
+        _proposal: dekopon_shell::CommandProposal,
+        _streams: dekopon_shell::Streams,
+        _tree: &TreeContext,
+    ) -> CapabilityCallResult {
+        CapabilityCallResult::NotFound
+    }
+}
+
+#[test]
+fn a_failed_producer_leaves_the_old_file_with_or_without_pipefail() {
+    use dekopon_shell::Settle::Discard;
+    let discarded = "fs.put: write discarded: an earlier stage of the pipeline failed";
+    for (script, expected) in [
+        (
+            "{ echo first; exit 7; } | put; echo ${PIPESTATUS[@]}",
+            format!("{discarded}\n7 0"),
+        ),
+        (
+            "set -o pipefail; { echo first; exit 7; } | put; echo $?",
+            format!("{discarded}\n7"),
+        ),
+    ] {
+        let workspace = Workspace::seeded();
+        assert_eq!(
+            workspace.run(script),
+            (expected, "old".to_owned(), vec![Discard]),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_succeeding_producer_commits_the_final_stage_write() {
+    let workspace = Workspace::seeded();
+    assert_eq!(
+        workspace.run("echo first | put; echo ${PIPESTATUS[@]}"),
+        (
+            "0 0".to_owned(),
+            "first\n".to_owned(),
+            vec![dekopon_shell::Settle::Commit]
+        )
+    );
+}
+
+#[test]
+fn a_write_outside_the_final_stage_of_a_pipeline_commits_as_it_ends() {
+    for (script, file) in [
+        ("{ echo first; exit 7; } | put | cat", "first\n"),
+        ("put", ""),
+    ] {
+        let workspace = Workspace::seeded();
+        let (_, written, settled) = workspace.run(script);
+        assert_eq!((written.as_str(), settled), (file, Vec::new()), "{script}");
+    }
+}
+
 #[test]
 fn non_final_return_and_break_do_not_escape_to_the_parent() {
     let returned = run("f() { return 7; }; f | cat; echo after ${PIPESTATUS[@]}");

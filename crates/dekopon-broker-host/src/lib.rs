@@ -85,6 +85,7 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
+pub use storage::CommitHold;
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -1309,6 +1310,7 @@ impl BrokerWasmProvider {
             SettingsState::invoke(settings),
         )?;
         let cancel = assets.cancel.take();
+        let hold = assets.hold.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
@@ -1328,6 +1330,7 @@ impl BrokerWasmProvider {
             .data_mut()
             .limits
             .observe_invocation(capability.as_str(), initial_fuel);
+        let started = tokio::time::Instant::now();
         // The store outlives the guest on every path, including a timeout dropping the operation
         // future, so dispatched-call evidence is harvested exactly once regardless of outcome.
         let mut executed = self
@@ -1369,12 +1372,31 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(error),
         };
-        let commit = executed.is_ok();
-        if let Err(source) = store.data_mut().storage.finish(commit).await {
+        let mut commit = executed.is_ok();
+        let clock = store.data().stdio.clock.clone();
+        record_store_outcome(&mut store, initial_fuel);
+        let mut data = store.into_data();
+        if commit
+            && let Some(hold) = hold
+            && data.storage.holds_commits()
+        {
+            match hold.wait(clock.remaining(operation_timeout, started)).await {
+                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
+                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard)
+                | storage::Settled::Gone => commit = false,
+                storage::Settled::Expired => {
+                    commit = false;
+                    executed = Err(BrokerHostError::Timeout {
+                        operation: format!("hold {capability}"),
+                        timeout_ms: constraints.timeout_ms,
+                    });
+                }
+            }
+        }
+        if let Err(source) = data.storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
-        record_store_outcome(&mut store, initial_fuel);
-        store.data_mut().limits.finish(match &executed {
+        data.limits.finish(match &executed {
             Ok(_) => "succeeded",
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
@@ -1385,7 +1407,6 @@ impl BrokerWasmProvider {
             Err(BrokerHostError::Instantiate { .. }) => "instantiation-error",
             Err(_) => "host-error",
         });
-        let mut data = store.into_data();
         let storage = data.storage.take_evidence();
         let http_calls = data.http.into_evidence();
         match executed {

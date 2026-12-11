@@ -812,6 +812,55 @@ impl<I> FollowInvoker<I> {
     }
 }
 
+impl<I: CapabilityInvoker> FollowInvoker<I> {
+    fn run_marked<'s>(
+        &'s self,
+        call: dekopon_shell::RunCall,
+        run: impl FnOnce(
+            dekopon_shell::RunCall,
+        ) -> (
+            dekopon_shell::RunResult,
+            Option<dekopon_shell::HeldCommit<'s>>,
+        ),
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'s>>,
+    ) {
+        use dekopon_shell::RunResult;
+        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
+        {
+            return (
+                RunResult::Returned(CapabilityCallResult::Failed {
+                    error: "follow is not enabled on this route".to_owned(),
+                    detail: None,
+                }),
+                None,
+            );
+        }
+        let target = self.leave_target();
+        let (outcome, held) = run(call);
+        let outcome = match outcome {
+            RunResult::Invoked {
+                capability,
+                input,
+                secret_use,
+                result,
+            } => {
+                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
+                RunResult::Invoked {
+                    capability,
+                    input,
+                    secret_use,
+                    result,
+                }
+            }
+            RunResult::Returned(result) => RunResult::Returned(result),
+            RunResult::Uncertain(result) => RunResult::Uncertain(result),
+        };
+        (outcome, held)
+    }
+}
+
 impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
     fn participant_handle(&self) -> Option<&str> {
         self.inner.participant_handle()
@@ -841,33 +890,22 @@ impl<I: CapabilityInvoker> CapabilityInvoker for FollowInvoker<I> {
         streams: Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
-        use dekopon_shell::RunResult;
-        if call.word == "follow" && self.ticket.is_none() && self.inner.has_command_word(&call.word)
-        {
-            return RunResult::Returned(CapabilityCallResult::Failed {
-                error: "follow is not enabled on this route".to_owned(),
-                detail: None,
-            });
-        }
-        let target = self.leave_target();
-        match self.inner.run(call, streams, tree) {
-            RunResult::Invoked {
-                capability,
-                input,
-                secret_use,
-                result,
-            } => {
-                let result = self.mark(target, &capability, &input, secret_use.as_ref(), result);
-                RunResult::Invoked {
-                    capability,
-                    input,
-                    secret_use,
-                    result,
-                }
-            }
-            RunResult::Returned(result) => RunResult::Returned(result),
-            RunResult::Uncertain(result) => RunResult::Uncertain(result),
-        }
+        self.run_marked(call, |call| (self.inner.run(call, streams, tree), None))
+            .0
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        self.run_marked(call, |call| {
+            self.inner.run_holding_commit(call, streams, tree)
+        })
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {

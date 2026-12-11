@@ -34,6 +34,31 @@ pub struct StagedFileResource {
 }
 
 #[derive(Debug)]
+pub struct CommitHold {
+    pub held: tokio::sync::oneshot::Sender<()>,
+    pub write: tokio::sync::oneshot::Receiver<dekopon_broker_protocol::HeldWrite>,
+}
+
+pub(crate) enum Settled {
+    Write(dekopon_broker_protocol::HeldWrite),
+    Gone,
+    Expired,
+}
+
+impl CommitHold {
+    pub(crate) async fn wait(self, remaining: Duration) -> Settled {
+        if self.held.send(()).is_err() {
+            return Settled::Gone;
+        }
+        match tokio::time::timeout(remaining, self.write).await {
+            Ok(Ok(write)) => Settled::Write(write),
+            Ok(Err(_)) => Settled::Gone,
+            Err(_) => Settled::Expired,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum Transaction {
     Namespace(Box<StorageHandle>),
     Workspace(Box<WorkspaceSession>),
@@ -102,6 +127,20 @@ impl StorageState {
             Self::Active { .. } | Self::Workspace { .. } => false,
         }
     }
+    pub(crate) fn holds_commits(&self) -> bool {
+        match self {
+            Self::Workspace {
+                session, violation, ..
+            } => {
+                violation.is_none()
+                    && session
+                        .as_ref()
+                        .is_some_and(|session| session.has_commits())
+            }
+            Self::Disabled { .. } | Self::Active { .. } => false,
+        }
+    }
+
     pub(crate) const fn violation(&self) -> Option<StorageRejection> {
         match self {
             Self::Active { violation, .. } | Self::Workspace { violation, .. } => *violation,

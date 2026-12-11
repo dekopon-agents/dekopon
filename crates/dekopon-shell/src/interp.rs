@@ -666,6 +666,7 @@ pub(crate) fn run_with_tree(
         last_status: ExitCode::SUCCESS,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
+        tail: TailHold::Off,
     };
     conclude(evaluator, calls_before, |evaluator| {
         evaluator.execute_program(&program)
@@ -715,6 +716,7 @@ pub(crate) fn run_seed(
         last_status: scope.last_status,
         last_substitution_status: ExitCode::SUCCESS,
         jobs: ScriptJobs::default(),
+        tail: TailHold::Off,
     };
     let charged = evaluator.adopt();
     conclude(evaluator, calls_before, |evaluator| {
@@ -842,6 +844,57 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: ExitCode,
     jobs: ScriptJobs,
+    tail: TailHold<'a>,
+}
+
+fn dispatch<'a>(
+    invoker: &'a dyn CapabilityInvoker,
+    hold: bool,
+    call: crate::RunCall,
+    streams: crate::Streams,
+    tree: &TreeContext,
+) -> (crate::RunResult, Option<crate::HeldCommit<'a>>) {
+    if hold {
+        invoker.run_holding_commit(call, streams, tree)
+    } else {
+        (invoker.run(call, streams, tree), None)
+    }
+}
+
+struct Settled {
+    capability: String,
+    upstream: bool,
+    result: CapabilityCallResult,
+}
+
+fn settle_tail(tail: TailHold<'_>, producers: &[ExitCode]) -> Option<Settled> {
+    match tail {
+        TailHold::Held { capability, commit } => {
+            let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
+            let result = commit.settle(if upstream {
+                crate::Settle::Commit
+            } else {
+                crate::Settle::Discard
+            });
+            Some(Settled {
+                capability,
+                upstream,
+                result,
+            })
+        }
+        TailHold::Off | TailHold::Armed => None,
+    }
+}
+
+#[derive(Default)]
+enum TailHold<'a> {
+    #[default]
+    Off,
+    Armed,
+    Held {
+        capability: String,
+        commit: crate::HeldCommit<'a>,
+    },
 }
 
 pub(crate) struct JobScope {
@@ -1658,7 +1711,18 @@ impl<'a> Evaluator<'a> {
         let Some((last, producers)) = pipeline.commands.split_last() else {
             return Ok((ExitCode::SUCCESS, None));
         };
+        let outer = std::mem::take(&mut self.tail);
+        let executed = self.execute_stages(pipeline, last, producers);
+        self.tail = outer;
+        executed
+    }
 
+    fn execute_stages(
+        &mut self,
+        pipeline: &Pipeline,
+        last: &Command,
+        producers: &[Command],
+    ) -> Result<(ExitCode, Option<Flow>), FatalError> {
         let permits = self
             .budget
             .tree()
@@ -1714,6 +1778,10 @@ impl<'a> Evaluator<'a> {
                 telemetry::record_compound_stage(span);
             }
             let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
+            self.tail = match (producers.is_empty(), last) {
+                (false, Command::Simple(_)) => TailHold::Armed,
+                (true, _) | (false, Command::Compound { .. }) => TailHold::Off,
+            };
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
@@ -1729,6 +1797,7 @@ impl<'a> Evaluator<'a> {
             (outcomes, diagnostics, executed, last_trace)
         });
         self.shared_charges.clear();
+        let tail = std::mem::take(&mut self.tail);
 
         let mut stages = Vec::with_capacity(pipeline.commands.len());
         let mut fatal = None;
@@ -1763,14 +1832,21 @@ impl<'a> Evaluator<'a> {
         for diagnostic in diagnostics {
             self.write_diagnostic(diagnostic);
         }
+        let settled = settle_tail(tail, &stages);
         let executed = executed.map_err(|error| fatal.take().unwrap_or(error))?;
         if let Some(error) = fatal {
             return Err(error);
         }
-        let last = match executed {
+        let mut last = match executed {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
+        if let Some(settled) = settled {
+            let status = self.report_settled(settled);
+            if status != ExitCode::SUCCESS {
+                last.status = status;
+            }
+        }
         stages.push(last.status);
 
         let mut status = last.status;
@@ -1958,6 +2034,7 @@ impl<'a> Evaluator<'a> {
             last_status: self.last_status,
             last_substitution_status: ExitCode::SUCCESS,
             jobs: self.jobs.clone(),
+            tail: TailHold::Off,
         })
     }
 
@@ -2771,6 +2848,7 @@ impl<'a> Evaluator<'a> {
             StageInput::Inherited => self.provider_reads_script_stdin(),
             StageInput::Piped(_) => true,
         };
+        let hold = self.take_armed();
         let (call_permit, feeder_permit) = self.call_permits(needs_feeder.then_some(()))?;
         let unopened = |_error: std::io::Error| {
             CommandFailure::failed(format!(
@@ -2824,7 +2902,7 @@ impl<'a> Evaluator<'a> {
         let joined = thread::scope(|scope| {
             let call = call_permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| invoker.run(call, streams, &tree))
+                    span.in_scope(|| dispatch(invoker, hold, call, streams, &tree))
                 })
             })?;
             let feeder = feed.map(|((mut reader, socket, inherited), permit)| {
@@ -2856,6 +2934,7 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
+        let (result, held) = result;
         let result = match result {
             crate::RunResult::Invoked {
                 capability: reported,
@@ -2871,6 +2950,7 @@ impl<'a> Evaluator<'a> {
                 result
             }
         };
+        self.hold_tail(&capability, held);
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
@@ -2907,6 +2987,62 @@ impl<'a> Evaluator<'a> {
         }
         copied.status = status;
         Ok(copied)
+    }
+
+    fn hold_tail(&mut self, capability: &str, held: Option<crate::HeldCommit<'a>>) {
+        if let Some(commit) = held {
+            self.tail = TailHold::Held {
+                capability: capability.to_owned(),
+                commit,
+            };
+        }
+    }
+
+    fn take_armed(&mut self) -> bool {
+        match std::mem::take(&mut self.tail) {
+            TailHold::Armed => true,
+            TailHold::Off => false,
+            held @ TailHold::Held { .. } => {
+                self.tail = held;
+                false
+            }
+        }
+    }
+
+    fn report_settled(&mut self, settled: Settled) -> ExitCode {
+        let Settled {
+            capability,
+            upstream,
+            result,
+        } = settled;
+        if !upstream {
+            self.write_line(&format!(
+                "{capability}: write discarded: an earlier stage of the pipeline failed"
+            ));
+        }
+        let status = ExitCode::from(&result);
+        match result {
+            CapabilityCallResult::Succeeded => {}
+            CapabilityCallResult::SucceededWithStderr(stderr)
+            | CapabilityCallResult::Exited { stderr, .. } => {
+                for line in stderr.lines() {
+                    self.write_line(line);
+                }
+            }
+            CapabilityCallResult::Denied { reason } => {
+                self.write_line(&format!("{capability}: denied: {reason}"));
+            }
+            CapabilityCallResult::Failed { error, detail } => {
+                self.write_line(&match detail {
+                    Some(detail) => format!("{capability}: failed: {error}: {detail}"),
+                    None => format!("{capability}: failed: {error}"),
+                });
+            }
+            CapabilityCallResult::NotFound => {
+                self.write_line(&format!("{capability}: capability not found"));
+            }
+        }
+        status
     }
 
     fn call_permits<F>(

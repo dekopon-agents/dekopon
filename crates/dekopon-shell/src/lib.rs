@@ -181,6 +181,26 @@ pub struct RunCall {
     pub argv: Vec<Arg>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Settle {
+    Commit,
+    Discard,
+}
+
+// Dropping it unsettled discards the write.
+pub struct HeldCommit<'a>(Box<dyn FnOnce(Settle) -> CapabilityCallResult + Send + 'a>);
+
+impl<'a> HeldCommit<'a> {
+    pub fn new(settle: impl FnOnce(Settle) -> CapabilityCallResult + Send + 'a) -> Self {
+        Self(Box::new(settle))
+    }
+
+    #[must_use]
+    pub fn settle(self, settle: Settle) -> CapabilityCallResult {
+        (self.0)(settle)
+    }
+}
+
 pub enum RunResult {
     Invoked {
         capability: String,
@@ -307,6 +327,15 @@ pub trait CapabilityInvoker: Send + Sync {
         render_run(call, None, streams)
     }
 
+    fn run_holding_commit(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> (RunResult, Option<HeldCommit<'_>>) {
+        (self.run(call, streams, tree), None)
+    }
+
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let _ = capability;
         None
@@ -374,6 +403,15 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         self.as_ref().run(call, streams, tree)
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> (RunResult, Option<HeldCommit<'_>>) {
+        self.as_ref().run_holding_commit(call, streams, tree)
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {

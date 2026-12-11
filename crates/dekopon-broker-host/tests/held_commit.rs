@@ -1,0 +1,241 @@
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    reason = "tests build runtimes and fail loudly"
+)]
+
+use std::io::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dekopon_broker_host::{
+    BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerInvocationOutput,
+    BrokerProviderRegistry, CommitHold, asset::AssetInputs,
+};
+use dekopon_broker_protocol::HeldWrite;
+use dekopon_capability::{
+    ConversationLevel, ExecutionConstraints, ProposedInvocation, StorageAccess, StorageConstraints,
+    StorageInterface, StorageIsolation, StorageScope, broker::AuthorizationGate,
+};
+use dekopon_core::{Actor, InvocationId, TraceId};
+use dekopon_storage_host::{
+    ContinuityPolicy, StorageGrant, StorageGrantRequest, StorageHost, StorageLimits,
+};
+use serde_json::json;
+use tokio::sync::oneshot;
+
+#[path = "fixture/workspace_component.rs"]
+mod workspace_component;
+
+use workspace_component::{CAPABILITY, PATH, PROVIDER};
+
+struct Host {
+    _directory: tempfile::TempDir,
+    _component: tempfile::NamedTempFile,
+    registry: BrokerProviderRegistry,
+    storage: StorageHost,
+    invocations: AtomicU64,
+}
+
+impl Host {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let mut component = tempfile::NamedTempFile::new().unwrap();
+        component
+            .write_all(workspace_component::wat().as_bytes())
+            .unwrap();
+        let storage = StorageHost::open(
+            directory.path().canonicalize().unwrap().join("storage"),
+            StorageLimits::default(),
+        )
+        .unwrap();
+        let registry = BrokerProviderRegistry::load_with_storage(
+            [component.path()],
+            BrokerHostLimits::default(),
+            Some(storage.clone()),
+        )
+        .await
+        .unwrap();
+        Self {
+            _directory: directory,
+            _component: component,
+            registry,
+            storage,
+            invocations: AtomicU64::new(0),
+        }
+    }
+
+    fn grant(&self) -> (InvocationId, StorageGrant) {
+        let sequence = self.invocations.fetch_add(1, Ordering::Relaxed);
+        let invocation: InvocationId = format!("held-{sequence}").parse().unwrap();
+        let request = StorageGrantRequest::new(
+            invocation.clone(),
+            CAPABILITY.parse().unwrap(),
+            PROVIDER.parse().unwrap(),
+            StorageInterface::Workspace,
+            StorageAccess::ReadWrite,
+            StorageScope::SharedConversation,
+            "ergo".parse().unwrap(),
+            "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
+            "slack",
+            "scientist-slack",
+            "c0cdh8pfhkk",
+            "unused",
+            ContinuityPolicy::Relaxed,
+            Vec::new(),
+        )
+        .with_workspace(
+            ConversationLevel::Thread,
+            StorageIsolation::Shared,
+            Some("1765100000.000100".to_owned()),
+        );
+        (invocation, self.storage.grant(request).unwrap())
+    }
+
+    async fn put(
+        &self,
+        text: &str,
+        timeout_ms: u64,
+        hold: Option<CommitHold>,
+    ) -> Result<BrokerInvocationOutput, BrokerInvocationFailure> {
+        let (invocation, grant) = self.grant();
+        let authorized = AuthorizationGate::new()
+            .authorize(
+                ProposedInvocation::new(
+                    invocation,
+                    CAPABILITY.parse().unwrap(),
+                    Actor::Agent {
+                        agent: "ergo".parse().unwrap(),
+                    },
+                    TraceId::new(*b"held-commit-test").unwrap(),
+                    json!({ "text": text }),
+                ),
+                PROVIDER.parse().unwrap(),
+                "held-decision".to_owned(),
+                "held-broker".parse().unwrap(),
+                "a".repeat(64),
+                ExecutionConstraints {
+                    asset: None,
+                    timeout_ms,
+                    http: None,
+                    storage: Some(StorageConstraints {
+                        isolation: StorageIsolation::Shared,
+                        interface: StorageInterface::Workspace,
+                        access: StorageAccess::ReadWrite,
+                        scope: StorageScope::SharedConversation,
+                        retention: Default::default(),
+                        namespace: None,
+                    }),
+                    secret_use: None,
+                },
+            )
+            .unwrap();
+        self.registry
+            .invoke_with_storage(
+                authorized,
+                None,
+                Some(grant),
+                Default::default(),
+                AssetInputs {
+                    hold,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    fn workspace(&self) -> dekopon_storage_host::WorkspaceSession {
+        self.storage.begin_workspace(self.grant().1).unwrap()
+    }
+
+    fn read(&self) -> Option<String> {
+        let file = self.workspace().pool().open(PATH).ok()?;
+        Some(String::from_utf8(file.read_at(0, 1024).unwrap()).unwrap())
+    }
+}
+
+fn written(text: &str) -> Option<String> {
+    Some(json!({ "text": text }).to_string())
+}
+
+fn hold() -> (
+    CommitHold,
+    oneshot::Receiver<()>,
+    oneshot::Sender<HeldWrite>,
+) {
+    let (held, signal) = oneshot::channel();
+    let (write, decision) = oneshot::channel();
+    (
+        CommitHold {
+            held,
+            write: decision,
+        },
+        signal,
+        write,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_publishes_on_commit_and_not_before() {
+    let host = Host::new().await;
+    host.put("old", 30_000, None).await.unwrap();
+    let (hold, signal, write) = hold();
+    let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
+        signal.await.unwrap();
+        assert_eq!(host.read(), written("old"));
+        write.send(HeldWrite::Commit).unwrap();
+    });
+    assert_eq!(put.unwrap().storage.map(|evidence| evidence.syncs), Some(1));
+    assert_eq!(host.read(), written("new"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
+    let host = Host::new().await;
+    host.put("old", 30_000, None).await.unwrap();
+    for discard in [true, false] {
+        let (hold, signal, write) = hold();
+        let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
+            signal.await.unwrap();
+            if discard {
+                write.send(HeldWrite::Discard).unwrap();
+            } else {
+                drop(write);
+            }
+        });
+        assert_eq!(put.unwrap().storage.map(|evidence| evidence.syncs), Some(0));
+        assert_eq!(host.read(), written("old"), "discard: {discard}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_hold_is_discarded_when_the_invocation_deadline_passes() {
+    let host = Host::new().await;
+    host.put("old", 30_000, None).await.unwrap();
+    let (hold, signal, write) = hold();
+    let (put, ()) = tokio::join!(host.put("new", 1_000, Some(hold)), async {
+        signal.await.unwrap();
+    });
+    let failure = put.unwrap_err();
+    assert!(
+        matches!(*failure.error, BrokerHostError::Timeout { .. }),
+        "{failure}"
+    );
+    assert!(write.is_closed());
+    assert_eq!(host.read(), written("old"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_cannot_publish_fails_the_invocation() {
+    let host = Host::new().await;
+    let (hold, signal, write) = hold();
+    let (put, ()) = tokio::join!(host.put("new", 30_000, Some(hold)), async {
+        signal.await.unwrap();
+        host.workspace().pool().create_directory(PATH).unwrap();
+        write.send(HeldWrite::Commit).unwrap();
+    });
+    let failure = put.unwrap_err();
+    assert!(
+        matches!(*failure.error, BrokerHostError::Storage { .. }),
+        "{failure}"
+    );
+}

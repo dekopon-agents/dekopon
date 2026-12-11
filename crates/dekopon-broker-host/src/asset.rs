@@ -53,6 +53,7 @@ pub struct AssetInputs {
     pub streams: Option<dekopon_broker_protocol::Streams>,
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
     pub upcalls: Option<tokio::sync::mpsc::Sender<crate::UpcallRequest>>,
+    pub hold: Option<crate::CommitHold>,
 }
 
 #[derive(Debug, Default)]
@@ -935,6 +936,7 @@ mod tests {
             streams: None,
             cancel: None,
             upcalls: None,
+            hold: None,
         }
     }
 
