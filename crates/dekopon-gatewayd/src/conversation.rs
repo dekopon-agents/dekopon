@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt,
     sync::Arc,
@@ -104,6 +105,19 @@ impl ConversationKey {
     pub(crate) fn slack_room_participant(mut self, subject: &Subject) -> Self {
         self.audience = ConversationAudience::SlackRoomParticipant(subject.clone());
         self
+    }
+
+    fn cache_projection(&self) -> Cow<'_, Self> {
+        match &self.audience {
+            ConversationAudience::SlackRoomParticipant(_) => Cow::Owned(Self {
+                space: self.space.clone(),
+                thread: self.thread.clone(),
+                audience: ConversationAudience::SlackRoom,
+            }),
+            ConversationAudience::Shared
+            | ConversationAudience::Private(_)
+            | ConversationAudience::SlackRoom => Cow::Borrowed(self),
+        }
     }
 
     pub(crate) fn absorb(&self, digest: &mut impl Update) {
@@ -564,7 +578,7 @@ impl ConversationStore {
                 },
             );
         }
-        let cache_key = self.cache_keys.for_conversation(key);
+        let cache_key = self.cache_keys.for_conversation(&key.cache_projection());
         let slot = slots
             .get_mut(key)
             .expect("the conversation slot was inserted above");
@@ -759,6 +773,67 @@ mod space_tests {
                 assert_ne!(secret.for_conversation(key), secret.for_conversation(other));
             }
         }
+    }
+
+    #[test]
+    fn every_room_participant_in_a_thread_sends_the_rooms_cache_key() {
+        use crate::config::{MemoryLevel, MemoryWindow, RecallSource};
+        use dekopon_core::Subject;
+        let agent: dekopon_core::AgentId = "reviewer".parse().unwrap();
+        let secret = CacheKeySecret::from_bytes([7; 32]);
+        let store = ConversationStore::with_cache_keys(8, secret.clone());
+        let window = MemoryWindow {
+            level: MemoryLevel::Thread,
+            idle_timeout: Duration::from_secs(900),
+            limits: dekopon_agent::prompt::HistoryLimits {
+                max_turns: 12,
+                max_bytes: 64 * 1024,
+            },
+            recall: RecallSource::None,
+            forget_after: Duration::from_secs(3600),
+        };
+        let now = Instant::now();
+        let space = dekopon_core::SpaceKey {
+            agent: agent.clone(),
+            transport: "slack".to_owned().into(),
+            workspace: Some("t1".to_owned().into()),
+            channel: "g1".to_owned().into(),
+        };
+        let thread = |name: &str| ConversationKey::for_space(space.clone(), Some(name.to_owned()));
+        let user = |id: &str| Subject::slack_user("t1", id).unwrap();
+        let begin = |key: &ConversationKey| {
+            let seed = store.begin(key, &[], window, Seed::Journal, now);
+            (seed.cache_key.clone(), seed.lease.generation)
+        };
+        let room = |name: &str| secret.for_conversation(&thread(name).slack_room(Some(name)));
+        let first = thread("one");
+        let (u1, u1_slot) = begin(
+            &first
+                .slack_room(Some("one"))
+                .slack_room_participant(&user("u1")),
+        );
+        let (u2, u2_slot) = begin(
+            &first
+                .slack_room(Some("one"))
+                .slack_room_participant(&user("u2")),
+        );
+        assert_eq!(u1, room("one"));
+        assert_eq!(u2, room("one"));
+        assert_ne!(u1_slot, u2_slot);
+        let (other, _) = begin(
+            &thread("two")
+                .slack_room(Some("two"))
+                .slack_room_participant(&user("u1")),
+        );
+        assert_eq!(other, room("two"));
+        assert_ne!(other, u1);
+        let (shared, _) = begin(&first);
+        assert_eq!(shared, secret.for_conversation(&first));
+        assert_ne!(shared, u1);
+        let private = ConversationKey::private(&agent, "slack", "g1", &user("u1"));
+        let (private_key, _) = begin(&private);
+        assert_eq!(private_key, secret.for_conversation(&private));
+        assert_ne!(private_key, u1);
     }
 
     #[test]
