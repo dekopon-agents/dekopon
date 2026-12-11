@@ -2150,9 +2150,9 @@ only when the next step needs a result you do not have yet.
 - Provider command words are programs inside the script, like `gh pr view 12`; their `--help` \
 pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. A \
 refusal is a fact to report: nothing escalates past the grants.
-- Files: write `chat-asset:N` as its own unquoted word to hand that file to a command, as in \
-`asset cat chat-asset:3 | head`. Quoted, or inside a larger word, it is plain text. Builtins never \
-read files.
+- Files: an unquoted `chat-asset:N` word hands that file to a command: \
+`asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. Builtins never read \
+files. Name and type come from the list, contents only from a read that succeeded.
 - Sandbox: no processes, files, environment variables, network, `ls` or `cd`; \
 `case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
