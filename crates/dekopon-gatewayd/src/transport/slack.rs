@@ -2106,8 +2106,21 @@ impl SlackReplier {
             }
             comment.push_str(&format!("Not attached: {}", absent.join(", ")));
         }
-        self.share_files(&channel, thread_ts.as_deref(), &comment, &uploaded, footer)
-            .await?;
+        if let Err(error) = self
+            .share_files(&channel, thread_ts.as_deref(), &comment, &uploaded, footer)
+            .await
+        {
+            for index in (0..names.len()).filter(|index| !missing.contains(index)) {
+                tracing::warn!(
+                    event = "gateway_reply_attachment_failed",
+                    transport = "slack",
+                    attachment.index = index,
+                    category = error.category(),
+                    "gateway.reply.attachment.failed"
+                );
+            }
+            return Err(error);
+        }
         if missing.is_empty() {
             Ok(())
         } else {
@@ -3760,8 +3773,8 @@ mod driver_tests {
         transport::{
             AckToken, CancelButton, CancelPress, ChatDriver, ChatHistory as _, InboundReaction,
             LivenessTarget, MessageRef, MoveHistory, MoveLookup, MoveMarker, NativeStatus,
-            OutboundReply, ProgressMessage, Status, StatusText, SteerAck, TransportError,
-            TransportEvent, credential_client, receive_span,
+            OutboundReply, ProgressMessage, ReplyTarget, Status, StatusText, SteerAck,
+            TransportError, TransportEvent, credential_client, receive_span,
         },
     };
 
@@ -3925,6 +3938,8 @@ mod driver_tests {
                     };
                     let body = if body.is_empty() {
                         Value::Null
+                    } else if path == "/api/files.getUploadURLExternal" || path == "/upload" {
+                        Value::String(body)
                     } else {
                         serde_json::from_str::<Value>(&body)
                             .expect("every call with a body carries a JSON one")
@@ -3991,7 +4006,7 @@ mod driver_tests {
             }
             body.extend_from_slice(&chunk[..read]);
         }
-        Some((path, String::from_utf8(body).ok()?))
+        Some((path, String::from_utf8_lossy(&body).into_owned()))
     }
 
     #[tokio::test]
@@ -4609,6 +4624,59 @@ mod driver_tests {
         assert!(
             mock.calls().is_empty(),
             "both refusals are decided here, so the policy deletes and replies without a round trip"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_share_reports_every_uploaded_image_as_failed() {
+        let capture = CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let base = Arc::new(Mutex::new(String::new()));
+        let upload_base = Arc::clone(&base);
+        let mock = spawn_slack_mock(move |path, _| match path {
+            "/api/files.getUploadURLExternal" => (
+                200,
+                json!({
+                    "ok": true,
+                    "upload_url": format!("{}/upload", upload_base.lock()),
+                    "file_id": "F0123",
+                }),
+            ),
+            "/api/files.completeUploadExternal" => {
+                (200, json!({ "ok": false, "error": "internal_error" }))
+            }
+            _ => (200, json!({ "ok": true })),
+        });
+        base.lock().clone_from(&mock.base);
+        let replier = replier(&mock.base, SlackExperience::Classic);
+
+        let error = ChatDriver::reply(
+            &replier,
+            &ReplyTarget::Slack {
+                channel: DIRECT_CHANNEL.to_owned(),
+                thread_ts: Some(INBOUND_TS.to_owned()),
+            },
+            OutboundReply::with_images(String::new(), vec![png(), png()]),
+        )
+        .await
+        .expect_err("Slack refused the share");
+
+        assert!(
+            matches!(&error, TransportError::Service { code } if code == "internal_error"),
+            "{error:?}"
+        );
+        let failed = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_reply_attachment_failed")],
+        );
+        assert_eq!(
+            failed
+                .iter()
+                .map(|record| record.field("attachment.index"))
+                .collect::<Vec<_>>(),
+            [Some("0"), Some("1")]
         );
     }
 

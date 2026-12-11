@@ -1945,7 +1945,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         let row_key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
-            &route.conversation,
+            None,
             &conversation.key(),
         );
         let key = ConversationKey::of(&"discord".parse().unwrap(), &conversation);
@@ -1966,5 +1966,63 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
         let (_durable, _fatal, restored) = crate::acquire_store(&config, &routes).await.unwrap();
         assert_eq!(restored.follows.len(), kept);
+    }
+}
+
+#[tokio::test]
+async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
+    let directory = temporary();
+    let path = directory.path().join("state").join("state.sqlite");
+    let mut input = document(directory.path());
+    input["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
+    input["routes"][0]["transport"] = json!("discord");
+    input["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["12345"]});
+    input["routes"][0]["memory"] =
+        json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+    input["sessions"] = json!({
+        "durable": {"path": path},
+        "journal": {"path": directory.path().join("journal")},
+        "assets": {"path": directory.path().join("assets")},
+    });
+    let text = format!(
+        "{}---\n{}",
+        catalog_text(true, Some("reasoning")),
+        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: planner")
+    );
+    let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
+    let conversation = dekopon_broker_protocol::Conversation {
+        kind: ConversationKind::Channel,
+        container: Some("77".to_owned()),
+        id: "12345".to_owned(),
+        thread: None,
+    };
+    let config = resolved(directory.path(), &input).await;
+    let written = RoutingTable::bind(&config, &catalog).unwrap();
+    let row_key = written.routes()[0].follow_key(&conversation);
+    {
+        let acquired = acquire(&path);
+        acquired
+            .store
+            .commit(vec![(
+                ConversationKey::of(&"discord".parse().unwrap(), &conversation),
+                Change::Follow(follow_row(&row_key, SystemTime::now())),
+            )])
+            .unwrap();
+    }
+    input["routes"][0]["conversation"] = json!({"kind": "any"});
+    for (agent, active) in [("reviewer", true), ("planner", false)] {
+        input["routes"][0]["agent"] = json!(agent);
+        let config = resolved(directory.path(), &input).await;
+        let routes = RoutingTable::bind(&config, &catalog).unwrap();
+        let (durable, _fatal, restored) = crate::acquire_store(&config, &routes).await.unwrap();
+        let now = SystemTime::now();
+        let table = FollowTable::restored(durable, restored.follows, now);
+        let ticket = table.ticket(&routes.routes()[0].follow_key(&conversation), now);
+        assert_eq!(
+            matches!(ticket, FollowTicket::Active { .. }),
+            active,
+            "{agent}"
+        );
+        assert_eq!(matches!(ticket, FollowTicket::Absent), !active, "{agent}");
     }
 }

@@ -10113,12 +10113,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let route = &config.routes[0];
-    let key = crate::follow::follow_key(
-        &route.transport,
-        route.agent.as_str(),
-        &route.conversation,
-        "c0123abc",
-    );
+    let key = crate::follow::follow_key(&route.transport, route.agent.as_str(), None, "c0123abc");
     let table = Arc::new(crate::follow::FollowTable::restored(
         None,
         Vec::new(),
@@ -10235,7 +10230,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        stop.conversation.container.as_deref(),
         &stop.conversation.key(),
     );
     let stop_home = follow_home(&stop);
@@ -15874,11 +15869,22 @@ async fn whatsapp_upload_and_send_spans_remain_children_of_the_message() {
     peer.finish().await;
 }
 
+pub(crate) async fn run_settled(
+    runner: Arc<SessionRunner>,
+    route: crate::routes::BoundRoute,
+    message: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+) {
+    let owner = Arc::clone(&runner.thread_owner);
+    run_session(runner, route, message, driver).await;
+    owner.drain().await;
+}
+
 async fn answer_once(message: InboundMessage) {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    run_session(
+    run_settled(
         runner(broker, ModelScript::new([answer("answered")]), 4),
         route(model_config()),
         message,
@@ -15922,90 +15928,111 @@ async fn assert_trace_opens_at_receipt(
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_queued_message_links_the_message_that_held_it() {
+fn dispatched_runtime(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
+    let worker = dispatch.clone();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&worker)))
+        .build()
+        .expect("test runtime")
+}
+
+#[test]
+fn a_queued_message_links_the_message_that_held_it() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
     let (provider, exported) = exporting_provider();
-    let _subscriber = tracing_subscriber::registry()
-        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("queued-link-test")))
-        .set_default();
-    let directory = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![
-            ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            ),
-            ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
-        ],
-    )
-    .await;
-    let model = BlockedModel::new("first turn");
-    let runner = runner_with(
-        broker,
-        Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
-        4,
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("queued-link-test"))),
     );
-    let driver = Arc::new(RecordingDriver::default());
-    let running = tokio::spawn(
+    let runtime = dispatched_runtime(&dispatch);
+    let _subscriber = tracing::dispatcher::set_default(&dispatch);
+    runtime.block_on(async {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            vec![
+                ResponseEnvelope::capabilities(
+                    vec![capability("cli-probe.upper")],
+                    Vec::new(),
+                    BTreeMap::new(),
+                ),
+                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
+            ],
+        )
+        .await;
+        let model = BlockedModel::new("first turn");
+        let runner = runner_with(
+            broker,
+            Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
+            4,
+        );
+        let owner = Arc::clone(&runner.thread_owner);
+        let driver = Arc::new(RecordingDriver::default());
+        let running = tokio::spawn(
+            run_session(
+                Arc::clone(&runner),
+                route(model_config()),
+                message("first"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .with_current_subscriber(),
+        );
+        model.wait_until_entered().await;
         run_session(
-            Arc::clone(&runner),
+            runner,
             route(model_config()),
-            message("first"),
+            message_from("drn:tel:number::999", "second"),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
-        .with_current_subscriber(),
-    );
-    model.wait_until_entered().await;
-    run_session(
-        runner,
-        route(model_config()),
-        message_from("drn:tel:number::999", "second"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    model.release();
-    running.await.expect("both turns finish");
-    provider.force_flush().unwrap();
+        .await;
+        model.release();
+        running.await.expect("both turns finish");
+        owner.drain().await;
+        provider.force_flush().unwrap();
 
-    let messages = exported
-        .0
-        .lock()
-        .iter()
-        .filter(|span| span.name == "gateway.message")
-        .map(|span| {
-            let outcome = span
-                .attributes
-                .iter()
-                .find(|attribute| attribute.key.as_str() == "outcome")
-                .map(|attribute| attribute.value.to_string());
-            (span.span_context.clone(), outcome, span.links.links.clone())
-        })
-        .collect::<Vec<_>>();
-    let [
-        (queued, Some(queued_outcome), _),
-        (held, _, _),
-        (followed, _, links),
-    ] = messages.as_slice()
-    else {
-        panic!("three gateway.message spans: {messages:?}");
-    };
-    assert_eq!(queued_outcome, "queued");
-    assert_ne!(queued.trace_id(), held.trace_id());
-    assert_ne!(followed.trace_id(), held.trace_id());
-    assert!(
-        links
+        let mut messages = exported
+            .0
+            .lock()
             .iter()
-            .any(|link| link.span_context.span_id() == held.span_id()
-                && link.span_context.trace_id() == held.trace_id()),
-        "the dequeued message links the turn it waited behind: {links:?}"
-    );
-    provider.shutdown().unwrap();
+            .filter(|span| span.name == "gateway.message")
+            .cloned()
+            .collect::<Vec<_>>();
+        messages.sort_by_key(|span| span.start_time);
+        let messages = messages
+            .iter()
+            .map(|span| {
+                let outcome = span
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key.as_str() == "outcome")
+                    .map(|attribute| attribute.value.to_string());
+                (span.span_context.clone(), outcome, span.links.links.clone())
+            })
+            .collect::<Vec<_>>();
+        let [
+            (held, _, _),
+            (queued, Some(queued_outcome), _),
+            (followed, _, links),
+        ] = messages.as_slice()
+        else {
+            panic!("three gateway.message spans: {messages:?}");
+        };
+        assert_eq!(queued_outcome, "queued");
+        assert_ne!(queued.trace_id(), held.trace_id());
+        assert_ne!(followed.trace_id(), held.trace_id());
+        assert!(
+            links
+                .iter()
+                .any(|link| link.span_context.span_id() == held.span_id()
+                    && link.span_context.trace_id() == held.trace_id()),
+            "the dequeued message links the turn it waited behind: {links:?}"
+        );
+        provider.shutdown().unwrap();
+    });
 }
 
 #[tokio::test]
@@ -16061,7 +16088,7 @@ async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
     let (broker, _observed) =
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let driver = Arc::new(RecordingDriver::default());
-    run_session(
+    run_settled(
         runner(broker, ModelScript::new([]), 4),
         route(model_config()),
         message("fail this"),
@@ -16326,7 +16353,7 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
         .take_due(dispatcher.collector.deadline().unwrap())
         .remove(0);
     assert_eq!(batch.assets.len(), 8);
-    run_session(runner, route(model_config()), batch, driver).await;
+    run_settled(runner, route(model_config()), batch, driver).await;
     assert_eq!(models.requests(), 1);
     drop(transport);
     provider.force_flush().unwrap();
@@ -16988,7 +17015,7 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -19517,7 +19544,7 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     let home = follow_home(&message);
@@ -19652,7 +19679,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -19796,7 +19823,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
-            &route.conversation,
+            inbound.conversation.container.as_deref(),
             &inbound.conversation.key(),
         );
         table
@@ -19930,7 +19957,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     let home = follow_home(&inbound);
@@ -20075,7 +20102,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -20159,7 +20186,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        first.conversation.container.as_deref(),
         &first.conversation.key(),
     );
     table
@@ -24900,7 +24927,7 @@ impl SlackFollowFixture {
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
-            &route.conversation,
+            Some(TEAM),
             "c0123abc:1700000000.000001",
         );
         let generation =
@@ -25469,7 +25496,7 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     table
@@ -25548,7 +25575,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     runner.follow = Some(Arc::clone(&table));

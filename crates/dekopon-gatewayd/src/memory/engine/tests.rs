@@ -15,7 +15,10 @@ use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 
 async fn run(resources: Arc<Resources>, queued: Queued, cancel: watch::Receiver<bool>) -> Next {
     let span = summarize_span(&queued.task, &queued.since);
-    super::run(resources, queued, cancel, span).await
+    let owner = Arc::clone(&resources.thread_owner);
+    let next = super::run(resources, queued, cancel, span).await;
+    owner.drain().await;
+    next
 }
 
 const STEM: &str = "reviewer/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

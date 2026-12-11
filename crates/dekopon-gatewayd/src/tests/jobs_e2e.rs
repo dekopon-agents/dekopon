@@ -500,6 +500,7 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
         "{records:?}"
     );
 
+    runner.thread_owner.drain().await;
     provider.force_flush().unwrap();
     let spans = exported.0.lock().clone();
     provider.shutdown().unwrap();
