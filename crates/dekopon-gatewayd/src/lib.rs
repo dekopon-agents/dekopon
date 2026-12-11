@@ -622,7 +622,8 @@ async fn acquire_store(
     }
     for (key, row) in rows.follows {
         let durable = key.as_ref().is_some_and(|key| {
-            let (Some(transport), Some(conversation)) = (key.transport(), key.conversation_id())
+            let (Some(transport), Some((container, conversation))) =
+                (key.transport(), key.coordinates())
             else {
                 return false;
             };
@@ -633,7 +634,7 @@ async fn acquire_store(
                     && follow::follow_key(
                         &route.transport,
                         route.agent.as_str(),
-                        &route.conversation,
+                        container.as_deref(),
                         &conversation,
                     ) == row.key
             })

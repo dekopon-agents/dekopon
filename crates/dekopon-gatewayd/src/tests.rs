@@ -10113,12 +10113,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let route = &config.routes[0];
-    let key = crate::follow::follow_key(
-        &route.transport,
-        route.agent.as_str(),
-        &route.conversation,
-        "c0123abc",
-    );
+    let key = crate::follow::follow_key(&route.transport, route.agent.as_str(), None, "c0123abc");
     let table = Arc::new(crate::follow::FollowTable::restored(
         None,
         Vec::new(),
@@ -10235,7 +10230,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        stop.conversation.container.as_deref(),
         &stop.conversation.key(),
     );
     let stop_home = follow_home(&stop);
@@ -16988,7 +16983,7 @@ async fn a_follow_delta_then_model_failure_never_reaches_the_chat_surface() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -19517,7 +19512,7 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     let home = follow_home(&message);
@@ -19652,7 +19647,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -19796,7 +19791,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
-            &route.conversation,
+            inbound.conversation.container.as_deref(),
             &inbound.conversation.key(),
         );
         table
@@ -19930,7 +19925,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     let home = follow_home(&inbound);
@@ -20075,7 +20070,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        inbound.conversation.container.as_deref(),
         &inbound.conversation.key(),
     );
     table
@@ -20159,7 +20154,7 @@ async fn sealing_one_private_speaker_ends_the_shared_follow_marker() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        first.conversation.container.as_deref(),
         &first.conversation.key(),
     );
     table
@@ -24900,7 +24895,7 @@ impl SlackFollowFixture {
         let key = crate::follow::follow_key(
             &route.transport,
             route.agent.as_str(),
-            &route.conversation,
+            Some(TEAM),
             "c0123abc:1700000000.000001",
         );
         let generation =
@@ -25469,7 +25464,7 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     table
@@ -25548,7 +25543,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
     let key = crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message.conversation.container.as_deref(),
         &message.conversation.key(),
     );
     runner.follow = Some(Arc::clone(&table));

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use dekopon_broker_protocol::{ConversationMatch, SendDecision, SendGate};
+use dekopon_broker_protocol::{SendDecision, SendGate};
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
 use dekopon_shell::{
     CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
@@ -711,46 +711,26 @@ fn millis(time: SystemTime) -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-fn route_identity(transport: &str, agent: &str, selector: &ConversationMatch) -> Vec<u8> {
-    let mut kinds = match &selector.kind {
-        dekopon_broker_protocol::ConversationKindMatch::Any => vec!["any"],
-        dekopon_broker_protocol::ConversationKindMatch::Kinds(kinds) => {
-            kinds.iter().map(|kind| kind.as_str()).collect()
-        }
-    };
-    kinds.sort_unstable();
-    let mut ids = selector.ids.clone().unwrap_or_default();
-    ids.sort_unstable();
-    let mut identity = Vec::new();
-    for field in [
-        transport,
-        agent,
-        &kinds.join(","),
-        selector.container.as_deref().unwrap_or_default(),
-    ] {
-        append_field(&mut identity, field);
-    }
-    for id in ids {
-        append_field(&mut identity, &id);
-    }
-    identity
-}
-
-fn append_field(bytes: &mut Vec<u8>, field: &str) {
-    bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(field.as_bytes());
+fn append_field(digest: &mut Sha256, field: &str) {
+    digest.update((field.len() as u64).to_be_bytes());
+    digest.update(field.as_bytes());
 }
 
 pub(crate) fn follow_key(
     transport: &str,
     agent: &str,
-    selector: &ConversationMatch,
+    container: Option<&str>,
     conversation: &str,
 ) -> String {
     let mut digest = Sha256::new();
-    digest.update(route_identity(transport, agent, selector));
-    digest.update((conversation.len() as u64).to_be_bytes());
-    digest.update(conversation.as_bytes());
+    for field in [
+        transport,
+        agent,
+        container.unwrap_or_default(),
+        conversation,
+    ] {
+        append_field(&mut digest, field);
+    }
     digest
         .finalize()
         .iter()
@@ -1034,7 +1014,7 @@ impl FollowTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dekopon_broker_protocol::{ConversationKind, ConversationKindMatch};
+    use dekopon_broker_protocol::ConversationKind;
     use serde_json::json;
     use std::os::fd::OwnedFd;
 
@@ -1913,34 +1893,15 @@ mod tests {
     }
 
     #[test]
-    fn stable_route_key_is_shared_by_speakers_and_survives_selector_reordering() {
-        let selector = ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![
-                ConversationKind::Thread,
-                ConversationKind::Channel,
-            ]),
-            container: None,
-            ids: Some(vec!["b".into(), "a".into()]),
-        };
-        let reordered = ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![
-                ConversationKind::Channel,
-                ConversationKind::Thread,
-            ]),
-            container: None,
-            ids: Some(vec!["a".into(), "b".into()]),
-        };
-        let key = follow_key("discord", "agent", &selector, "channel");
-        assert_eq!(key, follow_key("discord", "agent", &reordered, "channel"));
-        assert_ne!(key, follow_key("discord", "other", &selector, "channel"));
-        assert_ne!(key, follow_key("discord", "agent", &selector, "another"));
-        let with_delimiter = ConversationMatch {
-            ids: Some(vec!["a,b".into()]),
-            ..selector.clone()
-        };
+    fn follow_key_is_shared_by_speakers_and_keyed_on_agent_and_conversation() {
+        let key = follow_key("discord", "agent", None, "channel");
+        assert_eq!(key, follow_key("discord", "agent", None, "channel"));
+        assert_ne!(key, follow_key("discord", "other", None, "channel"));
+        assert_ne!(key, follow_key("discord", "agent", None, "another"));
+        assert_ne!(key, follow_key("discord", "agent", Some("team"), "channel"));
         assert_ne!(
-            follow_key("discord", "agent", &with_delimiter, "channel"),
-            follow_key("discord", "agent", &selector, "channel")
+            follow_key("discord", "agentteam", None, "channel"),
+            follow_key("discord", "agent", Some("team"), "channel")
         );
     }
 

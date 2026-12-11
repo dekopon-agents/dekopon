@@ -31,14 +31,17 @@ impl ConversationKey {
         Self(key)
     }
 
-    pub(crate) fn conversation_id(&self) -> Option<String> {
+    pub(crate) fn coordinates(&self) -> Option<(Option<String>, String)> {
         let (_, encoded) = self.0.split_once(':')?;
-        let (_, id, thread): (Option<String>, String, Option<String>) =
+        let (container, id, thread): (Option<String>, String, Option<String>) =
             serde_json::from_str(encoded).ok()?;
-        Some(match thread {
-            Some(thread) => format!("{id}:{thread}"),
-            None => id,
-        })
+        Some((
+            container,
+            match thread {
+                Some(thread) => format!("{id}:{thread}"),
+                None => id,
+            },
+        ))
     }
 
     pub(crate) fn transport(&self) -> Option<TransportId> {

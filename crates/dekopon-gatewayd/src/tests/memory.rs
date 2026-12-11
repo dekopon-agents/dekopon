@@ -2060,7 +2060,7 @@ fn dev_follow_key(route: &crate::routes::BoundRoute) -> String {
     crate::follow::follow_key(
         &route.transport,
         route.agent.as_str(),
-        &route.conversation,
+        message("").conversation.container.as_deref(),
         &message("").conversation.key(),
     )
 }
