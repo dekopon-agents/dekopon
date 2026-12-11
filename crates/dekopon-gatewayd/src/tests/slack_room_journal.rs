@@ -2395,7 +2395,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     let uninvited = next_message(&mut transport).await;
     let invited = next_message(&mut transport).await;
     assert!(!uninvited.slack_private_follow);
-    assert!(uninvited.slack_room_text.is_none());
+    assert!(uninvited.slack_room_text.is_some());
     assert!(invited.slack_private_follow);
     assert!(invited.slack_room_text.is_some());
 
@@ -2436,6 +2436,138 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
             .count(),
         1,
         "{files:?}"
+    );
+}
+
+async fn private_channel_message(
+    generation: &crate::gateway::CurrentGeneration,
+    ts: &str,
+    root: Option<&str>,
+    text: &str,
+) -> InboundMessage {
+    let mut event = channel_message("u9xyz", ts, root, text);
+    event["channel"] = json!("g0123abc");
+    event["channel_type"] = json!("group");
+    let socket = spawn_socket_mock(vec![events_envelope(ts, event)]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
+    let mut transport = slack(&http.base).with_generation(generation.clone());
+    transport.connect().await.unwrap();
+    next_message(&mut transport).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_room_turn() {
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["routes"][0]["transport"] = json!("scientist-slack");
+    doc["routes"][0]["conversation"] = json!({"kind": "any"});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+        "assets": {"path": directory.path().join("assets")}});
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    generation.set_follow(Some(Arc::clone(&table)));
+    let root_ts = "1700000000.000001";
+    let root = private_channel_message(
+        &generation,
+        root_ts,
+        None,
+        "<@u0botbot> remember PINEAPPLE and follow along",
+    )
+    .await;
+    assert!(!root.slack_private_follow);
+
+    let broker_directory = temporary();
+    let journal = temporary();
+    let stay = "dekopon-provider-follow.stay";
+    let (broker, _) = stub_broker(
+        broker_directory.path(),
+        vec![
+            ResponseEnvelope::chat_capabilities(
+                vec![capability(stay)],
+                vec!["follow".to_owned()],
+                BTreeMap::new(),
+                None,
+                Some("alice".parse().unwrap()),
+            ),
+            ResponseEnvelope::command_run(
+                serde_json::from_value(
+                    json!({"outcome": "proposed", "capability": stay, "input": {}}),
+                )
+                .unwrap(),
+            ),
+            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            mapped("alice", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("follow stay"),
+        answer("Noted PINEAPPLE."),
+        answer("PINEAPPLE."),
+    ]);
+    let mut runner = Arc::into_inner(journaled_runner(
+        broker,
+        Arc::new(Arc::clone(&models)),
+        journal.path(),
+    ))
+    .unwrap();
+    runner.follow = Some(Arc::clone(&table));
+    let runner = Arc::new(runner);
+    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    route.transport = "scientist-slack".to_owned();
+    route.follow = true;
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        root,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+
+    let reply = private_channel_message(
+        &generation,
+        "1700000000.000002",
+        Some(root_ts),
+        "<@u0botbot> which fruit did I name?",
+    )
+    .await;
+    assert!(reply.slack_private_follow);
+    run_session(
+        Arc::clone(&runner),
+        route,
+        reply,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(models.requests(), 3);
+    let prompt = models.prompt(2);
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "assistant" && text.contains("Noted PINEAPPLE.")),
+        "{prompt:?}"
+    );
+    assert!(
+        !prompt
+            .iter()
+            .any(|(_, text)| text.contains("none are in your memory")),
+        "{prompt:?}"
     );
 }
 
