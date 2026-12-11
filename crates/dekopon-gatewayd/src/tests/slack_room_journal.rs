@@ -3397,6 +3397,7 @@ impl crate::transport::KeptMark for MarkingDriver {
 
 fn followed_route(
     level: MemoryLevel,
+    mode: crate::config::LivenessMode,
     seen: crate::config::SeenReaction,
 ) -> crate::routes::BoundRoute {
     let mut route = level_route(level);
@@ -3411,7 +3412,7 @@ fn followed_route(
         ConversationKind::GroupDirectMessage,
         Arc::new(ResolvedLiveness {
             settings: crate::config::LivenessSettings {
-                mode: crate::config::LivenessMode::Native,
+                mode,
                 seen,
                 ..Default::default()
             },
@@ -3523,7 +3524,11 @@ async fn a_thread_level_group_dm_answers_another_thread_while_a_burst_queues_beh
         broker,
         Arc::new(Arc::clone(&parked)),
         journal.path(),
-        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
+        followed_route(
+            MemoryLevel::Thread,
+            crate::config::LivenessMode::Native,
+            crate::config::SeenReaction::Off,
+        ),
     );
     let driver = Arc::new(RoomDriver::default());
 
@@ -3609,7 +3614,11 @@ async fn a_channel_level_group_dm_holds_another_threads_message_behind_the_parke
         broker,
         Arc::new(Arc::clone(&parked)),
         journal.path(),
-        followed_route(MemoryLevel::Channel, crate::config::SeenReaction::Off),
+        followed_route(
+            MemoryLevel::Channel,
+            crate::config::LivenessMode::Native,
+            crate::config::SeenReaction::Off,
+        ),
     );
     let driver = Arc::new(RoomDriver::default());
     let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
@@ -3657,7 +3666,11 @@ async fn a_queued_ambient_group_message_gets_one_seen_attempt_only_when_seen_is_
             broker,
             Arc::new(Arc::clone(&parked)),
             journal.path(),
-            followed_route(MemoryLevel::Thread, seen),
+            followed_route(
+                MemoryLevel::Thread,
+                crate::config::LivenessMode::Native,
+                seen,
+            ),
         );
         let driver = Arc::new(MarkingDriver::default());
         let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
@@ -3689,140 +3702,92 @@ async fn a_queued_ambient_group_message_gets_one_seen_attempt_only_when_seen_is_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_message_kept_as_context_is_marked_once_when_its_carrying_turn_starts() {
+async fn each_message_kept_as_context_is_marked_once_when_its_carrying_turn_starts_if_seen_is_on() {
     let (_fates, _guard) = record_fates();
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, _observed) = stub_broker(
-        directory.path(),
-        vec![
-            mapped("alice", "cli-probe.upper"),
-            mapped("alice", "cli-probe.upper"),
-            mapped("bob", "cli-probe.reverse"),
-            mapped("alice", "cli-probe.upper"),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([answer("First answer."), answer("Carrying answer.")]);
-    let (parked, unblock) = ParkFirstCall::new(&models);
-    let room = FollowedRoom::new(
-        broker,
-        Arc::new(Arc::clone(&parked)),
-        journal.path(),
-        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
-    );
-    let driver = Arc::new(MarkingDriver::default());
-    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
-    let active = tokio::spawn(room.run(first, &driver));
-    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
-        .await
-        .expect("thread one's turn is parked");
-    let (kept_one, kept_two, carrier) = (
-        "1700000001.000001",
-        "1700000001.000002",
-        "1700000001.000003",
-    );
-    for message in [
-        room.ambient(
-            "u1",
-            kept_one,
-            THREAD_ONE,
-            "Change explore to explode.",
-            true,
+    for (mode, seen) in [
+        (
+            crate::config::LivenessMode::Off,
+            crate::config::SeenReaction::On,
         ),
-        room.ambient("u2", kept_two, THREAD_ONE, "Also make it blue.", true),
-        room.ambient("u1", carrier, THREAD_ONE, "And ship it.", false),
+        (
+            crate::config::LivenessMode::Native,
+            crate::config::SeenReaction::Off,
+        ),
     ] {
-        room.run(message, &driver).await;
-    }
-    unblock.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), active)
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(
-        driver.log(),
-        [
-            "reply:First answer.".to_owned(),
-            format!("kept:{kept_one}"),
-            format!("kept:{kept_two}"),
-            "reply:Carrying answer.".to_owned(),
-        ]
-    );
-    let carrying = joined(&models.prompt(1));
-    for (sender, text) in [
-        ("alice", "Change explore to explode."),
-        ("bob", "Also make it blue."),
-    ] {
-        assert!(
-            carrying.contains(&format!(
-                "[gateway: this Slack message arrived while you were busy and was kept as context; it is unanswered unless this turn answers it]\n[gateway: authenticated participant: {sender}]\n{text}"
-            )),
-            "{carrying}"
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                mapped("alice", "cli-probe.upper"),
+                mapped("bob", "cli-probe.reverse"),
+                mapped("alice", "cli-probe.upper"),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([answer("First answer."), answer("Carrying answer.")]);
+        let (parked, unblock) = ParkFirstCall::new(&models);
+        let room = FollowedRoom::new(
+            broker,
+            Arc::new(Arc::clone(&parked)),
+            journal.path(),
+            followed_route(MemoryLevel::Thread, mode, seen),
         );
-    }
-}
+        let driver = Arc::new(MarkingDriver::default());
+        let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+        let active = tokio::spawn(room.run(first, &driver));
+        tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+            .await
+            .expect("thread one's turn is parked");
+        let (kept_one, kept_two, carrier) = (
+            "1700000001.000001",
+            "1700000001.000002",
+            "1700000001.000003",
+        );
+        for message in [
+            room.ambient(
+                "u1",
+                kept_one,
+                THREAD_ONE,
+                "Change explore to explode.",
+                true,
+            ),
+            room.ambient("u2", kept_two, THREAD_ONE, "Also make it blue.", true),
+            room.ambient("u1", carrier, THREAD_ONE, "And ship it.", false),
+        ] {
+            room.run(message, &driver).await;
+        }
+        unblock.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), active)
+            .await
+            .unwrap()
+            .unwrap();
 
-async fn gated_broker(
-    directory: &Path,
-    responses: Vec<ResponseEnvelope>,
-    gate: usize,
-) -> (
-    ResolvedBroker,
-    Arc<tokio::sync::Notify>,
-    tokio::sync::oneshot::Sender<()>,
-) {
-    let socket = directory.join("broker.sock");
-    let listener = UnixListener::bind(&socket).expect("bind gated broker");
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure socket");
-    let reached = Arc::new(tokio::sync::Notify::new());
-    let (open, opened) = tokio::sync::oneshot::channel::<()>();
-    let signal = Arc::clone(&reached);
-    tokio::spawn(async move {
-        let mut responses = responses
-            .into_iter()
-            .map(|response| (response, Vec::new()))
-            .collect();
-        let mut opened = Some(opened);
-        for index in 0.. {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let mut stream = DescriptorStream::new(stream);
-            let Ok((request, _)) = stream
-                .read_frame::<RequestEnvelope>(FrameLimits::default())
-                .await
-            else {
-                return;
-            };
-            let Some((response, _)) =
-                dekopon_test_support::next_broker_reply(&request, &mut responses)
-            else {
-                return;
-            };
-            if index == gate
-                && let Some(opened) = opened.take()
-            {
-                signal.notify_one();
-                drop(opened.await);
+        let marks = match seen {
+            crate::config::SeenReaction::On => {
+                vec![format!("kept:{kept_one}"), format!("kept:{kept_two}")]
             }
-            drop(
-                stream
-                    .write_frame(&response, &[], FrameLimits::default())
-                    .await,
+            crate::config::SeenReaction::Off => Vec::new(),
+        };
+        let expected: Vec<String> = std::iter::once("reply:First answer.".to_owned())
+            .chain(marks)
+            .chain(std::iter::once("reply:Carrying answer.".to_owned()))
+            .collect();
+        assert_eq!(driver.log(), expected);
+        let carrying = joined(&models.prompt(1));
+        for (sender, text) in [
+            ("alice", "Change explore to explode."),
+            ("bob", "Also make it blue."),
+        ] {
+            assert!(
+                carrying.contains(&format!(
+                    "[gateway: this Slack message arrived while you were busy and was kept as context; it is unanswered unless this turn answers it]\n[gateway: authenticated participant: {sender}]\n{text}"
+                )),
+                "{carrying}"
             );
         }
-    });
-    (
-        ResolvedBroker {
-            socket_path: socket,
-            server_uid: crate::current_uid(),
-            frame: FrameLimits::default(),
-        },
-        reached,
-        open,
-    )
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3830,10 +3795,9 @@ async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow
     let (fates, _guard) = record_fates();
     let directory = temporary();
     let journal = temporary();
-    let (broker, reached, open) = gated_broker(
+    let (broker, _observed) = stub_broker(
         directory.path(),
         (0..3).map(|_| mapped("alice", "cli-probe.upper")).collect(),
-        1,
     )
     .await;
     let models = ModelScript::new([answer("First answer."), answer("Addressed answer.")]);
@@ -3842,19 +3806,43 @@ async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow
         broker,
         Arc::new(Arc::clone(&parked)),
         journal.path(),
-        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
+        followed_route(
+            MemoryLevel::Thread,
+            crate::config::LivenessMode::Off,
+            crate::config::SeenReaction::On,
+        ),
     );
     let driver = Arc::new(MarkingDriver(Mutex::default(), Some(fates.clone())));
-    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
-    let active = tokio::spawn(room.run(first, &driver));
-    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
-        .await
-        .expect("thread one's turn is parked");
     let (kept, successor, addressed) = (
         "1700000001.000001",
         "1700000001.000002",
         "1700000001.000003",
     );
+    let follow = Arc::clone(&room.follow);
+    let follow_key = room.follow_key.clone();
+    let expire_before_successor =
+        move |message: &InboundMessage, queued: &crate::routes::BoundRoute| {
+            if message.message_id.native_id() == Some(successor) {
+                follow.suspend(&follow_key);
+            }
+            Some((queued.clone(), String::new()))
+        };
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn({
+        use tracing::instrument::WithSubscriber as _;
+        crate::session::run_session_resolving(
+            Arc::clone(&room.runner),
+            room.route.clone(),
+            first,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, None),
+            expire_before_successor,
+        )
+        .with_current_subscriber()
+    });
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
     room.run(
         room.ambient("u1", kept, THREAD_ONE, "Change it.", true),
         &driver,
@@ -3870,11 +3858,6 @@ async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow
     later.message_id = MessageId::Native(addressed.into());
     room.run(later, &driver).await;
     unblock.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), reached.notified())
-        .await
-        .expect("the superseded message reaches the broker");
-    assert!(room.follow.suspend(&room.follow_key));
-    open.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), active)
         .await
         .unwrap()
@@ -3893,6 +3876,10 @@ async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow
     );
     let sequence = fates.sequence();
     let at = |entry: String| sequence.iter().rposition(|seen| *seen == entry).unwrap();
+    assert!(
+        at(format!("{kept}:context-only")) < at(format!("{successor}:follow-inactive")),
+        "{sequence:?}"
+    );
     assert_eq!(
         at(format!("{successor}:follow-inactive")) + 1,
         at(format!("kept:{kept}")),
@@ -3905,7 +3892,11 @@ fn a_queued_ambient_group_message_settles_stopped_or_route_lost_on_its_arrival_s
     let (fates, _guard) = record_fates();
     for (exit, expected) in [("stop", "stopped"), ("route", "route-lost")] {
         let gate = SessionGate::new(2);
-        let route = followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off);
+        let route = followed_route(
+            MemoryLevel::Thread,
+            crate::config::LivenessMode::Native,
+            crate::config::SeenReaction::Off,
+        );
         let ambient = |id: &str| {
             let mut msg = room_message("u1", id, THREAD_ONE, id);
             msg.addressed = Some(false);
@@ -3940,4 +3931,111 @@ fn a_queued_ambient_group_message_settles_stopped_or_route_lost_on_its_arrival_s
         }
         assert_eq!(fates.receipts(&queued_id), [expected], "{exit}");
     }
+}
+
+fn admit_on(
+    gate: &SessionGate,
+    route: &crate::routes::BoundRoute,
+    message: InboundMessage,
+) -> crate::session::Admit {
+    gate.admit(
+        route,
+        message,
+        crate::collection::Dispositions::new(Vec::new()),
+    )
+}
+
+#[test]
+fn a_memory_level_reload_queues_a_group_dm_behind_the_other_scope_until_it_drains() {
+    let native = crate::config::LivenessMode::Native;
+    let off = crate::config::SeenReaction::Off;
+    let thread = followed_route(MemoryLevel::Thread, native, off);
+    let channel = followed_route(MemoryLevel::Channel, native, off);
+    let (queued, other) = ("1700000001.000001", "1700000002.000001");
+    for (before, after) in [(&thread, &channel), (&channel, &thread)] {
+        let gate = SessionGate::new(4);
+        let crate::session::Admit::Admitted(holder, _, _) = admit_on(
+            &gate,
+            before,
+            room_message("u1", THREAD_ONE, THREAD_ONE, "first"),
+        ) else {
+            panic!("the first message runs");
+        };
+        assert!(matches!(
+            admit_on(
+                &gate,
+                before,
+                room_message("u1", queued, THREAD_ONE, "queued")
+            ),
+            crate::session::Admit::Queued
+        ));
+        assert!(matches!(
+            admit_on(
+                &gate,
+                after,
+                room_message("u2", other, other, "other thread")
+            ),
+            crate::session::Admit::Queued
+        ));
+        let resolve = |_: &InboundMessage, _: &crate::routes::BoundRoute| Some(after.clone());
+        let (holder, next) = holder.next_or_release_resolving(resolve).unwrap();
+        assert_eq!(next.message.message_id.native_id(), Some(queued));
+        let scope = match after.memory.window().map(|window| window.level) {
+            Some(MemoryLevel::Channel) => crate::transport::slack::group_scope(
+                next.message.conversation.container.as_deref().unwrap(),
+                &next.message.conversation.id,
+            ),
+            Some(MemoryLevel::Thread) | None => next.message.conversation.key(),
+        };
+        assert_eq!(
+            gate.turn_ids_for_test(&(next.message.transport.clone(), scope)),
+            [queued],
+            "the dequeued turn runs under its new scope"
+        );
+        let (holder, next) = holder.next_or_release_resolving(resolve).unwrap();
+        assert_eq!(next.message.message_id.native_id(), Some(other));
+        assert!(holder.next_or_release_resolving(resolve).is_none());
+    }
+}
+
+#[test]
+fn a_late_forward_finds_its_group_dm_message_under_either_admission_scope() {
+    let native = crate::config::LivenessMode::Native;
+    let off = crate::config::SeenReaction::Off;
+    let thread = followed_route(MemoryLevel::Thread, native, off);
+    let gate = SessionGate::new(4);
+    let crate::session::Admit::Admitted(_running, _, _) = admit_on(
+        &gate,
+        &thread,
+        room_message("u1", THREAD_ONE, THREAD_ONE, "first"),
+    ) else {
+        panic!("the thread-scope turn runs");
+    };
+    assert!(
+        gate.enrich(Box::new(room_message("u1", THREAD_ONE, THREAD_ONE, "late")))
+            .is_ok()
+    );
+
+    let channel = followed_route(MemoryLevel::Channel, native, off);
+    let gate = SessionGate::new(4);
+    let other = "1700000002.000001";
+    let crate::session::Admit::Admitted(_running, _, _) = admit_on(
+        &gate,
+        &channel,
+        room_message("u2", other, other, "room turn"),
+    ) else {
+        panic!("the room-scope turn runs");
+    };
+    assert!(matches!(
+        admit_on(
+            &gate,
+            &thread,
+            room_message("u1", THREAD_ONE, THREAD_ONE, "queued")
+        ),
+        crate::session::Admit::Queued
+    ));
+    assert!(
+        gate.enrich(Box::new(room_message("u1", THREAD_ONE, THREAD_ONE, "late")))
+            .is_ok()
+    );
 }

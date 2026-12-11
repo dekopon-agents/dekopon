@@ -128,6 +128,36 @@ fn admission_key(route: &BoundRoute, message: &InboundMessage) -> AdmissionKey {
     }
 }
 
+// A memory-level reload leaves holders under the other scope; work joins them until they drain, so
+// one group DM never runs a room-scope turn beside a thread-scope one.
+fn holding_key(
+    entries: &BTreeMap<AdmissionKey, Holder>,
+    key: AdmissionKey,
+    message: &InboundMessage,
+) -> AdmissionKey {
+    if entries.contains_key(&key) || !message.is_slack_group_dm() {
+        return key;
+    }
+    let room = room_admission_key(message);
+    if key != room {
+        return if entries.contains_key(&room) {
+            room
+        } else {
+            key
+        };
+    }
+    let prefix = format!("{}:", message.conversation.id);
+    entries
+        .range((message.transport.clone(), prefix.clone())..)
+        .map(|(held, _)| held)
+        .take_while(|(transport, scope)| {
+            *transport == message.transport && scope.starts_with(&prefix)
+        })
+        .next()
+        .cloned()
+        .unwrap_or(key)
+}
+
 fn room_admission_key(message: &InboundMessage) -> AdmissionKey {
     (
         message.transport.clone(),
@@ -828,8 +858,8 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
-        let key = admission_key(route, &message);
         let mut entries = self.in_flight.lock();
+        let key = holding_key(&entries, admission_key(route, &message), &message);
         if let Some(holder) = entries.get_mut(&key) {
             let Holder::Session(running) = holder else {
                 record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
@@ -985,51 +1015,18 @@ impl SessionGate {
         };
         let mut entries = self.in_flight.lock();
         let thread = (late.transport.clone(), late.conversation.key());
-        let key = if late.is_slack_group_dm() && !entries.contains_key(&thread) {
-            room_admission_key(&late)
-        } else {
-            thread
-        };
-        let Some(Holder::Session(running)) = entries.get_mut(&key) else {
-            return Err(late);
-        };
-        let matches_late = |message: &InboundMessage| {
-            message.message_id.native_id() == Some(id.as_str())
-                && message.subject == late.subject
-                && message.conversation == late.conversation
-        };
-        if let Some(followup) = running
-            .follow_ups
-            .iter_mut()
-            .find(|followup| matches_late(&followup.message))
-        {
-            followup.message.absorb(*late);
-            return Ok(());
+        let room = late.is_slack_group_dm().then(|| room_admission_key(&late));
+        let mut late = late;
+        for key in std::iter::once(thread).chain(room) {
+            let Some(Holder::Session(running)) = entries.get_mut(&key) else {
+                continue;
+            };
+            match running.enrich(late, &id) {
+                Ok(()) => return Ok(()),
+                Err(unclaimed) => late = unclaimed,
+            }
         }
-        if let Some(steer) = running.steers.iter_mut().find_map(|queued| match queued {
-            Queued::Request(message) if matches_late(message) => Some(message),
-            Queued::Request(_) | Queued::Enrichment(_) => None,
-        }) {
-            steer.absorb(*late);
-            return Ok(());
-        }
-        let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
-        if running.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
-            || (late.is_slack_group_dm() && running.native_conversation != late.conversation.key())
-            || depth >= MAILBOX_CAPACITY
-            || !running
-                .turn
-                .iter()
-                .any(|turn| turn.id == id && &turn.subject == late.subject.name())
-        {
-            return Err(late);
-        }
-        running.steers.push_back(Queued::Enrichment(*late));
-        if running.steering == Steering::Abort && running.aborts < MAX_INTERRUPTS {
-            running.aborts += 1;
-            running.cancellation.interrupt_model();
-        }
-        Ok(())
+        Err(late)
     }
 
     pub(crate) fn take_steers(&self, key: &AdmissionKey) -> Vec<InboundMessage> {
@@ -1125,6 +1122,46 @@ impl SessionGate {
 }
 
 impl Running {
+    fn enrich(&mut self, late: Box<InboundMessage>, id: &str) -> Result<(), Box<InboundMessage>> {
+        let matches_late = |message: &InboundMessage| {
+            message.message_id.native_id() == Some(id)
+                && message.subject == late.subject
+                && message.conversation == late.conversation
+        };
+        if let Some(followup) = self
+            .follow_ups
+            .iter_mut()
+            .find(|followup| matches_late(&followup.message))
+        {
+            followup.message.absorb(*late);
+            return Ok(());
+        }
+        if let Some(steer) = self.steers.iter_mut().find_map(|queued| match queued {
+            Queued::Request(message) if matches_late(message) => Some(message),
+            Queued::Request(_) | Queued::Enrichment(_) => None,
+        }) {
+            steer.absorb(*late);
+            return Ok(());
+        }
+        let depth = self.steers.len() + self.follow_ups.len() + self.authorizing;
+        if self.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
+            || (late.is_slack_group_dm() && self.native_conversation != late.conversation.key())
+            || depth >= MAILBOX_CAPACITY
+            || !self
+                .turn
+                .iter()
+                .any(|turn| turn.id == id && &turn.subject == late.subject.name())
+        {
+            return Err(late);
+        }
+        self.steers.push_back(Queued::Enrichment(*late));
+        if self.steering == Steering::Abort && self.aborts < MAX_INTERRUPTS {
+            self.aborts += 1;
+            self.cancellation.interrupt_model();
+        }
+        Ok(())
+    }
+
     fn stop_native(
         &mut self,
         request: &CancelRequest,
@@ -1244,37 +1281,56 @@ struct TurnStart {
     admission: TurnAdmission,
     work: TurnWork,
     calls: Option<TurnCalls>,
-    kept: KeptMarks,
 }
+
+const KEPT_MARKS_HELD: usize = MAILBOX_CAPACITY;
+const KEPT_MARKS_IN_FLIGHT: usize = 4;
+const KEPT_MARK_DEADLINE: Duration = Duration::from_secs(2);
 
 // A message kept as context is marked once, when the turn that carries it starts or when the queue
 // moves on without one.
-#[derive(Clone, Default)]
-struct KeptMarks(Arc<Mutex<Vec<crate::transport::LivenessTarget>>>);
+#[derive(Default)]
+struct KeptMarks(Vec<crate::transport::LivenessTarget>);
 
 impl KeptMarks {
-    fn keep(&self, route: &BoundRoute, message: &InboundMessage) {
+    async fn keep(
+        &mut self,
+        driver: &dyn ChatDriver,
+        route: &BoundRoute,
+        message: &InboundMessage,
+    ) {
         if route
             .indicators
             .get(&message.conversation.kind)
-            .is_some_and(|resolved| resolved.settings.mode == crate::config::LivenessMode::Native)
+            .is_some_and(|resolved| resolved.settings.seen == SeenReaction::On)
             && let Some(target) = &message.liveness
         {
-            self.0.lock().push(target.clone());
+            self.0.push(target.clone());
+        }
+        if self.0.len() >= KEPT_MARKS_HELD {
+            self.mark(driver, route).await;
         }
     }
 
-    async fn mark(&self, driver: &dyn ChatDriver, route: &BoundRoute) {
-        let targets = std::mem::take(&mut *self.0.lock());
+    async fn mark(&mut self, driver: &dyn ChatDriver, route: &BoundRoute) {
+        let targets = std::mem::take(&mut self.0);
         let Some(mark) = driver.kept_mark().filter(|_| !targets.is_empty()) else {
             return;
         };
-        futures_util::future::join_all(targets.iter().map(|target| async move {
-            if let Err(error) = crate::progress::bounded(mark.kept(target)).await {
-                tracing::debug!(event = "gateway_kept_mark_failed", transport = %route.transport, error = %error, "gateway.kept.mark.failed");
-            }
-        }))
-        .await;
+        futures_util::stream::iter(targets)
+            .map(|target| async move {
+                tokio::time::timeout(KEPT_MARK_DEADLINE, mark.kept(&target)).await
+            })
+            .buffer_unordered(KEPT_MARKS_IN_FLIGHT)
+            .take_while(|attempt| {
+                let throttled = matches!(attempt, Ok(Err(TransportError::Service { code })) if code == "ratelimited");
+                if let Ok(Err(error)) = attempt {
+                    tracing::debug!(event = "gateway_kept_mark_failed", transport = %route.transport, error = %error, "gateway.kept.mark.failed");
+                }
+                std::future::ready(!throttled)
+            })
+            .for_each(|_| std::future::ready(()))
+            .await;
     }
 }
 
@@ -1364,7 +1420,10 @@ impl SessionAdmission {
                 running.follow_ups.push_front(leftover);
             }
             let mut found = None;
-            while let Some(mut next) = running.follow_ups.pop_front() {
+            while let Some(Holder::Session(running)) = entries.get_mut(&self.key) {
+                let Some(mut next) = running.follow_ups.pop_front() else {
+                    break;
+                };
                 let Some((route, evidence)) = resolve(&next.message, &next.route) else {
                     next.route_lost();
                     continue;
@@ -1378,6 +1437,27 @@ impl SessionAdmission {
                     next.route_lost();
                     continue;
                 }
+                let effective = admission_key(&route, &next.message);
+                if effective != self.key {
+                    match entries.get_mut(&effective) {
+                        Some(Holder::Session(holder)) => {
+                            next.route = route;
+                            holder.follow_ups.push_back(next);
+                            continue;
+                        }
+                        Some(Holder::Probe) => {}
+                        None => {
+                            if let Some(holder) = entries.remove(&self.key) {
+                                entries.insert(effective.clone(), holder);
+                            }
+                            self.key = effective;
+                        }
+                    }
+                }
+                let Some(Holder::Session(running)) = entries.get_mut(&self.key) else {
+                    next.route_lost();
+                    break;
+                };
                 if !independent_follow_thread(&route, &next.message) && folds_in(&next.message) {
                     let mut grouped = Vec::new();
                     while let Some(mut same) = running.follow_ups.pop_front_if(|queued| {
@@ -2222,8 +2302,8 @@ pub(crate) fn run_session_serving(
     let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
     async move {
         let mut held_by = dekopon_telemetry::span_trace_context(&span);
-        let kept = KeptMarks::default();
-        let mut admission = execute(&runner, &route, admitting, &driver, (&serving, &kept))
+        let mut kept = KeptMarks::default();
+        let mut admission = execute(&runner, &route, admitting, &driver, (&serving, &mut kept))
             .instrument(span)
             .await;
         while let Some(resolved) =
@@ -2246,7 +2326,7 @@ pub(crate) fn run_session_serving(
                     followup.message,
                     &driver,
                     followup.receipts,
-                    (next, &serving, &kept),
+                    (next, &serving, &mut kept),
                 )
                 .instrument(span)
                 .await,
@@ -2314,7 +2394,7 @@ async fn execute(
         notice,
     }: Admitting,
     driver: &Arc<dyn ChatDriver>,
-    (serving, kept): (&Serving, &KeptMarks),
+    (serving, kept): (&Serving, &mut KeptMarks),
 ) -> Option<SessionAdmission> {
     match admitted {
         Admit::Admitted(admission, message, receipts) => {
@@ -2404,7 +2484,7 @@ async fn run_admitted(
     mut message: InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     mut receipts: Dispositions,
-    (admission, serving, kept): (SessionAdmission, &Serving, &KeptMarks),
+    (admission, serving, kept): (SessionAdmission, &Serving, &mut KeptMarks),
 ) -> SessionAdmission {
     if let MessageId::Github(batch) = &message.message_id {
         message.text = batch.note();
@@ -2427,8 +2507,8 @@ async fn run_admitted(
             admission: admission.kind,
             work: admission.work,
             calls: serving.calls.clone(),
-            kept: kept.clone(),
         },
+        kept,
     )
     .instrument(tracing::info_span!(
         "gateway.session",
@@ -2457,7 +2537,7 @@ async fn run_admitted(
         .await;
     receipts.finish(outcome);
     if outcome == MessageOutcome::ContextOnly {
-        kept.keep(route, &message);
+        kept.keep(driver.as_ref(), route, &message).await;
     } else {
         kept.mark(driver.as_ref(), route).await;
     }
@@ -2672,12 +2752,21 @@ async fn session(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     start: TurnStart,
+    kept: &mut KeptMarks,
 ) -> Ended {
     let cancellation = start.cancellation.clone();
     let key = start.key.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
-    let ended = session_turn(runner, route, message, driver, start, &mut publication).await;
+    let ended = session_turn(
+        runner,
+        route,
+        message,
+        driver,
+        start,
+        (&mut publication, kept),
+    )
+    .await;
     runner.gate.resolve_mapping(&key, &cancellation, false);
     drop(publication);
     runner.assets.finish_publications().await;
@@ -2713,9 +2802,8 @@ async fn session_turn(
         admission,
         work,
         calls: turn_calls,
-        kept,
     }: TurnStart,
-    publication: &mut Option<asset::Publication>,
+    (publication, kept): (&mut Option<asset::Publication>, &mut KeptMarks),
 ) -> Ended {
     let time_reference = match task_time_reference(runner.metering.now()) {
         Ok(reference) => reference,
