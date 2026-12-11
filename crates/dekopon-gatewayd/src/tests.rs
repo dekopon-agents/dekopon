@@ -1746,7 +1746,7 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "CC07_S2_ABSENT_SECRET"});
     doc["routes"][0]["transport"] = json!("github");
     doc["routes"][0]["conversation"] =
-        json!({"kind": ["thread"], "container": "owner", "ids": ["owner.repo"]});
+        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
     doc["routes"][0]["githubEvents"] = json!(["pull_request"]);
     let path = write_config(directory.path(), &doc);
@@ -1909,7 +1909,7 @@ async fn github_first_selector_wins_before_event_filter() {
     first["transport"] = json!("github");
     first["memory"] = json!({"mode": "oneShot"});
     first["conversation"] =
-        json!({"kind": ["thread"], "container": "owner", "ids": ["owner.repo"]});
+        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
     first["githubEvents"] = json!(["pull_request"]);
     let mut second = first.clone();
     second["githubEvents"] = json!(["workflow_run"]);
@@ -2076,7 +2076,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
         "bind":address.to_string(), "secretEnv":"PATH"});
     config["routes"][0]["transport"] = json!("github");
     config["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    config["routes"][0]["conversation"] = json!({"kind":["thread"],
+    config["routes"][0]["conversation"] = json!({"kind":["channel"],
         "container":"owner", "ids":["owner.repo"]});
     config["routes"][0]["githubEvents"] = json!(["pull_request"]);
     let mut control = config["routes"][0].clone();
@@ -2238,7 +2238,7 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     doc["routes"][0]["transport"] = json!("github");
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
     doc["routes"][0]["conversation"] =
-        json!({"kind": ["thread"], "container": "owner", "ids": ["owner.repo"]});
+        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
     doc["routes"][0]["githubEvents"] = json!(["pull_request"]);
     let mut second = doc["routes"][0].clone();
     second["githubEvents"] = json!(["workflow_run"]);
@@ -3743,7 +3743,7 @@ async fn a_named_channel_route_declared_before_a_catch_all_keeps_its_own_channel
             .expect("direct messages are routed")
             .conversation
             .kind,
-        ConversationKindMatch::Kinds(vec![ConversationKind::DirectMessage])
+        ConversationKindMatch::Kinds(vec![dekopon_broker_protocol::RouteKind::DirectMessage])
     );
 }
 
@@ -4735,7 +4735,9 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         route_index: 0,
         transport: "dev".to_owned(),
         conversation: ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![ConversationKind::DirectMessage]),
+            kind: ConversationKindMatch::Kinds(vec![
+                dekopon_broker_protocol::RouteKind::DirectMessage,
+            ]),
             container: None,
             ids: None,
         },
@@ -17501,7 +17503,7 @@ async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaratio
     routes[0]["conversation"] = json!({"kind": ["channel"], "ids": ["ops"]});
     routes.push(json!({
         "transport": "dev",
-        "conversation": {"kind": ["channel", "thread"]},
+        "conversation": {"kind": ["channel"]},
         "agent": "reviewer"
     }));
     routes.push(json!({
@@ -17536,11 +17538,12 @@ async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaratio
     assert_eq!(
         table
             .route(&thread_under_it)
-            .expect("the catch-all takes the thread")
+            .expect("the named channel takes its thread")
             .conversation
-            .ids,
-        None,
-        "`kind: [channel]` excludes the threads under the channel it names"
+            .ids
+            .as_deref(),
+        Some(["ops".to_owned()].as_slice()),
+        "the channel a route names carries its threads"
     );
 
     assert!(
@@ -18883,7 +18886,7 @@ async fn photo_burst_telegram_topic_members_continue_only_their_addressed_native
     let mut doc = document(directory.path());
     doc["transports"][0] =
         json!({"kind":"telegramLongPoll", "name":"dev", "botTokenEnv":"TELEGRAM_TEST_TOKEN"});
-    doc["routes"][0]["conversation"]["kind"] = json!(["thread"]);
+    doc["routes"][0]["conversation"]["kind"] = json!(["channel"]);
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
@@ -24899,7 +24902,7 @@ impl SlackFollowFixture {
         let directory = temporary();
         let mut doc = document(directory.path());
         doc["routes"][0]["transport"] = json!("scientist-slack");
-        doc["routes"][0]["conversation"] = json!({"kind": ["channel", "thread"]});
+        doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
         if enabled {
             doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }

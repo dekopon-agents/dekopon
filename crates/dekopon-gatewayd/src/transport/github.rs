@@ -699,7 +699,7 @@ pub(crate) mod tests {
             "bind":"127.0.0.1:9080", "secretEnv":"PATH"});
         doc["routes"][0]["transport"] = json!("github");
         doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
-        doc["routes"][0]["conversation"] = json!({"kind":["thread"],
+        doc["routes"][0]["conversation"] = json!({"kind":["channel"],
             "container":"owner", "ids":["owner.repo"]});
         doc["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
         let resolved = crate::tests::load(directory.path(), &doc)

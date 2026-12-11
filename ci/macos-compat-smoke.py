@@ -249,7 +249,7 @@ exec {shlex.quote(str(gateway))} --worker-threads 2 --blocking-threads 8 \\
             "memory": {"mode": "oneShot"},
         }, {
             "transport": "review-slack",
-            "conversation": {"kind": ["channel", "thread"], "container": "t0123abc", "ids": ["c0123abc", "cdenied"]},
+            "conversation": {"kind": "any", "container": "t0123abc", "ids": ["c0123abc", "cdenied"]},
             "agent": "smoke", "model": "stub",
             "limits": {"maxSteps": 4, "maxCapabilityCalls": 1, "maxDurationMs": 30000},
             "memory": {"mode": "oneShot"},

@@ -6343,7 +6343,7 @@ mod driver_tests {
         let generation = slack_generation(
             directory.path(),
             json!([{"transport": "scientist-slack",
-                "conversation": {"kind": ["groupDirectMessage", "thread"]},
+                "conversation": {"kind": ["groupDirectMessage", "channel"]},
                 "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
         )
         .await;

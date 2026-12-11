@@ -10,8 +10,8 @@ use super::{
     ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
     ConversationMatchProblem, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, FrameLimits,
     InvocationOutcome, InvocationRequest, InvocationResult, PROTOCOL_VERSION, ProtocolError,
-    ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, TraceParent,
-    TraceParentError, Trigger, read_frame, write_frame,
+    ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, RouteKind,
+    TraceParent, TraceParentError, Trigger, read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -1392,10 +1392,9 @@ fn the_api_channel_is_the_thread_only_where_a_thread_is_a_channel() {
 fn a_conversation_selector_reports_every_problem_at_once() {
     let fauxlack = ConversationMatch {
         kind: ConversationKindMatch::Kinds(vec![
-            ConversationKind::DirectMessage,
-            ConversationKind::GroupDirectMessage,
-            ConversationKind::Channel,
-            ConversationKind::Thread,
+            RouteKind::DirectMessage,
+            RouteKind::GroupDirectMessage,
+            RouteKind::Channel,
         ]),
         container: Some("acme".into()),
         ids: Some(vec!["cteam".into()]),
@@ -1420,9 +1419,9 @@ fn a_conversation_selector_reports_every_problem_at_once() {
     );
     let bad = ConversationMatch {
         kind: ConversationKindMatch::Kinds(vec![
-            ConversationKind::Channel,
-            ConversationKind::Channel,
-            ConversationKind::GroupDirectMessage,
+            RouteKind::Channel,
+            RouteKind::Channel,
+            RouteKind::GroupDirectMessage,
         ]),
         container: Some("nine hundred".to_owned()),
         ids: Some(vec!["123:456".to_owned(), "00123".to_owned()]),
@@ -1432,10 +1431,10 @@ fn a_conversation_selector_reports_every_problem_at_once() {
         problems,
         vec![
             ConversationMatchProblem::DuplicateKind {
-                kind: ConversationKind::Channel
+                kind: RouteKind::Channel
             },
             ConversationMatchProblem::ImpossibleKind {
-                kind: ConversationKind::GroupDirectMessage,
+                kind: RouteKind::GroupDirectMessage,
                 transport: ChatTransportKind::Discord,
             },
             ConversationMatchProblem::NonCanonicalContainer {
@@ -1452,7 +1451,7 @@ fn a_conversation_selector_reports_every_problem_at_once() {
     assert!(
         problems[3]
             .to_string()
-            .contains("selectors name the parent conversation")
+            .contains("a selector names the parent conversation, which carries its threads")
     );
 
     assert_eq!(
@@ -1502,12 +1501,9 @@ fn a_conversation_selector_reports_every_problem_at_once() {
 }
 
 #[test]
-fn a_selector_matches_kind_container_and_id_but_never_a_thread() {
+fn a_selector_matches_kind_container_and_id_and_a_channel_carries_its_threads() {
     let fauxlack = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![
-            ConversationKind::Channel,
-            ConversationKind::Thread,
-        ]),
+        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
         container: Some("acme".into()),
         ids: Some(vec!["cteam".into()]),
     };
@@ -1524,10 +1520,7 @@ fn a_selector_matches_kind_container_and_id_but_never_a_thread() {
         Some("m1")
     )));
     let selector = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![
-            ConversationKind::Channel,
-            ConversationKind::Thread,
-        ]),
+        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
         container: Some("999".to_owned()),
         ids: Some(vec!["123".to_owned()]),
     };
@@ -1563,16 +1556,19 @@ fn a_selector_matches_kind_container_and_id_but_never_a_thread() {
     )));
 
     let channels_only = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![ConversationKind::Channel]),
+        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
         container: None,
         ids: None,
     };
-    assert!(!channels_only.matches(&conversation(
-        ConversationKind::Thread,
-        Some("999"),
-        "123",
-        Some("456")
-    )));
+    assert!(
+        channels_only.matches(&conversation(
+            ConversationKind::Thread,
+            Some("999"),
+            "123",
+            Some("456")
+        )),
+        "a channel route carries the channel's threads"
+    );
 }
 
 #[test]

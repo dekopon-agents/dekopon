@@ -23,7 +23,7 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
     doc["routes"][0]["transport"] = json!("github");
     doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
     doc["routes"][0]["conversation"] =
-        json!({"kind":["thread"], "container":"owner", "ids":["owner.repo"]});
+        json!({"kind":["channel"], "container":"owner", "ids":["owner.repo"]});
     doc["routes"][0]["githubEvents"] = json!(["workflow_run"]);
     let mut second = doc["routes"][0].clone();
     second["conversation"]["ids"] = json!(["owner.other"]);

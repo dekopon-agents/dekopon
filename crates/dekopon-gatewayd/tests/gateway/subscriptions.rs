@@ -63,7 +63,7 @@ permit(principal == Dekopon::Principal::"team", action == Dekopon::Action::"gh.p
         config["transports"].as_array_mut().unwrap().push(
             json!({"name":"github","kind":"githubWebhook","bind":self.address,"secretEnv":"PATH"}),
         );
-        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":AGENT,"githubEvents":["pull_request"],"conversation":{"kind":["thread"],"container":"acme","ids":["acme.widget","acme.unmapped"]},"memory":{"mode":"oneShot"}}));
+        config["routes"].as_array_mut().unwrap().push(json!({"transport":"github","agent":AGENT,"githubEvents":["pull_request"],"conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.unmapped"]},"memory":{"mode":"oneShot"}}));
     }
 }
 

@@ -90,7 +90,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     config["broker"]["serverUid"] = json!(crate::current_uid());
     config["routes"][0]["conversation"]["kind"] = json!(["directMessage", "groupDirectMessage"]);
     let mut channel_route = config["routes"][0].clone();
-    channel_route["conversation"]["kind"] = json!(["channel", "thread"]);
+    channel_route["conversation"]["kind"] = json!(["channel"]);
     config["routes"].as_array_mut().unwrap().push(channel_route);
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();

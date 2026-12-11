@@ -13,7 +13,7 @@ use dekopon_agent::prompt::HistoryLimits;
 use dekopon_broker_protocol::{
     BrokerClient, BrokerSocketDiscovery, ChatTransportKind, ClientError, ConversationKind,
     ConversationKindMatch, ConversationMatch, ConversationMatchProblem, DEFAULT_IO_TIMEOUT,
-    DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError, ResolvedBrokerSocket,
+    DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError, ResolvedBrokerSocket, RouteKind,
 };
 use dekopon_config::{Projection, ProjectionError};
 use dekopon_core::{
@@ -1658,6 +1658,7 @@ async fn load_directory(
         );
     };
     let mut parsed = Vec::with_capacity(paths.len());
+    let mut sources = Vec::with_capacity(paths.len());
     let mut defined = BTreeMap::<String, PathBuf>::new();
     let mut referenced = Vec::<(PathBuf, String)>::new();
     let mut model_files = BTreeMap::<String, PathBuf>::new();
@@ -1679,6 +1680,7 @@ async fn load_directory(
         for model in names_under(&mapping, "models", "name") {
             model_files.insert(model, path.clone());
         }
+        sources.push((path.clone(), bytes));
         parsed.push((path, mapping));
     }
     let stray = referenced
@@ -1699,10 +1701,12 @@ async fn load_directory(
     {
         Ok(config) => config,
         Err(source) => {
-            refusals.push(ConfigError::Decode {
-                path: Some(directory),
-                source,
-            });
+            refusals.push(
+                locate_route_refusal(&sources).unwrap_or(ConfigError::Decode {
+                    path: Some(directory),
+                    source,
+                }),
+            );
             return (None, refusals);
         }
     };
@@ -1723,6 +1727,23 @@ async fn load_directory(
             (None, refusals)
         }
     }
+}
+
+// A merged mapping decodes without positions, so a route refusal is re-read from its own fragment.
+fn locate_route_refusal(sources: &[(PathBuf, Vec<u8>)]) -> Option<ConfigError> {
+    #[derive(Deserialize)]
+    struct FragmentRoutes {
+        #[serde(default, rename = "routes")]
+        _routes: Vec<RouteConfig>,
+    }
+    sources.iter().find_map(|(path, bytes)| {
+        serde_yaml::from_slice::<FragmentRoutes>(bytes)
+            .err()
+            .map(|source| ConfigError::Decode {
+                path: Some(path.clone()),
+                source,
+            })
+    })
 }
 
 fn decode(document: &[u8]) -> Result<GatewaydConfig, ConfigError> {
@@ -2894,14 +2915,7 @@ fn resolve_with_service(
         }
         let mut indicators = BTreeMap::new();
         if let Some(transport) = transports.iter().find(|t| t.name() == route.transport) {
-            for kind in [
-                ConversationKind::DirectMessage,
-                ConversationKind::GroupDirectMessage,
-                ConversationKind::Channel,
-                ConversationKind::Thread,
-            ]
-            .into_iter()
-            .filter(|kind| {
+            for kind in ConversationKind::ALL.into_iter().filter(|kind| {
                 transport.chat_kind().produces(*kind) && conversation.kind.contains(*kind)
             }) {
                 let resolved = resolve_liveness(
@@ -2931,8 +2945,7 @@ fn resolve_with_service(
             });
             if !slack
                 || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
-                    if kinds.contains(&ConversationKind::Channel)
-                        && kinds.iter().all(|kind| matches!(kind, ConversationKind::Channel | ConversationKind::Thread)))
+                    if kinds.as_slice() == [RouteKind::Channel])
             {
                 problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
@@ -2955,8 +2968,8 @@ fn resolve_with_service(
             matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
                 || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
         });
-        let direct_message_only = conversation.kind
-            == ConversationKindMatch::Kinds(vec![ConversationKind::DirectMessage]);
+        let direct_message_only =
+            conversation.kind == ConversationKindMatch::Kinds(vec![RouteKind::DirectMessage]);
         if route.subjects.is_some() && !direct_message_only {
             problems.push(ConfigProblem::SubjectsOnNonDmRoute { route: index });
         }
@@ -3842,7 +3855,7 @@ pub enum ConfigProblem {
         placeholder: String,
     },
     #[error(
-        "routes[{route}]: trigger requires a Slack route that matches top-level channel messages"
+        "routes[{route}]: trigger requires a Slack route with `kind: [channel]`, whose top-level posts it fires on"
     )]
     UnsupportedMessageTriggerRoute { route: usize },
     #[error("routes[{route}]: invalid trigger.match: {reason}")]
@@ -4419,6 +4432,68 @@ routes:
     }
 
     #[tokio::test]
+    async fn a_route_naming_thread_fails_load_where_it_stands_and_names_the_parent_kind() {
+        let document = stranger_document("", "")
+            .replace("kind: [directMessage]", "kind: [directMessage, thread]");
+        let [(file, file_errors), (directory, directory_errors)] =
+            load_stranger_document(&document).await;
+        assert!(file.is_none() && directory.is_none());
+        for (errors, file) in [
+            (&file_errors, "gateway.yaml"),
+            (&directory_errors, "fragments/gateway.yaml"),
+        ] {
+            assert!(
+                matches!(errors.as_slice(), [ConfigError::Decode { path: Some(path), .. }]
+                    if path.ends_with(file)),
+                "{errors:?}"
+            );
+        }
+        for error in file_errors.iter().chain(&directory_errors) {
+            let chain = dekopon_core::error_chain(error);
+            assert!(chain.contains("routes[0].conversation.kind[1]"), "{chain}");
+            assert!(
+                chain.contains("a thread routes as its parent conversation, so write `channel`"),
+                "{chain}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_channel_route_resolves_the_thread_overlay_for_its_threads() {
+        use super::StrangerReply;
+        use dekopon_broker_protocol::ConversationKind;
+        let config = resolved(
+            "transports:
+  - name: slack
+    kind: slackSocketMode
+    appTokenEnv: A
+    botTokenEnv: B
+    experience: agent
+    indicators:
+      conversations: { thread: { strangers: silent } }
+routes:
+  - transport: slack
+    conversation: { kind: [channel] }
+    agent: reviewer
+",
+        )
+        .unwrap();
+        let indicators = &config.routes[0].indicators;
+        assert_eq!(
+            indicators.keys().copied().collect::<Vec<_>>(),
+            [ConversationKind::Channel, ConversationKind::Thread]
+        );
+        assert_eq!(
+            indicators[&ConversationKind::Thread].strangers,
+            StrangerReply::Silent
+        );
+        assert_eq!(
+            indicators[&ConversationKind::Channel].strangers,
+            StrangerReply::default()
+        );
+    }
+
+    #[tokio::test]
     async fn an_unknown_or_blank_stranger_setting_is_refused() {
         for layer in [(true, false), (false, true)] {
             let pick = |text: &'static str, on: bool| if on { text } else { "" };
@@ -4960,7 +5035,7 @@ routes:
 
     #[test]
     fn repeated_indicator_errors_name_the_route_once_per_field() {
-        let error = resolved("transports:\n  - name: slack\n    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n    experience: agent\nroutes:\n  - transport: slack\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    indicators: { keepAlive: { everySeconds: 0 }, templates: { working: '{word}' } }\n").unwrap_err();
+        let error = resolved("transports:\n  - name: slack\n    kind: slackSocketMode\n    appTokenEnv: A\n    botTokenEnv: B\n    experience: agent\nroutes:\n  - transport: slack\n    conversation: { kind: [channel] }\n    agent: reviewer\n    indicators: { keepAlive: { everySeconds: 0 }, templates: { working: '{word}' } }\n").unwrap_err();
         let ConfigError::Invalid { problems, .. } = error else {
             panic!("semantic errors")
         };
@@ -4989,7 +5064,7 @@ routes:
     #[test]
     fn message_trigger_compiles_without_follow_and_rejects_invalid_patterns() {
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
         let config = resolved(&format!("{slack}{route}")).unwrap();
         let trigger = config.routes[0].trigger.as_ref().unwrap();
         assert!(trigger.pattern.is_match("please review-me"));
@@ -5065,7 +5140,7 @@ routes:
     fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
         let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
         let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel, thread] }\n    agent: reviewer\n";
+        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n";
         assert!(
             resolved(&format!("{journal}{discord}{route}"))
                 .unwrap()
@@ -5663,7 +5738,7 @@ routes:
              \x20   conversation: { kind: [directMessage] }\n\
              \x20   agent: reviewer\n\
              \x20 - transport: dev\n\
-             \x20   conversation: { kind: [channel, thread] }\n\
+             \x20   conversation: { kind: [channel] }\n\
              \x20   agent: reviewer\n\
              \x20   inspectAgentConfig: true\n";
         let config = super::decode(format!("{PREAMBLE}{document}").as_bytes())
@@ -5687,7 +5762,7 @@ routes:
              \x20   agent: reviewer\n\
              \x20   limits: { scriptTimeoutMs: 0 }\n\
              \x20 - transport: dev\n\
-             \x20   conversation: { kind: [channel, thread] }\n\
+             \x20   conversation: { kind: [channel] }\n\
              \x20   agent: other-reviewer\n\
              \x20   limits: { scriptTimeoutMs: 300000, maxDurationMs: 120000 }\n",
         )

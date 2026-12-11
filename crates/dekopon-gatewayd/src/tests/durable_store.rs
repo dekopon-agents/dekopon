@@ -1697,7 +1697,7 @@ async fn restored_ownership_follows_the_recall_policy_of_its_conversations_route
         }
         let mut input = document(directory.path());
         input["transports"][0] = json!({"name": "dev", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        input["routes"][0]["conversation"] = json!({"kind": ["thread"]});
+        input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
         input["routes"][0]["memory"] = memory;
         input["sessions"] = json!({
             "durable": {"path": path},

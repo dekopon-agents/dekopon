@@ -26,7 +26,7 @@ async fn github(events: Value) -> GithubTransport {
         "bind":"127.0.0.1:9080", "secretEnv":"PATH"});
     doc["routes"][0]["transport"] = json!("github");
     doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    doc["routes"][0]["conversation"] = json!({"kind":["thread"],
+    doc["routes"][0]["conversation"] = json!({"kind":["channel"],
         "container":"owner", "ids":["owner.repo"]});
     doc["routes"][0]["githubEvents"] = events;
     let resolved = crate::tests::load(directory.path(), &doc)

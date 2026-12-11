@@ -2,7 +2,7 @@ use super::*;
 use crate::config::MemoryLevel;
 use crate::memory::journal::{JournalMemoryTools, records::Audience, tools::Admission};
 use dekopon_agent::memory_tools::{MemoryTools as _, Target};
-use dekopon_broker_protocol::SessionRefusal;
+use dekopon_broker_protocol::{RouteKind, SessionRefusal};
 use dekopon_test_support::LoopbackServer;
 
 #[derive(Default)]
@@ -56,8 +56,7 @@ fn room_route() -> crate::routes::BoundRoute {
             ..window()
         },
     );
-    route.conversation.kind =
-        ConversationKindMatch::Kinds(vec![ConversationKind::GroupDirectMessage]);
+    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::GroupDirectMessage]);
     route
 }
 
@@ -547,7 +546,7 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
     let mut route = room_route();
     route.memory_knobs.as_mut().unwrap().journal_projection = mode;
     route.follow = true;
-    route.conversation.kind = ConversationKindMatch::Kinds(vec![ConversationKind::Thread]);
+    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
     let driver = Arc::new(RoomDriver::default());
     for (sender, id, root) in [
         ("u1", "1700000000.000001", "1700000000.000001"),
@@ -2350,7 +2349,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     let directory = temporary();
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!("scientist-slack");
-    doc["routes"][0]["conversation"] = json!({"kind": ["thread"]});
+    doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
     doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
     doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
@@ -2649,7 +2648,7 @@ async fn another_speaker_in_a_timed_out_private_thread_hits_the_seal() {
         let mut runner =
             journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
         let mut route = room_route();
-        route.conversation.kind = ConversationKindMatch::Kinds(vec![ConversationKind::Thread]);
+        route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
         route.max_duration = Some(Duration::from_secs(30));
         let root = "1700000000.000001";
         let in_thread = |user: &str, id: &str, followed: bool| {

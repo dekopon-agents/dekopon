@@ -52,7 +52,7 @@ permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"htt
 pub(super) fn configure_gateway(config: &mut Value, servers: &[String]) {
     config["transports"] = Value::Array(servers.iter().map(|server| json!({"name": format!("{server}-chat"), "kind": "fauxlack", "server": server, "bot": "udekopon", "indicators": {"mode": "native", "progress": "message"}})).collect());
     config["routes"] = Value::Array(servers.iter().flat_map(|server| [
-        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["channel", "thread"], "container": server, "ids": ["cteam", "crandom"]}, "memory": {"mode": "oneShot"}}),
+        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["channel"], "container": server, "ids": ["cteam", "crandom"]}, "memory": {"mode": "oneShot"}}),
         json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["directMessage"]}, "memory": {"mode": "oneShot"}}),
     ]).collect());
 }
