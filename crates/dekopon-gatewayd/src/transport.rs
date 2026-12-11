@@ -684,6 +684,11 @@ pub(crate) trait SteerAck: Send + Sync {
 }
 
 #[async_trait]
+pub(crate) trait KeptMark: Send + Sync {
+    async fn kept(&self, target: &LivenessTarget) -> Result<(), TransportError>;
+}
+
+#[async_trait]
 pub(crate) trait CancelButton: Send + Sync {
     async fn ack(&self, press: &CancelPress) -> Result<(), TransportError>;
 }
@@ -724,6 +729,10 @@ pub(crate) trait ChatDriver: Send + Sync {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
+        None
+    }
+
+    fn kept_mark(&self) -> Option<&dyn KeptMark> {
         None
     }
 

@@ -123,7 +123,7 @@ pub(super) async fn record_context(
         runner,
         route,
         room,
-        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
+        "[gateway: this Slack message arrived while you were busy and was kept as context; it is unanswered unless this turn answers it]\n",
         None,
     )
     .await

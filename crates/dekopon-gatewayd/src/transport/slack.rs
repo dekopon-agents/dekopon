@@ -30,7 +30,7 @@ use crate::{
     progress::ProgressText,
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatHistory,
-        ChatTransport, GroupMove, InboundMessage, InboundReaction, LivenessTarget,
+        ChatTransport, GroupMove, InboundMessage, InboundReaction, KeptMark, LivenessTarget,
         MAX_INBOUND_TEXT_BYTES, MessageId, MessageRef, NativeStatus, OutboundReply, PastMessage,
         ProgressLimits, ProgressMessage, ReplyTarget, SeenIds, Status, StatusText, SteerAck,
         ThreadClaim, ThreadContinuation, ThreadOwnership, TransportError, TransportEvent,
@@ -48,6 +48,8 @@ const SLACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
+const SEEN_REACTION: &str = "eyes";
+const KEPT_REACTION: &str = "inbox_tray";
 const PROGRESS_MAX_CHARS: usize = 4_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
@@ -1348,6 +1350,12 @@ impl ChatDriver for SlackReplier {
             .then_some(self as &dyn SteerAck)
     }
 
+    fn kept_mark(&self) -> Option<&dyn KeptMark> {
+        self.reaction_available
+            .load(Ordering::Acquire)
+            .then_some(self as &dyn KeptMark)
+    }
+
     fn cancel_button(&self) -> Option<&dyn CancelButton> {
         (self.experience == SlackExperience::Classic).then_some(self as &dyn CancelButton)
     }
@@ -1759,30 +1767,14 @@ impl InboundReaction for SlackReplier {
 #[async_trait]
 impl SteerAck for SlackReplier {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
-        let LivenessTarget::Slack {
-            channel_id,
-            message_ts,
-            ..
-        } = target
-        else {
-            return Err(TransportError::Response);
-        };
-        if !self.reaction_available.load(Ordering::Acquire) {
-            return Err(TransportError::Service {
-                code: "missing_scope".to_owned(),
-            });
-        }
-        match self
-            .set_reaction(channel_id, message_ts, "reactions.add", "eyes")
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
-            Err(error) => {
-                self.reaction_failed(&error);
-                Err(error)
-            }
-        }
+        self.mark(target, SEEN_REACTION).await
+    }
+}
+
+#[async_trait]
+impl KeptMark for SlackReplier {
+    async fn kept(&self, target: &LivenessTarget) -> Result<(), TransportError> {
+        self.mark(target, KEPT_REACTION).await
     }
 }
 
@@ -2201,6 +2193,33 @@ impl SlackReplier {
         self.liveness_call("agents.sessions.setStatus", &body)
             .await
             .map(|_| ())
+    }
+
+    async fn mark(&self, target: &LivenessTarget, name: &str) -> Result<(), TransportError> {
+        let LivenessTarget::Slack {
+            channel_id,
+            message_ts,
+            ..
+        } = target
+        else {
+            return Err(TransportError::Response);
+        };
+        if !self.reaction_available.load(Ordering::Acquire) {
+            return Err(TransportError::Service {
+                code: "missing_scope".to_owned(),
+            });
+        }
+        match self
+            .set_reaction(channel_id, message_ts, "reactions.add", name)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(TransportError::Service { code }) if code == "already_reacted" => Ok(()),
+            Err(error) => {
+                self.reaction_failed(&error);
+                Err(error)
+            }
+        }
     }
 
     fn reaction_failed(&self, error: &TransportError) {
@@ -3362,8 +3381,9 @@ mod driver_tests {
         progress::{ProgressDetail, ProgressText, Templates},
         transport::{
             AckToken, CancelButton, CancelPress, ChatDriver, ChatHistory as _, InboundReaction,
-            LivenessTarget, MessageRef, NativeStatus, OutboundReply, ProgressMessage, Status,
-            StatusText, SteerAck, TransportError, TransportEvent, credential_client, receive_span,
+            KeptMark, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ProgressMessage,
+            Status, StatusText, SteerAck, TransportError, TransportEvent, credential_client,
+            receive_span,
         },
     };
 
@@ -3757,6 +3777,26 @@ mod driver_tests {
             mock.body("/api/reactions.add"),
             json!({
                 "channel": CHANNEL, "timestamp": INBOUND_TS, "name": "eyes"
+            })
+        );
+        assert_eq!(mock.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_kept_mark_is_its_own_reaction_and_not_removed_as_progress() {
+        let mock = spawn_slack_mock(accepting);
+        let replier = replier(&mock.base, SlackExperience::Agent);
+        assert!(ChatDriver::kept_mark(&replier).is_some());
+        KeptMark::kept(&replier, &target())
+            .await
+            .expect("inbox tray accepted");
+        InboundReaction::set(&replier, &target(), false)
+            .await
+            .expect("untracked inbox tray stays");
+        assert_eq!(
+            mock.body("/api/reactions.add"),
+            json!({
+                "channel": CHANNEL, "timestamp": INBOUND_TS, "name": "inbox_tray"
             })
         );
         assert_eq!(mock.calls().len(), 1);

@@ -99,11 +99,11 @@ conversation's one history, so one participant's earlier prompt and answer repla
 person who wants a private history DMs the agent. It is never cross-agent or cross-conversation
 memory.
 
-`level` decides how a journal-recall Slack group DM splits that history. `thread`, the default,
-keeps one history per thread; a top-level post starts its own. `channel` shares one recall window
-across the group DM's threads, so one thread's turn can shift what every other thread's next request
-recalls and make that prefix ineligible for the provider's prompt cache. Other threads already keep
-one history each, and a `kind: [directMessage]` route refuses `level: channel` at load.
+`level` decides how a journal-recall Slack group DM splits that history and its queue. `thread`,
+the default, keeps one history per thread and runs one turn at a time per thread; a top-level post
+starts its own. `channel` shares one recall window and one queue across the group DM's threads, so
+one thread's turn shifts every other thread's recall and prompt-cache prefix. Other threads already
+keep one history each, and a `kind: [directMessage]` route refuses `level: channel` at load.
 
 ## Durable memory
 

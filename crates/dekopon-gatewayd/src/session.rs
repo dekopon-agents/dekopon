@@ -116,8 +116,21 @@ const SESSION_COMPLETING: u8 = 2;
 
 type AdmissionKey = (String, String);
 
-fn admission_key(message: &InboundMessage) -> AdmissionKey {
-    let scope = if message.is_slack_group_dm() {
+fn admission_key(route: &BoundRoute, message: &InboundMessage) -> AdmissionKey {
+    let per_thread = match route.memory.window().map(|window| window.level) {
+        Some(MemoryLevel::Thread) => message.conversation.thread.is_some(),
+        Some(MemoryLevel::Channel) | None => false,
+    };
+    if message.is_slack_group_dm() && !per_thread {
+        room_admission_key(message)
+    } else {
+        (message.transport.clone(), message.conversation.key())
+    }
+}
+
+fn room_admission_key(message: &InboundMessage) -> AdmissionKey {
+    (
+        message.transport.clone(),
         crate::transport::slack::group_scope(
             message
                 .conversation
@@ -125,11 +138,8 @@ fn admission_key(message: &InboundMessage) -> AdmissionKey {
                 .as_deref()
                 .unwrap_or_default(),
             &message.conversation.id,
-        )
-    } else {
-        message.conversation.key()
-    };
-    (message.transport.clone(), scope)
+        ),
+    )
 }
 
 pub(crate) type SharedModel = Arc<dyn ChatModel + Send + Sync>;
@@ -654,6 +664,26 @@ pub(crate) struct FollowUp {
     pub receipts: Dispositions,
 }
 
+impl FollowUp {
+    fn route_lost(mut self) {
+        for receipt in receipts_or_arrival(&self.receipts.spans, &self.message) {
+            crate::collection::disposition(receipt, MessageOutcome::RouteLost.label());
+        }
+        self.receipts.spans.clear();
+    }
+}
+
+fn receipts_or_arrival<'a>(
+    receipts: &'a [tracing::Span],
+    message: &'a InboundMessage,
+) -> &'a [tracing::Span] {
+    if receipts.is_empty() {
+        std::slice::from_ref(&message.receive_span)
+    } else {
+        receipts
+    }
+}
+
 pub(crate) enum Admit {
     Admitted(SessionAdmission, InboundMessage, Dispositions),
     Steered(Dispositions),
@@ -798,7 +828,7 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
-        let key = admission_key(&message);
+        let key = admission_key(route, &message);
         let mut entries = self.in_flight.lock();
         if let Some(holder) = entries.get_mut(&key) {
             let Holder::Session(running) = holder else {
@@ -954,7 +984,13 @@ impl SessionGate {
             | MessageId::Follow(..) => return Err(late),
         };
         let mut entries = self.in_flight.lock();
-        let Some(Holder::Session(running)) = entries.get_mut(&admission_key(&late)) else {
+        let thread = (late.transport.clone(), late.conversation.key());
+        let key = if late.is_slack_group_dm() && !entries.contains_key(&thread) {
+            room_admission_key(&late)
+        } else {
+            thread
+        };
+        let Some(Holder::Session(running)) = entries.get_mut(&key) else {
             return Err(late);
         };
         let matches_late = |message: &InboundMessage| {
@@ -1124,9 +1160,10 @@ impl Running {
                 || followup.message.subject.name().canonical() != request.subject
                 || followup.message.conversation.key() != request.conversation_id;
             if !keep {
-                for receipt in followup.receipts.spans.drain(..) {
-                    crate::collection::disposition(&receipt, "stopped");
+                for receipt in receipts_or_arrival(&followup.receipts.spans, &followup.message) {
+                    crate::collection::disposition(receipt, "stopped");
                 }
+                followup.receipts.spans.clear();
             }
             keep
         });
@@ -1202,10 +1239,43 @@ enum TurnWork {
 }
 
 struct TurnStart {
+    key: AdmissionKey,
     cancellation: SessionCancellation,
     admission: TurnAdmission,
     work: TurnWork,
     calls: Option<TurnCalls>,
+    kept: KeptMarks,
+}
+
+// A message kept as context is marked once, when the turn that carries it starts or when the queue
+// moves on without one.
+#[derive(Clone, Default)]
+struct KeptMarks(Arc<Mutex<Vec<crate::transport::LivenessTarget>>>);
+
+impl KeptMarks {
+    fn keep(&self, route: &BoundRoute, message: &InboundMessage) {
+        if route
+            .indicators
+            .get(&message.conversation.kind)
+            .is_some_and(|resolved| resolved.settings.mode == crate::config::LivenessMode::Native)
+            && let Some(target) = &message.liveness
+        {
+            self.0.lock().push(target.clone());
+        }
+    }
+
+    async fn mark(&self, driver: &dyn ChatDriver, route: &BoundRoute) {
+        let targets = std::mem::take(&mut *self.0.lock());
+        let Some(mark) = driver.kept_mark().filter(|_| !targets.is_empty()) else {
+            return;
+        };
+        futures_util::future::join_all(targets.iter().map(|target| async move {
+            if let Err(error) = crate::progress::bounded(mark.kept(target)).await {
+                tracing::debug!(event = "gateway_kept_mark_failed", transport = %route.transport, error = %error, "gateway.kept.mark.failed");
+            }
+        }))
+        .await;
+    }
 }
 
 pub(crate) struct Serving {
@@ -1296,7 +1366,7 @@ impl SessionAdmission {
             let mut found = None;
             while let Some(mut next) = running.follow_ups.pop_front() {
                 let Some((route, evidence)) = resolve(&next.message, &next.route) else {
-                    next.receipts.finish(MessageOutcome::RouteLost);
+                    next.route_lost();
                     continue;
                 };
                 let eligible = match &next.message.message_id {
@@ -1305,7 +1375,7 @@ impl SessionAdmission {
                     MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
                 };
                 if !eligible {
-                    next.receipts.finish(MessageOutcome::RouteLost);
+                    next.route_lost();
                     continue;
                 }
                 if !independent_follow_thread(&route, &next.message) && folds_in(&next.message) {
@@ -2152,7 +2222,8 @@ pub(crate) fn run_session_serving(
     let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, ticket));
     async move {
         let mut held_by = dekopon_telemetry::span_trace_context(&span);
-        let mut admission = execute(&runner, &route, admitting, &driver, &serving)
+        let kept = KeptMarks::default();
+        let mut admission = execute(&runner, &route, admitting, &driver, (&serving, &kept))
             .instrument(span)
             .await;
         while let Some(resolved) =
@@ -2175,12 +2246,13 @@ pub(crate) fn run_session_serving(
                     followup.message,
                     &driver,
                     followup.receipts,
-                    (next, &serving),
+                    (next, &serving, &kept),
                 )
                 .instrument(span)
                 .await,
             );
         }
+        kept.mark(driver.as_ref(), &route).await;
         drop(route);
         runner.models.retire();
     }
@@ -2190,7 +2262,7 @@ struct Admitting {
     admitted: Admit,
     liveness: Option<crate::transport::LivenessTarget>,
     message_kind: dekopon_broker_protocol::ConversationKind,
-    is_unattended: bool,
+    acknowledges_queue: bool,
     notice: Option<crate::jobs::Notice>,
 }
 
@@ -2206,12 +2278,10 @@ fn admit(
     }
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
-    let is_unattended = match message.message_id {
-        MessageId::Native(_) => false,
-        MessageId::Github(_)
-        | MessageId::Wake { .. }
-        | MessageId::Job { .. }
-        | MessageId::Follow(..) => true,
+    let acknowledges_queue = match message.message_id {
+        MessageId::Native(_) => true,
+        MessageId::Follow(..) => message.is_slack_group_dm(),
+        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
     };
     let notice = crate::jobs::Notice::of(&message);
     let admitted = runner.gate.admit(route, message, receipts);
@@ -2228,7 +2298,7 @@ fn admit(
         admitted,
         liveness,
         message_kind,
-        is_unattended,
+        acknowledges_queue,
         notice,
     }
 }
@@ -2240,11 +2310,11 @@ async fn execute(
         admitted,
         liveness,
         message_kind,
-        is_unattended,
+        acknowledges_queue,
         notice,
     }: Admitting,
     driver: &Arc<dyn ChatDriver>,
-    serving: &Serving,
+    (serving, kept): (&Serving, &KeptMarks),
 ) -> Option<SessionAdmission> {
     match admitted {
         Admit::Admitted(admission, message, receipts) => {
@@ -2258,7 +2328,7 @@ async fn execute(
                     message,
                     driver,
                     receipts,
-                    (admission, serving),
+                    (admission, serving, kept),
                 )
                 .await,
             )
@@ -2277,7 +2347,7 @@ async fn execute(
                 notice.record("queued");
             }
             tracing::Span::current().record("outcome", MessageOutcome::Queued.label());
-            if !is_unattended {
+            if acknowledges_queue {
                 acknowledge_steer(driver.as_ref(), liveness.as_ref(), route, message_kind).await;
             }
             None
@@ -2334,7 +2404,7 @@ async fn run_admitted(
     mut message: InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     mut receipts: Dispositions,
-    (admission, serving): (SessionAdmission, &Serving),
+    (admission, serving, kept): (SessionAdmission, &Serving, &KeptMarks),
 ) -> SessionAdmission {
     if let MessageId::Github(batch) = &message.message_id {
         message.text = batch.note();
@@ -2352,10 +2422,12 @@ async fn run_admitted(
         &message,
         driver,
         TurnStart {
+            key: admission.key.clone(),
             cancellation,
             admission: admission.kind,
             work: admission.work,
             calls: serving.calls.clone(),
+            kept: kept.clone(),
         },
     )
     .instrument(tracing::info_span!(
@@ -2384,6 +2456,11 @@ async fn run_admitted(
         .settle(crate::wake::DeliveryDisposition::Handled)
         .await;
     receipts.finish(outcome);
+    if outcome == MessageOutcome::ContextOnly {
+        kept.keep(route, &message);
+    } else {
+        kept.mark(driver.as_ref(), route).await;
+    }
     crate::memory::generation::drain(runner, deferred).await;
     admission
 }
@@ -2597,12 +2674,11 @@ async fn session(
     start: TurnStart,
 ) -> Ended {
     let cancellation = start.cancellation.clone();
+    let key = start.key.clone();
     runner.assets.finish_publications().await;
     let mut publication = None;
     let ended = session_turn(runner, route, message, driver, start, &mut publication).await;
-    runner
-        .gate
-        .resolve_mapping(&admission_key(message), &cancellation, false);
+    runner.gate.resolve_mapping(&key, &cancellation, false);
     drop(publication);
     runner.assets.finish_publications().await;
     ended
@@ -2632,10 +2708,12 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        key: gate_key,
         cancellation,
         admission,
         work,
         calls: turn_calls,
+        kept,
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
@@ -2961,13 +3039,14 @@ async fn session_turn(
     {
         return MessageOutcome::ContextOnly.into();
     }
+    kept.mark(driver.as_ref(), route).await;
     let mapped_participants = !room_journal
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
     runner
         .gate
-        .resolve_mapping(&admission_key(message), &cancellation, mapped_participants);
+        .resolve_mapping(&gate_key, &cancellation, mapped_participants);
     let asker_handle = mapped_participants.then_some(participants::Handle::ASKER);
     let asker_join = mapped_participants.then(|| participants::join_line(&leg));
     let granted = space_grants.map_or(granted, |grants| {
@@ -3314,7 +3393,7 @@ async fn session_turn(
     let steers = Arc::new(SessionSteers {
         inventory,
         gate: runner.gate.clone(),
-        key: admission_key(message),
+        key: gate_key.clone(),
         cancellation: cancellation.clone(),
         store: Arc::clone(&runner.assets),
         access: asset_access,
@@ -3575,7 +3654,7 @@ async fn session_turn(
             broker: runner.broker.clone(),
             route: route.clone(),
             gate: runner.gate.clone(),
-            key: admission_key(message),
+            key: gate_key,
             cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: identifiers.clone(),

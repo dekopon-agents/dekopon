@@ -924,7 +924,7 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
     );
     assert_eq!(
         prompt
-            .matches("was kept as context; it did not start a turn")
+            .matches("was kept as context; it is unanswered unless this turn answers it")
             .count(),
         2,
         "{prompt}"
@@ -3122,4 +3122,822 @@ async fn a_room_upload_used_in_its_own_turn_stays_on_disk_for_the_next_participa
         [(1001, PHOTO.to_vec()), (1001, PHOTO.to_vec())]
     );
     assert_eq!(uploads.fetches.load(Ordering::SeqCst), 1);
+}
+
+struct ParkFirstCall {
+    script: ScriptedModel,
+    armed: AtomicBool,
+    parked: tokio::sync::Notify,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ParkFirstCall {
+    fn new(models: &Arc<ModelScript>) -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (unblock, release) = std::sync::mpsc::channel();
+        let parked = Arc::new(Self {
+            script: ScriptedModel(Arc::clone(models)),
+            armed: AtomicBool::new(true),
+            parked: tokio::sync::Notify::new(),
+            release: Mutex::new(release),
+        });
+        (parked, unblock)
+    }
+}
+
+impl ModelFactory for Arc<ParkFirstCall> {
+    fn build_bound(
+        &self,
+        _model: &Arc<ModelConfig>,
+        _runtime: tokio::runtime::Handle,
+        _cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        Ok(Arc::clone(self) as SharedModel)
+    }
+}
+
+impl ChatModel for ParkFirstCall {
+    fn complete(
+        &self,
+        messages: &[ModelMessage],
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.parked.notify_one();
+            self.release
+                .lock()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the parked call is released");
+        }
+        self.script.complete(messages, tools, options, on_event)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fates(Arc<Mutex<FateBook>>);
+
+#[derive(Default)]
+struct FateBook {
+    arrivals: HashMap<tracing::span::Id, String>,
+    messages: HashMap<tracing::span::Id, (String, usize)>,
+    spans: BTreeMap<String, Vec<Vec<String>>>,
+    receipts: BTreeMap<String, Vec<String>>,
+    sequence: Vec<String>,
+}
+
+impl Fates {
+    fn spans(&self, message: &str) -> Vec<Vec<String>> {
+        self.0
+            .lock()
+            .spans
+            .get(message)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn sequence(&self) -> Vec<String> {
+        self.0.lock().sequence.clone()
+    }
+
+    fn receipts(&self, message: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .receipts
+            .get(message)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+struct FieldValue<'a>(&'a str, Option<String>);
+
+impl tracing::field::Visit for FieldValue<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == self.0 {
+            self.1 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == self.0 {
+            self.1 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for Fates
+where
+    S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
+{
+    fn on_new_span(
+        &self,
+        attributes: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut book = self.0.lock();
+        match attributes.metadata().name() {
+            "transport.receive" => {
+                let mut message = FieldValue("message.id", None);
+                attributes.record(&mut message);
+                if let Some(message) = message.1 {
+                    book.arrivals.insert(id.clone(), message);
+                }
+            }
+            "gateway.message" => {
+                let Some(message) = context
+                    .span(id)
+                    .and_then(|span| span.parent())
+                    .and_then(|parent| book.arrivals.get(&parent.id()).cloned())
+                else {
+                    return;
+                };
+                let spans = book.spans.entry(message.clone()).or_default();
+                spans.push(Vec::new());
+                let index = spans.len() - 1;
+                book.sequence.push(format!("open:{message}"));
+                book.messages.insert(id.clone(), (message, index));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut outcome = FieldValue("outcome", None);
+        values.record(&mut outcome);
+        let Some(outcome) = outcome.1 else {
+            return;
+        };
+        let mut book = self.0.lock();
+        if let Some((message, index)) = book.messages.get(id).cloned() {
+            book.sequence.push(format!("{message}:{outcome}"));
+            book.spans.get_mut(&message).unwrap()[index].push(outcome);
+        }
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut name = FieldValue("event", None);
+        event.record(&mut name);
+        if name.1.as_deref() != Some("gateway_input_disposition") {
+            return;
+        }
+        let mut outcome = FieldValue("outcome", None);
+        event.record(&mut outcome);
+        let Some(span) = context.event_span(event) else {
+            return;
+        };
+        let mut book = self.0.lock();
+        if let Some(message) = book.arrivals.get(&span.id()).cloned() {
+            book.receipts
+                .entry(message)
+                .or_default()
+                .push(outcome.1.unwrap_or_default());
+        }
+    }
+
+    fn on_close(&self, id: tracing::span::Id, _context: tracing_subscriber::layer::Context<'_, S>) {
+        let mut book = self.0.lock();
+        book.arrivals.remove(&id);
+        book.messages.remove(&id);
+    }
+}
+
+fn record_fates() -> (Fates, tracing::subscriber::DefaultGuard) {
+    use tracing_subscriber::prelude::*;
+
+    let fates = Fates::default();
+    let guard = tracing_subscriber::registry()
+        .with(fates.clone())
+        .set_default();
+    (fates, guard)
+}
+
+#[derive(Default)]
+struct MarkingDriver(Mutex<Vec<String>>, Option<Fates>);
+
+impl MarkingDriver {
+    fn log(&self) -> Vec<String> {
+        self.0.lock().clone()
+    }
+
+    fn marks(&self, kind: &str) -> Vec<String> {
+        self.log()
+            .into_iter()
+            .filter_map(|entry| entry.strip_prefix(kind).map(str::to_owned))
+            .collect()
+    }
+
+    fn slack_ts(target: &LivenessTarget) -> String {
+        match target {
+            LivenessTarget::Slack { message_ts, .. } => message_ts.clone(),
+            other @ (LivenessTarget::Fauxlack { .. }
+            | LivenessTarget::Discord { .. }
+            | LivenessTarget::Telegram { .. }
+            | LivenessTarget::WhatsApp { .. }
+            | LivenessTarget::Local { .. }) => panic!("unexpected target {other:?}"),
+        }
+    }
+}
+
+#[async_trait]
+impl ChatDriver for MarkingDriver {
+    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
+        RecordingDriver::default().attachments_per_reply()
+    }
+
+    async fn reply(
+        &self,
+        _target: &ReplyTarget,
+        reply: OutboundReply,
+    ) -> Result<(), TransportError> {
+        self.0.lock().push(format!("reply:{}", reply.text));
+        Ok(())
+    }
+
+    fn steer_ack(&self) -> Option<&dyn SteerAck> {
+        Some(self)
+    }
+
+    fn kept_mark(&self) -> Option<&dyn crate::transport::KeptMark> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SteerAck for MarkingDriver {
+    async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError> {
+        self.0
+            .lock()
+            .push(format!("seen:{}", Self::slack_ts(target)));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl crate::transport::KeptMark for MarkingDriver {
+    async fn kept(&self, target: &LivenessTarget) -> Result<(), TransportError> {
+        let mark = format!("kept:{}", Self::slack_ts(target));
+        if let Some(fates) = &self.1 {
+            fates.0.lock().sequence.push(mark.clone());
+        }
+        self.0.lock().push(mark);
+        Ok(())
+    }
+}
+
+fn followed_route(
+    level: MemoryLevel,
+    seen: crate::config::SeenReaction,
+) -> crate::routes::BoundRoute {
+    let mut route = level_route(level);
+    route.follow = true;
+    if let MemoryPolicy::Persistent(window) = &mut route.memory {
+        window.limits.max_turns = 64;
+    }
+    if let Some(knobs) = &mut route.memory_knobs {
+        knobs.hot_turns = std::num::NonZeroUsize::new(64).unwrap();
+    }
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        Arc::new(ResolvedLiveness {
+            settings: crate::config::LivenessSettings {
+                mode: crate::config::LivenessMode::Native,
+                seen,
+                ..Default::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    route
+}
+
+struct FollowedRoom {
+    runner: Arc<SessionRunner>,
+    route: crate::routes::BoundRoute,
+    follow: Arc<crate::follow::FollowTable>,
+    follow_key: String,
+    invitation: u64,
+}
+
+impl FollowedRoom {
+    fn new(
+        broker: ResolvedBroker,
+        models: Arc<dyn ModelFactory>,
+        journal: &Path,
+        route: crate::routes::BoundRoute,
+    ) -> Self {
+        let mut runner = journaled_runner(broker, models, journal);
+        let follow = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            SystemTime::now(),
+        ));
+        Arc::get_mut(&mut runner).unwrap().follow = Some(Arc::clone(&follow));
+        let follow_key = route.follow_key(&room_message("u1", "0", "0", "").conversation);
+        follow
+            .stay_and_write(
+                &follow_key,
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let invitation = follow
+            .ticket(&follow_key, SystemTime::now())
+            .invitation()
+            .unwrap();
+        Self {
+            runner,
+            route,
+            follow,
+            follow_key,
+            invitation,
+        }
+    }
+
+    fn ambient(&self, user: &str, id: &str, root: &str, text: &str, old: bool) -> InboundMessage {
+        let mut msg = room_message(user, id, root, text);
+        msg.addressed = Some(false);
+        msg.assets.clear();
+        msg.message_id = MessageId::Follow(id.into(), self.invitation);
+        msg.receive_span = tracing::info_span!("transport.receive", message.id = id);
+        msg.liveness = Some(LivenessTarget::Slack {
+            channel_id: "GROOM".into(),
+            thread_ts: root.into(),
+            message_ts: id.into(),
+            initiator_user_id: user.into(),
+            conversation_id: msg.conversation.key(),
+        });
+        if old {
+            msg.received_at -= Duration::from_secs(45);
+        }
+        msg
+    }
+
+    fn run(
+        &self,
+        message: InboundMessage,
+        driver: &Arc<impl ChatDriver + 'static>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        use tracing::instrument::WithSubscriber as _;
+        run_session(
+            Arc::clone(&self.runner),
+            self.route.clone(),
+            message,
+            Arc::clone(driver) as Arc<dyn ChatDriver>,
+        )
+        .with_current_subscriber()
+    }
+}
+
+const THREAD_ONE: &str = "1700000000.000001";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_level_group_dm_answers_another_thread_while_a_burst_queues_behind_a_parked_turn()
+{
+    let (fates, _guard) = record_fates();
+    let directory = temporary();
+    let journal = temporary();
+    let mut grants = vec![
+        mapped("alice", "cli-probe.upper"),
+        mapped("bob", "cli-probe.reverse"),
+    ];
+    grants.extend((0..50).map(|_| mapped("alice", "cli-probe.upper")));
+    let (broker, _observed) = stub_broker(directory.path(), grants).await;
+    let models = ModelScript::new([
+        answer("Thread two answer."),
+        answer("Thread one first answer."),
+        answer("Thread one burst answer."),
+    ]);
+    let (parked, unblock) = ParkFirstCall::new(&models);
+    let room = FollowedRoom::new(
+        broker,
+        Arc::new(Arc::clone(&parked)),
+        journal.path(),
+        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
+    );
+    let driver = Arc::new(RoomDriver::default());
+
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn(room.run(first, &driver));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
+
+    let burst: Vec<(String, String)> = (1..=50)
+        .map(|index| {
+            (
+                format!("1700000001.{index:06}"),
+                format!("alice burst #{index:02}"),
+            )
+        })
+        .collect();
+    let other_root = "1700000002.000001";
+    for (index, (id, text)) in burst.iter().enumerate() {
+        room.run(room.ambient("u1", id, THREAD_ONE, text, true), &driver)
+            .await;
+        if index == 24 {
+            let other = room.ambient("u2", other_root, other_root, "bob in thread two", false);
+            tokio::time::timeout(Duration::from_secs(2), room.run(other, &driver))
+                .await
+                .expect("thread two is answered within 2 s");
+            assert_eq!(
+                driver.0.lock().last().map(|(_, text)| text.as_str()),
+                Some("Thread two answer.")
+            );
+            assert_eq!(models.requests(), 1, "thread one is still parked");
+        }
+    }
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), active)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(models.requests(), 3);
+    assert_eq!(fates.spans(THREAD_ONE), [["answered"]]);
+    assert_eq!(fates.spans(other_root), [["answered"]]);
+    for (index, (id, _)) in burst.iter().enumerate() {
+        let terminal = if index == 49 {
+            "answered"
+        } else {
+            "context-only"
+        };
+        assert_eq!(fates.spans(id), [["queued"], [terminal]], "{id}");
+    }
+
+    let thread_two = joined(&models.prompt(0));
+    assert!(thread_two.contains("bob in thread two"), "{thread_two}");
+    assert!(!thread_two.contains("alice burst"), "{thread_two}");
+    let thread_one = joined(&models.prompt(2));
+    for (_, text) in &burst[..49] {
+        assert!(
+            thread_one.contains(&format!(
+                "unanswered unless this turn answers it]\n[gateway: authenticated participant: alice]\n{text}"
+            )),
+            "{text}: {thread_one}"
+        );
+    }
+    assert!(thread_one.contains(&burst[49].1));
+    assert!(!thread_one.contains("bob in thread two"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_level_group_dm_holds_another_threads_message_behind_the_parked_turn() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("Thread one answer."), answer("Thread two answer.")]);
+    let (parked, unblock) = ParkFirstCall::new(&models);
+    let room = FollowedRoom::new(
+        broker,
+        Arc::new(Arc::clone(&parked)),
+        journal.path(),
+        followed_route(MemoryLevel::Channel, crate::config::SeenReaction::Off),
+    );
+    let driver = Arc::new(RoomDriver::default());
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn(room.run(first, &driver));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
+
+    let other_root = "1700000002.000001";
+    let other = room.ambient("u2", other_root, other_root, "bob in thread two", false);
+    tokio::time::timeout(Duration::from_secs(2), room.run(other, &driver))
+        .await
+        .expect("the other thread queues at once");
+    assert!(driver.0.lock().is_empty(), "thread two waits for the room");
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap();
+    let replies: Vec<_> = driver
+        .0
+        .lock()
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect();
+    assert_eq!(replies, ["Thread one answer.", "Thread two answer."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_ambient_group_message_gets_one_seen_attempt_only_when_seen_is_on() {
+    for seen in [
+        crate::config::SeenReaction::On,
+        crate::config::SeenReaction::Off,
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _observed) = stub_broker(
+            directory.path(),
+            (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        )
+        .await;
+        let models = ModelScript::new((0..4).map(|_| answer("ok")));
+        let (parked, unblock) = ParkFirstCall::new(&models);
+        let room = FollowedRoom::new(
+            broker,
+            Arc::new(Arc::clone(&parked)),
+            journal.path(),
+            followed_route(MemoryLevel::Thread, seen),
+        );
+        let driver = Arc::new(MarkingDriver::default());
+        let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+        let active = tokio::spawn(room.run(first, &driver));
+        tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+            .await
+            .expect("thread one's turn is parked");
+        let queued = [
+            "1700000001.000001",
+            "1700000001.000002",
+            "1700000001.000003",
+        ];
+        for id in queued {
+            room.run(room.ambient("u1", id, THREAD_ONE, id, false), &driver)
+                .await;
+        }
+        let expected: &[&str] = match seen {
+            crate::config::SeenReaction::On => &queued,
+            crate::config::SeenReaction::Off => &[],
+        };
+        assert_eq!(driver.marks("seen:"), expected);
+        unblock.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), active)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(driver.marks("seen:"), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_message_kept_as_context_is_marked_once_when_its_carrying_turn_starts() {
+    let (_fates, _guard) = record_fates();
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _observed) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+            mapped("alice", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("First answer."), answer("Carrying answer.")]);
+    let (parked, unblock) = ParkFirstCall::new(&models);
+    let room = FollowedRoom::new(
+        broker,
+        Arc::new(Arc::clone(&parked)),
+        journal.path(),
+        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
+    );
+    let driver = Arc::new(MarkingDriver::default());
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn(room.run(first, &driver));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
+    let (kept_one, kept_two, carrier) = (
+        "1700000001.000001",
+        "1700000001.000002",
+        "1700000001.000003",
+    );
+    for message in [
+        room.ambient(
+            "u1",
+            kept_one,
+            THREAD_ONE,
+            "Change explore to explode.",
+            true,
+        ),
+        room.ambient("u2", kept_two, THREAD_ONE, "Also make it blue.", true),
+        room.ambient("u1", carrier, THREAD_ONE, "And ship it.", false),
+    ] {
+        room.run(message, &driver).await;
+    }
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        driver.log(),
+        [
+            "reply:First answer.".to_owned(),
+            format!("kept:{kept_one}"),
+            format!("kept:{kept_two}"),
+            "reply:Carrying answer.".to_owned(),
+        ]
+    );
+    let carrying = joined(&models.prompt(1));
+    for (sender, text) in [
+        ("alice", "Change explore to explode."),
+        ("bob", "Also make it blue."),
+    ] {
+        assert!(
+            carrying.contains(&format!(
+                "[gateway: this Slack message arrived while you were busy and was kept as context; it is unanswered unless this turn answers it]\n[gateway: authenticated participant: {sender}]\n{text}"
+            )),
+            "{carrying}"
+        );
+    }
+}
+
+async fn gated_broker(
+    directory: &Path,
+    responses: Vec<ResponseEnvelope>,
+    gate: usize,
+) -> (
+    ResolvedBroker,
+    Arc<tokio::sync::Notify>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let socket = directory.join("broker.sock");
+    let listener = UnixListener::bind(&socket).expect("bind gated broker");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure socket");
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (open, opened) = tokio::sync::oneshot::channel::<()>();
+    let signal = Arc::clone(&reached);
+    tokio::spawn(async move {
+        let mut responses = responses
+            .into_iter()
+            .map(|response| (response, Vec::new()))
+            .collect();
+        let mut opened = Some(opened);
+        for index in 0.. {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut stream = DescriptorStream::new(stream);
+            let Ok((request, _)) = stream
+                .read_frame::<RequestEnvelope>(FrameLimits::default())
+                .await
+            else {
+                return;
+            };
+            let Some((response, _)) =
+                dekopon_test_support::next_broker_reply(&request, &mut responses)
+            else {
+                return;
+            };
+            if index == gate
+                && let Some(opened) = opened.take()
+            {
+                signal.notify_one();
+                drop(opened.await);
+            }
+            drop(
+                stream
+                    .write_frame(&response, &[], FrameLimits::default())
+                    .await,
+            );
+        }
+    });
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        reached,
+        open,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_kept_as_context_is_marked_when_its_successor_finds_the_follow_expired() {
+    let (fates, _guard) = record_fates();
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, reached, open) = gated_broker(
+        directory.path(),
+        (0..3).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        1,
+    )
+    .await;
+    let models = ModelScript::new([answer("First answer."), answer("Addressed answer.")]);
+    let (parked, unblock) = ParkFirstCall::new(&models);
+    let room = FollowedRoom::new(
+        broker,
+        Arc::new(Arc::clone(&parked)),
+        journal.path(),
+        followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off),
+    );
+    let driver = Arc::new(MarkingDriver(Mutex::default(), Some(fates.clone())));
+    let first = room.ambient("u1", THREAD_ONE, THREAD_ONE, "Start a long job.", false);
+    let active = tokio::spawn(room.run(first, &driver));
+    tokio::time::timeout(Duration::from_secs(10), parked.parked.notified())
+        .await
+        .expect("thread one's turn is parked");
+    let (kept, successor, addressed) = (
+        "1700000001.000001",
+        "1700000001.000002",
+        "1700000001.000003",
+    );
+    room.run(
+        room.ambient("u1", kept, THREAD_ONE, "Change it.", true),
+        &driver,
+    )
+    .await;
+    room.run(
+        room.ambient("u1", successor, THREAD_ONE, "Then ship it.", false),
+        &driver,
+    )
+    .await;
+    let mut later = room.ambient("u1", addressed, THREAD_ONE, "Are you there?", false);
+    later.addressed = Some(true);
+    later.message_id = MessageId::Native(addressed.into());
+    room.run(later, &driver).await;
+    unblock.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the superseded message reaches the broker");
+    assert!(room.follow.suspend(&room.follow_key));
+    open.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(fates.spans(kept), [["queued"], ["context-only"]]);
+    assert_eq!(fates.spans(successor), [["queued"], ["follow-inactive"]]);
+    assert_eq!(fates.spans(addressed), [["queued"], ["answered"]]);
+    assert_eq!(
+        driver.log(),
+        [
+            "reply:First answer.".to_owned(),
+            format!("kept:{kept}"),
+            "reply:Addressed answer.".to_owned()
+        ]
+    );
+    let sequence = fates.sequence();
+    let at = |entry: String| sequence.iter().rposition(|seen| *seen == entry).unwrap();
+    assert_eq!(
+        at(format!("{successor}:follow-inactive")) + 1,
+        at(format!("kept:{kept}")),
+        "{sequence:?}"
+    );
+}
+
+#[test]
+fn a_queued_ambient_group_message_settles_stopped_or_route_lost_on_its_arrival_span() {
+    let (fates, _guard) = record_fates();
+    for (exit, expected) in [("stop", "stopped"), ("route", "route-lost")] {
+        let gate = SessionGate::new(2);
+        let route = followed_route(MemoryLevel::Thread, crate::config::SeenReaction::Off);
+        let ambient = |id: &str| {
+            let mut msg = room_message("u1", id, THREAD_ONE, id);
+            msg.addressed = Some(false);
+            msg.message_id = MessageId::Follow(id.into(), 1);
+            msg.receive_span = tracing::info_span!("transport.receive", message.id = id);
+            msg
+        };
+        let admit = |msg| {
+            gate.admit(
+                &route,
+                msg,
+                crate::collection::Dispositions::new(Vec::new()),
+            )
+        };
+        let crate::session::Admit::Admitted(holder, _, _) = admit(ambient(THREAD_ONE)) else {
+            panic!("the first message runs");
+        };
+        let queued_id = format!("1700000001.00000{}", usize::from(exit == "route"));
+        let queued = ambient(&queued_id);
+        let stop = crate::transport::CancelRequest {
+            transport: queued.transport.clone(),
+            conversation_id: queued.conversation.key(),
+            subject: queued.subject.name().canonical(),
+            via: dekopon_agent::CancelVia::StopReply,
+        };
+        assert!(matches!(admit(queued), crate::session::Admit::Queued));
+        if exit == "stop" {
+            assert!(gate.cancel(&stop).dropped);
+            assert!(holder.next_or_release().is_none());
+        } else {
+            assert!(holder.next_or_release_resolving(|_, _| None).is_none());
+        }
+        assert_eq!(fates.receipts(&queued_id), [expected], "{exit}");
+    }
 }
