@@ -717,6 +717,7 @@ mod tests {
             Some("p2")
         );
         assert_eq!(parent.origin.identifiers.trace(), identifiers.trace());
+        assert!(parent.origin.progress.is_some());
         let asker = Scope {
             subject: SUBJECT.parse().unwrap(),
             ..scope

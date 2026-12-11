@@ -317,6 +317,7 @@ mod tests {
             Some("speaker")
         );
         assert!(parent.gate.is_some());
+        assert!(parent.origin.progress.is_some());
         assert!(live.calls.lock().is_empty());
     }
 
