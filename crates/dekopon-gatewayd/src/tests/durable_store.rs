@@ -1992,7 +1992,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
     let catalog = LocalCatalog::from_str(directory.path().join("dekopon.yaml"), &text).unwrap();
     let conversation = dekopon_broker_protocol::Conversation {
         kind: ConversationKind::Channel,
-        container: None,
+        container: Some("77".to_owned()),
         id: "12345".to_owned(),
         thread: None,
     };
