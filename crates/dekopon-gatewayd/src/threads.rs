@@ -188,8 +188,13 @@ mod tests {
         assert_eq!(result.await.unwrap().unwrap(), 42);
         assert_eq!(owner.slots.available_permits(), 0);
         assert_eq!(owner.tasks.lock().len(), 1);
-        tokio::task::yield_now().await;
-        drop(owner.reserve(&threads).unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while owner.reserve(&threads).is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         owner.shutdown().await;
         assert!(owner.tasks.lock().is_empty());
         assert!(threads.reserve::<1>().is_ok());
