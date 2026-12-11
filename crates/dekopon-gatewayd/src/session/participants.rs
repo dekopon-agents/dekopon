@@ -532,7 +532,11 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         ))
         .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
     let leg = match &inputs.turn_calls {
-        Some(calls) => leg.with_call_watch(calls.bound(&inputs.identifiers, &inputs.route)),
+        Some(calls) => leg.with_call_watch(calls.bound(
+            &inputs.identifiers,
+            &inputs.route,
+            Some(&inputs.progress),
+        )),
         None => leg,
     };
 
