@@ -15,6 +15,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
+- **Breaking Rust API.** `dekopon_broker_protocol::BrokerRequest` has a new `CarryWorkspace` variant, so exhaustive matches over it no longer compile.
 - An uploaded SVG is listed as readable with asset cat when the agent holds asset.cat, and the SVG fetch refusal points there; file contents are claimed only from a read that succeeded.
 - On Slack, an answer with images replaces its working message with the answer text and posts the images under it, instead of deleting the working message.
 - A followed conversation stays followed when its route's selector changes, because a follow is keyed on transport, agent and the conversation's own coordinates; follows active before this release end once at upgrade and resume at their next invitation.
