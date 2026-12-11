@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
     (message.is_slack_group_dm() || independent_follow_thread(route, message))
@@ -73,6 +74,38 @@ pub(super) struct Room<'a> {
     pub(super) principal: Option<&'a PrincipalId>,
 }
 
+pub(super) fn retain_authored(
+    captured: &mut CapturedTurn,
+    text: Kept,
+    mut steers: impl Iterator<Item = Option<Kept>>,
+) {
+    let mut text = Some(text);
+    captured.original.retain_mut(|item| {
+        match item {
+            Item::User(_) => {
+                let Some(authored) = text.take() else {
+                    return false;
+                };
+                *item = Item::User(authored);
+            }
+            Item::Steer(_) => {
+                let Some(Some(authored)) = steers.next() else {
+                    return false;
+                };
+                *item = Item::Steer(authored);
+            }
+            Item::Asset(_) => return false,
+            Item::Instruction(_)
+            | Item::Assistant(_)
+            | Item::Exchange(_)
+            | Item::Reasoning(_)
+            | Item::Step => {}
+        }
+        true
+    });
+    retain_completed_work(captured);
+}
+
 pub(super) async fn keep_reply(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -90,12 +123,13 @@ pub(super) async fn keep_reply(
     };
     match deferred.record.as_mut() {
         Some(PostReply {
-            keep: journal::Keep::SlackRoom {
-                delivered_reply, ..
-            },
+            keep: journal::Keep::Journal(Some(_)),
+            captured,
             ..
         }) => {
-            *delivered_reply = Some(dekopon_agent::memory::Kept::new(&reply, capture_cap(route)));
+            captured
+                .original
+                .push(Item::Assistant(Kept::new(&reply, capture_cap(route))));
         }
         Some(_) => {}
         None if enabled(route, room.message) && room.principal.is_some() => {
@@ -177,7 +211,8 @@ async fn record_message(
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
-    let delivered_reply = delivered_reply.map(|reply| dekopon_agent::memory::Kept::new(reply, cap));
+    let mut original = vec![Item::User(Kept::new(&text, cap))];
+    original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     let result = offload(move || {
         let at = SystemTime::now();
         let prior = journal
@@ -198,16 +233,8 @@ async fn record_message(
                 &journal::Entry {
                     at,
                     grant: &GrantDigest::of(&[]),
-                    captured: &dekopon_agent::memory::CapturedTurn {
-                        model,
-                        original: Vec::new(),
-                    },
-                    keep: journal::Keep::SlackRoom {
-                        message: source,
-                        text: dekopon_agent::memory::Kept::new(&text, cap),
-                        steers: Vec::new(),
-                        delivered_reply,
-                    },
+                    captured: &CapturedTurn { model, original },
+                    keep: journal::Keep::Journal(Some(source)),
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
