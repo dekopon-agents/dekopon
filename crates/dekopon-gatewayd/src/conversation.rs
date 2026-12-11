@@ -801,39 +801,33 @@ mod space_tests {
         };
         let thread = |name: &str| ConversationKey::for_space(space.clone(), Some(name.to_owned()));
         let user = |id: &str| Subject::slack_user("t1", id).unwrap();
-        let begin = |key: &ConversationKey| {
-            let seed = store.begin(key, &[], window, Seed::Journal, now);
-            (seed.cache_key.clone(), seed.lease.generation)
-        };
+        let begin = |key: &ConversationKey| store.begin(key, &[], window, Seed::Journal, now);
         let room = |name: &str| secret.for_conversation(&thread(name).slack_room(Some(name)));
         let first = thread("one");
-        let (u1, u1_slot) = begin(
-            &first
-                .slack_room(Some("one"))
-                .slack_room_participant(&user("u1")),
-        );
-        let (u2, u2_slot) = begin(
-            &first
-                .slack_room(Some("one"))
-                .slack_room_participant(&user("u2")),
-        );
-        assert_eq!(u1, room("one"));
-        assert_eq!(u2, room("one"));
-        assert_ne!(u1_slot, u2_slot);
-        let (other, _) = begin(
-            &thread("two")
-                .slack_room(Some("two"))
-                .slack_room_participant(&user("u1")),
-        );
-        assert_eq!(other, room("two"));
-        assert_ne!(other, u1);
-        let (shared, _) = begin(&first);
-        assert_eq!(shared, secret.for_conversation(&first));
-        assert_ne!(shared, u1);
-        let private = ConversationKey::private(&agent, "slack", "g1", &user("u1"));
-        let (private_key, _) = begin(&private);
-        assert_eq!(private_key, secret.for_conversation(&private));
-        assert_ne!(private_key, u1);
+        let participant = |base: &ConversationKey, name: &str, id: &str| {
+            base.slack_room(Some(name))
+                .slack_room_participant(&user(id))
+        };
+        let u1 = begin(&participant(&first, "one", "u1"));
+        let u2 = begin(&participant(&first, "one", "u2"));
+        assert_eq!(u1.cache_key, room("one"));
+        assert_eq!(u2.cache_key, room("one"));
+        assert_ne!(u1.lease.generation, u2.lease.generation);
+        let u1_again = begin(&participant(&first, "one", "u1"));
+        assert_eq!(u1_again.lease.generation, u1.lease.generation);
+        let other = begin(&participant(&thread("two"), "two", "u1"));
+        assert_eq!(other.cache_key, room("two"));
+        assert_ne!(other.cache_key, u1.cache_key);
+        let shared = begin(&first);
+        assert_eq!(shared.cache_key, secret.for_conversation(&first));
+        assert_ne!(shared.cache_key, u1.cache_key);
+        let private = ConversationKey {
+            audience: ConversationAudience::Private(user("u1")),
+            ..first.clone()
+        };
+        let private_seed = begin(&private);
+        assert_eq!(private_seed.cache_key, secret.for_conversation(&private));
+        assert_ne!(private_seed.cache_key, u1.cache_key);
     }
 
     #[test]
