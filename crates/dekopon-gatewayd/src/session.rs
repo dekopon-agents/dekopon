@@ -4091,26 +4091,23 @@ async fn session_turn(
         if lease.commit(window, commit, taken, &cache_key, Instant::now())
             && runner.journal.is_some()
         {
-            let keep = room_record.map_or_else(
-                || crate::memory::generation::keep(window.recall),
-                |(source, text)| journal::Keep::SlackRoom {
-                    message: source,
-                    steers: steers
-                        .raw_texts
-                        .lock()
-                        .iter_mut()
-                        .filter_map(|steer| steer.room_text.take())
-                        .map(|text| {
-                            dekopon_agent::memory::Kept::new(
-                                &text,
-                                capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
-                            )
-                        })
-                        .collect(),
-                    delivered_reply: None,
+            let mut captured = captured;
+            let source = room_record.map(|(source, text)| {
+                let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+                let mut raw = steers.raw_texts.lock();
+                slack_history::retain_authored(
+                    &mut captured,
                     text,
-                },
-            );
+                    raw.iter_mut().map(|steer| {
+                        steer
+                            .room_text
+                            .take()
+                            .map(|text| dekopon_agent::memory::Kept::new(&text, cap))
+                    }),
+                );
+                source
+            });
+            let keep = crate::memory::generation::keep(window.recall, source);
             deferred.record = Some(PostReply {
                 key: journal_key,
                 granted,
@@ -4625,23 +4622,34 @@ fn stopped_record(
     cap: usize,
 ) -> dekopon_agent::prompt::CapturedTurn {
     use dekopon_agent::memory::{Item, Kept};
-    let mut original = Vec::with_capacity(captured.original.len() + 1);
-    for item in captured.original {
-        let item = match item {
-            Item::Assistant(_) | Item::Reasoning(_) | Item::Step => Item::Step,
-            kept @ (Item::Instruction(_)
+    retain_completed_work(&mut captured);
+    captured
+        .original
+        .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    captured
+}
+
+fn retain_completed_work(captured: &mut dekopon_agent::prompt::CapturedTurn) {
+    use dekopon_agent::memory::Item;
+    let mut original = Vec::with_capacity(captured.original.len());
+    let mut boundary = false;
+    for item in captured.original.drain(..) {
+        match item {
+            Item::Assistant(_) | Item::Reasoning(_) | Item::Step => {
+                boundary = matches!(original.last(), Some(Item::Exchange(_)));
+                continue;
+            }
+            Item::Exchange(_) if boundary => original.push(Item::Step),
+            Item::Instruction(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Exchange(_)
-            | Item::Asset(_)) => kept,
-        };
-        if item != Item::Step || original.last() != Some(&Item::Step) {
-            original.push(item);
+            | Item::Asset(_) => {}
         }
+        original.push(item);
+        boundary = false;
     }
-    original.extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     captured.original = original;
-    captured
 }
 
 fn route_model_key(route: &BoundRoute) -> Option<dekopon_model::model::ModelKey> {

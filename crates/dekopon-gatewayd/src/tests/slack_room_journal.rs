@@ -974,11 +974,12 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         );
     }
     let failed = rows[0].1.as_array().unwrap();
+    assert_eq!(failed[3], "step");
     assert_eq!(
-        failed[3]["exchange"]["result"]["outcome"],
+        failed[4]["exchange"]["result"]["outcome"],
         json!({"Exit": 0})
     );
-    assert_eq!(failed[4]["assistant"]["text"], replies[0].1);
+    assert_eq!(failed[5]["assistant"]["text"], replies[0].1);
     assert_eq!(rows[1].1.as_array().unwrap().len(), 1);
     assert_eq!(rows[2].1.as_array().unwrap().len(), 1);
 }
@@ -3707,26 +3708,21 @@ fn legacy_room(
                             dekopon_model::model::Backend::OpenAiCompatible,
                             route.model.vendor_model(),
                         ),
-                        original: Vec::new(),
+                        original: vec![
+                            dekopon_agent::memory::Item::User(Kept::new(
+                                &format!("[gateway: authenticated participant: alice]\nedit chat-asset:{number}"),
+                                4096,
+                            )),
+                            dekopon_agent::memory::Item::Assistant(Kept::new(
+                                &format!("Edited chat-asset:{number}."), 4096,
+                            )),
+                        ],
                     },
-                    keep: crate::journal::Keep::SlackRoom {
-                        message: crate::memory::record::RoomMessage {
-                            author: inbound.subject.name().clone(),
-                            message_id: id.clone(),
-                            native_root: id,
-                        },
-                        text: Kept::new(
-                            &format!(
-                                "[gateway: authenticated participant: alice]\nedit chat-asset:{number}"
-                            ),
-                            4096,
-                        ),
-                        steers: Vec::new(),
-                        delivered_reply: Some(Kept::new(
-                            &format!("Edited chat-asset:{number}."),
-                            4096,
-                        )),
-                    },
+                    keep: crate::journal::Keep::Journal(Some(crate::memory::record::RoomMessage {
+                        author: inbound.subject.name().clone(),
+                        message_id: id.clone(),
+                        native_root: id,
+                    })),
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
