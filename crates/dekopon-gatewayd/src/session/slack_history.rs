@@ -2,13 +2,25 @@ use super::*;
 
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
     (message.is_slack_group_dm() || independent_follow_thread(route, message))
-        && matches!(
-            route.memory,
-            MemoryPolicy::Persistent(MemoryWindow {
-                recall: RecallSource::Journal,
-                ..
-            })
-        )
+        && journal_recall(route)
+}
+
+fn journal_recall(route: &BoundRoute) -> bool {
+    matches!(
+        route.memory,
+        MemoryPolicy::Persistent(MemoryWindow {
+            recall: RecallSource::Journal,
+            ..
+        })
+    )
+}
+
+fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
+    !deferred.follows.is_empty()
+        && !message.is_slack_group_dm()
+        && !independent_follow_thread(route, message)
+        && message.slack_room_text.is_some()
+        && journal_recall(route)
 }
 
 pub(super) fn room_thread<'a>(route: &BoundRoute, message: &'a InboundMessage) -> Option<&'a str> {
@@ -68,6 +80,11 @@ pub(super) async fn keep_reply(
     deferred: &mut Deferred,
     reply: Option<String>,
 ) {
+    if opens_private_room(route, room.message, deferred) && room.principal.is_some() {
+        // A follow this turn started makes the thread a room, whose journal never saw this turn.
+        record_message(runner, route, room, "", reply.as_deref()).await;
+        return;
+    }
     let Some(reply) = reply else {
         return;
     };
