@@ -11,7 +11,7 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ### Changed
 
-- **Breaking Rust API.** `dekopon_broker_protocol::ConversationKindMatch::Kinds` now holds `Vec<RouteKind>`, a new type without a thread kind, instead of `Vec<ConversationKind>`, so code that builds or matches it no longer compiles.
+- **Breaking Rust API.** `dekopon_broker_protocol::ConversationKindMatch::Kinds` now holds `Vec<RouteKind>`, a new type without a thread kind, instead of `Vec<ConversationKind>`, and `ConversationMatchProblem::DuplicateKind` and `ImpossibleKind` carry a `RouteKind` in their `kind` field, so code that builds or matches them no longer compiles.
 - A thread routes as its parent conversation on every transport, so a route's `kind` is `directMessage`, `groupDirectMessage`, `channel` or `any`, and `channel` matches the channel's threads; a config naming `thread` fails to load and names the fix (GitHub routes use `channel`, the repository).
 
 ### Fixed
