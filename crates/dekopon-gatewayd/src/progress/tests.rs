@@ -3238,6 +3238,45 @@ async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_image_answer_whose_edit_is_refused_or_late_keeps_its_images() {
+    for refused in [true, false] {
+        let (mut policy, sink, recorder) = start_slack();
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        if refused {
+            recorder.refuse_finalize.store(1, Ordering::Relaxed);
+        } else {
+            recorder.stall_finalize.store(1, Ordering::Relaxed);
+        }
+
+        let delivered = policy
+            .terminal(Terminal::Answered(image_answer("done", 1)))
+            .await;
+
+        assert_eq!(
+            delivered,
+            crate::progress::Delivery::Delivered,
+            "refused: {refused}"
+        );
+        let whole = Call::SlackReply(Sent {
+            text: "done".to_owned(),
+            footer: Some(answer_footer().line().to_owned()),
+            images: 1,
+            thread_ts: None,
+        });
+        let tail = if refused {
+            vec![Call::Delete, whole]
+        } else {
+            vec![whole]
+        };
+        let writes = recorder.writes();
+        assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
+        assert_eq!(writes[1..], tail, "refused: {refused}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_images() {
     for (refusal, missing) in [
         (
