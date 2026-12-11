@@ -39,12 +39,12 @@ impl Processes {
     fn parse_command(
         &self,
         word: &str,
-        _: &[String],
+        argv: &[String],
         stdin_piped: bool,
     ) -> Option<Result<dekopon_shell::CommandProposal, CommandRun>> {
         Some(Ok(dekopon_shell::CommandProposal {
             capability: format!("proc.{word}"),
-            input: json!({ "stdinPiped": stdin_piped }),
+            input: json!({ "stdinPiped": stdin_piped, "argv": argv }),
             secret_use: None,
             report: None,
         }))
@@ -53,13 +53,13 @@ impl Processes {
 
 impl CapabilityInvoker for Processes {
     fn granted(&self) -> Vec<String> {
-        ["flood", "relay", "probe", "note"]
+        ["flood", "relay", "probe", "note", "asset"]
             .map(|word| format!("proc.{word}"))
             .to_vec()
     }
 
     fn command_words(&self) -> Vec<String> {
-        ["flood", "relay", "probe", "note"]
+        ["flood", "relay", "probe", "note", "asset"]
             .map(str::to_owned)
             .to_vec()
     }
@@ -122,6 +122,13 @@ impl CapabilityInvoker for Processes {
                 writeln!(stdout, "provider bytes").expect("stdout reader is open");
                 return CapabilityCallResult::SucceededWithStderr("asset note\n".to_owned());
             }
+            "proc.asset" => {
+                let bytes = match proposal.input["argv"][1].as_str() {
+                    Some("chat-asset:1") => SMALL_ASSET_BYTES,
+                    _ => LARGE_ASSET_BYTES,
+                };
+                stdout.write_all(synthetic_text(bytes).as_bytes())
+            }
             "proc.relay" => {
                 let Some(stdin) = streams.stdin else {
                     return CapabilityCallResult::Exited {
@@ -144,6 +151,92 @@ impl CapabilityInvoker for Processes {
             },
         }
     }
+}
+
+const SMALL_ASSET_BYTES: usize = 131_073;
+const LARGE_ASSET_BYTES: usize = 262_145;
+const ANSWER: &str = "ANSWER=forty-two";
+const ELIDED_HINT: &str = "more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']";
+
+fn synthetic_text(bytes: usize) -> String {
+    let filler = bytes - ANSWER.len() - 1;
+    let mut text = String::with_capacity(bytes);
+    if filler % 64 > 0 {
+        text.push_str(&"p".repeat(filler % 64 - 1));
+        text.push('\n');
+    }
+    for line in 0..filler / 64 {
+        text.push_str(&format!("{line:063}\n"));
+    }
+    text.push_str(ANSWER);
+    text.push('\n');
+    text
+}
+
+#[test]
+fn line_tools_select_the_answer_from_raw_asset_text_past_both_ceilings() {
+    for (handle, bytes, elided) in [
+        ("chat-asset:1", SMALL_ASSET_BYTES, 1_000),
+        ("chat-asset:2", LARGE_ASSET_BYTES, 2_097),
+    ] {
+        let text = synthetic_text(bytes);
+        assert_eq!(text.len(), bytes);
+        let lines = text.lines().count();
+        assert!(lines > 2_000, "{lines}");
+
+        let found = Interpreter::new(Limits::default(), shell_threads())
+            .run(&format!("asset cat {handle} | grep -n ANSWER"), &Processes::default());
+        assert_eq!(found.output, format!("{lines}:{ANSWER}"), "{found:?}");
+
+        let selected = Interpreter::new(Limits::default(), shell_threads()).run(
+            &format!("asset cat {handle} | sed -n '{lines},{lines}p'"),
+            &Processes::default(),
+        );
+        assert_eq!(selected.output, ANSWER, "{selected:?}");
+
+        let whole = Interpreter::new(Limits::default(), shell_threads())
+            .run(&format!("asset cat {handle}"), &Processes::default());
+        assert!(whole.truncated, "{}", whole.output);
+        assert!(
+            whole
+                .output
+                .contains(&format!("\n[truncated: {elided} {ELIDED_HINT}\n")),
+            "{}",
+            whole.output
+        );
+        assert!(whole.output.ends_with(ANSWER), "{}", whole.output);
+        assert_eq!(whole.output.lines().count() - 1, lines - elided);
+    }
+}
+
+#[test]
+fn a_byte_clamp_that_elides_no_whole_line_carries_no_hint() {
+    let outcome = Interpreter::new(
+        Limits {
+            max_output_bytes: 32,
+            ..Limits::default()
+        },
+        shell_threads(),
+    )
+    .run("printf '%0100d\\n' 7", &Processes::default());
+    assert!(outcome.truncated, "{}", outcome.output);
+    assert!(
+        outcome
+            .output
+            .starts_with("... Output truncated (1 total lines) ...\n"),
+        "{}",
+        outcome.output
+    );
+    assert!(!outcome.output.contains(ELIDED_HINT), "{}", outcome.output);
+}
+
+#[test]
+fn head_ends_an_asset_read_with_0_and_141_only_under_pipefail() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "asset cat chat-asset:2 | head -n 5 > /dev/null; echo $?\nset -o pipefail\nasset cat chat-asset:2 | head -n 5 > /dev/null; echo $?",
+        &Processes::default(),
+    );
+    assert_eq!(outcome.output, "0\n141", "{outcome:?}");
 }
 
 #[test]

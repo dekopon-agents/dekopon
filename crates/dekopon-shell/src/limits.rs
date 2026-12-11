@@ -237,10 +237,17 @@ impl OutputBuffer {
         let mut lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         lines.extend(self.head.iter().cloned());
         if self.truncated {
-            lines.push(format!(
-                "... Output truncated ({} total lines) ...",
-                self.total_lines
-            ));
+            let elided = self
+                .total_lines
+                .saturating_sub(self.head.len())
+                .saturating_sub(self.tail.len());
+            lines.push(if elided == 0 {
+                format!("... Output truncated ({} total lines) ...", self.total_lines)
+            } else {
+                format!(
+                    "[truncated: {elided} more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']"
+                )
+            });
             lines.extend(self.tail.iter().cloned());
         }
         lines.join("\n")
@@ -400,7 +407,9 @@ mod tests {
         assert!(rendered.starts_with("line-0\nline-1\n"), "{rendered}");
         assert!(rendered.ends_with("line-18\nline-19"), "{rendered}");
         assert!(
-            rendered.contains("... Output truncated (20 total lines) ..."),
+            rendered.contains(
+                "\n[truncated: 16 more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']\n"
+            ),
             "{rendered}"
         );
     }
@@ -451,5 +460,9 @@ mod tests {
         assert!(buffer.is_truncated());
         assert!(rendered.contains("head zz"), "{rendered}");
         assert!(rendered.len() < 128, "{rendered}");
+        assert!(
+            rendered.starts_with("... Output truncated (1 total lines) ...\n"),
+            "{rendered}"
+        );
     }
 }

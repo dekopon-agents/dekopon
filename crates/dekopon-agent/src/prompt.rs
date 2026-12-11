@@ -4934,7 +4934,7 @@ mod tests {
         assert!(
             truncated
                 .output
-                .contains("... Output truncated (10 total lines) ..."),
+                .contains("\n[truncated: 6 more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']\n"),
             "{truncated:?}"
         );
         assert!(truncated.output.starts_with("1\n"), "{truncated:?}");

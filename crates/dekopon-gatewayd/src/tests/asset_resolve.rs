@@ -659,6 +659,74 @@ async fn a_retired_refetch_refuses_revoked_without_downloading() {
     assert_eq!(gate.fetches(), 0);
 }
 
+#[tokio::test]
+async fn a_reclaimed_generated_original_refuses_evicted_without_downloading() {
+    let store = store(3);
+    let access = access("reclaimed-original");
+    let gate = Gate::open(b"aaa");
+    let session = session(&store, &access, &gate);
+    let (fd, metadata) = received(b"aaa", AssetEncoding::Identity);
+    let id = session
+        .register(fd, &metadata, "asset.draw", "one")
+        .unwrap();
+    let pressure = register(&store, &access, Some(3));
+    drop(store.admit(&access, pressure, b"bbb").unwrap());
+    let refusal = session
+        .resolve_input(id)
+        .await
+        .map(|resolved| resolved.blob)
+        .unwrap_err();
+    assert_eq!(refusal, ChatAssetRefusal::Evicted);
+    assert_eq!(
+        refusal.note(),
+        "evicted: the asset was released; ask the user to resend it or select another asset"
+    );
+    assert_eq!(gate.fetches(), 0);
+}
+
+#[tokio::test]
+async fn another_threads_asset_is_unknown_without_downloading() {
+    let store = store(3);
+    let owner = access("owner-thread");
+    let id = register(&store, &owner, Some(3));
+    drop(store.admit(&owner, id, b"aaa").unwrap());
+    let gate = Gate::open(b"aaa");
+    let session = session(&store, &access("other-thread"), &gate);
+    let refusal = session
+        .resolve_input(id)
+        .await
+        .map(|resolved| resolved.blob)
+        .unwrap_err();
+    assert_eq!(refusal, ChatAssetRefusal::UnknownAsset);
+    assert_eq!(
+        refusal.note(),
+        "the conversation has no attachment with that number"
+    );
+    assert_eq!(gate.fetches(), 0);
+}
+
+#[tokio::test]
+async fn a_resident_asset_refuses_revoked_access_without_downloading() {
+    let store = store(3);
+    let access = access("revoked-resident-read");
+    let id = register(&store, &access, Some(3));
+    drop(store.admit(&access, id, b"aaa").unwrap());
+    let gate = Gate::open(b"aaa");
+    let session = session(&store, &access, &gate);
+    access.fence.as_ref().unwrap().deactivate();
+    let refusal = session
+        .resolve_input(id)
+        .await
+        .map(|resolved| resolved.blob)
+        .unwrap_err();
+    assert_eq!(refusal, ChatAssetRefusal::Revoked);
+    assert_eq!(
+        refusal.note(),
+        "revoked: the asset is unavailable in this conversation generation"
+    );
+    assert_eq!(gate.fetches(), 0);
+}
+
 struct ServiceFailure {
     error: fn() -> TransportError,
     calls: AtomicUsize,

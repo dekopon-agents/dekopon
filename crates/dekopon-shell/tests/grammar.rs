@@ -3634,7 +3634,9 @@ fn output_ceilings_truncate_keeping_head_and_tail() {
     assert!(outcome.output.starts_with("line-0\n"), "{}", outcome.output);
     assert!(outcome.output.ends_with("line-59"), "{}", outcome.output);
     assert!(
-        outcome.output.contains("Output truncated"),
+        outcome.output.contains(
+            "\nline-4\n[truncated: 50 more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']\nline-55\n"
+        ),
         "{}",
         outcome.output
     );
@@ -3653,6 +3655,14 @@ fn a_single_oversized_line_cannot_bypass_the_byte_ceiling() {
     );
     assert!(outcome.truncated);
     assert!(outcome.output.len() < 400, "{}", outcome.output);
+    assert!(
+        outcome
+            .output
+            .starts_with("start\n... Output truncated (2 total lines) ...\n"),
+        "{}",
+        outcome.output
+    );
+    assert!(!outcome.output.contains("narrow with"), "{}", outcome.output);
 }
 
 #[test]
@@ -3776,10 +3786,9 @@ fn rendered_output_obeys_the_output_ceiling() {
         },
     );
     assert!(outcome.truncated, "{}", outcome.output);
-    assert!(
-        outcome.output.contains("Output truncated"),
-        "{}",
-        outcome.output
+    assert_eq!(
+        outcome.output,
+        "[truncated: 3 more lines; narrow with | grep -n PATTERN or | sed -n 'A,Bp']\n  up..."
     );
     let outcome = run_with(
         "probe --help",
