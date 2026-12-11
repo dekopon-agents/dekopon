@@ -803,7 +803,7 @@ impl JobContext {
             Some((calls, route)) => {
                 let identifiers = IdSequence::for_session();
                 leg.with_identifiers(identifiers.clone())
-                    .with_call_watch(calls.bound(&identifiers, route))
+                    .with_call_watch(calls.bound(&identifiers, route, None))
             }
             None => leg,
         };
