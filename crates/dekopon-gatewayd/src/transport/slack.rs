@@ -49,7 +49,7 @@ const SLACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
-const PROGRESS_MAX_CHARS: usize = 4_000;
+pub(crate) const PROGRESS_MAX_CHARS: usize = 4_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
@@ -2110,7 +2110,11 @@ impl SlackReplier {
             .share_files(&channel, thread_ts.as_deref(), &comment, &uploaded, footer)
             .await
         {
-            for index in (0..names.len()).filter(|index| !missing.contains(index)) {
+            let mut logged = missing.iter().copied().peekable();
+            for index in 0..names.len() {
+                if logged.next_if_eq(&index).is_some() {
+                    continue;
+                }
                 tracing::warn!(
                     event = "gateway_reply_attachment_failed",
                     transport = "slack",
@@ -3748,7 +3752,10 @@ fn parse_ok(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, Transpor
 mod driver_tests {
     use parking_lot::Mutex;
     use std::{
-        sync::{Arc, atomic::AtomicBool},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
         time::{Duration, UNIX_EPOCH},
     };
 
@@ -4628,56 +4635,81 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_refused_share_reports_every_uploaded_image_as_failed() {
-        let capture = CaptureLayer::workspace();
-        let _subscriber = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let base = Arc::new(Mutex::new(String::new()));
-        let upload_base = Arc::clone(&base);
-        let mock = spawn_slack_mock(move |path, _| match path {
-            "/api/files.getUploadURLExternal" => (
-                200,
-                json!({
-                    "ok": true,
-                    "upload_url": format!("{}/upload", upload_base.lock()),
-                    "file_id": "F0123",
+    async fn a_refused_share_reports_each_image_failed_once() {
+        for refused_upload in [None, Some(0)] {
+            let capture = CaptureLayer::workspace();
+            let _subscriber = tracing_subscriber::registry()
+                .with(capture.clone())
+                .set_default();
+            let base = Arc::new(Mutex::new(String::new()));
+            let upload_base = Arc::clone(&base);
+            let described = AtomicUsize::new(0);
+            let mock = spawn_slack_mock(move |path, _| match path {
+                "/api/files.getUploadURLExternal" => {
+                    if Some(described.fetch_add(1, Ordering::SeqCst)) == refused_upload {
+                        (200, json!({ "ok": false, "error": "internal_error" }))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "upload_url": format!("{}/upload", upload_base.lock()),
+                                "file_id": "F0123",
+                            }),
+                        )
+                    }
+                }
+                "/api/files.completeUploadExternal" => {
+                    (200, json!({ "ok": false, "error": "internal_error" }))
+                }
+                _ => (200, json!({ "ok": true })),
+            });
+            base.lock().clone_from(&mock.base);
+            let replier = replier(&mock.base, SlackExperience::Classic);
+
+            let error = ChatDriver::reply(
+                &replier,
+                &ReplyTarget::Slack {
+                    channel: DIRECT_CHANNEL.to_owned(),
+                    thread_ts: Some(INBOUND_TS.to_owned()),
+                },
+                OutboundReply::with_images(String::new(), vec![png(), png()]),
+            )
+            .await
+            .expect_err("Slack refused the share");
+
+            assert!(
+                matches!(&error, TransportError::Service { code } if code == "internal_error"),
+                "{error:?}"
+            );
+            let file = |title: &str| json!({ "id": "F0123", "title": title });
+            let mut share = match refused_upload {
+                None => json!({ "files": [file("asset-1.png"), file("asset-2.png")] }),
+                Some(_) => json!({
+                    "files": [file("asset-2.png")],
+                    "initial_comment": "Not attached: asset-1.png",
                 }),
-            ),
-            "/api/files.completeUploadExternal" => {
-                (200, json!({ "ok": false, "error": "internal_error" }))
-            }
-            _ => (200, json!({ "ok": true })),
-        });
-        base.lock().clone_from(&mock.base);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-
-        let error = ChatDriver::reply(
-            &replier,
-            &ReplyTarget::Slack {
-                channel: DIRECT_CHANNEL.to_owned(),
-                thread_ts: Some(INBOUND_TS.to_owned()),
-            },
-            OutboundReply::with_images(String::new(), vec![png(), png()]),
-        )
-        .await
-        .expect_err("Slack refused the share");
-
-        assert!(
-            matches!(&error, TransportError::Service { code } if code == "internal_error"),
-            "{error:?}"
-        );
-        let failed = capture.events_where(
-            "dekopon_gatewayd",
-            &[("event", "gateway_reply_attachment_failed")],
-        );
-        assert_eq!(
-            failed
-                .iter()
-                .map(|record| record.field("attachment.index"))
-                .collect::<Vec<_>>(),
-            [Some("0"), Some("1")]
-        );
+            };
+            share["channel_id"] = json!(DIRECT_CHANNEL);
+            share["thread_ts"] = json!(INBOUND_TS);
+            assert_eq!(
+                mock.body("/api/files.completeUploadExternal"),
+                share,
+                "refused upload: {refused_upload:?}"
+            );
+            let failed = capture.events_where(
+                "dekopon_gatewayd",
+                &[("event", "gateway_reply_attachment_failed")],
+            );
+            assert_eq!(
+                failed
+                    .iter()
+                    .map(|record| record.field("attachment.index"))
+                    .collect::<Vec<_>>(),
+                [Some("0"), Some("1")],
+                "refused upload: {refused_upload:?}"
+            );
+        }
     }
 
     #[tokio::test]

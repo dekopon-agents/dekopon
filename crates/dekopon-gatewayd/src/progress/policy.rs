@@ -1191,8 +1191,7 @@ impl Live {
     async fn finalize_in_place(&mut self, mut reply: OutboundReply, generation: u64) -> Delivery {
         if let Some(message) = self.message.clone() {
             let driver = Arc::clone(&self.driver);
-            let below = self
-                .images_thread(&message, &reply)
+            let mut below = Self::images_thread(&message, &reply)
                 .map(|thread| (thread, std::mem::take(&mut reply.images)));
             let finalized = if self.streaming {
                 match driver.stream() {
@@ -1207,6 +1206,11 @@ impl Live {
                     None => None,
                 }
             };
+            if !matches!(finalized, Some(Ok(())))
+                && let Some((_, images)) = below.take()
+            {
+                reply.images = images;
+            }
             match finalized {
                 Some(Ok(())) => {
                     self.message = None;
@@ -1232,9 +1236,6 @@ impl Live {
                         category,
                         "gateway.progress.rendered"
                     );
-                    if let Some((_, images)) = below {
-                        reply.images = images;
-                    }
                     if category == DEADLINE_MISSED {
                         self.message = None;
                         return self.deliver(reply).await;
@@ -1248,23 +1249,25 @@ impl Live {
     }
 
     // The images follow in the progress post's own thread, since a classic DM's reply target has none.
-    fn images_thread(&self, message: &MessageRef, reply: &OutboundReply) -> Option<ReplyTarget> {
-        let LivenessTarget::Slack {
-            channel_id,
-            thread_ts,
-            ..
-        } = &message.target
-        else {
+    fn images_thread(message: &MessageRef, reply: &OutboundReply) -> Option<ReplyTarget> {
+        if reply.images.is_empty() {
             return None;
-        };
-        let progress = self.driver.progress()?;
-        (!self.streaming
-            && !reply.images.is_empty()
-            && reply.text.chars().count() <= progress.limits().max_chars)
-            .then(|| ReplyTarget::Slack {
+        }
+        match &message.target {
+            LivenessTarget::Slack {
+                channel_id,
+                thread_ts,
+                ..
+            } => Some(ReplyTarget::Slack {
                 channel: channel_id.clone(),
                 thread_ts: Some(thread_ts.clone()),
-            })
+            }),
+            LivenessTarget::Fauxlack { .. }
+            | LivenessTarget::Discord { .. }
+            | LivenessTarget::Telegram { .. }
+            | LivenessTarget::WhatsApp { .. }
+            | LivenessTarget::Local { .. } => None,
+        }
     }
 
     async fn deliver_images(
