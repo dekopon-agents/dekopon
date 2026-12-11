@@ -26,12 +26,7 @@ async fn dm_message_steer_and_follow_keep_authenticated_attribution_in_prompt_an
         let mut route = persistent_route(model_config(), window());
         route.steering = steering;
         route.follow = true;
-        let key = crate::follow::follow_key(
-            &route.transport,
-            route.agent.as_str(),
-            &route.conversation,
-            "dev",
-        );
+        let key = crate::follow::follow_key(&route.transport, route.agent.as_str(), None, "dev");
         table
             .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
             .unwrap();

@@ -6,7 +6,6 @@ use tokio::time::Instant;
 use crate::{
     asset::MAX_ASSETS_PER_MESSAGE,
     config::TransportConfig,
-    follow,
     routes::BoundRoute,
     session::MessageOutcome,
     transport::{CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, ReplyTarget},
@@ -39,12 +38,7 @@ pub(crate) struct RouteIdentity(String);
 
 impl RouteIdentity {
     pub(crate) fn of(route: &BoundRoute, message: &InboundMessage) -> Self {
-        Self(follow::follow_key(
-            &route.transport,
-            route.agent.as_str(),
-            &route.conversation,
-            &message.conversation.key(),
-        ))
+        Self(route.follow_key(&message.conversation))
     }
 }
 
@@ -384,10 +378,10 @@ pub(crate) mod tests {
     use dekopon_broker_protocol::{Conversation, ConversationKind};
 
     pub(crate) fn route(agent: &str) -> RouteIdentity {
-        RouteIdentity(follow::follow_key(
+        RouteIdentity(crate::follow::follow_key(
             "wa",
             agent,
-            &serde_yaml::from_str("kind: [directMessage]").unwrap(),
+            None,
             &message(0, "").conversation.key(),
         ))
     }
