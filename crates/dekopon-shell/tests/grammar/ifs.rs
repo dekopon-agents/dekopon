@@ -16,7 +16,7 @@ use std::{
 const IFS_TEST: dekopon_process::ThreadName = dekopon_process::ThreadName::new("sh-ifs-test");
 
 fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
-    let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.2 ]] || exit 98
+    let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.3 ]] || exit 98
 shopt -s lastpipe
 set +m
 probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "$@"; do printf '%s\0' "$arg"; done; }

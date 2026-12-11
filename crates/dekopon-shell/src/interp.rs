@@ -29,9 +29,9 @@ use serde_json::Value;
 use crate::{
     CapabilityCallResult, CapabilityInvoker, JobSeed, ScriptOutcome,
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assignment, Background,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
         CaseStatement, Command, Conditional, ConditionalTest, DEV_NULL, ForLoop, HereDocument,
-        IfStatement, Index, Modifier, Parameter, Pattern, Pipeline, Program, Redirect,
+        IfStatement, Index, ListItem, Modifier, Parameter, Pattern, Pipeline, Program, Redirect,
         RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
@@ -40,8 +40,8 @@ use crate::{
     },
     job::ScriptJobs,
     limits::{Budget, OutputBuffer},
-    parser::{expanded_pattern, parse, pattern_metacharacter},
-    value::{self, display},
+    parser::{Refusal, expanded_pattern, parse, parse_subscript, pattern_metacharacter},
+    value::{self, Binding, display},
 };
 
 use telemetry::CommandKind;
@@ -578,7 +578,7 @@ enum FrameKind {
 #[derive(Debug, Default)]
 struct Frame {
     kind: FrameKind,
-    locals: BTreeMap<String, Option<Value>>,
+    locals: BTreeMap<String, Option<Binding>>,
     positional: Vec<Value>,
     local_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     _positional_charges: Vec<dekopon_process::RetainedBytes>,
@@ -638,6 +638,7 @@ pub(crate) fn run_with_tree(
             prev.map(|prev| ("PREV".to_owned(), Value::String(prev.to_owned())))
                 .into_iter()
                 .chain([("IFS".to_owned(), Value::String(DEFAULT_IFS.to_owned()))])
+                .map(|(name, value)| (name, Binding::scalar(value)))
                 .collect(),
         ),
         global_charges: BTreeMap::new(),
@@ -815,7 +816,7 @@ struct Evaluator<'a> {
     nesting: nesting::Nesting,
     limits: Limits,
     output: OutputBuffer,
-    globals: Arc<BTreeMap<String, Value>>,
+    globals: Arc<BTreeMap<String, Binding>>,
     global_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     buffer_charges: BTreeMap<String, Vec<dekopon_process::RetainedBytes>>,
     frames: Vec<Frame>,
@@ -845,7 +846,7 @@ struct Evaluator<'a> {
 }
 
 pub(crate) struct JobScope {
-    globals: Arc<BTreeMap<String, Value>>,
+    globals: Arc<BTreeMap<String, Binding>>,
     buffers: Arc<BTreeMap<String, Vec<u8>>>,
     functions: BTreeMap<String, Arc<Program>>,
     function_names: BTreeSet<String>,
@@ -984,16 +985,32 @@ impl<'a> Evaluator<'a> {
             || self.globals.contains_key(name)
     }
 
-    fn lookup(&self, name: &str) -> Option<&Value> {
+    fn binding(&self, name: &str) -> Option<&Binding> {
         for frame in self.frames.iter().rev() {
-            if let Some(value) = frame.locals.get(name) {
-                return value.as_ref();
+            if let Some(binding) = frame.locals.get(name) {
+                return binding.as_ref();
             }
         }
         self.globals.get(name)
     }
 
+    fn lookup(&self, name: &str) -> Option<&Value> {
+        self.binding(name).and_then(Binding::first)
+    }
+
+    fn is_array(&self, name: &str) -> bool {
+        self.binding(name)
+            .is_some_and(|binding| binding.kind == value::Kind::Array)
+    }
+
     fn assign(&mut self, name: &str, mut result: CommandResult) -> Result<(), LimitExceeded> {
+        if self.is_array(name) {
+            let text = into_text(std::mem::take(&mut result.value));
+            drop(result);
+            return self.with_binding(name, |budget, slot, charges| {
+                store_first(budget, slot, charges, text, false)
+            });
+        }
         if let Some(frame) = self
             .frames
             .iter_mut()
@@ -1003,26 +1020,210 @@ impl<'a> Evaluator<'a> {
             frame.locals.remove(name);
             frame.local_charges.remove(name);
             retain_value(&self.budget, &result.value, &mut result.retained)?;
-            frame.locals.insert(name.to_owned(), Some(result.value));
+            frame
+                .locals
+                .insert(name.to_owned(), Some(Binding::scalar(result.value)));
             frame.local_charges.insert(name.to_owned(), result.retained);
         } else {
             self.unshare_globals()?;
             Arc::make_mut(&mut self.globals).remove(name);
             self.global_charges.remove(name);
             retain_value(&self.budget, &result.value, &mut result.retained)?;
-            Arc::make_mut(&mut self.globals).insert(name.to_owned(), result.value);
+            Arc::make_mut(&mut self.globals).insert(name.to_owned(), Binding::scalar(result.value));
             self.global_charges.insert(name.to_owned(), result.retained);
         }
         Ok(())
     }
 
     fn assignment(&mut self, assignment: &Assignment) -> Result<(), CommandFailure> {
-        let result = self.expanded_assignment(&assignment.value)?;
-        if assignment.append {
-            return self.append(&assignment.name, &assignment.value, result);
+        let name = &assignment.name;
+        let word = match &assignment.value {
+            Assigned::Word(word) => word,
+            Assigned::Element { subscript, value } => {
+                return self.assign_element(name, subscript, value, assignment.append);
+            }
+            Assigned::List(items) => return self.assign_list(name, items, assignment.append),
+        };
+        let mut result = self.expanded_assignment(word)?;
+        if assignment.append && self.is_array(name) {
+            let text = appended_text(&self.budget, &mut result)?;
+            result.retained.clear();
+            return Ok(self.with_binding(name, |budget, slot, charges| {
+                store_first(budget, slot, charges, text, true)
+            })?);
         }
-        let value = self.captured(&assignment.value, result)?;
-        Ok(self.assign(&assignment.name, value)?)
+        if assignment.append {
+            return self.append(name, word, result);
+        }
+        let value = self.captured(word, result)?;
+        Ok(self.assign(name, value)?)
+    }
+
+    fn with_binding<T, E: From<LimitExceeded>>(
+        &mut self,
+        name: &str,
+        change: impl FnOnce(
+            &mut Budget,
+            &mut Option<Binding>,
+            &mut Vec<dekopon_process::RetainedBytes>,
+        ) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let budget = &mut self.budget;
+        let local = self.frames.iter_mut().rev().find_map(|frame| {
+            let Frame {
+                locals,
+                local_charges,
+                ..
+            } = frame;
+            locals
+                .get_mut(name)
+                .map(|slot| (slot, local_charges.entry(name.to_owned()).or_default()))
+        });
+        if let Some((slot, charges)) = local {
+            return change(budget, slot, charges);
+        }
+        self.unshare_globals()?;
+        let globals = Arc::make_mut(&mut self.globals);
+        let mut slot = globals.remove(name);
+        let charges = self.global_charges.entry(name.to_owned()).or_default();
+        let changed = change(&mut self.budget, &mut slot, charges);
+        if let Some(binding) = slot {
+            globals.insert(name.to_owned(), binding);
+        }
+        changed
+    }
+
+    fn subscript(
+        &mut self,
+        name: &str,
+        word: &Word,
+        keyed: bool,
+    ) -> Result<Target, CommandFailure> {
+        let mark = self.expansion_charges.len();
+        let fields = self.expand_word_with(word, ExpansionOutput::Legacy)?;
+        let text = self.join_expanded(mark, fields)?;
+        self.expansion_charges.truncate(mark);
+        if keyed {
+            return Ok(Target::Key(text));
+        }
+        if text.trim().is_empty() {
+            return Err(bad_subscript(name, &text));
+        }
+        let expression = parse_subscript(&text).map_err(|error| {
+            CommandFailure::Fatal(FatalError::Unsupported(format!(
+                "{name}[{text}]: {}",
+                error.reason()
+            )))
+        })?;
+        match self.evaluate_arithmetic(&expression)? {
+            Number::Integer(index) => Ok(Target::Index { index, text }),
+            Number::Float(_) => Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
+                "{name}[{text}]: an array subscript must be a whole number"
+            )))),
+        }
+    }
+
+    fn keyed(&self, name: &str) -> bool {
+        matches!(
+            self.binding(name).map(|binding| &binding.value),
+            Some(Value::Object(_))
+        )
+    }
+
+    fn assign_element(
+        &mut self,
+        name: &str,
+        subscript: &Word,
+        word: &Word,
+        append: bool,
+    ) -> Result<(), CommandFailure> {
+        let keyed = self.keyed(name);
+        let target = self.subscript(name, subscript, keyed)?;
+        let mut result = self.expanded_assignment(word)?;
+        let text = appended_text(&self.budget, &mut result)?;
+        result.retained.clear();
+        self.with_binding(name, |budget, slot, charges| {
+            store(budget, name, slot, charges, target, text, append).map(drop)
+        })
+    }
+
+    fn assign_list(
+        &mut self,
+        name: &str,
+        items: &[ListItem],
+        append: bool,
+    ) -> Result<(), CommandFailure> {
+        let mark = self.expansion_charges.len();
+        let keyed = self.keyed(name);
+        let mut writes = Vec::new();
+        let mut plain = None;
+        let mut subscripted = false;
+        let mut held = Vec::new();
+        for item in items {
+            match item {
+                ListItem::Plain(word) => {
+                    for field in self.expand_word(word)? {
+                        plain.get_or_insert_with(|| field.clone());
+                        writes.push((None, field, false));
+                    }
+                }
+                ListItem::Keyed {
+                    subscript,
+                    value,
+                    append,
+                } => {
+                    subscripted = true;
+                    let target = self.subscript(name, subscript, keyed)?;
+                    let mut result = self.expanded_assignment(value)?;
+                    let text = appended_text(&self.budget, &mut result)?;
+                    held.append(&mut result.retained);
+                    writes.push((Some(target), text, *append));
+                }
+            }
+        }
+        if keyed && subscripted && let Some(word) = plain {
+            return Err(CommandFailure::Fatal(FatalError::Assertion(format!(
+                "{name}: {word}: must use subscript when assigning associative array"
+            ))));
+        }
+        let writes = if keyed && !subscripted {
+            let mut pairs = Vec::with_capacity(writes.len().div_ceil(2));
+            let mut fields = writes.into_iter().map(|(_, text, _)| text);
+            while let Some(key) = fields.next() {
+                let value = fields.next().unwrap_or_default();
+                pairs.push((Some(Target::Key(key)), value, false));
+            }
+            pairs
+        } else {
+            writes
+        };
+        let stored = self.with_binding(name, |budget, slot, charges| {
+            if !append {
+                let replaced = slot.take();
+                charges.clear();
+                let binding = match replaced {
+                    Some(Binding { kind, .. }) if keyed => Binding {
+                        value: Value::Object(serde_json::Map::new()),
+                        kind,
+                    },
+                    Some(_) | None => Binding {
+                        value: Value::Array(Vec::new()),
+                        kind: value::Kind::Array,
+                    },
+                };
+                charges.push(budget.charge_value_bytes(VALUE_NODE_BYTES)?);
+                *slot = Some(binding);
+            }
+            let mut next = slot.as_ref().map_or(0, indexed_length);
+            for (target, text, append) in writes {
+                let target = target.unwrap_or(Target::Next(next));
+                next = store(budget, name, slot, charges, target, text, append)? + 1;
+            }
+            Ok::<_, CommandFailure>(())
+        });
+        drop(held);
+        self.expansion_charges.truncate(mark);
+        stored
     }
 
     fn prefix_assignment(
@@ -1030,13 +1231,18 @@ impl<'a> Evaluator<'a> {
         assignment: &Assignment,
         restore: &mut Option<usize>,
     ) -> Result<(), CommandFailure> {
+        let Assigned::Word(word) = &assignment.value else {
+            return Err(CommandFailure::Fatal(FatalError::Unsupported(
+                Refusal::ArrayBeforeCommand.to_string(),
+            )));
+        };
         let appends = assignment.append && self.declared(&assignment.name);
-        let result = self.expanded_assignment(&assignment.value)?;
+        let result = self.expanded_assignment(word)?;
         let value = match self.lookup(&assignment.name) {
             Some(current) if appends => {
                 prefix_append(&self.budget, &assignment.name, current, result)?
             }
-            Some(_) | None => self.captured(&assignment.value, result)?,
+            Some(_) | None => self.captured(word, result)?,
         };
         Ok(self.assign_prefix(&assignment.name, value, restore)?)
     }
@@ -1058,12 +1264,18 @@ impl<'a> Evaluator<'a> {
             Some(index) => {
                 let frame = &mut self.frames[index];
                 (
-                    frame.locals.get_mut(name).and_then(Option::as_mut),
+                    frame
+                        .locals
+                        .get_mut(name)
+                        .and_then(Option::as_mut)
+                        .map(|binding| &mut binding.value),
                     frame.local_charges.entry(name.to_owned()).or_default(),
                 )
             }
             None => (
-                Arc::make_mut(&mut self.globals).get_mut(name),
+                Arc::make_mut(&mut self.globals)
+                    .get_mut(name)
+                    .map(|binding| &mut binding.value),
                 self.global_charges.entry(name.to_owned()).or_default(),
             ),
         };
@@ -1097,8 +1309,8 @@ impl<'a> Evaluator<'a> {
             let copied = self
                 .globals
                 .iter()
-                .map(|(name, value)| {
-                    let charge = self.budget.charge_value_bytes(value_bytes(value))?;
+                .map(|(name, binding)| {
+                    let charge = self.budget.charge_value_bytes(value_bytes(&binding.value))?;
                     Ok((name.clone(), vec![charge]))
                 })
                 .collect::<Result<BTreeMap<_, _>, LimitExceeded>>()?;
@@ -1156,12 +1368,13 @@ impl<'a> Evaluator<'a> {
         if value.is_none() && prefix.is_none() && self.frames[index].locals.contains_key(name) {
             return Ok(());
         }
+        let value = value.map(Binding::scalar);
         let borrowed = value
             .as_ref()
             .or_else(|| prefix.and_then(|frame| frame.locals.get(name).and_then(Option::as_ref)));
         let charge = self
             .budget
-            .charge_value_bytes(borrowed.map_or(0, value_bytes))?;
+            .charge_value_bytes(borrowed.map_or(0, |binding| value_bytes(&binding.value)))?;
         let value =
             value.or_else(|| prefix.and_then(|frame| frame.locals.get(name).cloned().flatten()));
         let frame = &mut self.frames[index];
@@ -1606,7 +1819,7 @@ impl<'a> Evaluator<'a> {
         );
         self.global_charges.remove("PIPESTATUS");
         let charge = self.budget.charge_value_bytes(value_bytes(&value))?;
-        Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), value);
+        Arc::make_mut(&mut self.globals).insert("PIPESTATUS".to_owned(), Binding::scalar(value));
         self.global_charges
             .insert("PIPESTATUS".to_owned(), vec![charge]);
         Ok(())
@@ -1900,7 +2113,9 @@ impl<'a> Evaluator<'a> {
                     name.clone(),
                     vec![
                         self.budget
-                            .charge_value_bytes(value.as_ref().map_or(0, value_bytes))?,
+                            .charge_value_bytes(value.as_ref().map_or(0, |binding| {
+                                value_bytes(&binding.value)
+                            }))?,
                     ],
                 );
             }
@@ -1962,8 +2177,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn adopt(&mut self) -> Result<(), LimitExceeded> {
-        for (name, value) in self.globals.iter() {
-            let charge = self.budget.charge_value_bytes(value_bytes(value))?;
+        for (name, binding) in self.globals.iter() {
+            let charge = self.budget.charge_value_bytes(value_bytes(&binding.value))?;
             self.global_charges.insert(name.clone(), vec![charge]);
         }
         for (name, bytes) in self.buffers.iter() {
@@ -3255,6 +3470,22 @@ impl<'a> Evaluator<'a> {
         let value = match word.parts.as_slice() {
             [WordPart::Parameter(parameter)] => {
                 let value = self.parameter_value_with(parameter, ExpansionOutput::Unsplit)?;
+                let value = match (parameter, value) {
+                    (
+                        Parameter::Named {
+                            name,
+                            indices,
+                            length: false,
+                            ..
+                        },
+                        Value::Array(items),
+                    ) if matches!(indices.last(), Some(Index::All)) && self.is_array(name) => {
+                        let (text, charge) = self.joined_values(&items, " ", true)?;
+                        self.expansion_charges.push(charge);
+                        Value::String(text)
+                    }
+                    (_, value) => value,
+                };
                 let charge = self.charge_uncovered(&value, start)?;
                 self.expansion_charges.push(charge);
                 value
@@ -4169,7 +4400,15 @@ impl<'a> Evaluator<'a> {
         &self,
         values: &[Value],
     ) -> Result<(String, dekopon_process::RetainedBytes), LimitExceeded> {
-        let separator = self.ifs_separator();
+        self.joined_values(values, &self.ifs_separator(), false)
+    }
+
+    fn joined_values(
+        &self,
+        values: &[Value],
+        separator: &str,
+        skip_holes: bool,
+    ) -> Result<(String, dekopon_process::RetainedBytes), LimitExceeded> {
         let bytes = values
             .iter()
             .map(value_bytes)
@@ -4179,9 +4418,10 @@ impl<'a> Evaluator<'a> {
         let mut charge = self.budget.charge_value_bytes(bytes)?;
         let text = values
             .iter()
+            .filter(|value| !skip_holes || !value.is_null())
             .map(display)
             .collect::<Vec<_>>()
-            .join(&separator);
+            .join(separator);
         charge.shrink(charge.bytes().saturating_sub(text.len() as u64));
         Ok((text, charge))
     }
@@ -4534,26 +4774,35 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(Value, bool), CommandFailure> {
         let mark = self.expansion_charges.len();
         let keys = self.index_keys(indices)?;
-        let (selected, bound) = self.selected(name, &keys);
+        let all = matches!(indices.last(), Some(Index::All | Index::AllJoined));
+        let array = self.is_array(name);
+        let (selected, bound) = self.selected(name, &keys, all);
         let joins = match output {
             ExpansionOutput::Fields => false,
             ExpansionOutput::Legacy | ExpansionOutput::Unsplit | ExpansionOutput::Value => true,
         };
+        let values = match selected {
+            Some(Value::Array(items)) => items.as_slice(),
+            Some(Value::Null) | None => &[],
+            Some(
+                scalar @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)),
+            ) => std::slice::from_ref(scalar),
+        };
         let (value, joined) = match indices.last() {
             Some(Index::AllJoined) if joins => {
-                let values = match selected {
-                    Some(Value::Array(items)) => items.as_slice(),
-                    Some(Value::Null) | None => &[],
-                    Some(
-                        scalar @ (Value::Bool(_)
-                        | Value::Number(_)
-                        | Value::String(_)
-                        | Value::Object(_)),
-                    ) => std::slice::from_ref(scalar),
-                };
-                let (text, charge) = self.ifs_joined(values)?;
+                let (text, charge) = self.joined_values(values, &self.ifs_separator(), array)?;
                 (Value::String(text), Some(charge))
             }
+            Some(Index::All | Index::AllJoined) if array => (
+                Value::Array(
+                    values
+                        .iter()
+                        .filter(|value| !value.is_null())
+                        .cloned()
+                        .collect(),
+                ),
+                None,
+            ),
             Some(Index::At(_) | Index::All | Index::AllJoined) | None => {
                 (selected.cloned().unwrap_or(Value::Null), None)
             }
@@ -4566,11 +4815,17 @@ impl<'a> Evaluator<'a> {
     fn named_length(&mut self, name: &str, indices: &[Index]) -> Result<Value, CommandFailure> {
         let mark = self.expansion_charges.len();
         let keys = self.index_keys(indices)?;
-        let (selected, bound) = self.selected(name, &keys);
+        let all = matches!(indices.last(), Some(Index::All | Index::AllJoined));
+        let (selected, bound) = self.selected(name, &keys, all);
         if self.options.nounset && !bound {
             return Err(unbound(name));
         }
-        let length = parameter_length(selected.unwrap_or(&Value::Null));
+        let length = match selected {
+            Some(Value::Array(items)) if all && self.is_array(name) => {
+                Value::from(items.iter().filter(|item| !item.is_null()).count())
+            }
+            selected => parameter_length(selected.unwrap_or(&Value::Null)),
+        };
         self.expansion_charges.truncate(mark);
         Ok(length)
     }
@@ -4590,11 +4845,17 @@ impl<'a> Evaluator<'a> {
         Ok(keys)
     }
 
-    fn selected(&self, name: &str, keys: &[String]) -> (Option<&Value>, bool) {
-        let root = self.lookup(name);
+    fn selected(&self, name: &str, keys: &[String], all: bool) -> (Option<&Value>, bool) {
+        let binding = self.binding(name);
+        let root = if all {
+            binding.map(|binding| &binding.value)
+        } else {
+            binding.and_then(Binding::first)
+        };
         if keys.is_empty() {
             return (root, root.is_some());
         }
+        let root = binding.map(|binding| &binding.value);
         let selected = root.and_then(|root| {
             keys.iter()
                 .try_fold(root, |value, key| value::index(value, key))
@@ -5000,14 +5261,285 @@ fn retain_value(
     if needed > charged {
         charges.push(budget.charge_value_bytes(needed - charged)?);
     } else {
-        let mut excess = charged - needed;
-        for charge in charges.iter_mut().rev() {
-            let refund = excess.min(charge.bytes());
-            charge.shrink(refund);
-            excess -= refund;
-        }
-        charges.retain(|charge| charge.bytes() > 0);
+        refund_charge(charges, charged - needed);
     }
+    Ok(())
+}
+
+fn grow_charge(
+    budget: &Budget,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    bytes: u64,
+) -> Result<(), LimitExceeded> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    match charges.last_mut() {
+        Some(charge) => charge.grow(bytes),
+        None => {
+            charges.push(budget.charge_value_bytes(bytes)?);
+            Ok(())
+        }
+    }
+}
+
+fn refund_charge(charges: &mut Vec<dekopon_process::RetainedBytes>, mut bytes: u64) {
+    for charge in charges.iter_mut().rev() {
+        let refund = bytes.min(charge.bytes());
+        charge.shrink(refund);
+        bytes -= refund;
+    }
+    charges.retain(|charge| charge.bytes() > 0);
+}
+
+enum Target {
+    Index { index: i64, text: String },
+    Key(String),
+    Next(usize),
+}
+
+enum Container {
+    Items(Vec<Value>),
+    Fields(serde_json::Map<String, Value>),
+}
+
+impl Container {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Items(items) => Value::Array(items),
+            Self::Fields(fields) => Value::Object(fields),
+        }
+    }
+}
+
+fn bad_subscript(name: &str, text: &str) -> CommandFailure {
+    CommandFailure::Fatal(FatalError::Assertion(format!(
+        "{name}[{text}]: bad array subscript"
+    )))
+}
+
+fn indexed_length(binding: &Binding) -> usize {
+    match &binding.value {
+        Value::Array(items) => items.len(),
+        Value::Object(_) => 0,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
+    }
+}
+
+fn slack_bytes(capacity: usize, length: usize) -> u64 {
+    (capacity.saturating_sub(length) as u64).saturating_mul(VALUE_NODE_BYTES)
+}
+
+fn bind_array<'b>(
+    budget: &Budget,
+    slot: &'b mut Option<Binding>,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+) -> Result<&'b mut Binding, LimitExceeded> {
+    if slot.is_none() {
+        grow_charge(budget, charges, VALUE_NODE_BYTES)?;
+    }
+    Ok(slot.get_or_insert_with(|| Binding {
+        value: Value::Array(Vec::new()),
+        kind: value::Kind::Array,
+    }))
+}
+
+fn take_container(
+    budget: &Budget,
+    binding: &mut Binding,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+) -> Result<Container, LimitExceeded> {
+    match std::mem::take(&mut binding.value) {
+        Value::Array(items) => Ok(Container::Items(items)),
+        Value::Object(fields) => Ok(Container::Fields(fields)),
+        scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => {
+            let before = value_bytes(&scalar);
+            let first = Value::String(display(&scalar));
+            let after = VALUE_NODE_BYTES + value_bytes(&first);
+            if let Err(limit) = grow_charge(budget, charges, after.saturating_sub(before)) {
+                binding.value = scalar;
+                return Err(limit);
+            }
+            refund_charge(charges, before.saturating_sub(after));
+            binding.kind = value::Kind::Array;
+            Ok(Container::Items(vec![first]))
+        }
+    }
+}
+
+fn store_first(
+    budget: &mut Budget,
+    slot: &mut Option<Binding>,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    text: String,
+    append: bool,
+) -> Result<(), LimitExceeded> {
+    let binding = bind_array(budget, slot, charges)?;
+    let mut container = take_container(budget, binding, charges)?;
+    let stored = match &mut container {
+        Container::Items(items) => put_element(budget, items, charges, 0, text, append),
+        Container::Fields(fields) => {
+            put_key(budget, fields, charges, "0".to_owned(), text, append)
+        }
+    };
+    binding.value = container.into_value();
+    stored
+}
+
+fn store(
+    budget: &mut Budget,
+    name: &str,
+    slot: &mut Option<Binding>,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    target: Target,
+    text: String,
+    append: bool,
+) -> Result<usize, CommandFailure> {
+    let binding = bind_array(budget, slot, charges)?;
+    let mut container = take_container(budget, binding, charges)?;
+    let stored = place(
+        budget,
+        name,
+        binding.kind,
+        &mut container,
+        charges,
+        target,
+        text,
+        append,
+    );
+    binding.value = container.into_value();
+    stored
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one element write needs the budget, the binding's parts and the write itself"
+)]
+fn place(
+    budget: &mut Budget,
+    name: &str,
+    kind: value::Kind,
+    container: &mut Container,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    target: Target,
+    text: String,
+    append: bool,
+) -> Result<usize, CommandFailure> {
+    let (items, index, subscript) = match (container, target) {
+        (Container::Fields(fields), Target::Key(key) | Target::Index { text: key, .. }) => {
+            put_key(budget, fields, charges, key, text, append)?;
+            return Ok(0);
+        }
+        (Container::Fields(fields), Target::Next(index)) => {
+            put_key(budget, fields, charges, index.to_string(), text, append)?;
+            return Ok(index);
+        }
+        (Container::Items(_), Target::Key(key)) => return Err(bad_subscript(name, &key)),
+        (Container::Items(items), Target::Next(index)) => (items, index, index.to_string()),
+        (Container::Items(items), Target::Index { index, text: subscript }) => {
+            let length = i64::try_from(items.len()).unwrap_or(i64::MAX);
+            let resolved = if index < 0 {
+                index.checked_add(length)
+            } else {
+                Some(index)
+            };
+            let resolved = resolved
+                .and_then(|resolved| usize::try_from(resolved).ok())
+                .ok_or_else(|| bad_subscript(name, &subscript))?;
+            (items, resolved, subscript)
+        }
+    };
+    if kind == value::Kind::Scalar && index > items.len() {
+        return Err(CommandFailure::Fatal(FatalError::Unsupported(format!(
+            "{name}[{subscript}]: a JSON array has no holes; set an index up to {}, or append with `{name}+=(value)`",
+            items.len()
+        ))));
+    }
+    put_element(budget, items, charges, index, text, append)?;
+    Ok(index)
+}
+
+fn put_element(
+    budget: &mut Budget,
+    items: &mut Vec<Value>,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    index: usize,
+    text: String,
+    append: bool,
+) -> Result<(), LimitExceeded> {
+    if let Some(current) = items.get_mut(index) {
+        return replace_element(budget, current, charges, text, append);
+    }
+    let length = items.len();
+    let capacity = items.capacity();
+    let wanted = index.saturating_add(1);
+    let reserved = if wanted > capacity {
+        wanted.max(capacity.saturating_mul(2)).max(4)
+    } else {
+        capacity
+    };
+    let holes = (index - length) as u64;
+    let element = Value::String(text);
+    let after = slack_bytes(reserved, wanted)
+        .saturating_add(holes.saturating_mul(VALUE_NODE_BYTES))
+        .saturating_add(value_bytes(&element));
+    grow_charge(
+        budget,
+        charges,
+        after.saturating_sub(slack_bytes(capacity, length)),
+    )?;
+    for _ in 0..=holes {
+        budget.charge_step()?;
+    }
+    items.reserve_exact(reserved - length);
+    items.resize(index, Value::Null);
+    items.push(element);
+    grow_charge(
+        budget,
+        charges,
+        slack_bytes(items.capacity(), wanted).saturating_sub(slack_bytes(reserved, wanted)),
+    )
+}
+
+fn put_key(
+    budget: &mut Budget,
+    fields: &mut serde_json::Map<String, Value>,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    key: String,
+    text: String,
+    append: bool,
+) -> Result<(), LimitExceeded> {
+    if let Some(current) = fields.get_mut(&key) {
+        return replace_element(budget, current, charges, text, append);
+    }
+    let element = Value::String(text);
+    grow_charge(budget, charges, key.len() as u64 + value_bytes(&element))?;
+    budget.charge_step()?;
+    fields.insert(key, element);
+    Ok(())
+}
+
+fn replace_element(
+    budget: &mut Budget,
+    current: &mut Value,
+    charges: &mut Vec<dekopon_process::RetainedBytes>,
+    text: String,
+    append: bool,
+) -> Result<(), LimitExceeded> {
+    budget.charge_step()?;
+    if append && let Value::String(existing) = current {
+        grow_charge(budget, charges, text.len() as u64)?;
+        existing.push_str(&text);
+        return Ok(());
+    }
+    let element = Value::String(if append {
+        display(current) + &text
+    } else {
+        text
+    });
+    grow_charge(budget, charges, value_bytes(&element))?;
+    refund_charge(charges, value_bytes(current));
+    *current = element;
     Ok(())
 }
 

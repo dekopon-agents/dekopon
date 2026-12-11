@@ -11,10 +11,10 @@ pub(crate) use refusal::{ParseError, Refusal};
 
 use crate::{
     ast::{
-        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Background, CaseClause,
-        CaseStatement, Command, Conditional, ConditionalTest, ForLoop, FunctionDefinition,
-        HereDocument, IfStatement, Pattern, Pipeline, Program, Redirect, RedirectTarget,
-        SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment,
+        Background, CaseClause, CaseStatement, Command, Conditional, ConditionalTest, ForLoop,
+        FunctionDefinition, HereDocument, IfStatement, ListItem, Pattern, Pipeline, Program,
+        Redirect, RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     lexer::{Lexer, Position, Token, TokenKind},
 };
@@ -173,8 +173,8 @@ impl<'a> Parser<'a> {
             | TokenKind::Reserved(_)
             | TokenKind::Bang
             | TokenKind::Assignment(_)
-            | TokenKind::ElementAssignment
-            | TokenKind::CompoundAssignment
+            | TokenKind::CompoundAssignment { .. }
+            | TokenKind::KeyedItem(_)
             | TokenKind::Pipe
             | TokenKind::Semicolon
             | TokenKind::DoubleSemicolon
@@ -774,11 +774,40 @@ impl<'a> Parser<'a> {
         true
     }
 
+    fn parse_list_items(&mut self, name: &str) -> Result<Vec<ListItem>, ParseError> {
+        let mut items = Vec::new();
+        loop {
+            self.lex_position = Position::List;
+            let line = self.line();
+            match self.peek_kind().cloned() {
+                Some(TokenKind::Word(word)) => items.push(ListItem::Plain(word)),
+                Some(TokenKind::KeyedItem(item)) => items.push(item),
+                Some(TokenKind::Newline) => {}
+                Some(TokenKind::RightParen) => {
+                    self.position += 1;
+                    self.lex_position = Position::Prefix;
+                    return Ok(items);
+                }
+                found => {
+                    return Err(ParseError::refused(
+                        line,
+                        Refusal::UnclosedList {
+                            name: name.to_owned(),
+                            found: Found(found),
+                        },
+                    ));
+                }
+            }
+            self.position += 1;
+        }
+    }
+
     fn parse_simple_command(&mut self) -> Result<SimpleCommand, ParseError> {
         let mut assignments = Vec::new();
         let mut words = Vec::new();
         let mut redirects: Vec<Redirect> = Vec::new();
         let mut here_doc: Option<HereDocument> = None;
+        let mut array_line = None;
 
         loop {
             match self.peek_kind().cloned() {
@@ -788,17 +817,26 @@ impl<'a> Parser<'a> {
                     words.push(word);
                 }
                 Some(TokenKind::Assignment(assignment)) => {
+                    let line = self.line();
                     self.position += 1;
                     self.lex_position = Position::Prefix;
+                    match assignment.value {
+                        Assigned::Word(_) => {}
+                        Assigned::Element { .. } | Assigned::List(_) => {
+                            array_line.get_or_insert(line);
+                        }
+                    }
                     assignments.push(assignment);
                 }
-                Some(TokenKind::ElementAssignment) => {
-                    let line = self.line();
-                    return Err(ParseError::refused(line, Refusal::ElementAssignment));
-                }
-                Some(TokenKind::CompoundAssignment) => {
-                    let line = self.line();
-                    return Err(ParseError::refused(line, Refusal::ArrayLiteral));
+                Some(TokenKind::CompoundAssignment { name, append }) => {
+                    array_line.get_or_insert(self.line());
+                    self.position += 1;
+                    let items = self.parse_list_items(&name)?;
+                    assignments.push(Assignment {
+                        name,
+                        value: Assigned::List(items),
+                        append,
+                    });
                 }
                 Some(TokenKind::Redirect { .. } | TokenKind::Duplicate { .. }) => {
                     redirects.extend(self.parse_redirects()?);
@@ -854,6 +892,11 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        if let Some(line) = array_line
+            && !words.is_empty()
+        {
+            return Err(ParseError::refused(line, Refusal::ArrayBeforeCommand));
+        }
         check_duplication_order(&redirects, self.line())?;
         Ok(SimpleCommand {
             assignments,
@@ -1092,6 +1135,10 @@ struct ArithParser {
     position: usize,
     line: usize,
     depth: Depth,
+}
+
+pub(crate) fn parse_subscript(source: &str) -> Result<ArithExpr, ParseError> {
+    parse_arithmetic(source, 1, depth::TOP)
 }
 
 pub(crate) fn parse_arithmetic(
@@ -1926,7 +1973,10 @@ mod tests {
         let command = simple_command_of("x=$(echo hi)");
         let assignment = &command.assignments[0];
         assert_eq!(assignment.name, "x");
-        assert!(assignment.value.is_bare_command_substitution());
+        let crate::ast::Assigned::Word(value) = &assignment.value else {
+            panic!("{assignment:?}");
+        };
+        assert!(value.is_bare_command_substitution());
     }
 
     #[test]

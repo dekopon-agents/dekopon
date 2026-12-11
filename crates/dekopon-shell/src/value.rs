@@ -1,5 +1,33 @@
 use serde_json::Value;
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Binding {
+    pub(crate) value: Value,
+    pub(crate) kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Scalar,
+    Array,
+}
+
+impl Binding {
+    pub(crate) const fn scalar(value: Value) -> Self {
+        Self {
+            value,
+            kind: Kind::Scalar,
+        }
+    }
+
+    pub(crate) fn first(&self) -> Option<&Value> {
+        match self.kind {
+            Kind::Scalar => Some(&self.value),
+            Kind::Array => index(&self.value, "0").filter(|element| !element.is_null()),
+        }
+    }
+}
+
 #[must_use]
 pub fn display(value: &Value) -> String {
     match value {

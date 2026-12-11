@@ -339,3 +339,47 @@ fn a_background_job_charges_its_copy_of_the_locals_before_holding_it() {
         "{outcome:?}"
     );
 }
+
+fn assert_value_limit(script: &str) {
+    let (outcome, growth) = peak_growth(script);
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    assert_eq!(
+        (outcome.exit_code, outcome.output.as_str()),
+        (refused.exit_code, refused.output.as_str()),
+        "{script}: {outcome:?}"
+    );
+    assert!(growth < PEAK_BOUND, "{script}: peak heap growth {growth} bytes");
+}
+
+#[test]
+fn an_array_append_loop_grows_in_place_until_the_value_limit() {
+    let element = "x".repeat(64);
+    assert_value_limit(&format!("while :; do a+=({element}); done"));
+    assert_value_limit(&format!("while :; do a[${{#a[@]}}]={element}; done"));
+}
+
+#[test]
+fn an_empty_element_loop_reaches_the_value_limit_before_the_step_limit() {
+    assert_value_limit("while :; do a+=(''); done");
+}
+
+#[test]
+fn a_write_far_past_the_end_charges_its_holes_before_allocating_them() {
+    assert_value_limit("a[200000000]=x; echo reached");
+}
+
+#[test]
+fn indexed_appends_allocate_linearly() {
+    let appends = |count: usize| {
+        let (outcome, allocated) = allocated_since_mark(&format!(
+            "i=0; while [ $i -lt {count} ]; do a[${{#a[@]}}]=v; i=$((i+1)); done; echo \"${{#a[@]}}\""
+        ));
+        assert_eq!(outcome.output, count.to_string(), "{outcome:?}");
+        allocated
+    };
+    let (once, twice) = (appends(2_000), appends(4_000));
+    assert!(
+        twice < 3 * once,
+        "2,000 appends allocated {once} bytes and 4,000 allocated {twice}"
+    );
+}

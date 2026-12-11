@@ -1,7 +1,10 @@
 use std::{collections::VecDeque, fmt, iter::Peekable};
 
 use crate::{
-    ast::{Assignment, HereDocument, Index, Modifier, Parameter, Program, Stream, Word, WordPart},
+    ast::{
+        Assigned, Assignment, HereDocument, Index, ListItem, Modifier, Parameter, Program, Stream,
+        Word, WordPart,
+    },
     parser::{self, ParseError, Refusal},
 };
 
@@ -50,20 +53,23 @@ pub(crate) enum Position {
     Keyword,
     Pattern,
     Conditional,
+    List,
 }
 
 impl Position {
     fn assigns(self) -> bool {
         match self {
             Self::Command | Self::Prefix => true,
-            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => false,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional | Self::List => false,
         }
     }
 
     pub(crate) fn after_redirect(self) -> Self {
         match self {
             Self::Command | Self::Prefix => Self::Prefix,
-            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional => self,
+            Self::Argument | Self::Keyword | Self::Pattern | Self::Conditional | Self::List => {
+                self
+            }
         }
     }
 
@@ -84,7 +90,7 @@ impl Position {
             Self::Keyword => reserved(),
             Self::Pattern => (text == "esac").then_some(TokenKind::Reserved("esac")),
             Self::Conditional => (text == "]]").then_some(TokenKind::Reserved("]]")),
-            Self::Prefix | Self::Argument => None,
+            Self::Prefix | Self::Argument | Self::List => None,
         }
     }
 
@@ -109,8 +115,11 @@ pub enum TokenKind {
     Reserved(&'static str),
     Bang,
     Assignment(Assignment),
-    ElementAssignment,
-    CompoundAssignment,
+    CompoundAssignment {
+        name: String,
+        append: bool,
+    },
+    KeyedItem(ListItem),
     Pipe,
     Semicolon,
     DoubleSemicolon,
@@ -138,8 +147,10 @@ impl fmt::Display for TokenKind {
                 return write!(formatter, "assignment to {}", assignment.name);
             }
             Self::Bang => "!",
-            Self::ElementAssignment => "element assignment",
-            Self::CompoundAssignment => "array assignment",
+            Self::CompoundAssignment { name, .. } => {
+                return write!(formatter, "array assignment to {name}");
+            }
+            Self::KeyedItem(_) => "array element `[subscript]=value`",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
             Self::Semicolon => ";",
@@ -314,9 +325,16 @@ impl Enclosure {
     }
 }
 
-struct PendingAssignment {
-    name: String,
-    append: bool,
+enum PendingAssignment {
+    Name {
+        name: String,
+        subscript: Option<Word>,
+        append: bool,
+    },
+    Keyed {
+        subscript: Word,
+        append: bool,
+    },
 }
 
 #[derive(Default)]
@@ -520,11 +538,25 @@ impl<'a> Lexer<'a> {
             parts: std::mem::take(&mut self.parts),
         };
         let kind = match self.assignment.take() {
-            Some(PendingAssignment { name, append }) => TokenKind::Assignment(Assignment {
+            Some(PendingAssignment::Name {
                 name,
-                value,
+                subscript,
+                append,
+            }) => TokenKind::Assignment(Assignment {
+                name,
+                value: match subscript {
+                    Some(subscript) => Assigned::Element { subscript, value },
+                    None => Assigned::Word(value),
+                },
                 append,
             }),
+            Some(PendingAssignment::Keyed { subscript, append }) => {
+                TokenKind::KeyedItem(ListItem::Keyed {
+                    subscript,
+                    value,
+                    append,
+                })
+            }
             None => self.position.word(value),
         };
         self.end_word(kind);
@@ -548,6 +580,13 @@ impl<'a> Lexer<'a> {
             && self.parts.is_empty()
             && !self.literal.is_empty()
             && self.literal_is_name;
+        if character == '['
+            && self.position == Position::List
+            && self.assignment.is_none()
+            && !self.word_started
+        {
+            return self.read_subscript();
+        }
         if names {
             match character {
                 '[' => return self.read_subscript(),
@@ -587,25 +626,60 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_assignment(&mut self, append: bool) {
+        let name = std::mem::take(&mut self.literal);
         if self.eat_joined("(") {
-            self.end_word(TokenKind::CompoundAssignment);
+            self.end_word(TokenKind::CompoundAssignment { name, append });
             return;
         }
-        let name = std::mem::take(&mut self.literal);
-        self.assignment = Some(PendingAssignment { name, append });
+        self.assignment = Some(PendingAssignment::Name {
+            name,
+            subscript: None,
+            append,
+        });
     }
 
     fn read_subscript(&mut self) -> Result<(), ParseError> {
         let raised = std::mem::replace(&mut self.refusals, Refusals::Deferred(None));
+        let name_length = self.literal.len();
         self.push_literal('[');
         let read = self.read_bracketed(LexError::UnterminatedSubscript);
         let deferred = std::mem::replace(&mut self.refusals, raised);
         read?;
-        if self.eat_joined("=") || self.eat_joined("+=") {
-            self.end_word(TokenKind::ElementAssignment);
-            return Ok(());
+        let append = if self.eat_joined("=") {
+            false
+        } else if self.eat_joined("+=") {
+            true
+        } else {
+            return deferred.first().map_or(Ok(()), Err);
+        };
+        if let Some(refusal) = deferred.first() {
+            return Err(refusal);
         }
-        deferred.first().map_or(Ok(()), Err)
+        if self.eat_joined("(") {
+            return Err(ParseError::refused(self.word_line, Refusal::ListToElement));
+        }
+        self.flush_literal();
+        let mut parts = std::mem::take(&mut self.parts);
+        let mut name = String::new();
+        if let Some(WordPart::Literal(text)) = parts.first_mut() {
+            name = text.drain(..name_length).collect();
+            text.remove(0);
+        }
+        if let Some(WordPart::Literal(text)) = parts.last_mut() {
+            text.pop();
+        }
+        parts.retain(|part| !matches!(part, WordPart::Literal(text) if text.is_empty()));
+        let subscript = Word { parts };
+        self.assignment = Some(if name.is_empty() {
+            PendingAssignment::Keyed { subscript, append }
+        } else {
+            PendingAssignment::Name {
+                name,
+                subscript: Some(subscript),
+                append,
+            }
+        });
+        Ok(())
     }
 
     fn refused<T>(&mut self, error: ParseError, placeholder: T) -> Result<T, ParseError> {
@@ -1872,8 +1946,8 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Index, LexError, Modifier, Parameter, ParseError, Position, Stream, TokenKind, Word,
-        WordPart, tokenize,
+        Assigned, Assignment, Index, LexError, ListItem, Modifier, Parameter, ParseError,
+        Position, Stream, TokenKind, Word, WordPart, tokenize,
     };
 
     fn kinds(source: &str) -> Vec<TokenKind> {
@@ -2711,29 +2785,55 @@ mod tests {
 
     #[test]
     fn assignment_words_are_read_only_where_a_command_may_assign() {
-        let assignment = TokenKind::Assignment(crate::ast::Assignment {
+        let literal = |text: &str| Word {
+            parts: vec![WordPart::Literal(text.to_owned())],
+        };
+        let assignment = TokenKind::Assignment(Assignment {
             name: "out".to_owned(),
-            value: Word {
-                parts: vec![WordPart::Literal("x".to_owned())],
-            },
+            value: Assigned::Word(literal("x")),
             append: true,
+        });
+        let element = TokenKind::Assignment(Assignment {
+            name: "a".to_owned(),
+            value: Assigned::Element {
+                subscript: literal("1 + 1"),
+                value: literal("x"),
+            },
+            append: false,
         });
         for position in [Position::Command, Position::Prefix] {
             assert_eq!(kind_at("out+=x", position), assignment);
+            assert_eq!(kind_at("a[1 + 1]=x", position), element);
             assert_eq!(
-                kind_at("a[1 + 1]=x", position),
-                TokenKind::ElementAssignment
+                kind_at("a+=(x)", position),
+                TokenKind::CompoundAssignment {
+                    name: "a".to_owned(),
+                    append: true
+                }
             );
-            assert_eq!(kind_at("a+=(x)", position), TokenKind::CompoundAssignment);
         }
         for position in [Position::Argument, Position::Pattern, Position::Conditional] {
             assert_eq!(
                 kind_at("out+=x", position),
-                TokenKind::Word(Word {
-                    parts: vec![WordPart::Literal("out+=x".to_owned())]
-                })
+                TokenKind::Word(literal("out+=x"))
             );
         }
+        assert_eq!(
+            kind_at("[$i]+=v", Position::List),
+            TokenKind::KeyedItem(ListItem::Keyed {
+                subscript: Word {
+                    parts: vec![WordPart::Parameter(Parameter::Named {
+                        name: "i".to_owned(),
+                        indices: Vec::new(),
+                        modifier: Modifier::None,
+                        length: false,
+                    })],
+                },
+                value: literal("v"),
+                append: true,
+            })
+        );
+        assert_eq!(kind_at("x[0]=v", Position::List), TokenKind::Word(literal("x[0]=v")));
     }
 
     #[test]

@@ -9,8 +9,10 @@ pub(crate) struct Depth {
     block: u32,
 }
 
+pub(super) const TOP: Depth = Depth { lexer: 0, block: 1 };
+
 pub(super) fn parse(source: &str) -> Result<Program, ParseError> {
-    super::parse_nested(source, Depth { lexer: 0, block: 1 }, 1)
+    super::parse_nested(source, TOP, 1)
 }
 
 #[cfg(test)]
