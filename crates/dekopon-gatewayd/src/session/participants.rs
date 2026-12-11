@@ -312,6 +312,7 @@ pub(super) struct Inputs {
     pub shell: ShellLimits,
     pub calls: CallBudget,
     pub progress: Arc<dyn ProgressSink>,
+    pub turn_calls: Option<TurnCalls>,
 }
 
 pub(super) struct Worker {
@@ -530,6 +531,10 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
         .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
+    let leg = match &inputs.turn_calls {
+        Some(calls) => leg.with_call_watch(calls.bound(&inputs.identifiers, &inputs.route)),
+        None => leg,
+    };
 
     Ok(leg)
 }
@@ -554,7 +559,13 @@ fn with_jobs(
                 },
             )
             .with_thread_asset_import(inputs.thread_asset_import.clone())
-            .with_participant(Some(handle.0)),
+            .with_participant(Some(handle.0))
+            .with_calls(
+                inputs
+                    .turn_calls
+                    .clone()
+                    .map(|calls| (calls, inputs.route.clone())),
+            ),
         ));
     }
     leg
@@ -615,5 +626,99 @@ pub(super) fn with_join(prompt: String, join: Option<&str>) -> String {
     match (join, prompt.split_once('\n')) {
         (Some(join), Some((header, text))) => bound_inbound(&format!("{header}\n{join}\n{text}")),
         (Some(_), None) | (None, _) => prompt,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dekopon_agent::attachment::AttachmentLimit;
+    use dekopon_broker_protocol::gateway_control::Scope;
+
+    use super::*;
+    use crate::{
+        calls::LiveCalls,
+        children::tests::{Broker, SUBJECT, route, routes, scope_of},
+        jobs::tests::{asked, resolved},
+    };
+
+    const PARTICIPANT: &str = "drn:slack:user:t0123abc:u8xyz";
+
+    struct Quiet;
+
+    impl ProgressSink for Quiet {
+        fn emit(&self, _event: ProgressEvent) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_participants_call_registers_the_participants_claim_not_the_askers() {
+        let directory = crate::tests::temporary();
+        let broker = Broker::serve(directory.path(), true);
+        let live = Arc::new(LiveCalls::default());
+        let routes = routes().await;
+        let route = route(&routes, "writer");
+        let (_, message) = asked(PARTICIPANT);
+        let identifiers = IdSequence::for_session();
+        let assets = Arc::new(SessionAssets::new(
+            Arc::new(AssetStore::new(8, crate::ONE_SHOT_ASSET_IDLE)),
+            AssetAccess::one_shot(
+                ConversationKey::private(&route.agent, "dev", "second", message.subject.name()),
+                "grant".to_owned(),
+            ),
+            None,
+            tokio::runtime::Handle::current(),
+            true,
+        ));
+        let inputs = Inputs {
+            broker: resolved(&broker),
+            route: route.clone(),
+            gate: SessionGate::new(1),
+            key: ("dev".to_owned(), "second".to_owned()),
+            cancellation: SessionCancellation::new(),
+            asker: SUBJECT.parse().unwrap(),
+            table: None,
+            identifiers: identifiers.clone(),
+            assets: Arc::clone(&assets),
+            thread_asset_import: None,
+            attachments: Arc::new(ReplyAttachments::new(
+                AttachmentLimit::NONE,
+                assets,
+                "dev".to_owned(),
+            )),
+            jobs: Arc::new(crate::jobs::Jobs::new(1, crate::threads::Owner::new(1))),
+            shell: ShellLimits::default(),
+            calls: CallBudget::new(4),
+            progress: Arc::new(Quiet),
+            turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
+        };
+        let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
+        let threads = ShellThreads::new(2, tokio::runtime::Handle::current());
+        let running = tokio::task::spawn_blocking(move || {
+            dekopon_shell::Interpreter::new(ShellLimits::default(), threads).run("probe", &leg)
+        });
+        broker.held().await;
+
+        let (attestation, invocation, _) = broker.runs().remove(0);
+        let scope = scope_of(&attestation.unwrap(), "alice", &invocation);
+        let parent = live.parent(&scope).unwrap();
+        let claim = parent.claim.as_ref().unwrap();
+        assert_eq!(
+            claim.subjects.name(),
+            &PARTICIPANT.parse::<Subject>().unwrap()
+        );
+        assert_eq!(
+            claim
+                .scope
+                .as_ref()
+                .and_then(|chat| chat.participant.as_deref()),
+            Some("p2")
+        );
+        assert_eq!(parent.origin.identifiers.trace(), identifiers.trace());
+        let asker = Scope {
+            subject: SUBJECT.parse().unwrap(),
+            ..scope
+        };
+        assert!(live.parent(&asker).is_none());
+        assert!(inputs.cancellation.cancel(CancelSource::Operator));
+        running.await.unwrap();
     }
 }

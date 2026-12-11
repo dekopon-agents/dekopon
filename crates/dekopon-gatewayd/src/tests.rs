@@ -6662,8 +6662,19 @@ fn cancel(subject: &str, via: CancelVia) -> crate::transport::CancelRequest {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_recording() {
     let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), vec![memory_surface_response()]).await;
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            memory_surface_response(),
+            ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Succeeded, None),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ],
+    )
+    .await;
     let model = BlockedModel::new("stale answer");
     let driver = Arc::new(RecordingDriver::default().with_status());
     let runner = runner_with(
@@ -6680,6 +6691,12 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
         conversation_id: inbound.conversation.key(),
     });
     let route = persistent_route(model_config(), window());
+    let key = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &inbound.conversation,
+        Some(inbound.subject.name()),
+    );
     let session_runner = Arc::clone(&runner);
     let session = tokio::spawn(run_session(
         session_runner,
@@ -6733,10 +6750,17 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
         "exactly one terminal writer answers a cancel: {events:?}"
     );
     assert!(!events.iter().any(|event| event.contains("stale answer")));
+    assert_eq!(runner.conversations.tracked(), 1);
+    let remembered = begin_owned(
+        &runner.conversations,
+        &key,
+        &granted(&["memory.chat.recent", "memory.chat.search"]),
+        Instant::now(),
+    );
     assert_eq!(
-        runner.conversations.tracked(),
-        0,
-        "a cancelled turn is never committed to persistent history"
+        remembered.history().turns()[0].answer(),
+        Some(crate::session::STOPPED_REPLY),
+        "a stopped turn keeps its stop notice, never the stale answer"
     );
     assert!(matches!(
         observed.recv().await.expect("surface request").request,
@@ -6744,10 +6768,11 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
             attestation: Some(Attestation { scope: Some(_), .. })
         }
     ));
-    assert!(
-        observed.try_recv().is_err(),
-        "a cancelled turn is never durably recorded"
-    );
+    let record = observed.recv().await.expect("one durable record").request;
+    let BrokerRequest::RecordDeliveredTurn { turn, .. } = record else {
+        panic!("expected the durable record: {record:?}");
+    };
+    assert_eq!(turn.assistant().as_str(), crate::session::STOPPED_REPLY);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -23316,6 +23341,122 @@ async fn an_empty_answer_with_a_progress_message_posts_a_fresh_reply() {
     assert_eq!(driver.replies(), [crate::session::EMPTY_ANSWER_REPLY]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_progress_finalizes_with_the_rejected_batch_count_and_limit() {
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![probe_listing(), upper_proposal("unexpected")],
+    )
+    .await;
+    let mut runner = runner(broker, ModelScript::forbidden(), 4);
+    let mut route = route(model_config());
+    route.follow = true;
+    route.indicators.insert(
+        ConversationKind::GroupDirectMessage,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Message,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    let mut inbound = group_turn("u9xyz", "1700000000.000001");
+    inbound.assets.clear();
+    inbound.message_id = MessageId::Follow("1700000000.000001".into(), 0);
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    table
+        .stay_and_write(
+            &route.follow_key(&inbound.conversation),
+            crate::follow::FollowHome::Memory,
+            SystemTime::now(),
+        )
+        .expect("follow is active");
+    Arc::get_mut(&mut runner)
+        .expect("test owns the runner")
+        .follow = Some(table);
+    inbound.reply = ReplyTarget::Slack {
+        channel: "d0123abc".into(),
+        thread_ts: Some("1700000000.000001".into()),
+    };
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "d0123abc".into(),
+        thread_ts: "1700000000.000001".into(),
+        message_ts: "1700000000.000001".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    let posted = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&posted);
+    let mock = spawn_http_mock(move |path, _| {
+        if path == "/api/chat.postMessage" {
+            signal.notify_one();
+        }
+        json!({"ok":true,"channel":"d0123abc","ts":"1700000000.000002"})
+    });
+    let calls = (0..11)
+        .map(|i| ModelToolCall {
+            id: format!("call-{i}").into(),
+            kind: "function".into(),
+            function: ModelFunctionCall {
+                name: "bash".into(),
+                arguments: json!({"command": "probe upper --text nope"}).to_string(),
+            },
+        })
+        .collect();
+    let (model, session) = begin_parked_turn_with_answer(
+        &mut runner,
+        route,
+        inbound,
+        slack(&mock.base).driver(),
+        AssistantTurn::new(None, calls, None),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), posted.notified())
+        .await
+        .expect("one Slack progress post");
+    model.release_next();
+    session.await.expect("the rejected turn unwinds");
+    let calls = mock.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .count(),
+        1
+    );
+    let edits = calls
+        .iter()
+        .filter(|(path, _)| path == "/api/chat.update")
+        .collect::<Vec<_>>();
+    let [(_, edit)] = edits.as_slice() else {
+        panic!("one terminal edit: {calls:?}")
+    };
+    let edit: Value = serde_json::from_str(edit).expect("Slack update body");
+    assert_eq!(edit["ts"], "1700000000.000002");
+    assert_eq!(
+        edit["text"],
+        "I proposed 11 tool calls in one model turn, but the limit is 10. None of those calls ran."
+    );
+    assert!(
+        observed.try_recv().is_ok(),
+        "the broker listed capabilities"
+    );
+    assert!(
+        matches!(
+            observed.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "the live broker received no rejected tool"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wall_clock_stop_names_its_cause_in_chat() {
     let directory = temporary();
@@ -23608,9 +23749,9 @@ async fn a_sealed_conversation_stays_sealed_after_a_restart() {
                 assert_eq!(next.requests(), 0);
             }
             ConversationKind::DirectMessage => {
-                assert_eq!(next.prompt(0).len(), 2);
+                assert_eq!(next.prompt(0).len(), 3);
                 assert_eq!(
-                    next.prompt(0)[1],
+                    next.prompt(0)[2],
                     (
                         "user".to_owned(),
                         "[gateway: unmapped participant]\nafter restart".to_owned()
@@ -23648,7 +23789,7 @@ async fn a_journal_less_session_offers_no_memory_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
+async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
     struct Upload;
     impl AssetFetcher for Upload {
         fn fetch(
@@ -23721,12 +23862,12 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
         fs::read_dir(asset_dir.path().join("blobs"))
             .unwrap()
             .count(),
-        0
+        1
     );
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(asset_dir.path().join("index.json")).unwrap()).unwrap();
-    assert!(index["bindings"].as_array().unwrap().is_empty());
-    assert!(
+    assert_eq!(index["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(
         runner
             .journal
             .as_ref()
@@ -23741,7 +23882,8 @@ async fn cancelling_a_first_journaled_turn_reclaims_its_downloaded_upload() {
             )
             .unwrap()
             .assets
-            .is_empty()
+            .len(),
+        1
     );
 }
 

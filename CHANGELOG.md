@@ -7,6 +7,66 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.117.1] - 2026-12-10
+
+### Fixed
+
+- Slack explains a rejected model tool-call batch without implying earlier work was undone.
+- SVG attachments use their .svg extension in Slack uploads.
+- Followed Slack turns with granted progress notes open one configured progress message only after the agent takes the work.
+
+## [dekopon-chart-0.99.5] - 2026-12-10
+
+### Changed
+
+- Chart 0.99.5 targets core v0.117.1 and renders the `v0.117.1` image tag.
+
+## [0.117.0] - 2026-12-10
+
+### Changed
+
+- **Breaking Rust API.** In `dekopon_agent::improvement`, the public `MAX_SUGGESTION_TARGET_BYTES`, `MAX_SUGGESTION_SUMMARY_BYTES`, and `MAX_SUGGESTION_DETAIL_BYTES` constants are now `MAX_SUGGESTION_TARGET_CODE_POINTS`, `MAX_SUGGESTION_SUMMARY_CODE_POINTS`, and `MAX_SUGGESTION_DETAIL_CODE_POINTS`. Their values are unchanged and count Unicode code points.
+- A stopped turn keeps the uploads sent with it; they stay bound to its record instead of being reclaimed.
+
+### Fixed
+
+- Operator suggestions accept multibyte text up to the advertised character limits.
+- Give actionable guidance when chat asset fetch cannot show an SVG.
+- After you stop a turn, the next message still has what you asked and the work that finished before the stop, in every conversation, not only Slack rooms.
+
+## [dekopon-chart-0.99.4] - 2026-12-10
+
+### Changed
+
+- Chart 0.99.4 targets core v0.117.0 and renders the `v0.117.0` image tag.
+
+## [0.116.0] - 2026-12-09
+
+### Added
+
+- steering participants and background jobs can run `dekopon agent spawn`.
+- `POST /v1/subagents/{model}` runs a child model loop under the calling turn.
+
+### Changed
+
+- The `dekopon:storage` WIT package is now `0.1.2` (interfaces `jsonl`, `durable-files` and `workspace` too): `workspace` was added under the already-published `0.1.1`. Providers importing storage rebuild against it.
+- Memory notes about the current turn now sit after the replayed history, just before the message, on every route.
+- A Slack group DM turn tells the agent it is in a group DM.
+- A turn stopped by a model rate limit or a model credential failure names that cause in its chat line instead of "Something went wrong on my end"; every other model failure that reaches the stop line, deadlines excepted, uses the failed template.
+- OpenRouter assistant messages send tool calls back as the gateway parsed them: id, type, function name and arguments, with empty arguments as {} and object arguments as a JSON string; other fields a provider returns on a tool call are no longer echoed.
+
+### Fixed
+
+- On journal routes the memory notice before the history is now the same on every turn, so on OpenRouter a covered turn's request starts the next turn's first request from a conversation's first turn; the replay note is sent on every journal turn, including one that recalls nothing, and notes about a turn's own memory (missing memory in a thread, a grant boundary, a recall failure, omitted records) sit just before its message and replay with that turn when it was recorded as sent and replays natively on OpenRouter.
+- On OpenRouter with `cache.style: automatic`, a journal turn that ran tool steps now replays each step as it was sent, so the next turn's first request starts with that turn's last request byte for byte; turns that took a steer or job notice, turns with attachments or natively shown fetched files, turns whose last request was retried without reasoning, and Slack room turns with tool steps are not covered; it holds while the model, the prompt head and the replayed history stay unchanged and nothing in the turn was cut at capture or replay.
+- In a Slack thread someone started by mentioning the bot, their later reply that @mentions only other people no longer starts a turn; in a followed thread the follow judges it like any other reply.
+
+## [dekopon-chart-0.99.3] - 2026-12-09
+
+### Changed
+
+- Chart 0.99.3 targets core v0.116.0 and renders the `v0.116.0` image tag.
+
 ## [0.115.0] - 2026-12-09
 
 ### Added

@@ -54,6 +54,7 @@ impl GeneratedImage {
             "image/jpeg" => "jpg",
             "image/webp" => "webp",
             "image/gif" => "gif",
+            "image/svg+xml" => "svg",
             "video/mp4" => "mp4",
             "audio/ogg" => "ogg",
             "audio/mpeg" => "mp3",

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt,
     ops::ControlFlow,
@@ -451,6 +452,7 @@ pub struct SessionInputs<'a> {
     capture_cap: usize,
     memory_tools: Option<&'a dyn crate::memory_tools::MemoryTools>,
     memory_notice: Option<&'a MemoryNotice>,
+    turn_notice: Option<&'a MemoryNotice>,
     native_asset_bytes: usize,
 }
 
@@ -488,6 +490,7 @@ impl<'a> SessionInputs<'a> {
             capture_cap: dekopon_process::DEFAULT_MAX_OUTPUT_BYTES,
             memory_tools: None,
             memory_notice: None,
+            turn_notice: None,
             native_asset_bytes: 0,
         }
     }
@@ -495,6 +498,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_memory_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
         self.memory_notice = notice;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_turn_notice(mut self, notice: Option<&'a MemoryNotice>) -> Self {
+        self.turn_notice = notice;
         self
     }
 
@@ -702,6 +711,7 @@ where
         capture_cap,
         memory_tools,
         memory_notice,
+        turn_notice,
         native_asset_bytes,
     } = inputs;
     let fallback = CompletionOptions::default();
@@ -730,11 +740,18 @@ where
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
     };
+    let trailing = match (turn_notice, instruction) {
+        (Some(notice), Some(instruction)) => {
+            Some(Cow::Owned(format!("{}{instruction}", notice.text())))
+        }
+        (Some(notice), None) => Some(Cow::Borrowed(notice.text())),
+        (None, instruction) => instruction.map(Cow::Borrowed),
+    };
     let trailing = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(instruction.map(ModelMessage::system));
+        messages.extend(trailing.map(ModelMessage::system));
         None
     } else {
-        instruction
+        trailing
     };
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
@@ -745,12 +762,12 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(trailing.map(ModelMessage::system));
+    messages.extend(trailing.as_deref().map(ModelMessage::system));
     messages.push(ModelMessage::user(prompt));
 
     let mut record = match recorded {
         Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
-        None => RecordBuilder::new(trailing, prompt, model.model_key(), capture_cap),
+        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
     };
     let result = run_session(
         model,
@@ -2594,6 +2611,32 @@ mod tests {
         let stable = model.observed_options.lock()[0].stable_system();
         assert_eq!(stable, Some(1));
         assert_eq!(model.first_request()[1].content(), Some(notice.text()));
+    }
+
+    #[test]
+    fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory() {
+        let model = ScriptedModel::new([answer("one")]);
+        let notice =
+            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let (result, captured) = run_prompt_session(
+            &model,
+            &RecordingRuntime::new(0),
+            SessionInputs::new("msg", limits(1, 1))
+                .with_system(Some("rules"))
+                .with_turn_notice(Some(&notice))
+                .with_optional_reply(),
+            &[],
+        );
+        result.expect("answered");
+
+        let expected = format!("{}{}", notice.text(), super::OPTIONAL_REPLY_INSTRUCTION);
+        let request = model.first_request();
+        assert_eq!(request[1].role(), "system");
+        assert_eq!(request[1].content(), Some(expected.as_str()));
+        assert_eq!(
+            captured.expect("the turn was captured").original[0],
+            Item::Instruction(Kept::new(&expected, usize::MAX))
+        );
     }
 
     #[test]
@@ -6440,10 +6483,21 @@ mod tests {
                 },
             })
             .collect();
-        let model = ScriptedModel::new([AssistantTurn::new(None, tool_calls, None)]);
+        let earlier = ModelToolCall {
+            id: "earlier".into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: SCRIPT_TOOL_NAME.to_owned(),
+                arguments: json!({ "command": "echo completed" }).to_string(),
+            },
+        };
+        let model = ScriptedModel::new([
+            AssistantTurn::new(None, vec![earlier], None),
+            AssistantTurn::new(None, tool_calls, None),
+        ]);
         let runtime = RecordingRuntime::new(0);
 
-        let error = run_prompt(&model, &runtime, "fan out", None, limits(1, 32))
+        let error = run_prompt(&model, &runtime, "fan out", None, limits(2, 32))
             .expect_err("eleven calls must exceed the per-turn bound");
 
         assert!(matches!(
@@ -6453,7 +6507,7 @@ mod tests {
                 maximum: 10
             }
         ));
-        assert!(runtime.scripts.lock().is_empty());
+        assert_eq!(runtime.scripts.lock().as_slice(), ["echo completed"]);
     }
 
     #[test]
@@ -6993,6 +7047,84 @@ mod tests {
                 "confidence": "high"
             }),
         )
+    }
+
+    #[test]
+    fn unicode_suggestions_record_cleaned_fields_and_refuse_excess_code_points() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::prelude::*;
+
+        let capture = CaptureLayer::workspace();
+        let _guard = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let target = "界".repeat(128);
+        let summary = "я".repeat(512);
+        let evidence = "𐐀".repeat(2048);
+        let proposal = "я".repeat(962) + &"a".repeat(237);
+        assert_eq!((proposal.chars().count(), proposal.len()), (1199, 2161));
+        let mut args = json!({
+            "category": "tool",
+            "target": target,
+            "summary": format!("  {summary}\u{1b}\n"),
+            "evidence": evidence,
+            "proposal": proposal,
+            "confidence": "high",
+        });
+        let accepted = tool_call("accepted", IMPROVEMENT_TOOL_NAME, args.clone());
+        args["evidence"] = json!(format!("{evidence}界"));
+        let model = ScriptedModel::new([
+            accepted,
+            tool_call("refused", IMPROVEMENT_TOOL_NAME, args),
+            answer("Done."),
+        ]);
+
+        let outcome = run_prompt(
+            &model,
+            &RecordingRuntime::new(0),
+            "Record the notes.",
+            None,
+            limits(3, 2),
+        )
+        .unwrap();
+        let [note] = outcome.suggestions.as_slice() else {
+            panic!("expected one suggestion")
+        };
+        assert_eq!(
+            (&note.target, &note.summary, &note.evidence, &note.proposal),
+            (&target, &summary, &evidence, &proposal)
+        );
+        assert_eq!(
+            last_tool_results(&model),
+            [
+                "Recorded suggestion for the operator. Continue with the task, or finish.",
+                "Suggestion not recorded: `evidence` is 2049 Unicode code points; the maximum is 2048. Fix it and call again, or continue.",
+            ]
+        );
+        let events = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.improvement.suggested")],
+        );
+        let [event] = events.as_slice() else {
+            panic!("expected one suggestion event")
+        };
+        for (field, value) in [
+            ("suggestion.target", target),
+            ("suggestion.summary", summary),
+            ("suggestion.evidence", evidence),
+            ("suggestion.proposal", proposal),
+        ] {
+            assert_eq!(event.field(field), Some(value.as_str()));
+        }
+        let refused = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.improvement.refused")],
+        );
+        let [event] = refused.as_slice() else {
+            panic!("expected one refusal event")
+        };
+        assert_eq!(event.field("gen_ai.tool.call.id"), Some("refused"));
+        assert_eq!(event.field("reason"), Some("field-too-long"));
     }
 
     #[test]

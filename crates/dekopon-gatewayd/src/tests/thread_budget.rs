@@ -104,7 +104,7 @@ async fn a_tick_at_the_shell_thread_cap_is_refused_without_holding_admission() {
     let held = runner.shell_threads.reserve::<1>().unwrap();
     let mut ticks = tokio::task::JoinSet::new();
     let refusal = tracing::dispatcher::with_default(&subscriber, || {
-        crate::spawn_tick(&runner, &RoutingTable::default(), &store, &mut ticks, tick)
+        crate::spawn_tick(&runner, &Arc::default(), None, &store, &mut ticks, tick)
     });
     assert!(matches!(
         refusal,

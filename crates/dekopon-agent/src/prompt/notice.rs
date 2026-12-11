@@ -37,6 +37,7 @@ pub enum MemoryFact {
         omitted_bytes: u64,
     },
     GrantBoundary,
+    SlackGroupDm,
     ThreadWithoutMemory,
     RecallFailed {
         reason: &'static str,
@@ -53,6 +54,7 @@ impl MemoryFact {
             Self::Omitted { .. } => "omitted",
             Self::Replaced { .. } => "replaced",
             Self::GrantBoundary => "grant-boundary",
+            Self::SlackGroupDm => "slack-group-dm",
             Self::ThreadWithoutMemory => "thread-without-memory",
             Self::RecallFailed { .. } => "recall-failed",
             Self::Fidelity { .. } => "fidelity",
@@ -98,6 +100,7 @@ impl MemoryNotice {
                     continue;
                 }
                 MemoryFact::GrantBoundary => "Earlier turns were recorded under a different capability grant and are not shown.\n".into(),
+                MemoryFact::SlackGroupDm => "This conversation is a Slack group DM.\n".into(),
                 MemoryFact::ThreadWithoutMemory => "This message replies in a thread with earlier messages; none are in your memory.\n".into(),
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
@@ -266,5 +269,21 @@ mod tests {
              list. Numbers in earlier messages may refer to different files now."
         ));
         assert!(!notice.text().contains("attachments"));
+    }
+
+    #[test]
+    fn the_conversation_kind_is_named_only_for_a_slack_group_dm() {
+        let fidelity = || MemoryFact::Fidelity {
+            source: ReplaySource::RoomJournal,
+        };
+        let plain = MemoryNotice::new(&[fidelity()], None).expect("notice");
+        assert!(!plain.text().contains("Slack group DM"));
+        let group =
+            MemoryNotice::new(&[MemoryFact::SlackGroupDm, fidelity()], None).expect("notice");
+        assert!(
+            group
+                .text()
+                .contains("This conversation is a Slack group DM.\n")
+        );
     }
 }

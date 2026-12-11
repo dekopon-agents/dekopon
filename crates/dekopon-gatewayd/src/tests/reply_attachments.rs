@@ -144,6 +144,64 @@ fn ids(range: impl IntoIterator<Item = u64>) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn slack_uploads_svg_with_its_extension_and_media_type() {
+    let slack = SlackStandIn::start(None);
+    let directory = temporary();
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    let (broker, _) = stub_broker_assets(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("chart")),
+            asset_response(svg, "image/svg+xml"),
+            plain_response(upper_proposal("send")),
+            queued_response_of(vec![1]),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("probe upper --text chart"),
+        script_call("probe upper --text send"),
+        answer("Chart source."),
+    ]);
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        run_session(
+            runner(broker, models, 4),
+            route(model_config()),
+            slack_inbound(),
+            crate::tests::slack(&slack.mock.base).driver(),
+        ),
+    )
+    .await
+    .expect("the SVG upload session finishes");
+
+    let described = slack.calls_to("/api/files.getUploadURLExternal");
+    assert_eq!(
+        described,
+        [format!("filename=asset-1.svg&length={}", svg.len())]
+    );
+    let calls = slack.mock.calls();
+    let headers = slack.mock.headers();
+    let uploads = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (path, _))| path == "/upload")
+        .collect::<Vec<_>>();
+    let [(index, (_, body))] = uploads.as_slice() else {
+        panic!("one SVG upload: {calls:?}")
+    };
+    assert_eq!(body.as_bytes(), svg);
+    assert!(
+        headers[*index]
+            .lines()
+            .any(|header| { header.eq_ignore_ascii_case("content-type: image/svg+xml") }),
+        "{headers:?}"
+    );
+    assert_eq!(slack.completions()[0]["files"][0]["title"], "asset-1.svg");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn five_images_are_one_slack_share_with_the_answer() {
     let (capture, _guard) = capture_spans();
     let slack = SlackStandIn::start(None);

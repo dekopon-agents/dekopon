@@ -64,32 +64,47 @@ pub(crate) enum Visibility {
     Normal,
     Quiet,
     FollowActivity,
+    FollowNote,
+    QuietFollowNote,
 }
 
 impl Visibility {
     fn defers_activity(self) -> bool {
         match self {
-            Self::FollowActivity => true,
+            Self::FollowActivity | Self::FollowNote | Self::QuietFollowNote => true,
             Self::Normal | Self::Quiet => false,
+        }
+    }
+
+    fn waits_for_note(self) -> bool {
+        match self {
+            Self::FollowNote | Self::QuietFollowNote => true,
+            Self::Normal | Self::Quiet | Self::FollowActivity => false,
         }
     }
 
     fn keeps_partial_on_silent(self) -> bool {
         match self {
             Self::Normal => true,
-            Self::Quiet | Self::FollowActivity => false,
+            Self::Quiet | Self::FollowActivity | Self::FollowNote | Self::QuietFollowNote => false,
         }
     }
 
     fn final_delivery(self, terminal: Terminal) -> Terminal {
         match (self, terminal) {
-            (Self::Quiet, Terminal::Failed(_) | Terminal::Stopped(_)) => Terminal::Silent,
+            (Self::Quiet | Self::QuietFollowNote, Terminal::Failed(_) | Terminal::Stopped(_)) => {
+                Terminal::Silent
+            }
             (
-                Self::Quiet | Self::Normal | Self::FollowActivity,
+                Self::Quiet
+                | Self::Normal
+                | Self::FollowActivity
+                | Self::FollowNote
+                | Self::QuietFollowNote,
                 terminal @ (Terminal::Answered(_) | Terminal::Silent),
             )
             | (
-                Self::Normal | Self::FollowActivity,
+                Self::Normal | Self::FollowActivity | Self::FollowNote,
                 terminal @ (Terminal::Failed(_) | Terminal::Stopped(_)),
             ) => terminal,
         }
@@ -561,10 +576,7 @@ impl Live {
             visibility: inputs.visibility,
             activity: Deadline::new(
                 now,
-                inputs
-                    .visibility
-                    .defers_activity()
-                    .then_some(FOLLOW_ACTIVITY_DELAY),
+                (inputs.visibility == Visibility::FollowActivity).then_some(FOLLOW_ACTIVITY_DELAY),
             ),
             text,
             posted_on_text: false,
@@ -829,7 +841,12 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
-        if !self.coordination.running() || self.activity.0.is_some() {
+        if !self.coordination.running()
+            || self.activity.0.is_some()
+            || (self.visibility.waits_for_note()
+                && self.state.note.is_none()
+                && self.message.is_none())
+        {
             return;
         }
         let driver = Arc::clone(&self.driver);

@@ -2759,6 +2759,64 @@ async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
     assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
 }
 
+#[tokio::test]
+async fn a_note_gated_follow_only_opens_one_surface_after_acceptance() {
+    let first = note_event("checking sources", None).await;
+    let next = note_event("checking dates", None).await;
+    let considering = producer_events("checking", None, Some("probe"))
+        .await
+        .into_iter()
+        .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+        .expect("tool-start event");
+    tokio::time::pause();
+    for visibility in [
+        crate::progress::Visibility::FollowNote,
+        crate::progress::Visibility::QuietFollowNote,
+    ] {
+        for accepted in [false, true] {
+            let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
+            let mut input = inputs(
+                driver,
+                ProgressDetail::Plain,
+                ticking(),
+                SessionCancellation::new(),
+                None,
+            );
+            input.visibility = visibility;
+            let (mut policy, sink) = ProgressPolicy::start(input);
+            sink.emit(started());
+            sink.emit(considering.clone());
+            settle().await;
+            advance(Duration::from_secs(20)).await;
+            assert!(recorder.calls().is_empty(), "considering is quiet");
+            if accepted {
+                sink.emit(first.clone());
+                settle().await;
+                assert_eq!(recorder.calls(), [Call::Post("checking sources…".into())]);
+                advance(Duration::from_millis(21)).await;
+                sink.emit(next.clone());
+                settle().await;
+                assert_eq!(
+                    recorder.writes().last(),
+                    Some(&Call::Edit("checking dates…".into()))
+                );
+                let delivered = policy
+                    .terminal(Terminal::Answered(OutboundReply::text("done")))
+                    .await;
+                assert!(delivered.accepted());
+                assert_eq!(
+                    recorder.writes().last(),
+                    Some(&Call::Finalize("done".into()))
+                );
+                assert_eq!(recorder.posts.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(!policy.terminal(Terminal::Silent).await.accepted());
+                assert!(recorder.calls().is_empty(), "declining is quiet");
+            }
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and_terminal() {
     let offers = Offers {

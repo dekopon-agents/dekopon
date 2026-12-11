@@ -318,7 +318,7 @@ pub(crate) mod tests {
                 .expect("the child reached its model");
         }
 
-        fn stopped(&self) -> bool {
+        pub(crate) fn stopped(&self) -> bool {
             self.stopped.load(Ordering::SeqCst)
         }
 
@@ -412,7 +412,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Broker {
-        socket: PathBuf,
+        pub(crate) socket: PathBuf,
         requests: Arc<Mutex<Vec<RequestEnvelope>>>,
         held: Arc<Notify>,
         closed: Arc<AtomicBool>,
@@ -426,7 +426,7 @@ pub(crate) mod tests {
     }
 
     impl Broker {
-        fn serve(directory: &Path, hold: bool) -> Self {
+        pub(crate) fn serve(directory: &Path, hold: bool) -> Self {
             let socket = directory.join("broker.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
@@ -495,13 +495,13 @@ pub(crate) mod tests {
             }
         }
 
-        async fn held(&self) {
+        pub(crate) async fn held(&self) {
             tokio::time::timeout(WAIT, self.held.notified())
                 .await
                 .expect("the child's broker call arrived");
         }
 
-        fn runs(
+        pub(crate) fn runs(
             &self,
         ) -> Vec<(
             Option<Attestation>,
@@ -746,7 +746,7 @@ pub(crate) mod tests {
         (live, children)
     }
 
-    async fn settled(flag: impl Fn() -> bool) -> bool {
+    pub(crate) async fn settled(flag: impl Fn() -> bool) -> bool {
         tokio::time::timeout(WAIT, async {
             while !flag() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1040,6 +1040,7 @@ pub(crate) mod tests {
             .writer(Duration::from_secs(60), task("say hi"))
             .instrument(handler.clone())
             .await;
+        fixture.owner.drain().await;
         drop(handler);
         provider.force_flush().unwrap();
 
