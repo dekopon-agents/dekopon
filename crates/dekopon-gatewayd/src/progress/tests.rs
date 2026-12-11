@@ -179,7 +179,7 @@ impl Default for Offers {
     }
 }
 
-const SLACK_MAX_CHARS: usize = 4_000;
+use crate::transport::slack::PROGRESS_MAX_CHARS as SLACK_MAX_CHARS;
 const SLACK_CHANNEL: &str = "D0123ABC";
 const SLACK_THREAD: &str = "1700000000.000001";
 
@@ -415,10 +415,20 @@ impl ChatDriver for TestDriver {
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
         }
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            panic!("a Slack reply goes to a Slack target: {target:?}");
+        let thread_ts = match target {
+            ReplyTarget::Slack { channel, thread_ts } => {
+                assert_eq!(channel, SLACK_CHANNEL);
+                thread_ts
+            }
+            ReplyTarget::Fauxlack { .. }
+            | ReplyTarget::Discord { .. }
+            | ReplyTarget::Telegram { .. }
+            | ReplyTarget::WhatsApp { .. }
+            | ReplyTarget::GithubTrace
+            | ReplyTarget::Local { .. } => {
+                panic!("a Slack reply goes to a Slack target: {target:?}")
+            }
         };
-        assert_eq!(channel, SLACK_CHANNEL);
         self.recorder
             .push(Call::SlackReply(Sent::of(&reply, thread_ts.as_deref())));
         self.recorder.refuse_reply.lock().take().map_or(Ok(()), Err)
@@ -3234,6 +3244,45 @@ async fn an_image_answer_moves_below_a_steer_or_past_the_post_limit_as_before() 
         let writes = recorder.writes();
         assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
         assert_eq!(writes[1..], [Call::Delete, below], "steered: {steered}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_answer_whose_edit_is_refused_or_late_keeps_its_images() {
+    for refused in [true, false] {
+        let (mut policy, sink, recorder) = start_slack();
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        settle().await;
+        if refused {
+            recorder.refuse_finalize.store(1, Ordering::Relaxed);
+        } else {
+            recorder.stall_finalize.store(1, Ordering::Relaxed);
+        }
+
+        let delivered = policy
+            .terminal(Terminal::Answered(image_answer("done", 1)))
+            .await;
+
+        assert_eq!(
+            delivered,
+            crate::progress::Delivery::Delivered,
+            "refused: {refused}"
+        );
+        let whole = Call::SlackReply(Sent {
+            text: "done".to_owned(),
+            footer: Some(answer_footer().line().to_owned()),
+            images: 1,
+            thread_ts: None,
+        });
+        let tail = if refused {
+            vec![Call::Delete, whole]
+        } else {
+            vec![whole]
+        };
+        let writes = recorder.writes();
+        assert!(matches!(writes[0], Call::Post(_)), "{writes:?}");
+        assert_eq!(writes[1..], tail, "refused: {refused}");
     }
 }
 
