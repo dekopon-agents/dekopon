@@ -760,6 +760,14 @@ impl SlackTransport {
             return Ok(None);
         };
         let kind = posted_in.conversation_kind(thread_ts.is_some());
+        // Image alt text is peer-chosen, so it alone never carries an unaddressed message into a
+        // room, where it could ride a follow or an inherited thread.
+        if !explicitly_addressed
+            && kind != ConversationKind::DirectMessage
+            && !has_typed_content(event)
+        {
+            return Ok(None);
+        }
         let mut conversation = Conversation {
             kind,
             container: Some(team.to_ascii_lowercase()),
@@ -3037,13 +3045,16 @@ fn push_decoded(text: &mut String, literal: &str) {
 }
 
 fn has_request_content(message: &Value) -> bool {
+    has_typed_content(message) || image_lines(message).next().is_some()
+}
+
+fn has_typed_content(message: &Value) -> bool {
     !message["text"]
         .as_str()
         .unwrap_or_default()
         .trim()
         .is_empty()
         || !pending_assets(&message["files"]).is_empty()
-        || image_lines(message).next().is_some()
 }
 
 // Image blocks reach the model as text only: the URL is never fetched or registered as an asset,
@@ -3067,9 +3078,14 @@ fn image_lines(message: &Value) -> impl Iterator<Item = String> + '_ {
 
 fn image_line(block: &Value) -> Option<String> {
     let alt = block["alt_text"].as_str().map(|alt| {
-        let alt: String = alt.chars().filter(|c| !c.is_control()).collect();
-        let alt = alt.trim();
-        alt[..floor_boundary(alt, MAX_IMAGE_ALT_BYTES)].to_owned()
+        let mut kept = String::with_capacity(alt.len().min(MAX_IMAGE_ALT_BYTES));
+        for character in alt.trim().chars().filter(|c| !c.is_control()) {
+            if kept.len() + character.len_utf8() > MAX_IMAGE_ALT_BYTES {
+                break;
+            }
+            kept.push(character);
+        }
+        kept.trim().to_owned()
     });
     let alt = alt.filter(|alt| !alt.is_empty());
     let url = block["image_url"]
@@ -3430,10 +3446,10 @@ mod driver_tests {
     use super::{
         CANCEL_ACTION_ID, Conversation, ConversationKind, DEDUP_CAPACITY, GroupMove,
         HISTORY_PAGE_LIMIT, MAX_ATTACHMENTS, MAX_IMAGE_ALT_BYTES, MAX_IMAGE_BLOCKS,
-        MAX_INBOUND_TEXT_BYTES, MAX_TRACKED_REACTIONS, MOVE_READ_PAGES, OnceLock,
-        PROGRESS_MAX_CHARS, SLACK_REQUEST_TIMEOUT, SlackReplier, SlackTransport, ThreadClaim,
-        ThreadOwnership as _, Tracked, decode_slack_text, floor_boundary, past_message,
-        project_message, visible_room_message,
+        MAX_IMAGE_URL_BYTES, MAX_INBOUND_TEXT_BYTES, MAX_TRACKED_REACTIONS, MOVE_READ_PAGES,
+        OnceLock, PROGRESS_MAX_CHARS, SLACK_REQUEST_TIMEOUT, SlackReplier, SlackTransport,
+        ThreadClaim, ThreadOwnership as _, Tracked, decode_slack_text, floor_boundary,
+        past_message, project_message, visible_room_message,
     };
     use crate::{
         config::{SlackExperience, TemplateOverrides},
@@ -5774,6 +5790,8 @@ mod driver_tests {
                 .expect("readable")
                 .expect("a GIF in a direct message is routable");
             assert_eq!(live.text, expected);
+            assert_eq!(live.control_text.as_deref(), Some(top));
+            assert_eq!(live.addressed, Some(false));
             assert!(live.assets.is_empty());
             assert!(!live.asset_overflow);
             let history = past_message(&event, TEAM, BOT_USER).expect("history keeps the GIF");
@@ -5795,6 +5813,22 @@ mod driver_tests {
             message.slack_room_text.as_deref(),
             Some(format!("look\n{GIF_LINE}").as_str())
         );
+        let mut shared = forward(json!("quoted"), json!([]));
+        shared["blocks"] = json!([gif_block(json!(GIF_ALT), json!(GIF_URL))]);
+        room["ts"] = json!(STREAM_TS);
+        room["attachments"] = json!([shared]);
+        let forwarded = transport
+            .routable(TEAM, &room, &Span::none())
+            .await
+            .expect("readable")
+            .expect("addressed");
+        assert!(forwarded.text.contains("quoted"), "{}", forwarded.text);
+        assert!(
+            !forwarded.text.contains("Slack image"),
+            "{}",
+            forwarded.text
+        );
+        assert_eq!(forwarded.slack_room_text.as_deref(), Some("look"));
         assert!(
             mock.calls().is_empty(),
             "the GIF URL is text, never a request: {:?}",
@@ -5802,18 +5836,14 @@ mod driver_tests {
         );
     }
 
-    async fn trigger_and_room_generation(
+    async fn slack_generation(
         directory: &std::path::Path,
+        routes: Value,
     ) -> crate::gateway::CurrentGeneration {
         let mut doc = crate::tests::document(directory);
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        doc["routes"] = json!([
-            {"transport": "scientist-slack", "conversation": {"kind": ["groupDirectMessage"]},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}},
-            {"transport": "scientist-slack", "conversation": {"kind": ["channel"]},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}, "trigger": {"match": "stop"}},
-        ]);
+        doc["routes"] = routes;
         doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
             "durable": {"path": directory.join("state").join("state.sqlite")}});
@@ -5832,7 +5862,16 @@ mod driver_tests {
     #[tokio::test]
     async fn slack_image_alt_text_cannot_address_stop_or_trigger_the_bot() {
         let directory = crate::tests::temporary();
-        let generation = trigger_and_room_generation(directory.path()).await;
+        let generation = slack_generation(
+            directory.path(),
+            json!([
+                {"transport": "scientist-slack", "conversation": {"kind": ["groupDirectMessage"]},
+                    "agent": "reviewer", "memory": {"mode": "oneShot"}},
+                {"transport": "scientist-slack", "conversation": {"kind": ["channel"]},
+                    "agent": "reviewer", "memory": {"mode": "oneShot"}, "trigger": {"match": "stop"}},
+            ]),
+        )
+        .await;
         let mut transport =
             transport(UNREACHABLE, SlackExperience::Agent).with_generation(generation.clone());
         transport.identity.user_id = Some(BOT_USER.to_owned());
@@ -5898,6 +5937,85 @@ mod driver_tests {
         assert_eq!(triggered.addressed, Some(false));
     }
 
+    #[tokio::test]
+    async fn an_unaddressed_gif_alone_cannot_ride_a_follow() {
+        let directory = crate::tests::temporary();
+        let generation = slack_generation(
+            directory.path(),
+            json!([{"transport": "scientist-slack",
+                "conversation": {"kind": ["groupDirectMessage", "thread"]},
+                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+        )
+        .await;
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            Vec::new(),
+            std::time::SystemTime::now(),
+        ));
+        generation.set_follow(Some(Arc::clone(&table)));
+        let route = generation.load().routes_for_test().routes()[0].clone();
+        for (kind, id) in [
+            (ConversationKind::GroupDirectMessage, "g0123abc"),
+            (ConversationKind::Thread, "c0123abc"),
+        ] {
+            let conversation = Conversation {
+                kind,
+                container: Some(TEAM.to_ascii_lowercase()),
+                id: id.to_owned(),
+                thread: Some(INBOUND_TS.to_owned()),
+            };
+            table
+                .stay_and_write(
+                    &route.follow_key(&conversation),
+                    crate::follow::FollowHome::Retained,
+                    std::time::SystemTime::now(),
+                )
+                .expect("follow recorded");
+        }
+        let mut transport =
+            transport(UNREACHABLE, SlackExperience::Agent).with_generation(generation);
+        transport.identity.user_id = Some(BOT_USER.to_owned());
+        let rooms = [(GROUP_CHANNEL, "mpim"), (CHANNEL, "channel")];
+        for (index, (channel, channel_type)) in rooms.into_iter().enumerate() {
+            let event = |text: &str, ts: &str| {
+                let mut event = picked_gif(text);
+                event["channel"] = json!(channel);
+                event["channel_type"] = json!(channel_type);
+                event["thread_ts"] = json!(INBOUND_TS);
+                event["ts"] = json!(ts);
+                event
+            };
+            let gif_only = event("", &format!("1700000000.00050{index}"));
+            assert!(
+                transport
+                    .routable(TEAM, &gif_only, &Span::none())
+                    .await
+                    .expect("readable")
+                    .is_none(),
+                "an unaddressed GIF alone does not ride the follow in {channel_type}"
+            );
+            let captioned = transport
+                .routable(
+                    TEAM,
+                    &event("look", &format!("1700000000.00051{index}")),
+                    &Span::none(),
+                )
+                .await
+                .expect("readable")
+                .expect("typed text rides the follow");
+            assert_eq!(captioned.text, format!("look\n{GIF_LINE}"));
+            let mut mention = event("", &format!("1700000000.00052{index}"));
+            mention["type"] = json!("app_mention");
+            let addressed = transport
+                .routable(TEAM, &mention, &Span::none())
+                .await
+                .expect("readable")
+                .expect("an addressed GIF is delivered");
+            assert_eq!(addressed.text, GIF_LINE);
+            assert_eq!(addressed.addressed, Some(true));
+        }
+    }
+
     #[test]
     fn malformed_and_oversized_slack_image_blocks_project_bounded_lines() {
         let alt_only = "[Slack image — alt text: \"a wave\"]";
@@ -5923,6 +6041,16 @@ mod driver_tests {
             (
                 json!([gif_block(json!(7), json!("http://example.com/a.gif"))]),
                 None,
+            ),
+            (
+                json!([gif_block(
+                    json!("a wave"),
+                    json!(format!(
+                        "https://example.com/{}",
+                        "a".repeat(MAX_IMAGE_URL_BYTES)
+                    ))
+                )]),
+                Some(alt_only.to_owned()),
             ),
             (json!([gif_block(json!(" \n\t "), Value::Null)]), None),
             (
