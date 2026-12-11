@@ -6295,9 +6295,9 @@ mod driver_tests {
                 .is_none()
         );
         for event in [
-            room,
-            gif("", CHANNEL, "channel", POSTED_TS, Some(INBOUND_TS)),
-            gif("", CHANNEL, "channel", STREAM_TS, None),
+            gif("look", GROUP_CHANNEL, "mpim", POSTED_TS, Some(INBOUND_TS)),
+            gif("look", CHANNEL, "channel", POSTED_TS, Some(INBOUND_TS)),
+            gif("look", CHANNEL, "channel", STREAM_TS, None),
         ] {
             assert!(
                 transport
@@ -6625,6 +6625,32 @@ mod driver_tests {
         assert_eq!(inbound.text, format!("<@{BOT_USER}> answer me"));
         assert_eq!(inbound.addressed, Some(false));
         assert!(inbound.thread_continuation.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unaddressed_gif_alone_cannot_inherit_a_claimed_thread() {
+        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        transport.identity.user_id = Some(BOT_USER.to_owned());
+        transport.thread_ownership.claim(ThreadClaim::Slack {
+            team_id: TEAM.to_owned(),
+            channel_id: GROUP_CHANNEL.to_owned(),
+            thread_ts: INBOUND_TS.to_owned(),
+            user_id: USER.to_owned(),
+        });
+        let mut event = picked_gif("");
+        event["channel"] = json!(GROUP_CHANNEL);
+        event["channel_type"] = json!("group");
+        event["user"] = json!(USER);
+        event["ts"] = json!("1700000001.000900");
+        event["thread_ts"] = json!(INBOUND_TS);
+        assert!(
+            transport
+                .routable(TEAM, &event, &Span::none())
+                .await
+                .expect("readable")
+                .is_none(),
+            "an unaddressed GIF alone inherits no claim: {event}"
+        );
     }
 
     #[tokio::test]
