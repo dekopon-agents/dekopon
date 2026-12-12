@@ -85,6 +85,7 @@ pub use stdio::{
     MAX_READ_BYTES, MAX_STDERR_BYTES, STDERR_TRUNCATION_MARKER, StdioAdmissionError, StdioTrap,
     ZERO_FAILURE_STATUS_NOTE,
 };
+pub use storage::CommitHold;
 pub use test_component_memo::{TestComponentMemoization, enable_test_component_memoization};
 
 pub(crate) mod bindings {
@@ -586,6 +587,43 @@ struct StoreState {
     spawn: spawn::SpawnState,
     table: wasmtime::component::ResourceTable,
     instantiations: u64,
+}
+
+struct InvocationFinalization {
+    limits: memory::MemoryLimiter,
+    storage: storage::StorageState,
+    assets: asset::AssetOutputs,
+    http_calls: Vec<HttpCallEvidence>,
+}
+
+impl StoreState {
+    fn finish_guest(self, derivable: Option<derivation::Derivable>) -> Box<InvocationFinalization> {
+        let Self {
+            mut assets,
+            mut limits,
+            http,
+            storage,
+            stdio,
+            table,
+            ..
+        } = self;
+        // Workspace commits have moved to the session, leaving unfinished stages in the table.
+        drop(table);
+        limits.release_memory();
+        let mut outputs = assets.finish();
+        if let Some(derivable) = derivable
+            && derivable.retained().is_none()
+            && let Some(stdout) = stdio.stdout_trace.complete()
+        {
+            derivable.mark_output(&mut outputs, stdout);
+        }
+        Box::new(InvocationFinalization {
+            limits,
+            storage,
+            assets: outputs,
+            http_calls: http.into_evidence(),
+        })
+    }
 }
 
 impl bindings::dekopon::http1_1_0::client::Host for StoreState {
@@ -1309,6 +1347,7 @@ impl BrokerWasmProvider {
             SettingsState::invoke(settings),
         )?;
         let cancel = assets.cancel.take();
+        let hold = assets.hold.take();
         store.data_mut().stdio = stdio::StdioState::invoke(assets.streams.take())
             .map_err(|source| BrokerHostError::StdioAdmission { source })?;
         store.data_mut().spawn =
@@ -1328,6 +1367,7 @@ impl BrokerWasmProvider {
             .data_mut()
             .limits
             .observe_invocation(capability.as_str(), initial_fuel);
+        let started = tokio::time::Instant::now();
         // The store outlives the guest on every path, including a timeout dropping the operation
         // future, so dispatched-call evidence is harvested exactly once regardless of outcome.
         let mut executed = self
@@ -1369,12 +1409,36 @@ impl BrokerWasmProvider {
             }),
             Err(error) => Err(error),
         };
-        let commit = executed.is_ok();
-        if let Err(source) = store.data_mut().storage.finish(commit).await {
+        let mut commit = executed.is_ok();
+        let clock = store.data().stdio.clock.clone();
+        record_store_outcome(&mut store, initial_fuel);
+        let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
+        if commit
+            && let Some(hold) = hold
+            && data.storage.holds_commits()
+        {
+            match hold.wait(clock.remaining(operation_timeout, started)).await {
+                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
+                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
+                    commit = false;
+                }
+                storage::Settled::Gone => {
+                    commit = false;
+                    executed = Err(BrokerHostError::PeerDisconnected);
+                }
+                storage::Settled::Expired => {
+                    commit = false;
+                    executed = Err(BrokerHostError::Timeout {
+                        operation: format!("hold {capability}"),
+                        timeout_ms: constraints.timeout_ms,
+                    });
+                }
+            }
+        }
+        if let Err(source) = data.storage.finish(commit).await {
             executed = Err(BrokerHostError::Storage { source });
         }
-        record_store_outcome(&mut store, initial_fuel);
-        store.data_mut().limits.finish(match &executed {
+        data.limits.finish(match &executed {
             Ok(_) => "succeeded",
             Err(BrokerHostError::ProviderFailure { .. }) => "provider-error",
             Err(BrokerHostError::Timeout { .. }) => "timeout",
@@ -1385,27 +1449,17 @@ impl BrokerWasmProvider {
             Err(BrokerHostError::Instantiate { .. }) => "instantiation-error",
             Err(_) => "host-error",
         });
-        let mut data = store.into_data();
         let storage = data.storage.take_evidence();
-        let http_calls = data.http.into_evidence();
+        let http_calls = data.http_calls;
         match executed {
-            Ok(_) => {
-                let mut assets = data.assets.finish();
-                if let Some(derivable) = derivable
-                    && derivable.retained().is_none()
-                    && let Some(stdout) = data.stdio.stdout_trace.complete()
-                {
-                    derivable.mark_output(&mut assets, stdout);
-                }
-                Ok(BrokerInvocationOutput {
-                    provider: self.manifest.id.clone(),
-                    capability: capability.clone(),
-                    stderr,
-                    assets,
-                    http_calls,
-                    storage,
-                })
-            }
+            Ok(_) => Ok(BrokerInvocationOutput {
+                provider: self.manifest.id.clone(),
+                capability: capability.clone(),
+                stderr,
+                assets: data.assets,
+                http_calls,
+                storage,
+            }),
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
                 http_calls,

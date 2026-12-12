@@ -957,6 +957,7 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }

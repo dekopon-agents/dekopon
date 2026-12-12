@@ -241,6 +241,24 @@ impl<D: CapabilityInvoker> CapabilityInvoker for SessionInvoker<D> {
         }
     }
 
+    fn run_holding_commit(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        if self.direct.has_command_word(&call.word) {
+            return self.direct.run_holding_commit(call, streams, tree);
+        }
+        match &self.broker {
+            Some(broker) => broker.run_holding_commit(call, streams, tree),
+            None => (self.run(call, streams, tree), None),
+        }
+    }
+
     fn note(&self, text: &str, eta: Option<Duration>) {
         if let Some(broker) = &self.broker {
             broker.note(text, eta);
@@ -657,6 +675,57 @@ impl CapabilityInvoker for BrokerLeg {
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
+        self.run_reported(call, streams, tree, false).0
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        self.run_reported(call, streams, tree, true)
+    }
+
+    fn invoke(
+        &self,
+        proposal: dekopon_shell::CommandProposal,
+        streams: dekopon_shell::Streams,
+        tree: &dekopon_process::TreeContext,
+    ) -> CapabilityCallResult {
+        self.invoke_reported(proposal, streams, tree)
+    }
+
+    fn has_local_progress(&self) -> bool {
+        self.notes_enabled
+    }
+
+    fn note(&self, text: &str, eta: Option<Duration>) {
+        if self.notes_enabled {
+            self.emit_note(text, eta);
+        }
+    }
+
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        self.jobs.as_deref()
+    }
+}
+
+#[cfg(unix)]
+impl BrokerLeg {
+    fn run_reported(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: dekopon_shell::Streams,
+        tree: &TreeContext,
+        hold: bool,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
         let reported = self.command_words.contains(&call.word).then(|| {
             let word = CommandWord::new(&call.word);
             self.emit(ProgressEvent::ToolStarted {
@@ -667,7 +736,7 @@ impl CapabilityInvoker for BrokerLeg {
             });
             (word, Instant::now())
         });
-        let outcome = self.run_call(call, streams, tree);
+        let (outcome, held) = self.run_call(call, streams, tree, hold);
         if let dekopon_shell::RunResult::Invoked {
             capability,
             input,
@@ -678,22 +747,38 @@ impl CapabilityInvoker for BrokerLeg {
         {
             self.emit_authorized_note(input, result);
         }
-        let result = match &outcome {
-            dekopon_shell::RunResult::Invoked { result, .. }
-            | dekopon_shell::RunResult::Returned(result)
-            | dekopon_shell::RunResult::Uncertain(result) => result,
+        let Some((word, started)) = reported else {
+            return (outcome, held);
         };
-        if let Some((word, started)) = reported {
+        let finish = move |outcome| {
             self.emit(ProgressEvent::ToolFinished {
                 word,
-                outcome: call_outcome(result),
+                outcome,
                 duration: started.elapsed(),
             });
-        }
-        outcome
+        };
+        let held = match held {
+            Some(held) => Some(held.observe(move |outcome| {
+                finish(match outcome {
+                    dekopon_shell::CommitOutcome::Settled(result) => call_outcome(result),
+                    dekopon_shell::CommitOutcome::Discarded
+                    | dekopon_shell::CommitOutcome::Abandoned => ToolOutcome::Cancelled,
+                });
+            })),
+            None => {
+                let result = match &outcome {
+                    dekopon_shell::RunResult::Invoked { result, .. }
+                    | dekopon_shell::RunResult::Returned(result)
+                    | dekopon_shell::RunResult::Uncertain(result) => result,
+                };
+                finish(call_outcome(result));
+                None
+            }
+        };
+        (outcome, held)
     }
 
-    fn invoke(
+    fn invoke_reported(
         &self,
         proposal: dekopon_shell::CommandProposal,
         streams: dekopon_shell::Streams,
@@ -756,20 +841,6 @@ impl CapabilityInvoker for BrokerLeg {
             });
         }
         result
-    }
-
-    fn has_local_progress(&self) -> bool {
-        self.notes_enabled
-    }
-
-    fn note(&self, text: &str, eta: Option<Duration>) {
-        if self.notes_enabled {
-            self.emit_note(text, eta);
-        }
-    }
-
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        self.jobs.as_deref()
     }
 }
 
@@ -913,13 +984,20 @@ impl BrokerLeg {
         call: dekopon_shell::RunCall,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
-    ) -> dekopon_shell::RunResult {
-        use dekopon_broker_protocol::{RunOutcome, RunRequest};
-        use dekopon_shell::{RunResult, render_command};
+        hold: bool,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        use dekopon_broker_protocol::{RunReply, RunRequest};
+        use dekopon_shell::RunResult;
         if self.cancel.is_cancelled() || tree.is_cancelled() {
-            return RunResult::Returned(CapabilityCallResult::Denied {
-                reason: "session-cancelled".to_owned(),
-            });
+            return (
+                RunResult::Returned(CapabilityCallResult::Denied {
+                    reason: "session-cancelled".to_owned(),
+                }),
+                None,
+            );
         }
         let word = call.word.clone();
         let invocation = self.identifiers.next_invocation();
@@ -951,39 +1029,49 @@ impl BrokerLeg {
             output,
         ) = match prepared {
             None => {
-                return RunResult::Returned(CapabilityCallResult::Denied {
-                    reason: "script-cancelled".to_owned(),
-                });
+                return (
+                    RunResult::Returned(CapabilityCallResult::Denied {
+                        reason: "script-cancelled".to_owned(),
+                    }),
+                    None,
+                );
             }
             Some(Err(refusal)) => {
                 tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.chat_asset_input.refused", reason = refusal.reason() }, "agent.chat_asset_input.refused");
-                return RunResult::Returned(CapabilityCallResult::Denied {
-                    reason: format!(
-                        "the gateway refused this call before it reached the broker: {}",
-                        refusal.note()
-                    ),
-                });
+                return (
+                    RunResult::Returned(CapabilityCallResult::Denied {
+                        reason: format!(
+                            "the gateway refused this call before it reached the broker: {}",
+                            refusal.note()
+                        ),
+                    }),
+                    None,
+                );
             }
             Some(Ok(prepared)) => prepared,
         };
         if cancel.is_cancelled() || tree.remaining().is_zero() {
-            return RunResult::Returned(CapabilityCallResult::Denied {
-                reason: "script-cancelled".to_owned(),
-            });
+            return (
+                RunResult::Returned(CapabilityCallResult::Denied {
+                    reason: "script-cancelled".to_owned(),
+                }),
+                None,
+            );
         }
         assets.streams = Some(dekopon_broker_protocol::Streams {
             stdin: streams.stdin,
             stdout: streams.stdout,
         });
-        let _call = self.watch_call(&invocation, tree);
+        let call_watch = self.watch_call(&invocation, tree);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    outcome = self.client.run(
+                    outcome = self.client.run_reply(
                         self.attestation.clone(),
                         RunRequest { invocation, trace_parent: self.identifiers.trace_parent(), word: call.word, argv },
                         assets,
+                        hold,
                         async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
                     ) => Some(outcome),
                     () = cancel.cancelled() => None,
@@ -992,66 +1080,180 @@ impl BrokerLeg {
             })
         });
         match submitted {
-            None => RunResult::Uncertain(CapabilityCallResult::Denied {
-                reason: "script-cancelled".to_owned(),
-            }),
-            Some(Err(error)) => run_failure(error),
-            Some(Ok(response)) => {
-                let streams = dekopon_shell::Streams {
-                    stdin: None,
-                    stdout: output,
+            None => (
+                RunResult::Uncertain(CapabilityCallResult::Denied {
+                    reason: "script-cancelled".to_owned(),
+                }),
+                None,
+            ),
+            Some(Err(error)) => (run_failure(error), None),
+            Some(Ok(RunReply::Held(held))) => {
+                drop(output);
+                let reported = RunResult::Invoked {
+                    capability: held.capability.to_string(),
+                    input: held.input.clone(),
+                    secret_use: held.secret_use.clone(),
+                    result: CapabilityCallResult::Succeeded,
                 };
-                match response.outcome {
-                    RunOutcome::Rendered {
-                        stdout,
-                        stderr,
-                        status,
-                    } => render_command(streams, &stdout, stderr, status),
-                    RunOutcome::Refused { error } => render_command(streams, "", error.message, 2),
-                    RunOutcome::NotFound => render_command(
-                        streams,
-                        "",
-                        format!("dekopon-shell: {word}: command not found\n"),
-                        127,
-                    ),
-                    RunOutcome::NotGranted { capability } => render_command(
-                        streams,
-                        "",
-                        format!(
-                            "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session\n"
-                        ),
-                        127,
-                    ),
-                    RunOutcome::Invoked {
-                        capability,
-                        input,
-                        secret_use,
+                let tree = tree.clone();
+                let commit = dekopon_shell::HeldCommit::new(move |settle| {
+                    let _call = call_watch;
+                    self.settle(held, settle, &tree, &invocation_text)
+                });
+                (reported, Some(commit))
+            }
+            Some(Ok(RunReply::Done(response))) => {
+                drop(call_watch);
+                (
+                    self.render_run(response, &word, &invocation_text, output, tree),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn render_run(
+        &self,
+        response: dekopon_broker_protocol::RunResponse,
+        word: &str,
+        invocation_text: &str,
+        output: std::os::fd::OwnedFd,
+        tree: &TreeContext,
+    ) -> dekopon_shell::RunResult {
+        use dekopon_broker_protocol::RunOutcome;
+        use dekopon_shell::{RunResult, render_command};
+        let streams = dekopon_shell::Streams {
+            stdin: None,
+            stdout: output,
+        };
+        match response.outcome {
+            RunOutcome::Rendered {
+                stdout,
+                stderr,
+                status,
+            } => render_command(streams, &stdout, stderr, status),
+            RunOutcome::Refused { error } => render_command(streams, "", error.message, 2),
+            RunOutcome::NotFound => render_command(
+                streams,
+                "",
+                format!("dekopon-shell: {word}: command not found\n"),
+                127,
+            ),
+            RunOutcome::NotGranted { capability } => render_command(
+                streams,
+                "",
+                format!(
+                    "dekopon-shell: {word}: requires capability {capability}, which is not granted in this session\n"
+                ),
+                127,
+            ),
+            RunOutcome::Invoked {
+                capability,
+                input,
+                secret_use,
+                result,
+                attached,
+                removed,
+                sent,
+            } => {
+                let result = self.receive_outcome(
+                    dekopon_broker_protocol::AssetInvocationOutcome {
                         result,
                         attached,
                         removed,
                         sent,
-                    } => {
-                        let result = self.receive_outcome(
-                            dekopon_broker_protocol::AssetInvocationOutcome {
-                                result,
-                                attached,
-                                removed,
-                                sent,
-                                descriptors: response.descriptors,
-                            },
-                            capability.as_str(),
-                            &invocation_text,
-                            Some((&input, streams, tree)),
-                        );
-                        RunResult::Invoked {
-                            capability: capability.to_string(),
-                            input,
-                            secret_use,
-                            result,
-                        }
-                    }
+                        descriptors: response.descriptors,
+                    },
+                    capability.as_str(),
+                    invocation_text,
+                    Some((&input, streams, tree)),
+                );
+                RunResult::Invoked {
+                    capability: capability.to_string(),
+                    input,
+                    secret_use,
+                    result,
                 }
             }
+            RunOutcome::Held { .. } => RunResult::Uncertain(CapabilityCallResult::Failed {
+                error: "the broker held a write this call did not ask it to hold".to_owned(),
+                detail: None,
+            }),
+        }
+    }
+
+    fn settle(
+        &self,
+        held: dekopon_broker_protocol::HeldRun,
+        settle: dekopon_shell::Settle,
+        tree: &TreeContext,
+        invocation: &str,
+    ) -> CapabilityCallResult {
+        use dekopon_broker_protocol::{HeldWrite, RunOutcome};
+        let write = match settle {
+            dekopon_shell::Settle::Commit => HeldWrite::Commit,
+            dekopon_shell::Settle::Discard => HeldWrite::Discard,
+        };
+        let capability = held.capability.clone();
+        let cancel = &self.cancel;
+        let mut attempted = false;
+        let settled = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                () = tree.cancelled() => None,
+                () = tokio::time::sleep(tree.remaining()) => None,
+                settled = async {
+                    // A zero-duration sleep can still yield on its first poll.
+                    if cancel.is_cancelled() || tree.is_cancelled() ||
+                        tree.check_deadline().is_err() || tree.remaining().is_zero() {
+                        return None;
+                    }
+                    attempted = true;
+                    Some(held.settle(write).await)
+                } => settled,
+            }
+        });
+        match settled {
+            None if attempted && write == HeldWrite::Commit => CapabilityCallResult::Denied {
+                reason: "the broker may already have published this write. Verify the file before retrying".to_owned(),
+            },
+            None => CapabilityCallResult::Denied {
+                reason: "script-cancelled".to_owned(),
+            },
+            Some(Err(error)) => match run_failure(error) {
+                dekopon_shell::RunResult::Invoked { result, .. }
+                | dekopon_shell::RunResult::Returned(result)
+                | dekopon_shell::RunResult::Uncertain(result) => result,
+            },
+            Some(Ok(response)) => match response.outcome {
+                RunOutcome::Invoked {
+                    result,
+                    attached,
+                    removed,
+                    sent,
+                    ..
+                } => self.receive_outcome(
+                    dekopon_broker_protocol::AssetInvocationOutcome {
+                        result,
+                        attached,
+                        removed,
+                        sent,
+                        descriptors: response.descriptors,
+                    },
+                    capability.as_str(),
+                    invocation,
+                    None,
+                ),
+                RunOutcome::Rendered { .. }
+                | RunOutcome::Refused { .. }
+                | RunOutcome::NotGranted { .. }
+                | RunOutcome::NotFound
+                | RunOutcome::Held { .. } => CapabilityCallResult::Failed {
+                    error: "the broker answered a held write without its outcome".to_owned(),
+                    detail: None,
+                },
+            },
         }
     }
 
@@ -2162,6 +2364,110 @@ mod tests {
             );
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn cancellation_before_and_after_a_held_commit_are_distinct() {
+            use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
+            use dekopon_process::{CallBudget, TreeContext};
+            use dekopon_shell::{RunCall, Settle, Streams};
+            use std::os::unix::net::UnixStream;
+
+            for timing in ["session", "tree", "deadline", "after-send"] {
+                let directory = private_broker_directory();
+                let socket = directory.path().join("broker.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let leg = leg_with(&socket, None);
+                let (handle, signal) = CancelSignal::pair();
+                let timer = Box::pin(tokio::time::sleep(Duration::from_secs(60)));
+                let (submitted, submission) = oneshot::channel();
+                let (resume, resumed) = oneshot::channel::<()>();
+                let run = tokio::task::spawn_blocking(move || {
+                    let mut leg = leg;
+                    let mut tree = TreeContext::new(
+                        Limits::default(),
+                        CallBudget::new(1),
+                        dekopon_test_support::shell_threads(),
+                    );
+                    if timing == "deadline" {
+                        tree = tree.with_script_timer(Some(timer));
+                    } else if timing == "session" {
+                        leg = leg.with_cancel_signal(signal);
+                    } else {
+                        tree = tree.with_parent_cancel(signal);
+                    }
+                    let (stdout, _reader) = UnixStream::pair().unwrap();
+                    let (_, hold) = leg.run_holding_commit(
+                        RunCall {
+                            word: "probe".into(),
+                            argv: vec![],
+                        },
+                        Streams {
+                            stdin: None,
+                            stdout: stdout.into(),
+                        },
+                        &tree,
+                    );
+                    let hold = hold.expect("provisional result");
+                    submitted.send(()).unwrap();
+                    resumed.blocking_recv().unwrap();
+                    hold.settle(Settle::Commit)
+                });
+                let mut stream = DescriptorStream::new(listener.accept().await.unwrap().0);
+                let limits = FrameLimits::default();
+                let (request, _) = stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                assert!(matches!(
+                    request.request,
+                    BrokerRequest::Run {
+                        hold_commit: true,
+                        ..
+                    }
+                ));
+                stream
+                    .write_frame(
+                        &ResponseEnvelope {
+                            api_version: ProtocolVersion::V1Alpha2,
+                            response: BrokerResponse::Ran {
+                                outcome: RunOutcome::Held {
+                                    capability: CAPABILITY.parse().unwrap(),
+                                    input: json!({}),
+                                    secret_use: None,
+                                },
+                            },
+                        },
+                        &[],
+                        limits,
+                    )
+                    .await
+                    .unwrap();
+                submission.await.unwrap();
+                if timing == "after-send" {
+                    resume.send(()).unwrap();
+                    let (request, _) = stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                    assert!(matches!(request.request, BrokerRequest::Settle { .. }));
+                    handle.cancel();
+                    assert!(
+                        matches!(run.await.unwrap(), CapabilityCallResult::Denied {reason}
+                        if reason.contains("may already have published"))
+                    );
+                } else {
+                    if timing == "deadline" {
+                        tokio::time::advance(Duration::from_secs(61)).await;
+                    } else {
+                        handle.cancel();
+                    }
+                    resume.send(()).unwrap();
+                    assert!(
+                        matches!(run.await.unwrap(), CapabilityCallResult::Denied {reason}
+                        if reason == "script-cancelled")
+                    );
+                    assert!(
+                        stream.read_frame::<RequestEnvelope>(limits).await.is_err(),
+                        "{timing}"
+                    );
+                }
+            }
+        }
+
         #[tokio::test(flavor = "multi_thread")]
         async fn cancellation_after_a_run_frame_keeps_its_call_charged() {
             let directory = private_broker_directory();
@@ -2589,6 +2895,7 @@ mod tests {
                     | BrokerRequest::RecordDeliveredTurn { .. }
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::UpcallResult { .. }
+                    | BrokerRequest::Settle { .. }
                     | BrokerRequest::PrepareGeneration { .. }
                     | BrokerRequest::CommitGeneration { .. }
                     | BrokerRequest::AbortGeneration { .. }

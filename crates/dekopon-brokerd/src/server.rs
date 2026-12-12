@@ -24,7 +24,7 @@ use dekopon_telemetry::TraceContextParts;
 use thiserror::Error;
 use tokio::{
     net::{UnixListener, UnixStream},
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -567,6 +567,7 @@ async fn handle(
             assets,
             sends_remaining,
             streams: _,
+            hold_commit,
         } => {
             use dekopon_broker_protocol::{Arg, RunOutcome};
             if !claim_is_valid(attestation.as_ref(), Some(&invocation)) {
@@ -691,6 +692,27 @@ async fn handle(
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = mpsc::channel(1);
+            let (hold, held) = if hold_commit {
+                let (held, signal) = oneshot::channel();
+                let (write, decision) = oneshot::channel();
+                (
+                    Some(dekopon_broker_host::CommitHold {
+                        held,
+                        write: decision,
+                    }),
+                    Some(HeldReply {
+                        signal,
+                        write,
+                        outcome: RunOutcome::Held {
+                            capability: reported.0.clone(),
+                            input: reported.1.clone(),
+                            secret_use: reported.2.clone(),
+                        },
+                    }),
+                )
+            } else {
+                (None, None)
+            };
             let operation = broker
                 .invoke(
                     context,
@@ -704,6 +726,7 @@ async fn handle(
                         streams,
                         cancel: Some(signal),
                         upcalls: Some(upcalls),
+                        hold,
                     },
                 )
                 .instrument(span.clone());
@@ -713,7 +736,7 @@ async fn handle(
                 limits,
             };
             let outcome = upcaller
-                .converse(&mut stream, operation, requests, &cancel)
+                .converse_holding(&mut stream, operation, requests, &cancel, held)
                 .await;
             match outcome {
                 Ok(outcome) => {
@@ -764,6 +787,7 @@ async fn handle(
                         streams,
                         cancel: Some(signal),
                         upcalls: Some(upcalls),
+                        hold: None,
                     },
                 )
                 .instrument(span.clone());
@@ -834,7 +858,7 @@ async fn handle(
                 response: dekopon_broker_protocol::BrokerResponse::Generation { digest, outcome },
             }
         }
-        BrokerRequest::UpcallResult { .. } => {
+        BrokerRequest::UpcallResult { .. } | BrokerRequest::Settle { .. } => {
             tracing::warn!(
                 event = "broker_request_frame_invalid",
                 error.kind = "unexpected-upcall-result",
@@ -930,14 +954,26 @@ struct Upcaller<'a> {
 }
 
 impl Upcaller<'_> {
+    async fn converse<F: Future>(
+        &self,
+        stream: &mut DescriptorStream,
+        operation: F,
+        requests: mpsc::Receiver<UpcallRequest>,
+        cancel: &watch::Sender<bool>,
+    ) -> F::Output {
+        self.converse_holding(stream, operation, requests, cancel, None)
+            .await
+    }
+
     // The hangup detector consumes a byte, so it runs only between upcalls; while one is open the
     // reply read is what notices the gateway leaving.
-    async fn converse<F: Future>(
+    async fn converse_holding<F: Future>(
         &self,
         stream: &mut DescriptorStream,
         operation: F,
         mut requests: mpsc::Receiver<UpcallRequest>,
         cancel: &watch::Sender<bool>,
+        mut held: Option<HeldReply>,
     ) -> F::Output {
         tokio::pin!(operation);
         let mut finished = None;
@@ -946,6 +982,14 @@ impl Upcaller<'_> {
                 biased;
                 outcome = &mut operation => return outcome,
                 Some(request) = requests.recv() => request,
+                signal = held_signal(held.as_mut()) => {
+                    match (signal, held.take()) {
+                        (Ok(()), Some(reply)) => {
+                            return Box::pin(self.hold(stream, operation.as_mut(), reply)).await;
+                        }
+                        (Ok(()) | Err(_), _) => continue,
+                    }
+                }
                 () = stream.peer_disconnected() => break,
             };
             let exchanged = self
@@ -971,6 +1015,61 @@ impl Upcaller<'_> {
             }
         }
         cancel.send_replace(true);
+        operation.await
+    }
+
+    // The guest has ended and its stdio is closed; only its committed workspace writes wait here.
+    async fn hold<F: Future>(
+        &self,
+        stream: &mut DescriptorStream,
+        mut operation: Pin<&mut F>,
+        reply: HeldReply,
+    ) -> F::Output {
+        let HeldReply { write, outcome, .. } = reply;
+        let frame = ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: dekopon_broker_protocol::BrokerResponse::Ran { outcome },
+        };
+        if let Err(error) = stream.write_frame(&frame, &[], self.limits).await {
+            tracing::warn!(
+                event = "broker_held_write_failed",
+                error.kind = protocol_error_kind(&error),
+                "broker.held.write.failed"
+            );
+            drop(write);
+            return operation.await;
+        }
+        let read = stream.read_frame_when_ready::<RequestEnvelope>(self.limits);
+        tokio::pin!(read);
+        let received = tokio::select! {
+            received = &mut read => received,
+            outcome = operation.as_mut() => return outcome,
+        };
+        match received {
+            Ok((
+                RequestEnvelope {
+                    request: BrokerRequest::Settle { write: decision },
+                    ..
+                },
+                descriptors,
+            )) if descriptors.is_empty() => drop(write.send(decision)),
+            Ok(_) => {
+                tracing::warn!(
+                    event = "broker_request_frame_invalid",
+                    error.kind = "unexpected-settle",
+                    "broker.request.frame.invalid"
+                );
+                drop(write);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    event = "broker_held_write_abandoned",
+                    error.kind = protocol_error_kind(&error),
+                    "broker.held.write.abandoned"
+                );
+                drop(write);
+            }
+        }
         operation.await
     }
 
@@ -1028,11 +1127,25 @@ impl Upcaller<'_> {
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
+            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
+    }
+}
+
+struct HeldReply {
+    signal: oneshot::Receiver<()>,
+    write: oneshot::Sender<dekopon_broker_protocol::HeldWrite>,
+    outcome: dekopon_broker_protocol::RunOutcome,
+}
+
+async fn held_signal(held: Option<&mut HeldReply>) -> Result<(), oneshot::error::RecvError> {
+    match held {
+        Some(reply) => (&mut reply.signal).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1180,6 +1293,7 @@ impl ReceivedRequest {
             | BrokerRequest::RecordDeliveredTurn { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::Settle { .. }
             | BrokerRequest::PrepareGeneration { .. }
             | BrokerRequest::CommitGeneration { .. }
             | BrokerRequest::AbortGeneration { .. }
@@ -1287,13 +1401,13 @@ mod generation_tests {
         request: BrokerRequest,
     ) -> BrokerResponse {
         let limits = FrameLimits::default();
-        let serve = handle(
+        let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
             &pinned.ready.identities,
             limits,
             Some(coordination),
-        );
+        ));
         let transact = async {
             write_frame(
                 &mut client,
@@ -1335,13 +1449,13 @@ mod generation_tests {
             "chat-agent".parse().unwrap(),
         )
         .bound_to(request.id.clone());
-        let serve = handle(
+        let serve = Box::pin(handle(
             server,
             &pinned.ready.broker,
             &pinned.ready.identities,
             limits,
             Some(coordination),
-        );
+        ));
         let transact = async {
             client
                 .write_frame(
@@ -1391,13 +1505,13 @@ mod generation_tests {
         for operation in ["runCommand", "unknownOperation"] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let limits = FrameLimits::default();
-            let serve = handle(
+            let serve = Box::pin(handle(
                 server,
                 &active.ready.broker,
                 &active.ready.identities,
                 limits,
                 None,
-            );
+            ));
             let transact = async {
                 write_frame(&mut client, &serde_json::json!({
                     "apiVersion": "dekopon.dev/broker/v1alpha2",

@@ -58,6 +58,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 mod parked_component;
 #[path = "../fixture/spawn_component.rs"]
 mod spawn_component;
+#[path = "../../../dekopon-broker-host/tests/fixture/workspace_component.rs"]
+mod workspace_component;
 
 const TRACE_PARENT: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
@@ -2766,4 +2768,247 @@ async fn a_memory_word_refused_by_a_gate_is_not_granted_and_refunded() {
     assert_eq!(calls.used(), 0);
     assert!(harness.audit_records().is_empty());
     harness.stop().await;
+}
+
+fn published(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name() == Some(workspace_component::PATH.as_ref()) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
+    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
+    use std::os::fd::AsFd as _;
+
+    for invalid_frame in [false, true] {
+        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
+        let (stdout, _read) = UnixStream::pair().unwrap();
+        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
+        let request = RequestEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            request: BrokerRequest::Run {
+                attestation: Some(claim.clone().bound_to(invocation.clone())),
+                trace_parent: TRACE_PARENT.parse().unwrap(),
+                invocation,
+                word: workspace_component::WORD.to_owned(),
+                argv: Vec::new(),
+                assets: Vec::new(),
+                sends_remaining: 0,
+                streams: StreamDescriptors { stdin: false },
+                hold_commit: true,
+            },
+        };
+        stream
+            .write_frame(&request, &[stdout.as_fd()], limits)
+            .await
+            .unwrap();
+        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
+        assert!(descriptors.is_empty());
+        assert!(
+            matches!(
+                reply.response,
+                BrokerResponse::Ran {
+                    outcome: RunOutcome::Held { .. }
+                }
+            ),
+            "{reply:?}"
+        );
+        if invalid_frame {
+            stream
+                .write_frame(&RequestEnvelope::capabilities(None), &[], limits)
+                .await
+                .unwrap();
+        } else {
+            stream.shutdown().await.unwrap();
+        }
+        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
+        assert!(descriptors.is_empty());
+        let BrokerResponse::Ran {
+            outcome: RunOutcome::Invoked { result, .. },
+        } = reply.response
+        else {
+            panic!("expected a failed invocation, received {reply:?}");
+        };
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
+    }
+}
+
+async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
+    let seeded = client
+        .invoke(
+            Some(claim.clone()),
+            InvocationRequest {
+                capability: workspace_component::CAPABILITY.parse().unwrap(),
+                input: json!({"text": "old"}),
+                ..request("seed-held-workspace")
+            },
+            Default::default(),
+            async |_| panic!("workspace writer does not upcall"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded.result.outcome, InvocationOutcome::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
+    use dekopon_capability::{
+        StorageAccess, StorageConstraints, StorageInterface, StorageIsolation, StorageScope,
+    };
+    use workspace_component::{CAPABILITY, PROVIDER};
+    dekopon_broker_host::enable_test_component_memoization();
+    let uid = current_uid();
+    let directory = private_directory();
+    let socket = directory.path().join("workspace.sock");
+    let listener = bind_fixture(&socket);
+    let component = directory.path().join("ws-probe.wasm");
+    fs::write(
+        &component,
+        wat::parse_str(workspace_component::wat()).unwrap(),
+    )
+    .unwrap();
+    let root = directory.path().canonicalize().unwrap().join("storage");
+    let registry = BrokerProviderRegistry::load_with_storage(
+        [&component],
+        BrokerHostLimits::default(),
+        Some(
+            dekopon_storage_host::StorageHost::open(
+                &root,
+                dekopon_storage_host::StorageLimits::default(),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let set = ConstraintSet {
+        egress_profile: None,
+        default_secret_use: None,
+        route: CapabilityRoute::Generic,
+        provider: PROVIDER.parse().unwrap(),
+        effect: EffectKind::LocalWrite,
+        risk: RiskLevel::Low,
+        constraints: ExecutionConstraints {
+            storage: Some(StorageConstraints {
+                isolation: StorageIsolation::Shared,
+                interface: StorageInterface::Workspace,
+                access: StorageAccess::ReadWrite,
+                scope: StorageScope::SharedConversation,
+                namespace: None,
+                retention: Default::default(),
+            }),
+            ..ExecutionConstraints::default()
+        },
+    };
+    let world = PolicyWorld::new(
+        ["caller", "cpetersen"]
+            .into_iter()
+            .map(|name| name.parse().unwrap()),
+        [(CAPABILITY.parse().unwrap(), PROVIDER.parse().unwrap())],
+    )
+    .unwrap();
+    let policy = format!(
+        r#"
+@id("chat-agent-session")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"agent.prompt",
+       resource == Dekopon::Agent::"chat-agent")
+when {{ context.via == "caller" }};
+
+@id("chat-agent-put")
+permit(principal == Dekopon::Principal::"cpetersen",
+       action == Dekopon::Action::"{CAPABILITY}",
+       resource == Dekopon::Provider::"{PROVIDER}")
+when {{ context.via == "caller" && context.agent == "chat-agent" }};
+"#
+    );
+    install_capture();
+    let broker = Broker::new(
+        registry,
+        "broker-held-commit".parse().unwrap(),
+        PolicyEngine::new(&policy, &world).unwrap(),
+        ConstraintCatalog::new([(CAPABILITY.parse().unwrap(), set)]).unwrap(),
+        identities(),
+        BrokerLimits::default(),
+    )
+    .unwrap();
+    let peers = BTreeMap::from([(
+        uid,
+        MappedPeer {
+            context: context("caller"),
+            attestor: Some(attestor_grant()),
+        },
+    )]);
+    let limits = server_limits();
+    let server = BrokerServer::new(Arc::new(broker), peers, limits).unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(server.serve(listener, shutdown_on(stopped)));
+    let claim = Attestation::for_chat(
+        dekopon_core::AttestedSubject::one(subject()).unwrap(),
+        agent("chat-agent"),
+        ChatScopeClaim {
+            level: None,
+            participant: None,
+            github: None,
+            transport: "scientist-slack".parse().unwrap(),
+            kind: ChatTransportKind::Slack,
+            conversation: Conversation {
+                kind: ConversationKind::Thread,
+                container: Some("t0123abc".to_owned()),
+                id: "c0123abc".to_owned(),
+                thread: Some("1712345678.000100".to_owned()),
+            },
+            trigger: Trigger::Message,
+            delivery: None,
+        },
+    );
+    abandon_workspace_write(&socket, &claim, limits.frame).await;
+    assert!(published(&root).is_empty());
+    let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
+    seed_workspace_write(&client, &claim).await;
+    let paths = published(&root);
+    let [path] = paths.as_slice() else {
+        panic!("expected one seeded workspace file, found {paths:?}");
+    };
+    let old = fs::read(path).unwrap();
+    assert_eq!(old, br#"{"text":"old"}"#);
+    let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
+    let run = |script: &'static str| {
+        let leg = Arc::clone(&leg);
+        tokio::task::spawn_blocking(move || {
+            Interpreter::new(Limits::default(), dekopon_test_support::shell_threads())
+                .run(script, &leg)
+        })
+    };
+
+    let failed =
+        run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
+            .await
+            .unwrap();
+    assert_eq!(
+        failed.output,
+        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
+    );
+    assert_eq!(fs::read(path).unwrap(), old);
+
+    let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
+        .await
+        .unwrap();
+    assert_eq!(succeeded.output, "0 0");
+    assert_eq!(published(&root), paths);
+    assert_eq!(fs::read(path).unwrap(), br#"{"text":"new"}"#);
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

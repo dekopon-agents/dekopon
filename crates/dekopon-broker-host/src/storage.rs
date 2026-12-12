@@ -34,6 +34,42 @@ pub struct StagedFileResource {
 }
 
 #[derive(Debug)]
+pub struct CommitHold {
+    pub held: tokio::sync::oneshot::Sender<()>,
+    pub write: tokio::sync::oneshot::Receiver<dekopon_broker_protocol::HeldWrite>,
+}
+
+pub(crate) enum Settled {
+    Write(dekopon_broker_protocol::HeldWrite),
+    Gone,
+    Expired,
+}
+
+impl CommitHold {
+    pub(crate) async fn wait(self, remaining: Duration) -> Settled {
+        if remaining.is_zero() {
+            return Settled::Expired;
+        }
+        let deadline = tokio::time::Instant::now().checked_add(remaining);
+        if self.held.send(()).is_err() {
+            return Settled::Gone;
+        }
+        let decision = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, self.write).await {
+                // A ready write wins Tokio's timeout race even when the deadline already passed.
+                Ok(decision) if tokio::time::Instant::now() < deadline => decision,
+                Ok(_) | Err(_) => return Settled::Expired,
+            },
+            None => self.write.await,
+        };
+        match decision {
+            Ok(write) => Settled::Write(write),
+            Err(_) => Settled::Gone,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum Transaction {
     Namespace(Box<StorageHandle>),
     Workspace(Box<WorkspaceSession>),
@@ -102,6 +138,20 @@ impl StorageState {
             Self::Active { .. } | Self::Workspace { .. } => false,
         }
     }
+    pub(crate) fn holds_commits(&self) -> bool {
+        match self {
+            Self::Workspace {
+                session, violation, ..
+            } => {
+                violation.is_none()
+                    && session
+                        .as_ref()
+                        .is_some_and(|session| session.has_commits())
+            }
+            Self::Disabled { .. } | Self::Active { .. } => false,
+        }
+    }
+
     pub(crate) const fn violation(&self) -> Option<StorageRejection> {
         match self {
             Self::Active { violation, .. } | Self::Workspace { violation, .. } => *violation,
@@ -1174,12 +1224,32 @@ mod workspace_tests {
     use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
-    use super::{StorageState, Transaction, jsonl, ws};
+    use super::{CommitHold, Settled, StorageState, Transaction, jsonl, ws};
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,
     };
     use ws::{Host as _, HostStagedFile as _};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_commit_loses_to_an_elapsed_hold_deadline() {
+        use dekopon_broker_protocol::HeldWrite;
+        use tokio::sync::oneshot;
+
+        let (held, signal) = oneshot::channel();
+        let (send, write) = oneshot::channel();
+        let remaining = Duration::from_secs(1);
+        let settlement = CommitHold { held, write }.wait(remaining);
+        tokio::pin!(settlement);
+        tokio::select! {
+            biased;
+            _ = &mut settlement => panic!("the hold settled without a decision"),
+            signal = signal => signal.unwrap(),
+        }
+        tokio::time::advance(remaining).await;
+        send.send(HeldWrite::Commit).unwrap();
+        assert!(matches!(settlement.await, Settled::Expired));
+    }
 
     struct Fixture {
         _directory: tempfile::TempDir,

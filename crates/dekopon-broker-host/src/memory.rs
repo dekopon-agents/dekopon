@@ -32,11 +32,16 @@ impl MemoryBudget {
 struct MemoryCharge {
     budget: Option<Arc<MemoryBudget>>,
     peak: usize,
+    released: Option<(usize, usize)>,
 }
 
 impl MemoryCharge {
     fn new(budget: Option<Arc<MemoryBudget>>) -> Self {
-        Self { budget, peak: 0 }
+        Self {
+            budget,
+            peak: 0,
+            released: None,
+        }
     }
 
     fn grow(&mut self, desired: usize) -> Result<(), BudgetRefusal> {
@@ -55,18 +60,25 @@ impl MemoryCharge {
         Ok(())
     }
 
-    fn used(&self) -> Option<usize> {
-        self.budget
-            .as_ref()
-            .map(|budget| budget.used.load(Ordering::Relaxed))
+    fn usage(&self) -> Option<(usize, usize)> {
+        self.released.or_else(|| {
+            self.budget
+                .as_ref()
+                .map(|budget| (budget.maximum, budget.used.load(Ordering::Relaxed)))
+        })
+    }
+
+    fn release(&mut self) {
+        if let Some(budget) = self.budget.take() {
+            let used = budget.used.fetch_sub(self.peak, Ordering::Relaxed);
+            self.released = Some((budget.maximum, used));
+        }
     }
 }
 
 impl Drop for MemoryCharge {
     fn drop(&mut self) {
-        if let Some(budget) = &self.budget {
-            budget.used.fetch_sub(self.peak, Ordering::Relaxed);
-        }
+        self.release();
     }
 }
 
@@ -149,6 +161,10 @@ impl MemoryLimiter {
     pub(super) fn finish(&mut self, outcome: &'static str) {
         self.report.outcome = Some(outcome);
     }
+
+    pub(super) fn release_memory(&mut self) {
+        self.charge.release();
+    }
 }
 
 impl ResourceLimiter for MemoryLimiter {
@@ -213,6 +229,7 @@ impl ResourceLimiter for MemoryLimiter {
 impl Drop for MemoryLimiter {
     fn drop(&mut self) {
         let report = &self.report;
+        let usage = self.charge.usage();
         // The span must be re-entered so the log bridge sees its OTel context on out-of-context drops.
         report.span.in_scope(|| {
             tracing::info!(
@@ -225,8 +242,8 @@ impl Drop for MemoryLimiter {
                   fuel.consumed = fuel(report.initial_fuel.zip(report.remaining_fuel)
                       .and_then(|(initial, remaining)| initial.checked_sub(remaining))),
                   memory.peak.bytes = recorded(self.charge.peak),
-                  memory.budget.bytes = self.charge.budget.as_ref().map(|b| recorded(b.maximum)),
-                  memory.budget.used.bytes = self.charge.used().map(recorded) },
+                  memory.budget.bytes = usage.map(|(maximum, _)| recorded(maximum)),
+                  memory.budget.used.bytes = usage.map(|(_, used)| recorded(used)) },
                 "memory.store"
             );
         });
@@ -394,6 +411,7 @@ mod tests {
             limiter.observe_invocation("probe.run", Some(200));
             assert!(limiter.memory_growing(0, PAGE, None).unwrap());
             limiter.record_remaining_fuel(Some(50));
+            limiter.release_memory();
             limiter.finish("succeeded");
             drop(limiter);
         });

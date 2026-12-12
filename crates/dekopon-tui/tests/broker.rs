@@ -31,6 +31,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "broker/held_commit.rs"]
+mod held_commit;
+
 #[path = "spawn_component.rs"]
 mod spawn_component;
 

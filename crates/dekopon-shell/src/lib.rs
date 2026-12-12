@@ -181,6 +181,66 @@ pub struct RunCall {
     pub argv: Vec<Arg>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Settle {
+    Commit,
+    Discard,
+}
+
+// Dropping it unsettled discards the write.
+pub struct HeldCommit<'a>(Box<dyn FnOnce(Settle) -> CapabilityCallResult + Send + 'a>);
+
+pub enum CommitOutcome<'a> {
+    Settled(&'a CapabilityCallResult),
+    Discarded,
+    Abandoned,
+}
+
+struct CommitObserver<F: FnOnce(CommitOutcome<'_>)>(Option<F>);
+
+impl<F: FnOnce(CommitOutcome<'_>)> CommitObserver<F> {
+    fn notify(&mut self, outcome: CommitOutcome<'_>) {
+        if let Some(observe) = self.0.take() {
+            observe(outcome);
+        }
+    }
+}
+
+impl<F: FnOnce(CommitOutcome<'_>)> Drop for CommitObserver<F> {
+    fn drop(&mut self) {
+        self.notify(CommitOutcome::Abandoned);
+    }
+}
+
+impl<'a> HeldCommit<'a> {
+    pub fn new(settle: impl FnOnce(Settle) -> CapabilityCallResult + Send + 'a) -> Self {
+        Self(Box::new(settle))
+    }
+
+    #[must_use]
+    pub fn settle(self, settle: Settle) -> CapabilityCallResult {
+        (self.0)(settle)
+    }
+
+    #[must_use]
+    pub fn observe(self, observe: impl FnOnce(CommitOutcome<'_>) + Send + 'a) -> Self {
+        let mut observer = CommitObserver(Some(observe));
+        Self::new(move |decision| {
+            let result = self.settle(decision);
+            // A successful discard acknowledges cleanup without publishing the staged write.
+            let outcome = match (decision, &result) {
+                (
+                    Settle::Discard,
+                    CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_),
+                ) => CommitOutcome::Discarded,
+                _ => CommitOutcome::Settled(&result),
+            };
+            observer.notify(outcome);
+            result
+        })
+    }
+}
+
 pub enum RunResult {
     Invoked {
         capability: String,
@@ -307,6 +367,15 @@ pub trait CapabilityInvoker: Send + Sync {
         render_run(call, None, streams)
     }
 
+    fn run_holding_commit(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> (RunResult, Option<HeldCommit<'_>>) {
+        (self.run(call, streams, tree), None)
+    }
+
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
         let _ = capability;
         None
@@ -374,6 +443,15 @@ impl<T: CapabilityInvoker + ?Sized> CapabilityInvoker for Arc<T> {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         self.as_ref().run(call, streams, tree)
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> (RunResult, Option<HeldCommit<'_>>) {
+        self.as_ref().run_holding_commit(call, streams, tree)
     }
 
     fn describe(&self, capability: &str) -> Option<CapabilityDescription> {
@@ -569,10 +647,25 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, ExitCode,
-        Interpreter,
+        CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandRun, CommitOutcome,
+        ExitCode, HeldCommit, Interpreter,
     };
     use dekopon_process::{CallBudget, Limits, TreeContext};
+
+    #[test]
+    fn an_abandoned_hold_notifies_each_observer_without_settling() {
+        let notifications = AtomicU32::new(0);
+        let observe = |outcome: CommitOutcome<'_>| {
+            assert!(matches!(outcome, CommitOutcome::Abandoned));
+            notifications.fetch_add(1, Ordering::Relaxed);
+        };
+        let held = HeldCommit::new(|_| panic!("an abandoned write must not settle"))
+            .observe(observe)
+            .observe(observe);
+        assert_eq!(notifications.load(Ordering::Relaxed), 0);
+        drop(held);
+        assert_eq!(notifications.load(Ordering::Relaxed), 2);
+    }
 
     #[derive(Default)]
     enum Completion {

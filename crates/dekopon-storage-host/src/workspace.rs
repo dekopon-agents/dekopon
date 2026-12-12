@@ -1281,6 +1281,11 @@ impl WorkspaceSession {
         self.committed.push(staged.staging);
     }
 
+    #[must_use]
+    pub fn has_commits(&self) -> bool {
+        !self.committed.is_empty()
+    }
+
     // All or none on error only: a crash between renames leaves the earlier ones published.
     pub fn finish(self, succeeded: bool) -> Result<StorageEvidence, StorageHostError> {
         let committed = self.committed.len() as u64;

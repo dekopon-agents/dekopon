@@ -3596,11 +3596,56 @@ fn a_run_with_more_asset_rows_than_the_limit_is_refused() {
         assets: vec![row; super::MAX_ASSET_DESCRIPTORS + 1],
         sends_remaining: 0,
         streams: super::StreamDescriptors { stdin: false },
+        hold_commit: false,
     };
     assert!(matches!(
         run.validate(),
         Err(ProtocolError::TooManyAssetRows)
     ));
+}
+
+#[test]
+fn a_held_commit_is_marked_on_the_wire_only_when_asked_for() {
+    let run = |hold_commit| {
+        serde_json::to_value(BrokerRequest::Run {
+            attestation: None,
+            trace_parent: sample_trace_parent(),
+            invocation: "run-test".parse().expect("valid invocation fixture"),
+            word: "put".to_owned(),
+            argv: Vec::new(),
+            assets: Vec::new(),
+            sends_remaining: 0,
+            streams: super::StreamDescriptors { stdin: true },
+            hold_commit,
+        })
+        .expect("request serializes")
+    };
+    let unmarked = run(false);
+    assert_eq!(unmarked.get("holdCommit"), None);
+    assert!(matches!(
+        serde_json::from_value(unmarked),
+        Ok(BrokerRequest::Run {
+            hold_commit: false,
+            ..
+        })
+    ));
+    assert_eq!(run(true).get("holdCommit"), Some(&json!(true)));
+    assert_eq!(
+        serde_json::from_value::<BrokerRequest>(json!({"operation": "settle", "write": "discard"}))
+            .expect("settle frame"),
+        BrokerRequest::Settle {
+            write: super::HeldWrite::Discard
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(super::RunOutcome::Held {
+            capability: "fs.put".parse().expect("capability"),
+            input: json!({}),
+            secret_use: None,
+        })
+        .expect("outcome serializes"),
+        json!({"type": "held", "capability": "fs.put", "input": {}})
+    );
 }
 
 #[test]

@@ -246,6 +246,10 @@ impl WorkClock {
         )
     }
 
+    pub(crate) fn remaining(&self, budget: Duration, started: Instant) -> Duration {
+        budget.saturating_sub(self.charged(started).0)
+    }
+
     // A parked guest is never timed out here; its peer closing is what releases it.
     pub(crate) async fn run<F: Future>(&self, budget: Duration, operation: F) -> Option<F::Output> {
         let started = Instant::now();

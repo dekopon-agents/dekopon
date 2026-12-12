@@ -82,6 +82,7 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         last_status: dekopon_process::ExitCode::SUCCESS,
         last_substitution_status: dekopon_process::ExitCode::SUCCESS,
         jobs: crate::job::ScriptJobs::default(),
+        tail: super::TailHold::Off,
     };
     let (writer, _reader) = pipe::pipe(
         None,
