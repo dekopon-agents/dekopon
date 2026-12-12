@@ -816,3 +816,32 @@ fn publishing_failure_finishes_the_command_span_and_respects_stderr() {
     }
     assert_eq!(capture("false | save 2>/dev/null").outcome.output, "");
 }
+
+#[test]
+fn a_fatal_producer_finishes_the_abandoned_writers_span() {
+    let telemetry = capture_with(
+        "{ recurse() { recurse; }; recurse; } | save",
+        Limits {
+            max_recursion_depth: 8,
+            ..Limits::default()
+        },
+        false,
+    );
+    assert_eq!(
+        telemetry.outcome.exit_code,
+        dekopon_process::ExitCode::SYNTAX
+    );
+    let save = telemetry
+        .spans
+        .iter()
+        .find(|span| span.field("shell.command.name") == Some("save"))
+        .unwrap();
+    assert_eq!(save.field("shell.command.exit_code"), Some("2"));
+    assert_eq!(save.field("outcome"), Some("limit-exceeded"));
+    let script = telemetry
+        .spans
+        .iter()
+        .find(|span| span.span.as_deref() == Some("shell.script"))
+        .unwrap();
+    assert_eq!(script.field("shell.script.failed_commands"), Some("1"));
+}

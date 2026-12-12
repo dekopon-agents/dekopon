@@ -1811,10 +1811,15 @@ impl<'a> Evaluator<'a> {
         for diagnostic in diagnostics {
             self.write_diagnostic(diagnostic);
         }
-        let executed = executed.map_err(|error| fatal.take().unwrap_or(error))?;
-        if let Some(error) = fatal {
-            return Err(error);
-        }
+        let executed = fatal.map_or(executed, Err).inspect_err(|error| {
+            // A fatal stage abandons the write without sending a settlement frame.
+            if let TailHold::Held(held) = &tail {
+                let status = telemetry::fatal_exit_code(error);
+                held.span.record("shell.command.exit_code", status.get());
+                held.span.record("outcome", telemetry::fatal_outcome(error));
+                self.counters.record_status(status);
+            }
+        })?;
         let mut last = match executed {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
