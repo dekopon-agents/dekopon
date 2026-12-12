@@ -7,6 +7,22 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.119.1] - 2026-12-11
+
+### Changed
+
+- Slack group DMs and invited or followed private threads with journal recall temporarily receive no prior room turns or journal tools. Existing records remain on disk under normal retention. Repeat necessary context on follow-ups.
+
+### Fixed
+
+- New Slack room records preserve the boundaries between batches of tool calls when private assistant content is removed.
+
+## [dekopon-chart-0.99.8] - 2026-12-11
+
+### Changed
+
+- Chart 0.99.8 targets core v0.119.1 and renders the `v0.119.1` image tag.
+
 ## [0.119.0] - 2026-12-11
 
 ### Changed
