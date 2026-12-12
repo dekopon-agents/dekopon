@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("profile-tests.py")
@@ -26,7 +25,6 @@ def summary(passed=0, failed=0, ignored=0, filtered=0):
 
 class HarnessTests(unittest.TestCase):
     def test_ci_1216_keeps_86_top_level_results_separate_from_eight_children(self):
-        # Workspace test step from run 48930992873, reduced to its per-executable count and child shapes.
         passed = [
             217, 3, 4, 20, 89, 1, 1, 59, 3, 5, 1, 1, 1, 1, 98, 1, 1, 1, 3, 5, 49, 10,
             11, 13, 122, 291, 20, 2, 1, 1, 71, 3, 13, 33, 3, 17, 27, 106, 1548, 12,
@@ -80,6 +78,22 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(outer["status"], "FAILED")
         self.assertEqual(outer["cases"], [{"name": "one", "status": "failed"},
                                           {"name": "two", "status": "ignored"}])
+        self.assertEqual(nested, [])
+
+    def test_expected_panic_decoration_preserves_identity_and_timing(self):
+        chunks = [b"running 1 test\ntest raises - should panic", b" ... ", b"ok\n", summary(passed=1).encode()]
+        marks = [(sum(map(len, chunks[:n])), stamp) for n, stamp in enumerate((0.1, 0.2, 0.5, 0.6), 1)]
+        outer, _ = profile.parse_harness(b"".join(chunks), [case("raises")], marks=marks)
+        observed, = outer["cases"]
+        self.assertEqual(observed["name"], "raises")
+        self.assertAlmostEqual(observed["observed_s"], 0.3)
+
+    def test_serial_case_accepts_inherited_child_stdout_on_start_line(self):
+        output = ('running 1 test\ntest launches_daemon ... {"message":"broker.started"}\n'
+                  '{"message":"broker.stopped"}\nok\n' + summary(passed=1, filtered=1))
+        outer, nested = profile.parse_harness(output.encode(), [case("another"), case("launches_daemon")],
+                                             selected_name="launches_daemon")
+        self.assertEqual(outer["cases"], [{"name": "launches_daemon", "status": "passed"}])
         self.assertEqual(nested, [])
 
     def test_exact_selection_reconciles_filtered_count_and_child(self):
@@ -177,14 +191,35 @@ sys.exit(0 if passed else 101)
                 job, = profile.load_json(directory / "001/result.json")["jobs"]
                 self.assertEqual(job["exit_code"], 0 if passes else 101)
                 self.assertEqual(job["outer"]["status"], "ok" if passes else "FAILED")
+                self.assertEqual(job["outer"]["cases"], [{"name": "case", "status": "passed" if passes else "failed"}])
                 self.assertEqual((directory / job["stderr"]).read_text(), "diagnostic on stderr\n")
+
+
+class TimingTests(unittest.TestCase):
+    def test_ranked_profile_median_uses_only_successful_observations(self):
+        jobs = [{"case": None, "exit_code": exit_code, "wall_s": wall_s}
+                for exit_code, wall_s in [(101, 0.02), (0, 8), (101, 0.02), (0, 9), (101, 0.02)]]
+        report = {"kind": "profile", "status": "incomplete", "errors": [], "binaries": [{"id": "demo"}],
+                  "runs": [{"binaries": [{"id": "demo", "jobs": [job]}]} for job in jobs]}
+        markdown = profile.report_markdown(report)
+        self.assertIn("| demo | 8.5000 | 8.0000–9.0000 | 2/5 |", markdown)
+        self.assertEqual(len(report["runs"]), 5)
+
+    def test_serial_failure_retains_case_rows_without_timing_samples(self):
+        binary = {"id": "demo", "cases": [case("slow"), case("failed"), case("ignored", ignored=True)]}
+        job = {"case": None, "exit_code": 101, "stdout_receipts": "sample.json",
+               "outer": {"cases": [{"name": "slow", "status": "passed", "observed_s": 10},
+                                   {"name": "failed", "status": "failed", "observed_s": 0.01}]}}
+        report = {"kind": "attribute", "status": "incomplete", "errors": [], "binaries": [binary],
+                  "runs": [{"binaries": [{"id": "demo", "jobs": [job]}]}]}
+        self.assertEqual(profile.timing_rows(report), [("demo", "failed", None, 0), ("demo", "slow", None, 0)])
 
 
 class ComparisonTests(unittest.TestCase):
     def sample(self, times):
         return {
-            "provenance": dict.fromkeys(("host", "os_release", "cpu_count", "rustc", "cargo", "selection",
-                                         "lock_sha256", "environment", "revision"), "same"),
+            "provenance": {**dict.fromkeys(("host", "os_release", "cpu_count", "rustc", "cargo", "selection",
+                                           "lock_sha256", "environment", "revision"), "same"), "git_status": []},
             "binaries": [{"id": "demo", "features": [], "cases": [case("demo")]}],
             "fixtures": {"files": {"wasm": {"sha256": "same"}}},
             "runs": [{"errors": [], "cargo": {"exit_code": 0}, "binaries": [
@@ -209,6 +244,26 @@ class ComparisonTests(unittest.TestCase):
         candidate["runs"][0]["binaries"] = []
         with self.assertRaisesRegex(profile.ProfileError, "missing whole-binary"):
             profile.compare(self.sample([3.0]), candidate)
+
+    def test_comparison_reports_dirty_trees_even_with_identical_revisions(self):
+        baseline = self.sample([3.0])
+        candidate = self.sample([2.0])
+        candidate["provenance"]["git_status"] = [" M tests/demo.rs"]
+        compared = profile.compare(baseline, candidate)
+        self.assertEqual(compared["baseline_git_status"], [])
+        self.assertEqual(compared["candidate_git_status"], [" M tests/demo.rs"])
+
+    def test_comparison_rejects_cargo_profile_override_and_effective_build_changes(self):
+        baseline = self.sample([3.0])
+        candidate = self.sample([2.0])
+        baseline["provenance"]["environment"] = profile.profile_environment({})
+        candidate["provenance"]["environment"] = profile.profile_environment({"CARGO_PROFILE_TEST_OPT_LEVEL": "2"})
+        with self.assertRaisesRegex(profile.ProfileError, "incompatible environment"):
+            profile.compare(baseline, candidate)
+        candidate["provenance"]["environment"] = baseline["provenance"]["environment"]
+        candidate["binaries"][0]["build_profile"] = {"opt_level": "2"}
+        with self.assertRaisesRegex(profile.ProfileError, "incompatible Cargo build profiles"):
+            profile.compare(baseline, candidate)
 
 
 if __name__ == "__main__":

@@ -39,10 +39,11 @@ RESULT = re.compile(
     r"(\d+) measured; (\d+) filtered out; finished in (\d+\.\d+)s"
 )
 OUTCOME = r"(ok|FAILED|ignored(?:, .*)?|bench: .*)"
-CASE_RESULT = re.compile(r"test (.+) \.\.\. " + OUTCOME)
-CASE_START = re.compile(r"test (.+) \.\.\. ")
+CASE_PREFIX = r"test (.+?)(?: - should panic)? \.\.\. "
+CASE_RESULT = re.compile(CASE_PREFIX + OUTCOME)
+CASE_START = re.compile(CASE_PREFIX)
 CASE_END = re.compile(OUTCOME)
-SPLICED_CASE = re.compile(r"test (.+?) \.\.\. (test .+ \.\.\. " + OUTCOME + ")")
+SPLICED_CASE = re.compile(CASE_PREFIX + r"(test .+ \.\.\. " + OUTCOME + ")")
 COUNTS = ("passed", "failed", "ignored", "measured", "filtered")
 CASE_STATUS = {"ok": "passed", "FAILED": "failed", "ignored": "ignored", "bench": "measured"}
 
@@ -138,6 +139,7 @@ def workspace_artifacts(metadata, messages, root):
         binaries[binary_id] = {
             "id": binary_id, "package": package["name"], "kind": kind, "target": target["name"],
             "source": source, "cwd": cwd, "executable": executable, "features": sorted(message["features"]),
+            "build_profile": message["profile"],
         }
         executable_paths.add(executable)
 
@@ -236,6 +238,12 @@ def fixtures(root, broker):
     return {"ready": not errors, "files": records, "errors": errors}, env
 
 
+def profile_environment(environ):
+    env = {key: environ.get(key) for key in PROFILE_ENV}
+    env.update({key: value for key, value in environ.items() if key.startswith("CARGO_PROFILE_")})
+    return env
+
+
 def provenance(root):
     rustc = command_output(("rustc", "--version", "--verbose"), root)
     release = next((line.removeprefix("release: ") for line in rustc.splitlines() if line.startswith("release: ")), None)
@@ -246,13 +254,13 @@ def provenance(root):
     return {
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "revision": command_output(("git", "rev-parse", "HEAD"), root).strip(),
-        "git_status": command_output(("git", "status", "--porcelain", "--untracked-files=no"), root).splitlines(),
+        "git_status": command_output(("git", "status", "--porcelain", "--untracked-files=normal"), root).splitlines(),
         "host": host, "os": platform.system(), "os_release": platform.release(),
         "architecture": platform.machine(), "cpu_count": os.cpu_count(),
         "rustc": rustc.strip(), "cargo": command_output(("cargo", "--version"), root).strip(),
         "selection": list(SELECTION),
         "lock_sha256": sha256(root / "Cargo.lock"),
-        "environment": {key: os.environ.get(key) for key in PROFILE_ENV},
+        "environment": profile_environment(os.environ),
     }
 
 
@@ -277,6 +285,7 @@ def list_cases(output):
 
 
 def parse_harness(output, cases, selected_name=None, marks=()):
+    expected = {case["name"]: case for case in cases if selected_name is None or case["name"] == selected_name}
     scopes = []
     open_scopes = []
     rows = []
@@ -286,13 +295,15 @@ def parse_harness(output, cases, selected_name=None, marks=()):
     lines = output.splitlines(keepends=True)
     for number, raw in enumerate(lines, 1):
         offsets.append(offset)
+        start_offset = offset
         offset += len(raw)
         line = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
         depth = len(open_scopes)
         if depth == 2 and (splice := SPLICED_CASE.fullmatch(line)):
             if depth in partial:
                 raise ProfileError(f"ambiguous spliced libtest case at stdout line {number}")
-            partial[depth] = (splice[1], number)
+            start_offset += len(line[:splice.start(2)].encode())
+            partial[depth] = (splice[1], start_offset - 1)
             line = splice[2]
         if beginning := RUNNING.fullmatch(line):
             if len(open_scopes) >= 2 or (scopes and not open_scopes):
@@ -314,22 +325,22 @@ def parse_harness(output, cases, selected_name=None, marks=()):
             if not open_scopes:
                 raise ProfileError(f"libtest case result outside a harness at stdout line {number}")
             status = result[2].split(",", 1)[0].split(":", 1)[0]
-            rows.append((number, result[1], CASE_STATUS[status], number))
-        elif start := CASE_START.fullmatch(line):
-            if depth != 1 or depth in partial:
+            prefix_end = start_offset + len(line[:result.start(2)].encode()) - 1
+            rows.append((number, result[1], CASE_STATUS[status], prefix_end))
+        elif (start := CASE_START.match(line)) and depth == 1 and start[1] in expected:
+            if depth in partial:
                 raise ProfileError(f"ambiguous partial libtest case at stdout line {number}")
-            partial[depth] = (start[1], number)
+            partial[depth] = (start[1], start_offset + len(start[0].encode()) - 1)
         elif depth in partial and (result := CASE_END.fullmatch(line)):
-            name, start_line = partial.pop(depth)
+            name, prefix_end = partial.pop(depth)
             status = result[1].split(",", 1)[0].split(":", 1)[0]
-            rows.append((number, name, CASE_STATUS[status], start_line))
+            rows.append((number, name, CASE_STATUS[status], prefix_end))
         elif line.startswith(("running ", "test result:")):
             raise ProfileError(f"malformed libtest output at stdout line {number}: {line!r}")
     if not scopes or open_scopes or partial:
         raise ProfileError("missing or incomplete libtest summary")
 
     outer, *nested = scopes
-    expected = {case["name"]: case for case in cases if selected_name is None or case["name"] == selected_name}
     if outer["running"] != len(expected) or outer["filtered"] != len(cases) - len(expected):
         raise ProfileError("top-level libtest selection disagrees with the inventory")
 
@@ -361,10 +372,9 @@ def parse_harness(output, cases, selected_name=None, marks=()):
         if test["status"] not in allowed:
             raise ProfileError(f"case status differs from its listing: {test['name']} ({test['status']})")
     if marks:
-        for test, (end_line, name, _, start_line) in zip(outer["cases"], outer_rows):
+        for test, (end_line, _, _, start_byte) in zip(outer["cases"], outer_rows):
             if test["status"] == "ignored":
                 continue
-            start_byte = offsets[start_line - 1] + len(f"test {name} ... ".encode()) - 1
             end_byte = offsets[end_line - 1] + len(lines[end_line - 1].rstrip(b"\r\n")) - 1
             first = bisect_right(marks, (start_byte, math.inf))
             last = bisect_right(marks, (end_byte, math.inf))
@@ -485,11 +495,16 @@ def cargo_run(root, work_dir, mode, binaries, selected, settings, env, test_name
         record = load_json(result_path)
         records.append(record)
         if record["runtime_test_threads"] != settings["environment"]["RUST_TEST_THREADS"]:
-            errors.append(f"{binary['id']}: Cargo changed RUST_TEST_THREADS")
+            record["error"] = "Cargo changed RUST_TEST_THREADS"
+            errors.append(f"{binary['id']}: {record['error']}")
         for job in record["jobs"]:
             evidence = work_dir / job["stderr"]
             if job["exit_code"] or "error" in job:
                 cause = job.get("error") or f"exit {job['exit_code']}"
+                failed = sorted({case["name"] for scope in [job.get("outer", {}), *job.get("nested", [])]
+                                 for case in scope.get("cases", []) if case["status"] == "failed"})
+                if failed:
+                    cause += f"; failed cases: {', '.join(failed)}"
                 errors.append(f"{record['id']}: {cause} (logs in {evidence.parent})")
     if total["exit_code"]:
         errors.append(f"Cargo test exited {total['exit_code']}; see {work_dir / 'cargo.stderr.log'}")
@@ -537,23 +552,30 @@ def elapsed_stats(samples):
             "mad_s": statistics.median(abs(value - median) for value in samples)}
 
 
-def timing_rows(runs):
-    by_test = {}
-    for run in runs:
+def timing_rows(report):
+    if report["kind"] == "profile":
+        by_test = {(binary["id"], None): [] for binary in report["binaries"]}
+    else:
+        selected = set(report.get("test_names", ()))
+        by_test = {(binary["id"], case["name"]): [] for binary in report["binaries"] for case in binary["cases"]
+                   if not case["ignored"] and (not selected or case["name"] in selected)}
+    for run in report["runs"]:
         for binary in run["binaries"]:
+            if "error" in binary:
+                continue
             for job in binary["jobs"]:
-                key = (binary["id"], job["case"])
+                if job["exit_code"] or "error" in job:
+                    continue
                 if "stdout_receipts" in job:
                     for case in job.get("outer", {}).get("cases", []):
-                        if case["status"] != "ignored":
+                        if case["status"] in {"passed", "measured"} and case.get("observed_s") is not None:
                             key = (binary["id"], case["name"])
-                            samples = by_test.setdefault(key, [])
-                            if case.get("observed_s") is not None:
-                                samples.append(case["observed_s"])
+                            by_test[key].append(case["observed_s"])
                 else:
-                    by_test.setdefault(key, []).append(job["wall_s"])
+                    by_test[binary["id"], job["case"]].append(job["wall_s"])
     return sorted(
-        ((binary_id, name, elapsed_stats(samples) if samples else None) for (binary_id, name), samples in by_test.items()),
+        ((binary_id, name, elapsed_stats(samples) if samples else None, len(samples))
+         for (binary_id, name), samples in by_test.items()),
         key=lambda row: (-row[2]["median_s"] if row[2] else math.inf, row[0], row[1] or ""),
     )
 
@@ -581,10 +603,12 @@ def report_markdown(report):
                                "Cases received in a single read have no timing.", ""])
         else:
             lines.extend(["", "Wall time includes native process startup and shutdown.", ""])
+        attempts = len(report["runs"])
         rows = [(name or binary_id, f"{stats['median_s']:.4f}" if stats else "unavailable",
-                 f"{stats['min_s']:.4f}–{stats['max_s']:.4f}" if stats else "unavailable")
-                for binary_id, name, stats in timing_rows(report["runs"])]
-        lines.append(table(("Case" if mode == "attribute" else "Binary ID", "Median (s)", "Range (s)"), rows))
+                 f"{stats['min_s']:.4f}–{stats['max_s']:.4f}" if stats else "unavailable", f"{count}/{attempts}")
+                for binary_id, name, stats, count in timing_rows(report)]
+        lines.append(table(("Case" if mode == "attribute" else "Binary ID", "Median (s)", "Range (s)",
+                            "Timing samples"), rows))
     return "\n".join(lines) + "\n"
 
 
@@ -624,6 +648,7 @@ def execute(args, root):
                 if not available or invalid or len(set(names)) != len(names):
                     raise ProfileError(f"expected distinct active exact test names; unavailable: {sorted(invalid)}")
                 report["attribution"] = "exact" if names else "serial"
+                report["test_names"] = names
             report["runs"] = []
             for index in range(1, runs + 1):
                 print(f"{args.command} repetition {index}/{runs}", file=sys.stderr)
@@ -657,10 +682,11 @@ def comparable_inputs(report):
     provenance_keys = ("host", "os_release", "cpu_count", "rustc", "cargo", "selection", "lock_sha256",
                        "environment")
     binaries = {binary["id"]: (binary["features"], binary["cases"]) for binary in report["binaries"]}
+    build_profiles = {binary["id"]: binary.get("build_profile") for binary in report["binaries"]}
     fixtures = {key: (item.get("sha256"), item.get("version")) for key, item in report["fixtures"]["files"].items()
                 if key != "DEKOPON_TEST_BROKERD"}
     return {"environment": {key: report["provenance"][key] for key in provenance_keys},
-            "fixture inputs": fixtures, "selected binaries and cases": binaries}
+            "fixture inputs": fixtures, "selected binaries and cases": binaries, "Cargo build profiles": build_profiles}
 
 
 def profile_samples(report):
@@ -709,6 +735,8 @@ def compare(baseline, candidate):
         "schema_version": SCHEMA_VERSION, "kind": "compare",
         "baseline_revision": baseline["provenance"]["revision"],
         "candidate_revision": candidate["provenance"]["revision"],
+        "baseline_git_status": baseline["provenance"]["git_status"],
+        "candidate_git_status": candidate["provenance"]["git_status"],
         "whole_binary_execution": paired(left, right),
         "binaries": sorted(
             ({"id": binary_id, **paired(left_binaries[binary_id], right_binaries[binary_id])}
@@ -723,7 +751,14 @@ def compare_cli(args):
     rows = [(row["id"], f'{row["baseline"]["median_s"]:.4f}', f'{row["candidate"]["median_s"]:.4f}',
              f'{row["savings"]["median_s"]:.4f}', f'{row["savings"]["mad_s"]:.4f}')
             for row in ({"id": "Total", **report["whole_binary_execution"]}, *report["binaries"])]
-    markdown = ("# Local Rust test timing comparison\n\n"
+    sources = []
+    for side in ("baseline", "candidate"):
+        revision = report[f"{side}_revision"]
+        status = report[f"{side}_git_status"]
+        sources.append(f"{side.title()} `{revision}` ({'dirty' if status else 'clean'})")
+        sources.extend(f"- `{change}`" for change in status)
+        sources.append("")
+    markdown = ("# Local Rust test timing comparison\n\n" + "\n".join(sources) + "\n"
                 "Pairs follow recorded run order. Timings sum native executable wall time.\n\n"
                 + table(("Binary ID", "Baseline (s)", "Candidate (s)", "Paired savings (s)", "Savings MAD (s)"), rows)
                 + "\n")
@@ -746,7 +781,7 @@ def positive(value):
 def parser():
     cli = argparse.ArgumentParser(
         description="Inventory and time Dekopon's native Rust test harnesses from the workspace root.",
-        epilog="Use the pinned Rust toolchain, Bash 5.2 on PATH, and run "
+        epilog="Requires Python 3.11 or later. Use the pinned Rust toolchain, Bash 5.2 on PATH, and run "
                "ci/fetch-external-provider-components.sh examples/providers. "
                "Cargo keeps the workspace's target directory and compiler cache settings. "
                "The profiler installs a host Cargo runner for each invocation.")
@@ -777,6 +812,8 @@ def parser():
 
 def main():
     try:
+        if sys.version_info < (3, 11):
+            raise ProfileError("Python 3.11 or later is required")
         if len(sys.argv) == 4 and sys.argv[1] == "_runner":
             return runner(Path(sys.argv[2]), sys.argv[3])
         args = parser().parse_args()
