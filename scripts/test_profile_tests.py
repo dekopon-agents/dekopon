@@ -61,6 +61,20 @@ class HarnessTests(unittest.TestCase):
                          [121, 121, 121, 70, 70, 70, 26, 48])
         self.assertEqual(observations[75][1][0]["cases"], [{"name": "case_0", "status": "passed"}])
 
+    def test_parent_finishes_after_a_child_header_before_the_child_case(self):
+        output = ("running 3 tests\ntest first ... \nrunning 1 test\nok\n"
+                  "test child ... test other ... ok\nok\n"
+                  + summary(passed=1, filtered=2)
+                  + "test child ... ok\n" + summary(passed=3))
+        cases = [case(name) for name in ("first", "child", "other")]
+        outer, children = profile.parse_harness(output.encode(), cases)
+        self.assertEqual(outer["passed"], 3)
+        self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
+        for damaged in (output.replace("test\nok\n", "test\n", 1),
+                        output.replace("test\nok\n", "test\nFAILED\n", 1)):
+            with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
+                profile.parse_harness(damaged.encode(), cases)
+
     def test_rejects_overlapping_child_summaries_without_independent_scope(self):
         output = b"running 1 test\nrunning 1 test\nrunning 1 test\n"
         with self.assertRaisesRegex(profile.ProfileError, "ambiguous"):

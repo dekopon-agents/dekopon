@@ -331,8 +331,10 @@ def parse_harness(output, cases, selected_name=None, marks=()):
             if depth in partial:
                 raise ProfileError(f"ambiguous partial libtest case at stdout line {number}")
             partial[depth] = (start[1], start_offset + len(start[0].encode()) - 1)
-        elif depth in partial and (result := CASE_END.fullmatch(line)):
-            name, prefix_end = partial.pop(depth)
+        elif partial and (result := CASE_END.fullmatch(line)):
+            # A child can print its header between a parent's case label and outcome.
+            # Associate the outcome with the outstanding label, then check both summaries.
+            name, prefix_end = partial.pop(max(partial))
             status = result[1].split(",", 1)[0].split(":", 1)[0]
             rows.append((number, name, CASE_STATUS[status], prefix_end))
         elif line.startswith(("running ", "test result:")):
