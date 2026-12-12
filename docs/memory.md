@@ -57,7 +57,8 @@ notice, file list or natively shown fetched file, replays its instruction, messa
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. This guarantee excludes Slack rooms.
+and that last request was not a retry without reasoning. In shared Slack history the match can
+end where the gateway removes forwarded text, private reasoning or an undelivered reply.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -69,7 +70,7 @@ thread send one key.
 `read_memory_record` returns any rung of a retained record, the original included, in bounded byte
 ranges. `set_memory_pin` fixes the rung a record or attachment replays at; `clear_memory_pin`
 removes it. A pin survives restarts but forces nothing: a repack can still step a pinned record
-down. Reads are refused once a record has expired or its grant changed.
+down. Record reads enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
 
 ## The decider
 
@@ -93,16 +94,13 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-A direct message's history is its sender's. Channels and threads normally share one history
-across participants. History never crosses agents or conversations.
+Direct messages belong to their sender. Other conversations normally share history across
+participants with matching grants.
 
-**Slack room replay is suspended.** On journal routes, Slack group DMs and invited or followed
-private threads still record turns. The model gets the current message and live file list without
-prior room messages, tool results, summaries, moved history or journal tools. A follow-up may need
-to repeat a link or other context. Existing records remain subject to retention.
-
-For group DMs, `memory.level` still selects storage per thread (the default) or per channel.
-A direct-message route refuses `level: channel` at load.
+On journal routes, registered participants in a Slack group DM or invited or followed private
+thread share retained turns across grant changes. This includes tool results and record reads.
+Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools
+them. Only the current file list identifies usable files.
 
 ## Durable memory
 

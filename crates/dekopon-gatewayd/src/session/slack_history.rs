@@ -218,13 +218,7 @@ async fn record_message(
         let prior = journal
             .recall(&stem, &Audience::SlackRoom, window, at)
             .map_err(|err| err.label())?;
-        if prior.snapshot.is_some_and(|snapshot| {
-            snapshot.records.iter().any(|row| {
-                row.header.room_message.as_ref().is_some_and(|stored| {
-                    stored.message_id == source.message_id && stored.author == source.author
-                })
-            })
-        }) {
+        if prior.contains_message(&source) {
             return Ok(());
         }
         journal

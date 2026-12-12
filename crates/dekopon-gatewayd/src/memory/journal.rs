@@ -106,6 +106,18 @@ pub(crate) struct Recalled {
     pub grant_boundary: bool,
 }
 
+impl Recalled {
+    pub(crate) fn contains_message(&self, incoming: &RoomMessage) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.records.iter().any(|record| {
+                record.header.room_message.as_ref().is_some_and(|stored| {
+                    stored.message_id == incoming.message_id && stored.author == incoming.author
+                })
+            })
+        })
+    }
+}
+
 pub(crate) enum Keep {
     Journal(Option<RoomMessage>),
     ExchangesOnly,
@@ -125,9 +137,9 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
-        let (plan, room_message) = match &self.keep {
-            Keep::Journal(source) => (self.plan.clone(), source.clone()),
-            Keep::ExchangesOnly => (None, None),
+        let (plan, room_message, exchanges_only) = match &self.keep {
+            Keep::Journal(source) => (self.plan.clone(), source.clone(), false),
+            Keep::ExchangesOnly => (None, None, true),
         };
         let mut record = TurnRecord {
             id,
@@ -144,7 +156,6 @@ impl Entry<'_> {
             assets: Vec::new(),
             next_asset_id: 1,
         };
-        let exchanges_only = matches!(self.keep, Keep::ExchangesOnly);
         let inbound: HashMap<_, _> = self
             .inventory
             .iter()

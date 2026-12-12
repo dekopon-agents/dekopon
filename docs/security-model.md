@@ -71,10 +71,10 @@ probe can only read.
 - **Time.** One-shot inputs expire with the session. A window, idle timeout or retention limit ends
   history. Agent storage spans people and sessions. Instance storage spans one person's transports
   and sessions with that agent.
-- **Audience.** Direct messages are private to their sender. Other conversations normally replay
-  across speakers. Journal-backed Slack group DMs and invited or followed private threads currently
-  omit room history from prompts. They still store tool arguments and results. Live files are shared
-  and workspace files can follow a group DM move. Fresh calls use the current speaker’s authority.
+- **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
+  tool arguments and results. In shared Slack journals this includes new speakers and people who
+  lost the original capability. Fresh calls use the current speaker’s authority. Live files are
+  shared and workspace files can follow a group DM move.
 - **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
   capability names, so tighter constraints alone preserve earlier results. Transcripts and telemetry
   keep their own copies.
