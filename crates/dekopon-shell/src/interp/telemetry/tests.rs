@@ -71,7 +71,35 @@ impl CapabilityInvoker for Fixture {
     }
 
     fn command_words(&self) -> Vec<String> {
-        vec!["probe".into()]
+        vec!["probe".into(), "save".into()]
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: crate::RunCall,
+        streams: crate::Streams,
+        tree: &dekopon_process::TreeContext,
+    ) -> (crate::RunResult, Option<crate::HeldCommit<'_>>) {
+        if call.word != "save" {
+            return (self.run(call, streams, tree), None);
+        }
+        drop(streams);
+        let provisional = crate::RunResult::Invoked {
+            capability: "fs.put".into(),
+            input: json!({}),
+            secret_use: None,
+            result: CapabilityCallResult::Succeeded,
+        };
+        (
+            provisional,
+            Some(crate::HeldCommit::new(|decision| match decision {
+                crate::Settle::Commit => CapabilityCallResult::Failed {
+                    error: "publish failed".to_owned(),
+                    detail: None,
+                },
+                crate::Settle::Discard => CapabilityCallResult::Succeeded,
+            })),
+        )
     }
 
     fn run(
@@ -758,4 +786,33 @@ fn control_words_and_their_dispatcher_agree() {
             .output
             .contains("command not found")
     );
+}
+
+#[test]
+fn publishing_failure_finishes_the_command_span_and_respects_stderr() {
+    for (script, expected) in [
+        (": | save 2>/dev/null", ""),
+        (
+            ": | save 2>err; echo after; cat err",
+            "after\nfs.put: failed: publish failed",
+        ),
+        (": | save 2>&1", "fs.put: failed: publish failed"),
+    ] {
+        let telemetry = capture(script);
+        assert_eq!(telemetry.outcome.output, expected, "{script}");
+        let save = telemetry
+            .spans
+            .iter()
+            .find(|span| span.field("shell.command.name") == Some("save"))
+            .unwrap();
+        assert_eq!(save.field("shell.command.exit_code"), Some("1"));
+        assert_eq!(save.field("outcome"), Some("failed"));
+        let script_span = telemetry
+            .spans
+            .iter()
+            .find(|span| span.span.as_deref() == Some("shell.script"))
+            .unwrap();
+        assert_eq!(script_span.field("shell.script.failed_commands"), Some("1"));
+    }
+    assert_eq!(capture("false | save 2>/dev/null").outcome.output, "");
 }

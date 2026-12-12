@@ -1196,15 +1196,28 @@ impl BrokerLeg {
         };
         let capability = held.capability.clone();
         let cancel = &self.cancel;
+        let mut attempted = false;
         let settled = self.runtime.block_on(async {
             tokio::select! {
                 biased;
-                settled = held.settle(write) => Some(settled),
                 () = cancel.cancelled() => None,
+                () = tree.cancelled() => None,
                 () = tokio::time::sleep(tree.remaining()) => None,
+                settled = async {
+                    // A zero-duration sleep can still yield on its first poll.
+                    if cancel.is_cancelled() || tree.is_cancelled() ||
+                        tree.check_deadline().is_err() || tree.remaining().is_zero() {
+                        return None;
+                    }
+                    attempted = true;
+                    Some(held.settle(write).await)
+                } => settled,
             }
         });
         match settled {
+            None if attempted && write == HeldWrite::Commit => CapabilityCallResult::Denied {
+                reason: "the broker may already have published this write. Verify the file before retrying".to_owned(),
+            },
             None => CapabilityCallResult::Denied {
                 reason: "script-cancelled".to_owned(),
             },
@@ -2349,6 +2362,110 @@ mod tests {
             assert!(
                 matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn cancellation_before_and_after_a_held_commit_are_distinct() {
+            use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
+            use dekopon_process::{CallBudget, TreeContext};
+            use dekopon_shell::{RunCall, Settle, Streams};
+            use std::os::unix::net::UnixStream;
+
+            for timing in ["session", "tree", "deadline", "after-send"] {
+                let directory = private_broker_directory();
+                let socket = directory.path().join("broker.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+                let leg = leg_with(&socket, None);
+                let (handle, signal) = CancelSignal::pair();
+                let timer = Box::pin(tokio::time::sleep(Duration::from_secs(60)));
+                let (submitted, submission) = oneshot::channel();
+                let (resume, resumed) = oneshot::channel::<()>();
+                let run = tokio::task::spawn_blocking(move || {
+                    let mut leg = leg;
+                    let mut tree = TreeContext::new(
+                        Limits::default(),
+                        CallBudget::new(1),
+                        dekopon_test_support::shell_threads(),
+                    );
+                    if timing == "deadline" {
+                        tree = tree.with_script_timer(Some(timer));
+                    } else if timing == "session" {
+                        leg = leg.with_cancel_signal(signal);
+                    } else {
+                        tree = tree.with_parent_cancel(signal);
+                    }
+                    let (stdout, _reader) = UnixStream::pair().unwrap();
+                    let (_, hold) = leg.run_holding_commit(
+                        RunCall {
+                            word: "probe".into(),
+                            argv: vec![],
+                        },
+                        Streams {
+                            stdin: None,
+                            stdout: stdout.into(),
+                        },
+                        &tree,
+                    );
+                    let hold = hold.expect("provisional result");
+                    submitted.send(()).unwrap();
+                    resumed.blocking_recv().unwrap();
+                    hold.settle(Settle::Commit)
+                });
+                let mut stream = DescriptorStream::new(listener.accept().await.unwrap().0);
+                let limits = FrameLimits::default();
+                let (request, _) = stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                assert!(matches!(
+                    request.request,
+                    BrokerRequest::Run {
+                        hold_commit: true,
+                        ..
+                    }
+                ));
+                stream
+                    .write_frame(
+                        &ResponseEnvelope {
+                            api_version: ProtocolVersion::V1Alpha2,
+                            response: BrokerResponse::Ran {
+                                outcome: RunOutcome::Held {
+                                    capability: CAPABILITY.parse().unwrap(),
+                                    input: json!({}),
+                                    secret_use: None,
+                                },
+                            },
+                        },
+                        &[],
+                        limits,
+                    )
+                    .await
+                    .unwrap();
+                submission.await.unwrap();
+                if timing == "after-send" {
+                    resume.send(()).unwrap();
+                    let (request, _) = stream.read_frame::<RequestEnvelope>(limits).await.unwrap();
+                    assert!(matches!(request.request, BrokerRequest::Settle { .. }));
+                    handle.cancel();
+                    assert!(
+                        matches!(run.await.unwrap(), CapabilityCallResult::Denied {reason}
+                        if reason.contains("may already have published"))
+                    );
+                } else {
+                    if timing == "deadline" {
+                        tokio::time::advance(Duration::from_secs(61)).await;
+                    } else {
+                        handle.cancel();
+                    }
+                    resume.send(()).unwrap();
+                    assert!(
+                        matches!(run.await.unwrap(), CapabilityCallResult::Denied {reason}
+                        if reason == "script-cancelled")
+                    );
+                    assert!(
+                        stream.read_frame::<RequestEnvelope>(limits).await.is_err(),
+                        "{timing}"
+                    );
+                }
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]

@@ -861,40 +861,19 @@ fn dispatch<'a>(
     }
 }
 
-struct Settled {
-    capability: String,
-    upstream: bool,
-    result: CapabilityCallResult,
-}
-
-fn settle_tail(tail: TailHold<'_>, producers: &[ExitCode]) -> Option<Settled> {
-    match tail {
-        TailHold::Held { capability, commit } => {
-            let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
-            let result = commit.settle(if upstream {
-                crate::Settle::Commit
-            } else {
-                crate::Settle::Discard
-            });
-            Some(Settled {
-                capability,
-                upstream,
-                result,
-            })
-        }
-        TailHold::Off | TailHold::Armed => None,
-    }
-}
-
 #[derive(Default)]
 enum TailHold<'a> {
     #[default]
     Off,
     Armed,
-    Held {
-        capability: String,
-        commit: crate::HeldCommit<'a>,
-    },
+    Held(Box<HeldTail<'a>>),
+}
+
+struct HeldTail<'a> {
+    capability: String,
+    commit: crate::HeldCommit<'a>,
+    stderr: Sink,
+    span: tracing::Span,
 }
 
 pub(crate) struct JobScope {
@@ -1832,7 +1811,6 @@ impl<'a> Evaluator<'a> {
         for diagnostic in diagnostics {
             self.write_diagnostic(diagnostic);
         }
-        let settled = settle_tail(tail, &stages);
         let executed = executed.map_err(|error| fatal.take().unwrap_or(error))?;
         if let Some(error) = fatal {
             return Err(error);
@@ -1841,11 +1819,8 @@ impl<'a> Evaluator<'a> {
             Executed::Flow(flow) => return Ok((self.last_status, Some(flow))),
             Executed::Result(result) => result,
         };
-        if let Some(settled) = settled {
-            let status = self.report_settled(settled);
-            if status != ExitCode::SUCCESS {
-                last.status = status;
-            }
+        if let TailHold::Held(held) = tail {
+            self.settle_tail(*held, &stages, &mut last)?;
         }
         stages.push(last.status);
 
@@ -2363,6 +2338,9 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = Some((name.clone(), self.captures.len()));
         }
         let executed = self.run_argv(&argv, input, literal_help, &stdout);
+        if let TailHold::Held(held) = &mut self.tail {
+            held.stderr = stderr.clone();
+        }
         if stdout != Sink::Value {
             self.active_buffer = active_buffer;
         }
@@ -2630,15 +2608,20 @@ impl<'a> Evaluator<'a> {
                 telemetry::fatal_outcome(fatal),
             ),
         };
-        span.record("shell.command.exit_code", status.get());
-        span.record("outcome", outcome);
+        if let TailHold::Held(held) = &mut self.tail {
+            // The stage owns the command's terminal status until the broker replies.
+            held.span = span.clone();
+        } else {
+            span.record("shell.command.exit_code", status.get());
+            span.record("outcome", outcome);
+            self.counters.record_status(status);
+        }
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);
         }
         if traced {
             telemetry::record_stage_command(&span);
         }
-        self.counters.record_status(status);
         executed
     }
 
@@ -2952,7 +2935,6 @@ impl<'a> Evaluator<'a> {
                 result
             }
         };
-        self.hold_tail(&capability, held);
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
@@ -2987,16 +2969,19 @@ impl<'a> Evaluator<'a> {
                 });
             }
         }
+        self.hold_tail(capability, held);
         copied.status = status;
         Ok(copied)
     }
 
-    fn hold_tail(&mut self, capability: &str, held: Option<crate::HeldCommit<'a>>) {
+    fn hold_tail(&mut self, capability: String, held: Option<crate::HeldCommit<'a>>) {
         if let Some(commit) = held {
-            self.tail = TailHold::Held {
-                capability: capability.to_owned(),
+            self.tail = TailHold::Held(Box::new(HeldTail {
+                capability,
                 commit,
-            };
+                stderr: Sink::Diagnostics,
+                span: tracing::Span::none(),
+            }));
         }
     }
 
@@ -3004,47 +2989,72 @@ impl<'a> Evaluator<'a> {
         match std::mem::take(&mut self.tail) {
             TailHold::Armed => true,
             TailHold::Off => false,
-            held @ TailHold::Held { .. } => {
+            held @ TailHold::Held(_) => {
                 self.tail = held;
                 false
             }
         }
     }
 
-    fn report_settled(&mut self, settled: Settled) -> ExitCode {
-        let Settled {
+    fn settle_tail(
+        &mut self,
+        held: HeldTail<'_>,
+        producers: &[ExitCode],
+        last: &mut CommandResult,
+    ) -> Result<(), FatalError> {
+        let HeldTail {
             capability,
-            upstream,
-            result,
-        } = settled;
+            commit,
+            stderr,
+            span,
+        } = held;
+        let upstream = producers.iter().all(|stage| *stage == ExitCode::SUCCESS);
+        let result = commit.settle(if upstream {
+            crate::Settle::Commit
+        } else {
+            crate::Settle::Discard
+        });
+        last.status = ExitCode::from(&result);
+        span.record("shell.command.exit_code", last.status.get());
+        span.record("outcome", telemetry::outcome_label(last.status));
+        self.counters.record_status(last.status);
+
+        // Resolve and open redirects once, at command start. Only the late diagnostics
+        // arrive here, after the producers have joined and the broker has replied.
+        let mut capture = StderrCapture::new(&self.limits);
         if !upstream {
-            self.write_line(&format!(
+            capture.push(&format!(
                 "{capability}: write discarded: an earlier stage of the pipeline failed"
             ));
         }
-        let status = ExitCode::from(&result);
         match result {
             CapabilityCallResult::Succeeded => {}
             CapabilityCallResult::SucceededWithStderr(stderr)
             | CapabilityCallResult::Exited { stderr, .. } => {
                 for line in stderr.lines() {
-                    self.write_line(line);
+                    capture.push(line);
                 }
             }
             CapabilityCallResult::Denied { reason } => {
-                self.write_line(&format!("{capability}: denied: {reason}"));
+                capture.push(&format!("{capability}: denied: {reason}"));
             }
             CapabilityCallResult::Failed { error, detail } => {
-                self.write_line(&match detail {
+                capture.push(&match detail {
                     Some(detail) => format!("{capability}: failed: {error}: {detail}"),
                     None => format!("{capability}: failed: {error}"),
                 });
             }
             CapabilityCallResult::NotFound => {
-                self.write_line(&format!("{capability}: capability not found"));
+                capture.push(&format!("{capability}: capability not found"));
             }
         }
-        status
+        let diagnostics = capture.finish();
+        if stderr == Sink::Value {
+            merge_diagnostics(last, diagnostics);
+            Ok(())
+        } else {
+            self.route_diagnostics(diagnostics, &stderr)
+        }
     }
 
     fn call_permits<F>(
