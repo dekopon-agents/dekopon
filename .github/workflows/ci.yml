@@ -187,6 +187,8 @@ jobs:
   test_build:
     name: Rust test builder
     outputs:
+      deadline: ${{ steps.clock.outputs.deadline }}
+      attempt: ${{ steps.clock.outputs.attempt }}
       digest: ${{ steps.plan.outputs.digest }}
       indices: ${{ steps.plan.outputs.indices }}
     timeout-minutes: 15
@@ -200,6 +202,11 @@ jobs:
       SCCACHE_GHA_VERSION: dekopon-v1
       RUSTC_WRAPPER: ${{ needs.changes.outputs.cache == 'w' && 'sccache' || '' }}
     steps:
+      - name: Start the shared 15-minute Rust execution budget
+        id: clock
+        run: |
+          echo "deadline=$(($(date +%s) + 900))" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Bash 5.2 reference interpreter
@@ -296,6 +303,14 @@ jobs:
       matrix:
         index: ${{ fromJSON(needs.test_build.outputs.indices || '[0]') }}
     steps:
+      - name: Require artifacts from this attempt
+        env:
+          BUILT: ${{ needs.test_build.outputs.attempt }}
+        run: |
+          if [[ "$BUILT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::The test binaries belong to a different attempt. Re-run all jobs."
+            exit 1
+          fi
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -323,11 +338,14 @@ jobs:
           DEKOPON_TEST_PROBE_WASM: ${{ github.workspace }}/examples/providers/cli-probe-provider.wasm
           DEKOPON_TEST_ASSET_WASM: ${{ github.workspace }}/examples/providers/http-probe-provider.wasm
           DIGEST: ${{ needs.test_build.outputs.digest }}
+          DEADLINE: ${{ needs.test_build.outputs.deadline }}
           INDEX: ${{ matrix.index }}
         run: |
           set -euo pipefail
           echo "$DIGEST  $RUNNER_TEMP/suite/manifest.json" | sha256sum --check -
-          python3 scripts/shard-tests.py run --index "$INDEX" --input "$RUNNER_TEMP/suite" --output "$RUNNER_TEMP/receipts"
+          remaining=$((DEADLINE - $(date +%s)))
+          test "$remaining" -gt 0
+          timeout "$remaining" python3 scripts/shard-tests.py run --index "$INDEX" --input "$RUNNER_TEMP/suite" --output "$RUNNER_TEMP/receipts"
       - name: Upload receipt-${{ matrix.index }}
         if: ${{ matrix.index != 3 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -400,11 +418,16 @@ jobs:
       - name: Require builder and every shard
         if: ${{ needs.changes.outputs.shards != '1' }}
         env:
+          BUILT: ${{ needs.test_build.outputs.attempt }}
           BUILD: ${{ needs.test_build.result }}
           SHARDS: ${{ needs.test_shard.result }}
         run: |
           test "$BUILD" = success
           test "$SHARDS" = success
+          if [[ "$BUILT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::The test binaries belong to a different attempt. Re-run all jobs."
+            exit 1
+          fi
       - name: Check out receipt verifier
         if: ${{ needs.changes.outputs.shards != '1' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -427,10 +450,13 @@ jobs:
         if: ${{ needs.changes.outputs.shards != '1' }}
         env:
           DIGEST: ${{ needs.test_build.outputs.digest }}
+          DEADLINE: ${{ needs.test_build.outputs.deadline }}
         run: |
           set -euo pipefail
           echo "$DIGEST  $RUNNER_TEMP/suite/manifest.json" | sha256sum --check -
-          python3 scripts/shard-tests.py verify --input "$RUNNER_TEMP/suite"
+          remaining=$((DEADLINE - $(date +%s)))
+          test "$remaining" -gt 0
+          timeout "$remaining" python3 scripts/shard-tests.py verify --input "$RUNNER_TEMP/suite"
 
   # Releases ship aarch64-unknown-linux-gnu, where Wasmtime generates different machine code: run the
   # component host's own tests natively there rather than a second copy of the workspace suite.

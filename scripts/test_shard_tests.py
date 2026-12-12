@@ -24,6 +24,20 @@ CASES = [{"name": "count", "kind": "test", "ignored": False},
 
 
 class PartitionTests(unittest.TestCase):
+    def test_nested_census_rejects_omission_transfer_and_duplicate(self):
+        observed = {key: list(names) for key, names in shard.LINUX_CHILDREN.items()}
+        shard.check_children(observed)
+        first, second, *_ = observed
+        removed = observed[first].pop()
+        with self.assertRaisesRegex(shard.Error, "nested Linux"):
+            shard.check_children(observed)
+        observed[second].append(removed)
+        with self.assertRaisesRegex(shard.Error, "nested Linux"):
+            shard.check_children(observed)
+        observed[first].append(removed)
+        with self.assertRaisesRegex(shard.Error, "nested Linux"):
+            shard.check_children(observed)
+
     def test_partition_places_unknown_and_zero_weight_binaries_deterministically(self):
         self.assertEqual(shard.partition(["z", "new", "c", "b", "a"], 2,
                                          {"a": 4.0, "b": 3.0, "c": 0.0, "z": 0.0}),
@@ -107,11 +121,13 @@ assert pathlib.Path.cwd() == pathlib.Path(os.environ["CARGO_MANIFEST_DIR"])
 assert os.environ["CARGO_PKG_VERSION_MAJOR"] == "1"
 assert os.environ["CARGO_TARGET_TMPDIR"] == str(pathlib.Path.cwd() / "target/tmp")
 assert pathlib.Path(os.environ["DEKOPON_TEST_ASSET_WASM"]).read_text() == "Wasm"
+assert pathlib.Path("examples/providers/gh-provider.wasm").stat().st_nlink == 1
+assert pathlib.Path(os.environ["DEKOPON_TEST_BROKERD"]).stat().st_nlink == 1
 assert ".test-shard-" in sys.argv[0]
 subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
 {program}
 """, executable=True)
-        paths = {self.binary, self.worker, *FIXTURES.values()}
+        paths = {self.binary, self.worker, *FIXTURES.values(), "examples/providers/gh-provider.wasm"}
         files = {name: shard.record(self.root / name) for name in paths}
         self.bundle.mkdir()
         archive = self.bundle / "shard-0.tar.zst"
@@ -153,7 +169,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
 
     def test_round_trip_restores_sidecars_and_reconciles_complete_results(self):
         self.package(f"print({self.harness_output()!r}, end='')")
-        for path in (self.binary, self.worker, self.broker):
+        for path in (self.binary, self.worker, self.broker, "examples/providers/gh-provider.wasm"):
             (self.root / path).unlink()
         self.run_shard()
         self.assertFalse((self.root / self.binary).exists())

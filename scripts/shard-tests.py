@@ -413,10 +413,16 @@ def install_inputs(root, staging, records, test_paths):
     for name in sorted(records.keys() - test_paths):
         destination = workspace_path(root, name)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        # Broker inputs must have a single link while the harness is running.
+        source = workspace_path(staging, name)
         try:
-            os.link(workspace_path(staging, name), destination)
+            output = destination.open("xb")
         except FileExistsError:
             file_matches(destination, records[name])
+        else:
+            with output, source.open("rb") as data:
+                shutil.copyfileobj(data, output, 1024 * 1024)
+            destination.chmod(0o755 if records[name]["executable"] else 0o644)
 
 
 def checked_results(binary, result):
@@ -524,12 +530,34 @@ def run(root, args):
                                  "index": args.index, "results": results})
 
 
+# These Linux tests re-execute a filtered libtest child. The parent roster alone
+# cannot distinguish a successful child from a child that never ran.
+LINUX_CHILDREN = {
+    "dekopon-broker-protocol:lib:dekopon_broker_protocol:crates/dekopon-broker-protocol/src/lib.rs": [
+        "tests::asset_descriptors::a_truncated_descriptor_receive_is_refused_and_leaves_none_open",
+        "tests::asset_descriptors::rejected_frames_close_every_received_descriptor",
+        "tests::asset_descriptors::sixteen_descriptors_are_refused_and_every_one_is_closed",
+    ],
+    "dekopon-brokerd:test:integration:crates/dekopon-brokerd/tests/integration/main.rs": ["ipc_process::ipc_process_boundary"] * 3,
+    "dekopon-shell:test:jq:crates/dekopon-shell/tests/jq.rs": ["a_jq_worker_starts_with_an_empty_environment"],
+    "dekopon-telemetry:lib:dekopon_telemetry:crates/dekopon-telemetry/src/lib.rs": ["install::log_file::tests::a_partial_write_before_an_error_counts_toward_the_ceiling"],
+}
+
+
+def check_children(observed):
+    if observed != LINUX_CHILDREN:
+        changed = sorted(k for k in LINUX_CHILDREN.keys() | observed.keys()
+                         if LINUX_CHILDREN.get(k) != observed.get(k))
+        raise Error(f"missing or unexpected nested Linux test executions: {changed}")
+
+
 def verify(root, args):
     manifest, digest = read_manifest(root, args.input)
     expected = {args.input / f"receipt-{index}.json" for index in range(len(manifest["shards"]))}
     if set(args.input.glob("receipt-*.json")) != expected:
         raise Error("receipt set differs from the manifest shard partition")
     counts = Counter()
+    children = {}
     for index, shard in enumerate(manifest["shards"]):
         receipt = profile.load_json(args.input / f"receipt-{index}.json")
         if (receipt["identity"] != manifest["identity"] or receipt["manifest_sha256"] != digest
@@ -541,6 +569,13 @@ def verify(root, args):
             checked_results(manifest["binaries"][result["id"]], result)
             counts.update({key: result["outer"][key] for key in profile.COUNTS})
             counts["nested"] += len(result["nested"])
+            if result["nested"]:
+                children[result["id"]] = sorted(case["name"] for scope in result["nested"]
+                                                 for case in scope["cases"])
+    if in_actions():
+        if counts["nested"] != sum(map(len, LINUX_CHILDREN.values())):
+            raise Error("nested harness count differs from the Linux workspace")
+        check_children(children)
     print(f"Verified {len(manifest['binaries'])} binaries across {len(manifest['shards'])} shards, "
           f"{counts['passed']} passed, {counts['ignored']} ignored, {counts['measured']} measured, "
           f"{counts['nested']} nested harnesses.")
