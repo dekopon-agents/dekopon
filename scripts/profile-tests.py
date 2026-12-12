@@ -109,7 +109,7 @@ def run_serial(command, cwd, stdout_path, stderr_path):
     return {"exit_code": exit_code, "wall_s": elapsed}, marks
 
 
-def workspace_artifacts(metadata, messages, root):
+def workspace_artifacts(metadata, messages, root, *, require_examples=True):
     members = set(metadata["workspace_members"])
     packages = {package["id"]: package for package in metadata["packages"] if package["id"] in members}
     binaries = {}
@@ -151,7 +151,7 @@ def workspace_artifacts(metadata, messages, root):
     }
     missing_examples = examples - {(item["package"], item["target"]) for item in binaries.values()
                                    if item["kind"] == "example"}
-    if missing_examples:
+    if require_examples and missing_examples:
         raise ProfileError(f"Cargo omitted tested examples: {sorted(missing_examples)}")
     if not binaries:
         raise ProfileError("Cargo emitted no workspace test executables")
