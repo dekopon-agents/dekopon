@@ -1,0 +1,215 @@
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).with_name("profile-tests.py")
+SPEC = importlib.util.spec_from_file_location("profile_tests", SCRIPT)
+profile = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(profile)
+
+
+def case(name, ignored=False, kind="test"):
+    return {"name": name, "kind": kind, "ignored": ignored}
+
+
+def summary(passed=0, failed=0, ignored=0, filtered=0):
+    status = "FAILED" if failed else "ok"
+    return (f"test result: {status}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; "
+            f"{filtered} filtered out; finished in 0.10s\n")
+
+
+class HarnessTests(unittest.TestCase):
+    def test_ci_1216_keeps_86_top_level_results_separate_from_eight_children(self):
+        # Workspace test step from run 48930992873, reduced to its per-executable count and child shapes.
+        passed = [
+            217, 3, 4, 20, 89, 1, 1, 59, 3, 5, 1, 1, 1, 1, 98, 1, 1, 1, 3, 5, 49, 10,
+            11, 13, 122, 291, 20, 2, 1, 1, 71, 3, 13, 33, 3, 17, 27, 106, 1548, 12,
+            50, 16, 126, 1, 2, 4, 247, 31, 33, 62, 23, 5, 41, 3, 1, 28, 6, 8, 6, 8, 27,
+            2, 394, 0, 15, 310, 27, 1, 1, 1, 9, 21, 9, 44, 27, 49, 1, 1, 4, 9, 2, 92, 7, 12, 0, 2,
+        ]
+        ignored = {38: 19, 39: 1}
+        children = {25: [0, 1, 2], 31: [0, 0, 0], 67: [0], 76: [0]}
+        observations = []
+        for launch, passed_count in enumerate(passed, 1):
+            ignored_count = ignored.get(launch, 0)
+            total = passed_count + ignored_count
+            names = [f"case_{index}" for index in range(total)]
+            cases = [case(name, index >= passed_count) for index, name in enumerate(names)]
+            statuses = [f"test {name} ... {'ok' if i < passed_count else 'ignored'}\n"
+                        for i, name in enumerate(names)]
+            scoped = [f"running {total} tests\n"]
+            for child in children.get(launch, []):
+                scoped.append("running 1 test\n")
+                if launch == 76:
+                    scoped.append(f"test {names[child]} ... " + statuses.pop(30))
+                    scoped.append("ok\n")
+                else:
+                    scoped.append(statuses[child])
+                scoped.append(summary(passed=1, filtered=total - 1))
+            scoped.extend(statuses)
+            scoped.append(summary(passed=passed_count, ignored=ignored_count))
+            observations.append(profile.parse_harness("".join(scoped).encode(), cases))
+        self.assertEqual(len(observations), 86)
+        self.assertEqual(sum(outer["passed"] for outer, _ in observations), 4636)
+        self.assertEqual(sum(outer["ignored"] for outer, _ in observations), 20)
+        self.assertEqual(sum(len(nested) for _, nested in observations), 8)
+        self.assertEqual([child["filtered"] for _, nested in observations for child in nested],
+                         [121, 121, 121, 70, 70, 70, 26, 48])
+        self.assertEqual(observations[75][1][0]["cases"], [{"name": "case_0", "status": "passed"}])
+
+    def test_rejects_overlapping_child_summaries_without_independent_scope(self):
+        output = b"running 1 test\nrunning 1 test\nrunning 1 test\n"
+        with self.assertRaisesRegex(profile.ProfileError, "ambiguous"):
+            profile.parse_harness(output, [case("one")])
+
+    def test_rejects_duplicate_unrelated_names_even_with_matching_summary(self):
+        output = "running 2 tests\ntest one ... ok\ntest one ... ok\n" + summary(passed=2)
+        with self.assertRaisesRegex(profile.ProfileError, "all expected cases"):
+            profile.parse_harness(output.encode(), [case("one"), case("two")])
+
+    def test_reports_failed_and_ignored_cases_without_conflating_execution(self):
+        output = ("running 2 tests\ntest one ... FAILED\ntest two ... ignored, unsupported\n\n"
+                  "failures:\n    one\n\n" + summary(failed=1, ignored=1))
+        outer, nested = profile.parse_harness(output.encode(), [case("one"), case("two", ignored=True)])
+        self.assertEqual(outer["status"], "FAILED")
+        self.assertEqual(outer["cases"], [{"name": "one", "status": "failed"},
+                                          {"name": "two", "status": "ignored"}])
+        self.assertEqual(nested, [])
+
+    def test_exact_selection_reconciles_filtered_count_and_child(self):
+        output = ("running 1 test\ntest one ... \nrunning 1 test\ntest one ... ok\n"
+                  + summary(passed=1, filtered=1) + "ok\n" + summary(passed=1, filtered=1))
+        outer, nested = profile.parse_harness(output.encode(), [case("one"), case("two")], selected_name="one")
+        self.assertEqual(outer["filtered"], 1)
+        self.assertEqual(nested[0]["cases"], [{"name": "one", "status": "passed"}])
+
+    def test_serial_estimates_only_when_start_and_result_are_read_separately(self):
+        chunks = [
+            b"running 2 tests\ntest one ... ",
+            b"ok\ntest two ... ok\n",
+            summary(passed=2).encode(),
+        ]
+        marks = [(len(chunks[0]), 0.1), (len(chunks[0]) + len(chunks[1]), 0.4),
+                 (sum(map(len, chunks)), 0.5)]
+        outer, _ = profile.parse_harness(b"".join(chunks), [case("one"), case("two")], marks=marks)
+        one, two = outer["cases"]
+        self.assertAlmostEqual(one["observed_s"], 0.3)
+        self.assertIsNone(two["observed_s"])
+        self.assertIn("same read", two["timing_issue"])
+
+
+class SelectionTests(unittest.TestCase):
+    def test_listing_distinguishes_ignored_and_detects_missing_names(self):
+        all_cases = profile.list_cases("suite::a: test\nsuite::b: test\n\n2 tests, 0 benchmarks\n")
+        ignored = profile.list_cases("suite::b: test\n\n1 test, 0 benchmarks\n")
+        binaries = [{"id": "example"}]
+        evidence = {"binaries": [{"id": "example", "jobs": [{"listing": all_cases}, {"listing": ignored}]}],
+                    "errors": []}
+        profile.attach_listings(binaries, evidence)
+        self.assertEqual(binaries[0]["cases"], [case("suite::a"), case("suite::b", ignored=True)])
+        with self.assertRaisesRegex(profile.ProfileError, "listing counts disagree"):
+            profile.list_cases("suite::b: test\n\n2 tests, 0 benchmarks\n")
+
+    def test_artifacts_keep_explicit_examples_and_unambiguous_full_ids(self):
+        root = Path("/repo")
+        manifest = str(root / "crate/Cargo.toml")
+        targets = [{"name": "demo", "kind": ["test"], "test": True, "src_path": str(root / "crate/tests/demo.rs")},
+                   {"name": "demo", "kind": ["example"], "test": True, "src_path": str(root / "crate/examples/demo.rs")}]
+        metadata = {"workspace_members": ["id"], "packages": [
+            {"name": "crate", "manifest_path": manifest, "id": "id", "targets": targets}
+        ]}
+        messages = [{"reason": "compiler-artifact", "package_id": "id", "target": target,
+                     "executable": f'/repo/target/{target["kind"][0]}', "features": ["one"],
+                     "profile": {"test": True}} for target in targets]
+        binaries, broker = profile.workspace_artifacts(metadata, messages, root)
+        self.assertIsNone(broker)
+        self.assertEqual([binary["kind"] for binary in binaries], ["example", "test"])
+        self.assertEqual(binaries[0]["cwd"], "crate")
+        self.assertEqual(binaries[0]["features"], ["one"])
+        with self.assertRaisesRegex(profile.ProfileError, "expected one binary"):
+            profile.match_binaries(binaries, "demo")
+        self.assertEqual(profile.match_binaries(binaries, binaries[0]["id"]), {binaries[0]["id"]})
+        with self.assertRaisesRegex(profile.ProfileError, "Cargo omitted tested examples"):
+            profile.workspace_artifacts(metadata, messages[:1], root)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_runner_preserves_cargo_cwd_and_environment_and_records_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = root / "crate with spaces"
+            package.mkdir()
+            binary = root / "test binary"
+            binary.write_text(f"#!{sys.executable}\n" + """
+import os
+from pathlib import Path
+import sys
+print("running 1 test", flush=True)
+print("diagnostic on stderr", file=sys.stderr)
+passed = Path.cwd() == Path(os.environ["TEST_EXPECTED_CWD"]) and os.environ["TEST_PASS"] == "yes"
+print("test case ... " + ("ok" if passed else "FAILED"))
+print("test result: " + ("ok. 1 passed; 0 failed" if passed else "FAILED. 0 passed; 1 failed")
+      + "; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s")
+sys.exit(0 if passed else 101)
+""")
+            binary.chmod(0o700)
+            for passes in (True, False):
+                directory = root / str(passes)
+                directory.mkdir()
+                request = directory / "runner.json"
+                env = dict(os.environ, TEST_EXPECTED_CWD=str(package), TEST_PASS="yes" if passes else "no",
+                           LD_LIBRARY_PATH=str(root), DYLD_FALLBACK_LIBRARY_PATH=str(root))
+                bash = profile.shutil.which("bash")
+                profile.write_json(request, {"root": str(root), "mode": "profile", "fixture_environment": {},
+                                             "bash": str(Path(bash).resolve()), "binaries": {
+                    str(binary): {"id": "crate:test:demo:crate/tests/demo.rs", "slot": "001", "selected": True,
+                                  "cwd": package.name, "cases": [case("case")]}
+                }})
+                status = subprocess.run((sys.executable, str(SCRIPT), "_runner", str(request), str(binary)),
+                                        cwd=package, env=env, capture_output=True, text=True)
+                self.assertEqual(status.returncode, 0 if passes else 1, status.stderr)
+                job, = profile.load_json(directory / "001/result.json")["jobs"]
+                self.assertEqual(job["exit_code"], 0 if passes else 101)
+                self.assertEqual(job["outer"]["status"], "ok" if passes else "FAILED")
+                self.assertEqual((directory / job["stderr"]).read_text(), "diagnostic on stderr\n")
+
+
+class ComparisonTests(unittest.TestCase):
+    def sample(self, times):
+        return {
+            "provenance": dict.fromkeys(("host", "os_release", "cpu_count", "rustc", "cargo", "selection",
+                                         "lock_sha256", "environment", "revision"), "same"),
+            "binaries": [{"id": "demo", "features": [], "cases": [case("demo")]}],
+            "fixtures": {"files": {"wasm": {"sha256": "same"}}},
+            "runs": [{"errors": [], "cargo": {"exit_code": 0}, "binaries": [
+                {"id": "demo", "jobs": [{"case": None, "exit_code": 0, "wall_s": time}]}
+            ]} for time in times],
+        }
+
+    def test_comparison_uses_paired_savings_and_rejects_population_mismatch(self):
+        baseline = self.sample([3.0, 4.0, 3.0])
+        candidate = self.sample([2.0, 3.5, 7.0])
+        result = profile.compare(baseline, candidate)["whole_binary_execution"]
+        self.assertEqual(result["pairs_s"], [1.0, 0.5, -4.0])
+        self.assertEqual(result["execution_wins"], 2)
+        self.assertEqual(result["savings"]["median_s"], 0.5)
+        self.assertEqual(result["savings"]["mad_s"], 0.5)
+        candidate["binaries"][0]["cases"][0]["ignored"] = True
+        with self.assertRaisesRegex(profile.ProfileError, "selected binaries and cases"):
+            profile.compare(baseline, candidate)
+
+    def test_comparison_rejects_an_incomplete_iteration(self):
+        candidate = self.sample([2.0])
+        candidate["runs"][0]["binaries"] = []
+        with self.assertRaisesRegex(profile.ProfileError, "missing whole-binary"):
+            profile.compare(self.sample([3.0]), candidate)
+
+
+if __name__ == "__main__":
+    unittest.main()
