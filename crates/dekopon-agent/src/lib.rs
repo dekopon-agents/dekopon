@@ -747,18 +747,34 @@ impl BrokerLeg {
         {
             self.emit_authorized_note(input, result);
         }
-        let result = match &outcome {
-            dekopon_shell::RunResult::Invoked { result, .. }
-            | dekopon_shell::RunResult::Returned(result)
-            | dekopon_shell::RunResult::Uncertain(result) => result,
+        let Some((word, started)) = reported else {
+            return (outcome, held);
         };
-        if let Some((word, started)) = reported {
+        let finish = move |outcome| {
             self.emit(ProgressEvent::ToolFinished {
                 word,
-                outcome: call_outcome(result),
+                outcome,
                 duration: started.elapsed(),
             });
-        }
+        };
+        let held = match held {
+            Some(held) => Some(held.observe(move |outcome| {
+                finish(match outcome {
+                    dekopon_shell::CommitOutcome::Settled(result) => call_outcome(result),
+                    dekopon_shell::CommitOutcome::Discarded
+                    | dekopon_shell::CommitOutcome::Abandoned => ToolOutcome::Cancelled,
+                });
+            })),
+            None => {
+                let result = match &outcome {
+                    dekopon_shell::RunResult::Invoked { result, .. }
+                    | dekopon_shell::RunResult::Returned(result)
+                    | dekopon_shell::RunResult::Uncertain(result) => result,
+                };
+                finish(call_outcome(result));
+                None
+            }
+        };
         (outcome, held)
     }
 

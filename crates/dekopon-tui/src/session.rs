@@ -668,6 +668,18 @@ impl CapabilityInvoker for LegHandle {
         self.0.run(call, streams, tree)
     }
 
+    fn run_holding_commit(
+        &self,
+        call: dekopon_shell::RunCall,
+        streams: Streams,
+        tree: &dekopon_process::TreeContext,
+    ) -> (
+        dekopon_shell::RunResult,
+        Option<dekopon_shell::HeldCommit<'_>>,
+    ) {
+        self.0.run_holding_commit(call, streams, tree)
+    }
+
     fn invoke(
         &self,
         proposal: CommandProposal,

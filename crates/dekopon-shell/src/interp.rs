@@ -2777,6 +2777,8 @@ impl<'a> Evaluator<'a> {
         literal_help: bool,
         stdout_sink: &Sink,
     ) -> Result<Executed, FatalError> {
+        // The pipeline's hold belongs to this dispatch, before a builtin or function can run nested commands.
+        let hold = self.take_armed();
         let Some(resolution) = resolution else {
             if let Some(executed) = self.run_control_word(command, arguments, input)? {
                 return Ok(executed);
@@ -2814,7 +2816,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                let outcome = self.run_provider(call, input, stdout_sink);
+                let outcome = self.run_provider(call, input, stdout_sink, hold);
                 self.completed(outcome)
             }
             Resolution::NotFound => {
@@ -2822,7 +2824,7 @@ impl<'a> Evaluator<'a> {
                     word: command.to_owned(),
                     argv: typed_arguments.to_vec(),
                 };
-                match self.run_provider(call, input, stdout_sink) {
+                match self.run_provider(call, input, stdout_sink, hold) {
                     Err(CommandFailure::Fatal(FatalError::Limit(
                         error @ LimitExceeded::ShellThreads { .. },
                     ))) => {
@@ -2841,6 +2843,7 @@ impl<'a> Evaluator<'a> {
         call: crate::RunCall,
         input: StageInput,
         sink: &Sink,
+        hold: bool,
     ) -> Result<CommandResult, CommandFailure> {
         self.budget.check_deadline()?;
         let mut capability = call.word.clone();
@@ -2848,7 +2851,6 @@ impl<'a> Evaluator<'a> {
             StageInput::Inherited => self.provider_reads_script_stdin(),
             StageInput::Piped(_) => true,
         };
-        let hold = self.take_armed();
         let (call_permit, feeder_permit) = self.call_permits(needs_feeder.then_some(()))?;
         let unopened = |_error: std::io::Error| {
             CommandFailure::failed(format!(

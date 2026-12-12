@@ -13,8 +13,8 @@ use dekopon_agent::{
 };
 use dekopon_model_token_governor::ModelUsage;
 use dekopon_shell::{
-    CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, JobControl,
-    ScriptOutcome, Streams,
+    CapabilityCallResult, CapabilityDescription, CapabilityInvoker, CommandProposal, CommitOutcome,
+    HeldCommit, JobControl, RunCall, RunResult, ScriptOutcome, Streams,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,6 +29,8 @@ pub enum CallOutcome {
     Denied(String),
     Failed(String),
     NotFound,
+    Discarded,
+    Cancelled,
 }
 
 impl CallOutcome {
@@ -40,6 +42,8 @@ impl CallOutcome {
             Self::Denied(_) => "denied",
             Self::Failed(_) => "failed",
             Self::NotFound => "not-found",
+            Self::Discarded => "discarded",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -135,6 +139,52 @@ impl<I> RecordingInvoker<I> {
             sequence,
         }
     }
+
+    fn record_run<'a>(
+        &'a self,
+        (outcome, held): (RunResult, Option<HeldCommit<'a>>),
+        sequence: u64,
+        started: Instant,
+    ) -> (RunResult, Option<HeldCommit<'a>>) {
+        let RunResult::Invoked {
+            capability,
+            input,
+            result,
+            ..
+        } = &outcome
+        else {
+            return (outcome, held);
+        };
+        let capability = capability.clone();
+        let input = input.clone();
+        let events = &self.events;
+        let record = move |outcome| {
+            emit(
+                events,
+                SessionEvent::Capability(Box::new(CapabilityCall {
+                    sequence,
+                    capability,
+                    input,
+                    outcome,
+                    elapsed: started.elapsed(),
+                })),
+            );
+        };
+        let held = match held {
+            Some(held) => Some(held.observe(move |outcome| {
+                record(match outcome {
+                    CommitOutcome::Settled(result) => CallOutcome::from(result),
+                    CommitOutcome::Discarded => CallOutcome::Discarded,
+                    CommitOutcome::Abandoned => CallOutcome::Cancelled,
+                });
+            })),
+            None => {
+                record(CallOutcome::from(result));
+                None
+            }
+        };
+        (outcome, held)
+    }
 }
 
 impl<I: CapabilityInvoker> CapabilityInvoker for RecordingInvoker<I> {
@@ -184,32 +234,26 @@ impl<I: CapabilityInvoker> CapabilityInvoker for RecordingInvoker<I> {
 
     fn run(
         &self,
-        call: dekopon_shell::RunCall,
+        call: RunCall,
         streams: Streams,
         tree: &dekopon_process::TreeContext,
-    ) -> dekopon_shell::RunResult {
+    ) -> RunResult {
         let sequence = self.sequence.next();
         let started = Instant::now();
         let outcome = self.inner.run(call, streams, tree);
-        match &outcome {
-            dekopon_shell::RunResult::Invoked {
-                capability,
-                input,
-                result,
-                ..
-            } => emit(
-                &self.events,
-                SessionEvent::Capability(Box::new(CapabilityCall {
-                    sequence,
-                    capability: capability.clone(),
-                    input: input.clone(),
-                    outcome: CallOutcome::from(result),
-                    elapsed: started.elapsed(),
-                })),
-            ),
-            dekopon_shell::RunResult::Returned(_) | dekopon_shell::RunResult::Uncertain(_) => {}
-        }
-        outcome
+        self.record_run((outcome, None), sequence, started).0
+    }
+
+    fn run_holding_commit(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &dekopon_process::TreeContext,
+    ) -> (RunResult, Option<HeldCommit<'_>>) {
+        let sequence = self.sequence.next();
+        let started = Instant::now();
+        let outcome = self.inner.run_holding_commit(call, streams, tree);
+        self.record_run(outcome, sequence, started)
     }
 
     fn invoke(

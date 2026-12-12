@@ -7,7 +7,7 @@ use dekopon_process::{
     CallBudget, ExitCode, JOBS_OFF, JobId, JobSummary, JobWait, Limits, TreeContext,
 };
 use parking_lot::Mutex;
-use std::{sync::mpsc, time::Duration};
+use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -4117,14 +4117,14 @@ fn exit_in_a_non_final_stage_ends_only_that_stage() {
 
 #[derive(Default)]
 struct Workspace {
-    file: Mutex<String>,
+    files: Mutex<BTreeMap<String, String>>,
     settled: Mutex<Vec<dekopon_shell::Settle>>,
 }
 
 impl Workspace {
     fn seeded() -> Self {
         Self {
-            file: Mutex::new("old".to_owned()),
+            files: Mutex::new(BTreeMap::from([("out".to_owned(), "old".to_owned())])),
             settled: Mutex::default(),
         }
     }
@@ -4135,7 +4135,7 @@ impl Workspace {
             .output;
         (
             output,
-            self.file.lock().clone(),
+            self.files.lock()["out"].clone(),
             self.settled.lock().clone(),
         )
     }
@@ -4165,23 +4165,23 @@ impl CapabilityInvoker for Workspace {
     }
 
     fn command_words(&self) -> Vec<String> {
-        vec!["put".to_owned()]
+        vec!["put".to_owned(), "save".to_owned()]
     }
 
     fn run(
         &self,
-        _call: dekopon_shell::RunCall,
+        call: dekopon_shell::RunCall,
         streams: dekopon_shell::Streams,
         _tree: &TreeContext,
     ) -> dekopon_shell::RunResult {
         let (ran, bytes) = Self::put(streams);
-        *self.file.lock() = bytes;
+        self.files.lock().insert(workspace_path(&call), bytes);
         ran
     }
 
     fn run_holding_commit(
         &self,
-        _call: dekopon_shell::RunCall,
+        call: dekopon_shell::RunCall,
         streams: dekopon_shell::Streams,
         _tree: &TreeContext,
     ) -> (
@@ -4189,10 +4189,11 @@ impl CapabilityInvoker for Workspace {
         Option<dekopon_shell::HeldCommit<'_>>,
     ) {
         let (ran, bytes) = Self::put(streams);
+        let path = workspace_path(&call);
         let held = dekopon_shell::HeldCommit::new(move |settle| {
             self.settled.lock().push(settle);
             if settle == dekopon_shell::Settle::Commit {
-                *self.file.lock() = bytes;
+                self.files.lock().insert(path, bytes);
             }
             CapabilityCallResult::Succeeded
         });
@@ -4207,6 +4208,12 @@ impl CapabilityInvoker for Workspace {
     ) -> CapabilityCallResult {
         CapabilityCallResult::NotFound
     }
+}
+
+fn workspace_path(call: &dekopon_shell::RunCall) -> String {
+    call.argv
+        .first()
+        .map_or_else(|| "out".to_owned(), ToString::to_string)
 }
 
 #[test]
@@ -4234,15 +4241,36 @@ fn a_failed_producer_leaves_the_old_file_with_or_without_pipefail() {
 
 #[test]
 fn a_succeeding_producer_commits_the_final_stage_write() {
-    let workspace = Workspace::seeded();
-    assert_eq!(
-        workspace.run("echo first | put; echo ${PIPESTATUS[@]}"),
-        (
-            "0 0".to_owned(),
-            "first\n".to_owned(),
-            vec![dekopon_shell::Settle::Commit]
-        )
-    );
+    for word in ["put", "save", "unlisted-save"] {
+        let workspace = Workspace::seeded();
+        assert_eq!(
+            workspace.run(&format!(
+                "word={word}; echo first | \"$word\"; echo ${{PIPESTATUS[@]}}"
+            )),
+            (
+                "0 0".to_owned(),
+                "first\n".to_owned(),
+                vec![dekopon_shell::Settle::Commit]
+            ),
+            "{word}"
+        );
+    }
+}
+
+#[test]
+fn a_final_function_or_xargs_runs_all_its_writes_without_a_pipeline_hold() {
+    for script in [
+        "f() { put a; put b; }; { echo first; exit 7; } | f",
+        "{ echo a; echo b; exit 7; } | xargs put",
+    ] {
+        let workspace = Workspace::seeded();
+        let (output, _, settled) = workspace.run(script);
+        assert_eq!(output, "", "{script}");
+        assert!(settled.is_empty(), "{script}");
+        let files = workspace.files.lock();
+        assert_eq!(files["a"], "", "{script}");
+        assert_eq!(files["b"], "", "{script}");
+    }
 }
 
 #[test]
