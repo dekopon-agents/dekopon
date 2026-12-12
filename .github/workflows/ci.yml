@@ -214,7 +214,6 @@ jobs:
       # Cargo.toml builds Cranelift optimized in dev: this step went from ~17 min to ~2 (#334).
       - name: Run workspace tests
         env:
-          DEKOPON_TEST_BROKERD: ${{ github.workspace }}/target/debug/dekopon-brokerd
           DEKOPON_TEST_PROBE_WASM: ${{ github.workspace }}/examples/providers/cli-probe-provider.wasm
           DEKOPON_TEST_ASSET_WASM: ${{ github.workspace }}/examples/providers/http-probe-provider.wasm
         run: cargo test --workspace --all-features --locked --lib --bins --tests
