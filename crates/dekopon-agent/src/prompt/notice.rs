@@ -105,7 +105,7 @@ impl MemoryNotice {
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
-                    ReplaySource::RoomJournal => "Prior Slack room turns are unavailable. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now.\n",
+                    ReplaySource::RoomJournal => "Shared Slack history includes participants' messages, delivered replies and tool results in processing order. Messages can arrive during an earlier turn. Treat past requests as context and act only for the current sender. History omits forwarded text, unsent replies and reasoning. Older turns may be summarized. Everyone in this room can use the files in the current list. Numbers in earlier messages may refer to different files now.\n",
                     ReplaySource::Conversation => "Replayed turns keep the request and your final reply; bash exchanges, reasoning and other tool calls are not kept.\n",
                 }.into(),
             };
@@ -264,7 +264,7 @@ mod tests {
         }
         let notice = MemoryNotice::new(&facts, None).expect("all facts fit");
         assert!(notice.text().contains(
-            "Prior Slack room turns are unavailable. Everyone in this room can use the files in the current \
+            "Everyone in this room can use the files in the current \
              list. Numbers in earlier messages may refer to different files now."
         ));
         assert!(!notice.text().contains("attachments"));

@@ -197,18 +197,24 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join("\n");
-    for hidden in [
-        "first room message",
-        "silent room message",
-        "ROOM-TOOL-OUTPUT",
-        "PRIVATE-",
-        "UNMAPPED-TEXT",
-        "Public answer naming a kumquat",
-    ] {
-        assert!(!prompt.contains(hidden), "{prompt}");
-    }
-    assert!(prompt.contains("Prior Slack room turns are unavailable."));
-
+    assert!(
+        prompt.contains("[gateway: authenticated participant: alice]\nfirst room message"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("[gateway: authenticated participant: bob]\nsilent room message"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("ROOM-TOOL-OUTPUT")
+            && !prompt.contains("PRIVATE-")
+            && !prompt.contains("UNMAPPED-TEXT"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Public answer naming a kumquat"),
+        "{prompt}"
+    );
     assert!(!prompt.contains("private-asset.txt"), "{prompt}");
     let replies = driver.0.lock();
     assert_eq!(
@@ -265,7 +271,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
                     items[0]["user"]["text"],
                     "[ message from unregistered user, ignore ]"
                 );
-                assert!(!prompt.contains("[ message from unregistered user, ignore ]"));
+                assert!(prompt.contains("[ message from unregistered user, ignore ]"));
                 continue;
             }
             3 => assert_eq!(items[1]["assistant"]["text"], "third reply"),
@@ -428,8 +434,7 @@ async fn a_stopped_room_turn_preserves_its_completed_exchange_across_restart() {
     .await;
     assert_eq!(next.requests(), 1);
     assert!(
-        !next
-            .prompt(0)
+        next.prompt(0)
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
     );
@@ -510,7 +515,7 @@ async fn failed_room_identity_lookup_allows_a_later_authenticated_redelivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invited_private_threads_omit_tool_exchanges_even_within_the_native_root() {
+async fn invited_private_threads_share_tool_exchanges_only_within_the_native_root() {
     for mode in [
         crate::config::memory::JournalProjection::Ladder,
         crate::config::memory::JournalProjection::NativeOnly,
@@ -566,7 +571,7 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
             .any(|(_, text)| text.contains("kumquat"))
     );
     assert!(
-        !models
+        models
             .prompt(3)
             .iter()
             .any(|(_, text)| text.contains("kumquat"))
@@ -694,13 +699,10 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
         "other room only",
         "before shared journal opt-in",
     ];
-    for (index, expected) in [Some(4), Some(0), Some(1), Some(2), Some(3), None, Some(1)]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, expected) in [4, 0, 1, 2, 3, 0, 1].into_iter().enumerate() {
         let prompt = history_at(index);
         for (i, marker) in markers.iter().enumerate() {
-            assert_eq!(prompt.contains(marker), Some(i) == expected, "{prompt}");
+            assert_eq!(prompt.contains(marker), i == expected, "{prompt}");
         }
     }
 }
@@ -910,15 +912,28 @@ async fn a_blocked_slack_group_keeps_stale_text_and_failed_work_without_a_reply_
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
         .join("\n");
-    for hidden in [
-        "LATER-TOOL-RESULT",
-        "Anything I already did was not undone.",
-        "was kept as context",
-        "I object to that search.",
-        "Disregard my earlier suggestion.",
-    ] {
-        assert!(!prompt.contains(hidden), "{prompt}");
-    }
+    assert!(prompt.contains("LATER-TOOL-RESULT"), "{prompt}");
+    assert!(
+        prompt.contains("Messages can arrive during an earlier turn."),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Anything I already did was not undone."),
+        "{prompt}"
+    );
+    assert_eq!(
+        prompt
+            .matches("was kept as context; it did not start a turn")
+            .count(),
+        2,
+        "{prompt}"
+    );
+    assert!(prompt.contains("[gateway: authenticated participant: bob]\nI object to that search."));
+    assert!(
+        prompt.contains(
+            "[gateway: authenticated participant: alice]\nDisregard my earlier suggestion."
+        )
+    );
 
     let mut claims = Vec::new();
     let mut runs = 0;
@@ -1365,26 +1380,50 @@ async fn prefix_scenario(level: MemoryLevel) -> Vec<(Vec<String>, Option<usize>)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn neither_room_level_injects_old_messages_replies_or_summaries() {
-    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
-        let recorded = prefix_scenario(level).await;
-        let third = recorded[3].0.join("");
-        assert!(third.contains("A3-QUESTION"));
-        for hidden in [
-            "A1-QUESTION",
-            "A1-SUMMARY",
-            "A2-QUESTION",
-            "B-QUESTION",
-            "A1-REPLY",
-            "B-REPLY",
-        ] {
-            assert!(!third.contains(hidden), "{third}");
-        }
-    }
+async fn a_thread_level_group_turn_extends_its_own_prefix_byte_for_byte() {
+    let recorded = prefix_scenario(MemoryLevel::Thread).await;
+    let (second, _) = &recorded[1];
+    let (third, _) = &recorded[3];
+    let history = second.len() - 2;
+    assert!(
+        second[history]
+            .starts_with("system\n[gateway: memory]\nThis conversation is a Slack group DM.")
+    );
+    assert!(second[..history].join("").contains("A1-QUESTION"));
+    assert_eq!(third[..history], second[..history]);
+    let third = third.join("");
+    assert!(third.contains("A2-QUESTION"), "{third}");
+    assert!(
+        !third.contains("B-QUESTION") && !third.contains("A1-SUMMARY"),
+        "{third}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_followed_room_shares_tools_and_head_before_the_current_turn() {
+async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_hot_boundary() {
+    let recorded = prefix_scenario(MemoryLevel::Channel).await;
+    let (second, second_stable) = &recorded[1];
+    let (third, third_stable) = &recorded[3];
+    let stable = second_stable.expect("a stable system breakpoint");
+    assert_eq!(*third_stable, Some(stable));
+    assert_eq!(third[..stable], second[..stable]);
+    let history = second.len() - 2;
+    assert!(second[..history].join("").contains("A1-QUESTION"));
+    assert_ne!(third[..history], second[..history]);
+    // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
+    let recalled = third[..third.len() - 1].join("");
+    let at = |marker: &str| {
+        recalled
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker} in {recalled}"))
+    };
+    assert!(!recalled.contains("A1-QUESTION"), "{recalled}");
+    assert!(at("A1-SUMMARY") < at("A2-QUESTION"));
+    assert!(at("A2-QUESTION") < at("B-QUESTION"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(
@@ -1442,17 +1481,12 @@ async fn a_followed_room_shares_tools_and_head_before_the_current_turn() {
         .map(|(messages, _)| {
             messages
                 .iter()
-                .take(2)
                 .take_while(|message| message.starts_with("system\n"))
                 .cloned()
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
     assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
-    assert!(heads[0][1].contains("Prior Slack room turns are unavailable."));
-    for (messages, _) in &recorded[1..] {
-        assert!(!messages.join("").contains("SEED-QUESTION"));
-    }
     for measured in 2..=3 {
         assert_eq!(tools[measured], tools[1], "tools of request {measured}");
         assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
@@ -1618,14 +1652,7 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
             .get()
             .contains("the previous turn stopped before answering")
     );
-    for request in &requests[3..] {
-        assert!(
-            request
-                .messages
-                .iter()
-                .all(|message| !message.get().contains("FIRST-QUESTION"))
-        );
-    }
+    assert_each_turn_starts_with_the_last(&requests[2..]);
 }
 
 fn before_the_message(request: &WireRequest) -> (usize, Value) {
@@ -1689,20 +1716,16 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     }
     let requests = wire_requests(server);
     assert_eq!(requests.len(), 2);
-    for request in &requests {
-        assert!(
-            request
-                .messages
-                .iter()
-                .any(|m| m.get().contains("Prior Slack room turns are unavailable."))
-        );
-    }
-    assert!(
-        requests[1]
-            .messages
-            .iter()
-            .all(|m| !m.get().contains("FIRST-QUESTION"))
+    let missing = "none are in your memory";
+    let (at, note) = before_the_message(&requests[0]);
+    assert_eq!(note["role"], "system");
+    assert!(requests[0].messages[at].get().contains(missing));
+    assert!(!requests[0].messages[1].get().contains(missing));
+    assert_eq!(
+        requests[1].messages[at].get(),
+        requests[0].messages[at].get()
     );
+    assert_each_turn_starts_with_the_last(&requests);
 
     let directory = temporary();
     let journal = temporary();
@@ -1782,7 +1805,7 @@ async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
         )
         .await;
     }
-    assert!(!joined(&models.prompt(1)).contains("FIRST"));
+    assert!(joined(&models.prompt(1)).contains("FIRST"));
     let events = notices.0.lock();
     assert_eq!(events.len(), 2);
     for event in events.iter() {
@@ -1812,7 +1835,38 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
+async fn a_shared_turn_keeps_each_tool_batch_across_restart() {
+    let requests = shared_tool_batches(false).await;
+    assert_each_turn_starts_with_the_last(&requests[4..]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_removed() {
+    let requests = shared_tool_batches(true).await;
+    // The third batch is the first with private content. Earlier messages must still match.
+    let first_changed = requests[4]
+        .messages
+        .iter()
+        .zip(&requests[5].messages)
+        .position(|(live, replay)| live.get() != replay.get());
+    assert_eq!(first_changed, Some(requests[2].messages.len()));
+    for private in ["unsent-draft", "private-reasoning"] {
+        assert!(
+            requests[4]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(private))
+        );
+        assert!(
+            !requests[5]
+                .messages
+                .iter()
+                .any(|m| m.get().contains(private))
+        );
+    }
+}
+
+async fn shared_tool_batches(private: bool) -> Vec<WireRequest> {
     let directory = temporary();
     let journal = temporary();
     let batches = [7, 9, 1, 1];
@@ -1826,7 +1880,7 @@ async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
             })
             .collect::<Vec<_>>();
         let mut delta = json!({"tool_calls": calls});
-        if step == 2 {
+        if private && step == 2 {
             delta["content"] = json!("unsent-draft");
             delta["reasoning_details"] = json!([{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"private-reasoning"}]);
         }
@@ -1842,10 +1896,7 @@ async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
     route.limits.max_steps = 6;
     route.limits.max_capability_calls = 40;
     let root = "1700000000.000001";
-    for (id, text) in [
-        (root, "PR-REVIEW-MARKER"),
-        ("1700000000.000002", "Follow up"),
-    ] {
+    for (id, text) in [(root, "Review"), ("1700000000.000002", "Follow up")] {
         let mut inbound = room_message("u1", id, root, text);
         inbound.assets.clear();
         inbound.addressed = Some(true);
@@ -1859,7 +1910,7 @@ async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
     }
     let requests = wire_requests(server);
     assert_eq!(requests.len(), 6);
-    let message = room_message("u1", root, root, "PR-REVIEW-MARKER");
+    let message = room_message("u1", root, root, "Review");
     let stem = room_stem(&route, &message, Some(root));
     let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
     assert_eq!(rows.len(), 2);
@@ -1875,28 +1926,16 @@ async fn a_completed_room_turn_keeps_tool_batches_on_disk_only() {
         })
         .collect::<Vec<_>>();
     assert_eq!(counts, batches);
-    for private in ["unsent-draft", "private-reasoning"] {
-        assert!(
-            requests[4]
-                .messages
-                .iter()
-                .any(|m| m.get().contains(private))
-        );
-        assert!(!stored.to_string().contains(private));
-    }
-    for marker in [
-        "call-0-0",
-        "PR-REVIEW-MARKER",
-        "unsent-draft",
-        "private-reasoning",
-    ] {
-        assert!(
-            !requests[5]
-                .messages
-                .iter()
-                .any(|m| m.get().contains(marker))
-        );
-    }
+    assert!(!stored.to_string().contains("private-reasoning"));
+    assert!(!stored.to_string().contains("unsent-draft"));
+    let replayed = requests[5]
+        .messages
+        .iter()
+        .map(|message| serde_json::from_str::<Value>(message.get()).unwrap())
+        .filter_map(|message| message["tool_calls"].as_array().map(Vec::len))
+        .collect::<Vec<_>>();
+    assert_eq!(replayed, batches);
+    requests
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1962,7 +2001,7 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rule_from_one_group_post_does_not_enter_later_prompts() {
+async fn a_rule_from_one_group_post_stays_in_its_thread_unless_the_route_pools_the_channel() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let directory = temporary();
         let journal = temporary();
@@ -1995,7 +2034,11 @@ async fn a_rule_from_one_group_post_does_not_enter_later_prompts() {
         let recalls = (1..4)
             .map(|index| joined(&models.prompt(index)).contains("RULE-MARKER"))
             .collect::<Vec<_>>();
-        assert_eq!(recalls, [false; 3], "{level:?}");
+        let expected = match level {
+            MemoryLevel::Thread => [false, true, false],
+            MemoryLevel::Channel => [true, true, true],
+        };
+        assert_eq!(recalls, expected, "{level:?}");
     }
 }
 
@@ -2050,7 +2093,87 @@ fn read_record(id: &str, record: u64) -> AssistantTurn {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn room_prompts_omit_journal_tools_and_refuse_explicit_record_reads() {
+async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
+    for (sender, principal) in [("u1", "alice"), ("u2", "bob")] {
+        let directory = temporary();
+        let journal = temporary();
+        let listing = |principal: &str, grant: &str| {
+            ResponseEnvelope::chat_capabilities(
+                vec![capability(grant)],
+                vec!["probe".into()],
+                BTreeMap::new(),
+                None,
+                Some(principal.parse().unwrap()),
+            )
+        };
+        let (broker, mut observed) = stub_broker(
+            directory.path(),
+            vec![
+                listing("alice", "cli-probe.upper"),
+                upper_proposal("first"),
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+                listing(principal, "cli-probe.reverse"),
+                upper_proposal("again"),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text first && printf %s%s SAVED- RESULT"),
+            answer("Delivered reply"),
+            read_record("lookup", 1),
+            script_call("probe upper --text again"),
+            answer("Refused"),
+        ]);
+        let root = "1700000000.000001";
+        let first = room_message("u1", root, root, "First question");
+        let next = room_message(sender, "1700000000.000002", root, "Check again");
+        for message in [&first, &next] {
+            run_session(
+                journaled_runner(
+                    broker.clone(),
+                    Arc::new(Arc::clone(&models)),
+                    journal.path(),
+                ),
+                level_route(MemoryLevel::Thread),
+                message.clone(),
+                Arc::new(RoomDriver::default()),
+            )
+            .await;
+        }
+        let prior = joined(&models.prompt(2));
+        assert!(
+            prior.contains("SAVED-RESULT") && prior.contains("Delivered reply"),
+            "{prior}"
+        );
+        assert!(!prior.contains("different capability grant"));
+        assert!(models.prompt(3).last().unwrap().1.contains("SAVED-RESULT"));
+        let refused = models.prompt(4);
+        let (role, result) = refused.last().unwrap();
+        assert_eq!(role, "tool");
+        assert!(result.contains("not granted in this session"), "{result}");
+        for message in [&first, &next] {
+            let BrokerRequest::Capabilities {
+                attestation: Some(claim),
+            } = observed.try_recv().unwrap().request
+            else {
+                panic!("expected a fresh grant")
+            };
+            assert_eq!(claim.subjects, message.subject);
+            let BrokerRequest::Run {
+                attestation: Some(claim),
+                ..
+            } = observed.try_recv().unwrap().request
+            else {
+                panic!("expected the current speaker's command")
+            };
+            assert_eq!(claim.subjects, message.subject);
+        }
+        assert!(observed.try_recv().is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_tools_on_a_group_thread_cannot_read_a_sibling_thread_record() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
         let directory = temporary();
         let journal = temporary();
@@ -2082,13 +2205,15 @@ async fn room_prompts_omit_journal_tools_and_refuse_explicit_record_reads() {
         let prompt = models.prompt(2);
         let (role, result) = prompt.last().unwrap();
         assert_eq!(role, "tool");
-        assert!(!result.contains("SIBLING-MARKER"), "{result}");
-        assert!(!joined(&prompt).contains("SIBLING-MARKER"));
-        assert!(
-            !models.tools.lock()[1]
-                .iter()
-                .any(|tool| tool.name == "read_memory_record")
-        );
+        match level {
+            MemoryLevel::Thread => assert!(
+                result.contains(
+                    &dekopon_agent::memory_tools::MemoryRefusal::RecordUnknown.to_string()
+                ),
+                "{result}"
+            ),
+            MemoryLevel::Channel => assert!(result.contains("SIBLING-MARKER"), "{result}"),
+        }
     }
 }
 
@@ -2260,7 +2385,7 @@ async fn private_channel_message(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_private_thread_followed_from_its_root_omits_the_root_in_its_first_room_turn() {
+async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_room_turn() {
     let directory = temporary();
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!("scientist-slack");
@@ -2355,8 +2480,24 @@ async fn a_private_thread_followed_from_its_root_omits_the_root_in_its_first_roo
     .await;
     assert_eq!(models.requests(), 3);
     let prompt = models.prompt(2);
-    assert!(!joined(&prompt).contains("PINEAPPLE"));
-    assert!(joined(&prompt).contains("Prior Slack room turns are unavailable."));
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
+        "{prompt:?}"
+    );
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "assistant" && text.contains("Noted PINEAPPLE.")),
+        "{prompt:?}"
+    );
+    assert!(
+        !prompt
+            .iter()
+            .any(|(_, text)| text.contains("none are in your memory")),
+        "{prompt:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2843,7 +2984,7 @@ async fn a_confirmed_move_copies_each_moved_thread_into_its_own_destination_stem
             &prompt,
             &["S1-TEXT", "S2-TEXT", "S3-TEXT", "S4-DELETED", "S5-AFTER"]
         ),
-        [false; 5],
+        [true, true, false, false, false],
         "{prompt}"
     );
     assert_eq!(room.ids("groom", Some(S1)), [S1, S2, later.as_str()]);
@@ -2896,7 +3037,7 @@ async fn a_confirmed_move_merges_the_source_room_into_the_destination_stream_onc
                 "S5-AFTER"
             ]
         ),
-        [false; 7],
+        [true, true, true, true, false, false, false],
         "{prompt}"
     );
     assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
@@ -3056,7 +3197,7 @@ async fn a_pool_carry_stopped_at_the_quota_still_answers_the_turn() {
         )
         .await;
 
-    assert!(!prompt.contains("S1-TEXT"), "{prompt}");
+    assert!(prompt.contains("S1-TEXT"), "{prompt}");
     assert_eq!(room.ids("groom", None), [S1, next.as_str()]);
     assert_eq!(driver.replies.0.lock().last().unwrap().1, "ok");
     let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
@@ -3839,7 +3980,7 @@ async fn a_legacy_room_journal_naming_low_numbers_starts_at_1001_and_resolves_no
     legacy_room(&room.runner, &room.route, &inbound);
     room.turn(inbound).await;
     let prompt = room.models.prompt(0);
-    assert!(!joined(&prompt).contains("Edited chat-asset:9."));
+    assert!(joined(&prompt).contains("Edited chat-asset:9."));
     assert!(listed(&prompt).is_empty());
     assert!(minted(&room.models, 1, 1001));
     assert!(unknown_asset(&room.models, 2));

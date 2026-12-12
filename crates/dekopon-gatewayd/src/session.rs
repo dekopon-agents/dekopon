@@ -2638,22 +2638,22 @@ async fn session_turn(
             return MessageOutcome::Failed.into();
         }
     };
-    let room_journal = slack_history::enabled(route, message);
+    let shared_room = slack_history::enabled(route, message);
     let shared_state = route.memory.window().is_some()
         && message.conversation.kind != ConversationKind::DirectMessage
-        && !room_journal;
+        && !shared_room;
     let mut key = ConversationKey::of(
         &route.agent,
         &route.transport,
         &message.conversation,
-        (!shared_state && !room_journal).then(|| message.subject.name()),
+        (!shared_state && !shared_room).then(|| message.subject.name()),
     );
-    let mut seal_key = if room_journal && message.is_slack_group_dm() {
+    let mut seal_key = if shared_room && message.is_slack_group_dm() {
         key.slack_room(slack_history::room_thread(route, message))
     } else {
         key.clone()
     };
-    if room_journal {
+    if shared_room {
         key = key.slack_room_participant(message.subject.name());
     }
     let is_follow = matches!(message.message_id, MessageId::Follow(..));
@@ -2738,7 +2738,7 @@ async fn session_turn(
                         admission.trigger = quiet.then_some("message-trigger"),
                         "gateway.session.rejected"
                     );
-                    if room_journal {
+                    if shared_room {
                         slack_history::record_refusal(runner, route, &key, message, None).await;
                         return MessageOutcome::Unauthorized.into();
                     }
@@ -2754,7 +2754,7 @@ async fn session_turn(
                     }
                 }
                 SessionRefusal::AgentDenied { principal } => {
-                    if room_journal {
+                    if shared_room {
                         slack_history::record_refusal(
                             runner,
                             route,
@@ -2909,12 +2909,12 @@ async fn session_turn(
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
-    if room_journal && leg.principal().is_none() {
+    if shared_room && leg.principal().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
         return MessageOutcome::Unauthorized.into();
     }
     if granted.is_empty() {
-        if room_journal {
+        if shared_room {
             slack_history::record_refusal(runner, route, &key, message, leg.principal()).await;
         }
         revoke_thread_ownership(runner, message).await;
@@ -2953,7 +2953,7 @@ async fn session_turn(
     {
         return MessageOutcome::ContextOnly.into();
     }
-    let mapped_participants = !room_journal
+    let mapped_participants = !shared_room
         && participants::Mapping::for_turn(message) == participants::Mapping::Pending
         && leg.space_grants().is_some()
         && !is_space_wake;
@@ -2991,23 +2991,20 @@ async fn session_turn(
     let mut memory_facts = Vec::new();
     let room_message = slack_history::source(message)
         .zip(message.slack_room_text.as_deref())
-        .filter(|_| room_journal && principal.is_some());
-    let window = if room_journal && room_message.is_none() {
+        .filter(|_| shared_room && principal.is_some());
+    let window = if shared_room && room_message.is_none() {
         None
     } else {
         route.memory.window()
     };
-    let (journal_key, audience) = if room_message.is_some() {
-        (
-            key.slack_room(slack_history::room_thread(route, message)),
-            Audience::SlackRoom,
-        )
-    } else {
-        (key.clone(), Audience::Grant(GrantDigest::of(&granted)))
-    };
-    let room = match audience {
-        Audience::SlackRoom => Some(&journal_key),
-        Audience::Grant(_) => None,
+    // The room scopes both replay and record tools. The live leg still belongs to the sender.
+    let room = room_message
+        .as_ref()
+        .map(|_| key.slack_room(slack_history::room_thread(route, message)));
+    let journal_key = room.as_ref().unwrap_or(&key);
+    let audience = match &room {
+        Some(_) => Audience::SlackRoom,
+        None => Audience::Grant(GrantDigest::of(&granted)),
     };
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
@@ -3057,7 +3054,7 @@ async fn session_turn(
                 Residency::Cold => (
                     recall
                         .window(
-                            &journal_key,
+                            journal_key,
                             &audience,
                             window,
                             &mut memory_facts,
@@ -3069,7 +3066,7 @@ async fn session_turn(
                 Residency::Since(_) | Residency::Resident if journal_recall => (
                     recall
                         .window(
-                            &journal_key,
+                            journal_key,
                             &audience,
                             window,
                             &mut memory_facts,
@@ -3087,14 +3084,7 @@ async fn session_turn(
                     let seed = match recalled.seed {
                         RecallSeed::Journal(journal) => {
                             if let Some((incoming, _)) = &room_message
-                                && journal.snapshot.as_ref().is_some_and(|snapshot| {
-                                    snapshot.records.iter().any(|record| {
-                                        record.header.room_message.as_ref().is_some_and(|stored| {
-                                            stored.message_id == incoming.message_id
-                                                && stored.author == incoming.author
-                                        })
-                                    })
-                                })
+                                && journal.contains_message(incoming)
                             {
                                 tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
                                 return MessageOutcome::Declined.into();
@@ -3115,9 +3105,14 @@ async fn session_turn(
                 assets,
                 lease,
                 created,
-            } = runner
-                .conversations
-                .begin_in(&key, room, &granted, window, seed, Instant::now());
+            } = runner.conversations.begin_in(
+                &key,
+                room.as_ref(),
+                &granted,
+                window,
+                seed,
+                Instant::now(),
+            );
             if created {
                 let span = tracing::Span::current();
                 span.record(
@@ -3169,7 +3164,6 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let memory_window = window.filter(|_| !room_journal);
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
     let model_config = Arc::clone(&route.model);
@@ -3599,7 +3593,7 @@ async fn session_turn(
     let knobs = route.memory_knobs.clone();
     let attachment_targets = knobs
         .as_ref()
-        .filter(|_| !room_journal)
+        .filter(|_| !shared_room)
         .and_then(|knobs| knobs.summaries.as_ref())
         .map_or(
             dekopon_agent::memory_tools::AttachmentTargets::Off,
@@ -3612,7 +3606,7 @@ async fn session_turn(
     let memory_journal = runner
         .journal
         .as_ref()
-        .filter(|_| memory_window.is_some())
+        .filter(|_| window.is_some())
         .cloned();
     let memory_stem = journal_key.journal_stem();
     let memory_seal = sealed.map(|seal| seal.at);
@@ -3668,7 +3662,7 @@ async fn session_turn(
             let mut native_asset_bytes = 0;
             let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
-                    if let (Some(knobs), Some(window)) = (knobs.as_ref(), memory_window) =>
+                    if let (Some(knobs), Some(window)) = (knobs.as_ref(), window) =>
                 {
                     if knobs.journal_projection == JournalProjection::Ladder
                         && let crate::config::memory::Selection::Decider(decider) = &knobs.selection
@@ -3797,24 +3791,24 @@ async fn session_turn(
                 (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
                 (Window::Owned(history), _) => (history.replay(), None, ReplaySource::Conversation),
             };
-            if !room_journal && prior.is_empty() && thread_reply && recalled_empty {
+            if prior.is_empty() && thread_reply && recalled_empty {
                 memory_facts.push(MemoryFact::ThreadWithoutMemory);
             }
             let journal_memory = knobs.is_some()
-                && memory_window.is_some_and(|window| match window.recall {
+                && window.is_some_and(|window| match window.recall {
                     RecallSource::Journal => true,
                     RecallSource::None | RecallSource::Platform => false,
                 });
-            if room_journal {
+            if !prior.is_empty() || journal_memory {
                 memory_facts.push(MemoryFact::Fidelity {
-                    source: ReplaySource::RoomJournal,
-                });
-            } else if !prior.is_empty() || journal_memory {
-                memory_facts.push(MemoryFact::Fidelity {
-                    source: replay_source,
+                    source: if shared_room {
+                        ReplaySource::RoomJournal
+                    } else {
+                        replay_source
+                    },
                 });
             }
-            if room_journal && slack_group_dm {
+            if shared_room && slack_group_dm {
                 memory_facts.push(MemoryFact::SlackGroupDm);
             }
             let order: Vec<(&'static str, bool)> = memory_facts
@@ -3878,15 +3872,11 @@ async fn session_turn(
                     memory_stem,
                     Admission {
                         audience,
-                        horizon_ms: journal_age.unwrap_or(0).max(memory_window.map_or(
-                            0,
-                            |window| {
-                                journal::millis(SystemTime::now()).saturating_sub(
-                                    u64::try_from(window.forget_after.as_millis())
-                                        .unwrap_or(u64::MAX),
-                                )
-                            },
-                        )),
+                        horizon_ms: journal_age.unwrap_or(0).max(window.map_or(0, |window| {
+                            journal::millis(SystemTime::now()).saturating_sub(
+                                u64::try_from(window.forget_after.as_millis()).unwrap_or(u64::MAX),
+                            )
+                        })),
                         sealed_at_ms: memory_seal.map(journal::millis),
                     },
                 );
@@ -4042,7 +4032,7 @@ async fn session_turn(
         None
     };
     let kept_stop = window.is_some()
-        && !room_journal
+        && !shared_room
         && match stopped_by {
             Some(CancelSource::User { .. }) => true,
             Some(CancelSource::Operator | CancelSource::Budget { .. }) | None => false,
@@ -4065,7 +4055,7 @@ async fn session_turn(
     };
 
     if let Some(window) = window
-        && (!cancelled || room_journal || kept_stop)
+        && (!cancelled || shared_room || kept_stop)
         && let Some(captured) = captured
         && let Some(lease) = conversation_lease
     {
@@ -4109,7 +4099,7 @@ async fn session_turn(
             });
             let keep = crate::memory::generation::keep(window.recall, source);
             deferred.record = Some(PostReply {
-                key: journal_key,
+                key: journal_key.clone(),
                 granted,
                 access: journal_access,
                 publication: publication.take().map(asset::Publication::seal),
