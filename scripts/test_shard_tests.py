@@ -123,7 +123,7 @@ assert os.environ["CARGO_TARGET_TMPDIR"] == str(pathlib.Path.cwd() / "target/tmp
 assert pathlib.Path(os.environ["DEKOPON_TEST_ASSET_WASM"]).read_text() == "Wasm"
 assert pathlib.Path("examples/providers/gh-provider.wasm").stat().st_nlink == 1
 assert pathlib.Path(os.environ["DEKOPON_TEST_BROKERD"]).stat().st_nlink == 1
-assert ".test-shard-" in sys.argv[0]
+assert sys.argv == [str(pathlib.Path.cwd() / "target/debug/deps/test-binary")]
 subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
 {program}
 """, executable=True)
@@ -171,8 +171,10 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.package(f"print({self.harness_output()!r}, end='')")
         for path in (self.binary, self.worker, self.broker, "examples/providers/gh-provider.wasm"):
             (self.root / path).unlink()
+        (self.root / self.binary).parent.rmdir()
+        (self.root / self.worker).parent.rmdir()
         self.run_shard()
-        self.assertFalse((self.root / self.binary).exists())
+        self.assertTrue((self.root / self.binary).is_file())
         self.assertTrue((self.root / self.broker).is_file())
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
         self.assertIn("1 passed, 1 ignored, 0 measured, 1 nested harnesses",
@@ -184,6 +186,13 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("complete libtest roster", self.cli("verify", "--input", self.output, success=False).stderr)
         receipt.unlink()
         self.assertIn("receipt set differs", self.cli("verify", "--input", self.output, success=False).stderr)
+
+    def test_rejects_different_binary_at_original_cargo_path(self):
+        self.package("raise AssertionError('must not execute')")
+        self.write(self.binary, "stale local build")
+        self.assertIn("differs from the manifest", self.run_shard(success=False).stderr)
+        self.assertEqual((self.root / self.binary).read_text(), "stale local build")
+        self.assertFalse((self.output / "receipt-0.json").exists())
 
     def test_checksum_and_run_identity_fail_before_execution(self):
         self.package("raise AssertionError('must not execute')")

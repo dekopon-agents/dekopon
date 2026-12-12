@@ -407,10 +407,18 @@ def check_manifest(root, manifest):
             raise Error("invalid archive SHA-256 in manifest")
 
 
-def install_inputs(root, staging, records, test_paths):
-    # Rust embeds absolute workspace and companion-executable paths at compile time.
-    # Restore helpers there and retain their adjacent copies for current_exe()-based lookups.
-    for name in sorted(records.keys() - test_paths):
+def install_inputs(root, staging, records, target_dir):
+    # Restore the original Cargo paths for current_exe() and compiled-in helper paths.
+    # A fresh runner can move the verified build tree without copying it again.
+    profile_dir = target_dir + "/debug"
+    source_dir = workspace_path(staging, profile_dir)
+    destination_dir = workspace_path(root, profile_dir)
+    moved = source_dir.is_dir() and not destination_dir.exists()
+    if moved:
+        source_dir.rename(destination_dir)
+    for name in sorted(records):
+        if moved and name.startswith(profile_dir + "/"):
+            continue
         destination = workspace_path(root, name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         # Broker inputs must have a single link while the harness is running.
@@ -470,12 +478,12 @@ def stream_binary(command, cwd, env, stdout_file, stderr_file):
             return process.wait()
 
 
-def run_binary(root, staging, manifest, binary, logs, slot, show_output):
+def run_binary(root, manifest, binary, logs, slot, show_output):
     stdout = logs / f"{slot:03}.stdout.log"
     stderr = logs / f"{slot:03}.stderr.log"
-    executable = workspace_path(staging, binary["executable"])
+    executable = workspace_path(root, binary["executable"])
     cwd, env = test_environment(root, manifest, binary)
-    command = (executable, "--format", "pretty", "--color", "never")
+    command = (executable,)
     if show_output:
         command += ("--show-output",)
     print(f"Running {binary['id']} ({len(binary['cases'])} listed cases)", flush=True)
@@ -521,11 +529,11 @@ def run(root, args):
     with tempfile.TemporaryDirectory(prefix=".test-shard-", dir=target) as directory:
         staging = Path(directory)
         extract_archive(path, staging, records)
-        install_inputs(root, staging, records, {item["executable"] for item in binaries})
-        logs = output / f"shard-{args.index}-logs"
-        logs.mkdir()
-        results = [run_binary(root, staging, manifest, item, logs, slot, args.show_output)
-                   for slot, item in enumerate(binaries)]
+        install_inputs(root, staging, records, manifest["target_dir"])
+    logs = output / f"shard-{args.index}-logs"
+    logs.mkdir()
+    results = [run_binary(root, manifest, item, logs, slot, args.show_output)
+               for slot, item in enumerate(binaries)]
     profile.write_json(receipt, {"manifest_sha256": digest, "identity": manifest["identity"],
                                  "index": args.index, "results": results})
 
