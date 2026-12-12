@@ -31,7 +31,8 @@ def load_profiler():
 
 profile = load_profiler()
 Error = profile.ProfileError
-VERSION = 1
+VERSION = 2
+GATEWAY = "dekopon-gatewayd:test:gateway:crates/dekopon-gatewayd/tests/gateway.rs"
 IDENTITY_VARS = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
 BUFFER = 1024 * 1024
 PKG_FIELDS = ("name", "version", "description", "homepage", "repository", "license",
@@ -297,6 +298,42 @@ def list_binary(root, manifest, binary):
             for name, kind in sorted(all_cases.items())]
 
 
+def native_result(root, binary, artifacts, output):
+    executed = [row["executable"] for row in artifacts
+                if row["profile"]["test"] and row["executable"]]
+    if executed != [str(root / binary["executable"])] or not all(row["fresh"] for row in artifacts):
+        raise Error("Cargo did not reuse the original gateway test build")
+    outer, nested = profile.parse_harness(output, binary["cases"])
+    result = {"id": binary["id"], "exit_code": 0, "outer": outer, "nested": nested}
+    checked_results(binary, result)
+    return result
+
+
+def run_native(root, binary, fixtures):
+    # Keep the timing-sensitive gateway harness in Cargo's original build tree.
+    # Its results go in the authenticated manifest before any shards are released.
+    command = ("cargo", "test", "--workspace", "--all-features", "--locked",
+               "--test", "gateway", "--message-format=json-render-diagnostics")
+    print(" ".join(command), flush=True)
+    env = {**os.environ, **{key: str(root / name) for key, name in fixtures.items()}}
+    process = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE)
+    lines = iter(process.stdout.splitlines(keepends=True))
+    artifacts = []
+    for line in lines:
+        event = json.loads(line)
+        if event["reason"] == "compiler-artifact":
+            artifacts.append(event)
+        if event["reason"] == "build-finished" and event["success"]:
+            break
+    else:
+        raise Error("missing successful Cargo build before gateway execution")
+    output = b"".join(lines)
+    sys.stdout.buffer.write(output)
+    sys.stdout.buffer.flush()
+    process.check_returncode()
+    return native_result(root, binary, artifacts, output)
+
+
 def build(root, args):
     if in_actions() and args.messages:
         raise Error("workflows must build their own Cargo test executables")
@@ -338,7 +375,17 @@ def build(root, args):
         binary["cases"] = list_binary(root, manifest, binary)
 
     weights = profile.load_json(Path(__file__).with_name("shard-weights.json"))
-    groups = partition(binaries, args.count, weights)
+    assigned_to_builder = set()
+    if not manifest["partial"]:
+        if GATEWAY not in binaries:
+            raise Error("missing native gateway test target in the Cargo inventory")
+        gateway = binaries[GATEWAY]
+        path = gateway["executable"]
+        manifest["files"][path] = record(workspace_path(root, path))
+        manifest["builder"] = run_native(root, gateway, fixture_env)
+        file_matches(workspace_path(root, path), manifest["files"][path])
+        assigned_to_builder.add(GATEWAY)
+    groups = partition(binaries.keys() - assigned_to_builder, args.count, weights)
     shared = fixtures | loader_files(root, loader_dirs) | dynamic
     for index, assigned in enumerate(groups):
         paths = {binaries[key]["executable"] for key in assigned}
@@ -369,11 +416,22 @@ def check_manifest(root, manifest):
     shards = manifest["shards"]
     if not shards or any(not shard["binaries"] for shard in shards):
         raise Error("manifest contains an empty shard partition")
-    if Counter(key for shard in shards for key in shard["binaries"]) != Counter(binaries.keys()):
+    assigned = Counter(key for shard in shards for key in shard["binaries"])
+    inventory = {name for shard in shards for name in shard["files"]}
+    if manifest["partial"]:
+        if "builder" in manifest:
+            raise Error("a local subset cannot supply builder results")
+    else:
+        if GATEWAY not in binaries or "builder" not in manifest:
+            raise Error("missing native gateway test results")
+        checked_results(binaries[GATEWAY], manifest["builder"])
+        assigned[GATEWAY] += 1
+        inventory.add(binaries[GATEWAY]["executable"])
+    if assigned != Counter(binaries.keys()):
         raise Error("shards do not form a complete, unique binary partition")
     files = manifest["files"]
     paths = {binary["executable"] for binary in binaries.values()}
-    if len(paths) != len(binaries) or {name for shard in shards for name in shard["files"]} != files.keys():
+    if len(paths) != len(binaries) or inventory != files.keys():
         raise Error("manifest executable or file inventory is inconsistent")
     target_dir = safe_relative(manifest["target_dir"])
     if in_actions() and target_dir != PurePosixPath("target"):
@@ -566,6 +624,7 @@ def verify(root, args):
         raise Error("receipt set differs from the manifest shard partition")
     counts = Counter()
     children = {}
+    results = [manifest["builder"]] if "builder" in manifest else []
     for index, shard in enumerate(manifest["shards"]):
         receipt = profile.load_json(args.input / f"receipt-{index}.json")
         if (receipt["identity"] != manifest["identity"] or receipt["manifest_sha256"] != digest
@@ -573,13 +632,14 @@ def verify(root, args):
             raise Error(f"receipt does not match this manifest and shard: {index}")
         if [item["id"] for item in receipt["results"]] != shard["binaries"]:
             raise Error(f"receipt has a missing, extra or unassigned binary: {index}")
-        for result in receipt["results"]:
-            checked_results(manifest["binaries"][result["id"]], result)
-            counts.update({key: result["outer"][key] for key in profile.COUNTS})
-            counts["nested"] += len(result["nested"])
-            if result["nested"]:
-                children[result["id"]] = sorted(case["name"] for scope in result["nested"]
-                                                 for case in scope["cases"])
+        results.extend(receipt["results"])
+    for result in results:
+        checked_results(manifest["binaries"][result["id"]], result)
+        counts.update({key: result["outer"][key] for key in profile.COUNTS})
+        counts["nested"] += len(result["nested"])
+        if result["nested"]:
+            children[result["id"]] = sorted(case["name"] for scope in result["nested"]
+                                             for case in scope["cases"])
     if in_actions():
         if counts["nested"] != sum(map(len, LINUX_CHILDREN.values())):
             raise Error("nested harness count differs from the Linux workspace")

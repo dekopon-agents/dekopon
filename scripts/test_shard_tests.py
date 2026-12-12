@@ -24,6 +24,22 @@ CASES = [{"name": "count", "kind": "test", "ignored": False},
 
 
 class PartitionTests(unittest.TestCase):
+    def test_native_execution_requires_original_fresh_executable_and_unfiltered_results(self):
+        root = Path("/workspace")
+        binary = {"id": shard.GATEWAY, "cases": CASES, "executable": "target/gateway"}
+        artifact = {"reason": "compiler-artifact", "profile": {"test": True},
+                    "fresh": True, "executable": str(root / binary["executable"])}
+        output = ("running 2 tests\ntest count ... ok\ntest ignored ... ignored\n"
+                  + SUMMARY.format(status="ok", passed=1, failed=0, ignored=1, filtered=0)).encode()
+        result = shard.native_result(root, binary, [artifact], output)
+        self.assertEqual(result["outer"]["passed"], 1)
+        for artifacts in [[], [artifact, artifact], [dict(artifact, fresh=False)],
+                          [dict(artifact, executable="/different")]]:
+            with self.assertRaises(shard.Error):
+                shard.native_result(root, binary, artifacts, output)
+        with self.assertRaises(shard.Error):
+            shard.native_result(root, binary, [artifact], output.replace(b"0 filtered", b"1 filtered"))
+
     def test_nested_census_rejects_omission_transfer_and_duplicate(self):
         observed = {key: list(names) for key, names in shard.LINUX_CHILDREN.items()}
         shard.check_children(observed)
@@ -135,7 +151,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.manifest = {"version": shard.VERSION, "identity": {"revision": "a" * 40, "run_id": None,
                                                                 "run_attempt": None},
                          "checkout": str(self.root), "venue": self.venue(),
-                         "selection": list(shard.profile.SELECTION), "partial": False, "target_dir": "target",
+                         "selection": list(shard.profile.SELECTION), "partial": True, "target_dir": "target",
                          "rust_lib": "/fake/rustlib", "loader_dirs": [], "fixture_env": FIXTURES,
                          "package_env": {"crate": {"CARGO_PKG_VERSION_MAJOR": "1"}}, "files": files,
                          "binaries": {self.key: {"id": self.key, "kind": "test", "package": "crate",
@@ -186,6 +202,31 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertIn("complete libtest roster", self.cli("verify", "--input", self.output, success=False).stderr)
         receipt.unlink()
         self.assertIn("receipt set differs", self.cli("verify", "--input", self.output, success=False).stderr)
+
+    def test_builder_and_remote_rosters_are_disjoint_and_both_count(self):
+        self.package(f"print({self.harness_output()!r}, end='')")
+        manifest = self.manifest
+        manifest["partial"] = False
+        path = "target/debug/deps/gateway-test"
+        manifest["files"][path] = manifest["files"][self.binary]
+        binary = dict(manifest["binaries"][self.key], id=shard.GATEWAY, executable=path)
+        manifest["binaries"][shard.GATEWAY] = binary
+        outer, nested = shard.profile.parse_harness(self.harness_output().encode(), CASES)
+        manifest["builder"] = {"id": shard.GATEWAY, "exit_code": 0, "outer": outer, "nested": nested}
+        (self.bundle / "manifest.json").write_text(json.dumps(manifest))
+        self.run_shard()
+        shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
+        self.assertIn("2 passed, 2 ignored, 0 measured, 2 nested harnesses",
+                      self.cli("verify", "--input", self.output).stdout)
+        manifest["shards"][0]["binaries"].append(shard.GATEWAY)
+        for reason in ("unique binary partition", "unsuccessful", "missing native gateway"):
+            (self.output / "manifest.json").write_text(json.dumps(manifest))
+            self.assertIn(reason, self.cli("verify", "--input", self.output, success=False).stderr)
+            if reason == "unique binary partition":
+                manifest["shards"][0]["binaries"].pop()
+                manifest["builder"]["exit_code"] = 101
+            elif reason == "unsuccessful":
+                del manifest["builder"]
 
     def test_rejects_different_binary_at_original_cargo_path(self):
         self.package("raise AssertionError('must not execute')")
