@@ -24,6 +24,26 @@ def summary(passed=0, failed=0, ignored=0, filtered=0):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_parent_child_write_interleavings(self):
+        from itertools import combinations
+
+        parent = ["test other ... ", "ok", "\n"]
+        child = ["\nrunning 1 test\n", "test child ... ", "ok", "\n",
+                 "\n" + summary(passed=1, filtered=1)]
+        count = len(parent) + len(child)
+        cases = [case("child"), case("other")]
+        for positions in combinations(range(count), len(parent)):
+            a, b = iter(parent), iter(child)
+            writes = "".join(next(a if i in positions else b) for i in range(count))
+            output = "running 2 tests\n" + writes + "test child ... ok\n" + summary(passed=2)
+            with self.subTest(positions=positions, writes=writes):
+                outer, children = profile.parse_harness(output.encode(), cases)
+                self.assertEqual(outer["passed"], 2)
+                self.assertEqual(children[0]["cases"], [{"name": "child", "status": "passed"}])
+                for damaged in ["FAILED", ""]:
+                    with self.assertRaises(profile.ProfileError):
+                        profile.parse_harness(output.replace("ok", damaged, 1).encode(), cases)
+
     def test_ci_1216_keeps_86_top_level_results_separate_from_eight_children(self):
         passed = [
             217, 3, 4, 20, 89, 1, 1, 59, 3, 5, 1, 1, 1, 1, 98, 1, 1, 1, 3, 5, 49, 10,
