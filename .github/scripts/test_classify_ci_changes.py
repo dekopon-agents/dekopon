@@ -11,6 +11,17 @@ class ClassifyCiChangesTests(unittest.TestCase):
         expected = {category: category in selected for category in CATEGORIES}
         self.assertEqual(result, expected)
 
+    def test_workspace_runner_changes_select_the_whole_workflow(self) -> None:
+        for path in (
+            "scripts/profile-tests.py",
+            "scripts/test_profile_tests.py",
+            "scripts/shard-tests.py",
+            "scripts/shard-weights.json",
+            "scripts/test_shard_tests.py",
+        ):
+            with self.subTest(path=path):
+                self.assert_selected([path], *CATEGORIES)
+
     def test_catalog_fixture_family_selects_its_real_readers(self) -> None:
         self.assert_selected(["examples/catalog/dekopon.yaml"], "run_rust", "run_otel")
         for path in (

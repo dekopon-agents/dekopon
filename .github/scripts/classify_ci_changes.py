@@ -24,6 +24,11 @@ CATEGORIES = (
 )
 
 FULL_CI_INPUTS = {
+    "scripts/profile-tests.py",
+    "scripts/test_profile_tests.py",
+    "scripts/shard-tests.py",
+    "scripts/shard-weights.json",
+    "scripts/test_shard_tests.py",
     ".github/dependabot.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/cache-warm.yml",
