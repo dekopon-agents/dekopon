@@ -298,6 +298,16 @@ def parse_harness(output, cases, selected_name=None, marks=()):
         start_offset = offset
         offset += len(raw)
         line = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        # A broker subprocess can write a JSON event between libtest's status
+        # and newline. Only split a complete event after a complete outcome.
+        if line.startswith("test ") and (at := line.find('{"timestamp":')) > 0:
+            if CASE_RESULT.fullmatch(line[:at]):
+                try:
+                    event = json.loads(line[at:])
+                except json.JSONDecodeError as error:
+                    raise ProfileError(f"malformed log after case at stdout line {number}") from error
+                if {"timestamp", "level", "message", "target"} <= event.keys():
+                    line = line[:at]
         depth = len(open_scopes)
         if depth == 2 and (splice := SPLICED_CASE.fullmatch(line)):
             if depth in partial:

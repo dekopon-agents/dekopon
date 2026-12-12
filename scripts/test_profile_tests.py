@@ -80,6 +80,17 @@ class HarnessTests(unittest.TestCase):
         with self.assertRaisesRegex(profile.ProfileError, "ambiguous"):
             profile.parse_harness(output, [case("one")])
 
+    def test_broker_log_can_follow_a_complete_case_before_its_newline(self):
+        log = '{"timestamp":"2026-12-12T10:20:22Z","level":"INFO","message":"loaded","target":"broker"}'
+        output = "running 1 test\ntest one ... ok" + log + "\n\n" + summary(passed=1)
+        outer, children = profile.parse_harness(output.encode(), [case("one")])
+        self.assertEqual(outer["cases"], [{"name": "one", "status": "passed"}])
+        self.assertEqual(children, [])
+        for damaged in [output.replace("ok{", "{"), output.replace("ok{", "FAILED{"),
+                        output.replace(log, log[:-1]), output.replace(log, log + "test one ... ok")]:
+            with self.subTest(damaged=damaged), self.assertRaises(profile.ProfileError):
+                profile.parse_harness(damaged.encode(), [case("one")])
+
     def test_rejects_duplicate_unrelated_names_even_with_matching_summary(self):
         output = "running 2 tests\ntest one ... ok\ntest one ... ok\n" + summary(passed=2)
         with self.assertRaisesRegex(profile.ProfileError, "all expected cases"):
