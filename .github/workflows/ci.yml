@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          schedule=(w4)
+          schedule=(w4 w2 w1 w3 c4 c3 c1 c2 c2 c1 c3 c4 w3 w1 w2 w4)
           arm=${schedule[GITHUB_RUN_ATTEMPT-1]}
           printf 'shards=%s\ncache=%s\n' "${arm:1}" "${arm:0:1}" | tee -a "$GITHUB_OUTPUT"
       - name: Check out source and history
@@ -347,7 +347,6 @@ jobs:
           test "$remaining" -gt 0
           timeout "$remaining" python3 scripts/shard-tests.py run --index "$INDEX" --input "$RUNNER_TEMP/suite" --output "$RUNNER_TEMP/receipts"
       - name: Upload receipt-${{ matrix.index }}
-        if: ${{ matrix.index != 3 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-${{ github.run_id }}-${{ github.run_attempt }}-receipt-${{ matrix.index }}
