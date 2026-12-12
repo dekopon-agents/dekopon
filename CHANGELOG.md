@@ -7,6 +7,26 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.120.0] - 2026-12-12
+
+### Added
+
+- A direct workspace write at the end of a shell pipeline preserves the old file if any producer fails, with or without pipefail.
+
+### Changed
+
+- Console progress and command diagnostics reflect the result of publishing a held workspace write.
+
+### Fixed
+
+- Slack group DMs and invited or followed private threads again share retained journal history across grant changes. New commands still require the current sender’s permissions.
+
+## [dekopon-chart-0.99.9] - 2026-12-12
+
+### Changed
+
+- Chart 0.99.9 targets core v0.120.0 and renders the `v0.120.0` image tag.
+
 ## [0.119.1] - 2026-12-11
 
 ### Changed
