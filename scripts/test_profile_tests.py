@@ -205,14 +205,15 @@ class TimingTests(unittest.TestCase):
         self.assertIn("| demo | 8.5000 | 8.0000–9.0000 | 2/5 |", markdown)
         self.assertEqual(len(report["runs"]), 5)
 
-    def test_serial_failure_retains_case_rows_without_timing_samples(self):
+    def test_serial_failure_retains_timings_only_for_passing_cases(self):
         binary = {"id": "demo", "cases": [case("slow"), case("failed"), case("ignored", ignored=True)]}
         job = {"case": None, "exit_code": 101, "stdout_receipts": "sample.json",
                "outer": {"cases": [{"name": "slow", "status": "passed", "observed_s": 10},
                                    {"name": "failed", "status": "failed", "observed_s": 0.01}]}}
         report = {"kind": "attribute", "status": "incomplete", "errors": [], "binaries": [binary],
                   "runs": [{"binaries": [{"id": "demo", "jobs": [job]}]}]}
-        self.assertEqual(profile.timing_rows(report), [("demo", "failed", None, 0), ("demo", "slow", None, 0)])
+        self.assertEqual(profile.timing_rows(report),
+                         [("demo", "slow", profile.elapsed_stats([10]), 1), ("demo", "failed", None, 0)])
 
 
 class ComparisonTests(unittest.TestCase):

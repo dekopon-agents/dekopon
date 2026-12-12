@@ -564,14 +564,14 @@ def timing_rows(report):
             if "error" in binary:
                 continue
             for job in binary["jobs"]:
-                if job["exit_code"] or "error" in job:
+                if "error" in job:
                     continue
                 if "stdout_receipts" in job:
                     for case in job.get("outer", {}).get("cases", []):
                         if case["status"] in {"passed", "measured"} and case.get("observed_s") is not None:
                             key = (binary["id"], case["name"])
                             by_test[key].append(case["observed_s"])
-                else:
+                elif not job["exit_code"]:
                     by_test[binary["id"], job["case"]].append(job["wall_s"])
     return sorted(
         ((binary_id, name, elapsed_stats(samples) if samples else None, len(samples))
