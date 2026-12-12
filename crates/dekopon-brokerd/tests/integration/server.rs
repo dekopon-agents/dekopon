@@ -2844,6 +2844,23 @@ async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: Fra
     }
 }
 
+async fn seed_workspace_write(client: &BrokerClient, claim: &Attestation) {
+    let seeded = client
+        .invoke(
+            Some(claim.clone()),
+            InvocationRequest {
+                capability: workspace_component::CAPABILITY.parse().unwrap(),
+                input: json!({"text": "old"}),
+                ..request("seed-held-workspace")
+            },
+            Default::default(),
+            async |_| panic!("workspace writer does not upcall"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded.result.outcome, InvocationOutcome::Succeeded);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
     use dekopon_capability::{
@@ -2959,6 +2976,13 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
     abandon_workspace_write(&socket, &claim, limits.frame).await;
     assert!(published(&root).is_empty());
     let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
+    seed_workspace_write(&client, &claim).await;
+    let paths = published(&root);
+    let [path] = paths.as_slice() else {
+        panic!("expected one seeded workspace file, found {paths:?}");
+    };
+    let old = fs::read(path).unwrap();
+    assert_eq!(old, br#"{"text":"old"}"#);
     let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
     let run = |script: &'static str| {
         let leg = Arc::clone(&leg);
@@ -2968,20 +2992,22 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
         })
     };
 
-    let failed = run("{ echo first; exit 7; } | put; echo ${PIPESTATUS[@]}")
-        .await
-        .unwrap();
+    let failed =
+        run("set -o pipefail; : | { echo first; exit 7; } | put; echo ${PIPESTATUS[@]} $?")
+            .await
+            .unwrap();
     assert_eq!(
         failed.output,
-        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n7 0")
+        format!("{CAPABILITY}: write discarded: an earlier stage of the pipeline failed\n0 7 0 7")
     );
-    assert!(published(&root).is_empty());
+    assert_eq!(fs::read(path).unwrap(), old);
 
     let succeeded = run("echo first | put; echo ${PIPESTATUS[@]}")
         .await
         .unwrap();
     assert_eq!(succeeded.output, "0 0");
-    assert_eq!(published(&root).len(), 1);
+    assert_eq!(published(&root), paths);
+    assert_eq!(fs::read(path).unwrap(), br#"{"text":"new"}"#);
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
