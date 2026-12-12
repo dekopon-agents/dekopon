@@ -5,6 +5,7 @@ pub const CAPABILITY: &str = "ws-probe.put";
 pub const WORD: &str = "put";
 pub const PATH: &str = "out";
 pub const RUN_TEXT: &str = "new";
+pub const MEMORY_BYTES: usize = 4 * 65_536;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
@@ -52,7 +53,7 @@ pub fn wat() -> String {
         (export "stage" (func (param "path" string) (param "start" $stage-from) (result (result (own $staged-file) (error $storage-error)))))
     ))
     (core module $libc
-        (memory (export "memory") 4)
+        (memory (export "memory") {memory_pages})
         (global $next (mut i32) (i32.const 65536))
         (func (export "realloc") (param i32 i32 i32 i32) (result i32)
             (local $at i32)
@@ -70,7 +71,7 @@ pub fn wat() -> String {
     (core func $write (canon lower (func $ws "[method]staged-file.write-at") (memory $memory) (realloc $realloc)))
     (core func $commit (canon lower (func $ws "[method]staged-file.commit") (memory $memory) (realloc $realloc)))
     (core module $guest
-        (import "libc" "memory" (memory 4))
+        (import "libc" "memory" (memory {memory_pages}))
         (import "host" "stage" (func $stage (param i32 i32 i32 i32)))
         (import "host" "write" (func $write (param i32 i64 i32 i32 i32)))
         (import "host" "commit" (func $commit (param i32 i32)))
@@ -94,6 +95,9 @@ pub fn wat() -> String {
             i32.const 2112 i32.load8_u if i32.const 4 call $failed return end
             i32.const 2056 i32.load i32.const 2176 call $commit
             i32.const 2176 i32.load8_u if i32.const 5 call $failed return end
+            ;; Leave a second resource uncommitted so the host must clean it up.
+            i32.const 1024 i32.const {path_len} i32.const 0 i32.const 2240 call $stage
+            i32.const 2240 i32.load8_u if i32.const 6 call $failed return end
             i32.const 16 i32.const 0 i32.store8
             i32.const 16))
     (core instance $guest (instantiate $guest
@@ -111,5 +115,6 @@ pub fn wat() -> String {
         path_len = PATH.len(),
         proposal = hex(proposal.as_bytes()),
         proposal_len = proposal.len(),
+        memory_pages = MEMORY_BYTES / 65_536,
     )
 }

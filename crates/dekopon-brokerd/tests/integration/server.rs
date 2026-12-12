@@ -2786,6 +2786,64 @@ fn published(root: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
+async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: FrameLimits) {
+    use dekopon_broker_protocol::{RunOutcome, StreamDescriptors};
+    use std::os::fd::AsFd as _;
+
+    for invalid_frame in [false, true] {
+        let mut stream = DescriptorStream::new(UnixStream::connect(socket).await.unwrap());
+        let (stdout, _read) = UnixStream::pair().unwrap();
+        let invocation: InvocationId = format!("abandon-held-{invalid_frame}").parse().unwrap();
+        let request = RequestEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            request: BrokerRequest::Run {
+                attestation: Some(claim.clone().bound_to(invocation.clone())),
+                trace_parent: TRACE_PARENT.parse().unwrap(),
+                invocation,
+                word: workspace_component::WORD.to_owned(),
+                argv: Vec::new(),
+                assets: Vec::new(),
+                sends_remaining: 0,
+                streams: StreamDescriptors { stdin: false },
+                hold_commit: true,
+            },
+        };
+        stream
+            .write_frame(&request, &[stdout.as_fd()], limits)
+            .await
+            .unwrap();
+        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
+        assert!(descriptors.is_empty());
+        assert!(
+            matches!(
+                reply.response,
+                BrokerResponse::Ran {
+                    outcome: RunOutcome::Held { .. }
+                }
+            ),
+            "{reply:?}"
+        );
+        if invalid_frame {
+            stream
+                .write_frame(&RequestEnvelope::capabilities(None), &[], limits)
+                .await
+                .unwrap();
+        } else {
+            stream.shutdown().await.unwrap();
+        }
+        let (reply, descriptors) = stream.read_frame::<ResponseEnvelope>(limits).await.unwrap();
+        assert!(descriptors.is_empty());
+        let BrokerResponse::Ran {
+            outcome: RunOutcome::Invoked { result, .. },
+        } = reply.response
+        else {
+            panic!("expected a failed invocation, received {reply:?}");
+        };
+        assert_eq!(result.outcome, InvocationOutcome::Failed);
+        assert_eq!(result.error.as_deref(), Some("peer-disconnected"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workspace_write_ending_a_pipeline_commits_only_after_its_producers_succeed() {
     use dekopon_capability::{
@@ -2898,6 +2956,8 @@ when {{ context.via == "caller" && context.agent == "chat-agent" }};
             delivery: None,
         },
     );
+    abandon_workspace_write(&socket, &claim, limits.frame).await;
+    assert!(published(&root).is_empty());
     let client = BrokerClient::new(&socket, uid, limits.frame).unwrap();
     let leg = Arc::new(BrokerLeg::connect(client, Some(claim)).await.unwrap());
     let run = |script: &'static str| {

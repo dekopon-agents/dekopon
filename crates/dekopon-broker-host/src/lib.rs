@@ -589,6 +589,43 @@ struct StoreState {
     instantiations: u64,
 }
 
+struct InvocationFinalization {
+    limits: memory::MemoryLimiter,
+    storage: storage::StorageState,
+    assets: asset::AssetOutputs,
+    http_calls: Vec<HttpCallEvidence>,
+}
+
+impl StoreState {
+    fn finish_guest(self, derivable: Option<derivation::Derivable>) -> Box<InvocationFinalization> {
+        let Self {
+            mut assets,
+            mut limits,
+            http,
+            storage,
+            stdio,
+            table,
+            ..
+        } = self;
+        // Workspace commits have moved to the session, leaving unfinished stages in the table.
+        drop(table);
+        limits.release_memory();
+        let mut outputs = assets.finish();
+        if let Some(derivable) = derivable
+            && derivable.retained().is_none()
+            && let Some(stdout) = stdio.stdout_trace.complete()
+        {
+            derivable.mark_output(&mut outputs, stdout);
+        }
+        Box::new(InvocationFinalization {
+            limits,
+            storage,
+            assets: outputs,
+            http_calls: http.into_evidence(),
+        })
+    }
+}
+
 impl bindings::dekopon::http1_1_0::client::Host for StoreState {
     async fn stream(
         &mut self,
@@ -1375,15 +1412,20 @@ impl BrokerWasmProvider {
         let mut commit = executed.is_ok();
         let clock = store.data().stdio.clock.clone();
         record_store_outcome(&mut store, initial_fuel);
-        let mut data = Box::new(store.into_data());
+        let mut data = store.into_data().finish_guest(derivable.filter(|_| commit));
         if commit
             && let Some(hold) = hold
             && data.storage.holds_commits()
         {
             match hold.wait(clock.remaining(operation_timeout, started)).await {
                 storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Commit) => {}
-                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard)
-                | storage::Settled::Gone => commit = false,
+                storage::Settled::Write(dekopon_broker_protocol::HeldWrite::Discard) => {
+                    commit = false;
+                }
+                storage::Settled::Gone => {
+                    commit = false;
+                    executed = Err(BrokerHostError::PeerDisconnected);
+                }
                 storage::Settled::Expired => {
                     commit = false;
                     executed = Err(BrokerHostError::Timeout {
@@ -1408,25 +1450,16 @@ impl BrokerWasmProvider {
             Err(_) => "host-error",
         });
         let storage = data.storage.take_evidence();
-        let http_calls = data.http.into_evidence();
+        let http_calls = data.http_calls;
         match executed {
-            Ok(_) => {
-                let mut assets = data.assets.finish();
-                if let Some(derivable) = derivable
-                    && derivable.retained().is_none()
-                    && let Some(stdout) = data.stdio.stdout_trace.complete()
-                {
-                    derivable.mark_output(&mut assets, stdout);
-                }
-                Ok(BrokerInvocationOutput {
-                    provider: self.manifest.id.clone(),
-                    capability: capability.clone(),
-                    stderr,
-                    assets,
-                    http_calls,
-                    storage,
-                })
-            }
+            Ok(_) => Ok(BrokerInvocationOutput {
+                provider: self.manifest.id.clone(),
+                capability: capability.clone(),
+                stderr,
+                assets: data.assets,
+                http_calls,
+                storage,
+            }),
             Err(error) => Err(BrokerInvocationFailure {
                 error: Box::new(error),
                 http_calls,

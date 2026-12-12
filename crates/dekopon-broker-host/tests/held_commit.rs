@@ -8,8 +8,8 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dekopon_broker_host::{
-    BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerInvocationOutput,
-    BrokerProviderRegistry, CommitHold, asset::AssetInputs,
+    BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerInvocationFailure,
+    BrokerInvocationOutput, BrokerProviderRegistry, CommitHold, asset::AssetInputs,
 };
 use dekopon_broker_protocol::HeldWrite;
 use dekopon_capability::{
@@ -26,7 +26,7 @@ use tokio::sync::oneshot;
 #[path = "fixture/workspace_component.rs"]
 mod workspace_component;
 
-use workspace_component::{CAPABILITY, PATH, PROVIDER};
+use workspace_component::{CAPABILITY, MEMORY_BYTES, PATH, PROVIDER};
 
 struct Host {
     _directory: tempfile::TempDir,
@@ -48,10 +48,17 @@ impl Host {
             StorageLimits::default(),
         )
         .unwrap();
-        let registry = BrokerProviderRegistry::load_with_storage(
+        let registry = BrokerProviderRegistry::load_with_options(
             [component.path()],
-            BrokerHostLimits::default(),
+            BrokerHostLimits {
+                max_memory_bytes: MEMORY_BYTES,
+                ..BrokerHostLimits::default()
+            },
             Some(storage.clone()),
+            &BrokerHostOptions {
+                max_total_memory_bytes: Some(MEMORY_BYTES),
+                ..BrokerHostOptions::default()
+            },
         )
         .await
         .unwrap();
@@ -189,6 +196,27 @@ async fn a_held_write_publishes_on_commit_and_not_before() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_commit_releases_guest_memory_and_uncommitted_files() {
+    let host = Host::new().await;
+    let (hold, signal, write) = hold();
+    let (consumer, (files, producer)) =
+        tokio::join!(host.put("consumer", 30_000, Some(hold)), async {
+            signal.await.unwrap();
+            let files = host.workspace().pool().usage().files;
+            let producer = host.put("producer", 30_000, None).await;
+            write.send(HeldWrite::Discard).unwrap();
+            (files, producer)
+        });
+    assert_eq!(
+        files, 1,
+        "only the file committed by the guest stays staged"
+    );
+    producer.expect("a producer can use all the Wasm memory while the consumer waits");
+    consumer.unwrap();
+    assert_eq!(host.read(), written("producer"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
     let host = Host::new().await;
     host.put("old", 30_000, None).await.unwrap();
@@ -202,7 +230,14 @@ async fn a_discarded_or_abandoned_hold_keeps_the_old_file() {
                 drop(write);
             }
         });
-        assert_eq!(put.unwrap().storage.map(|evidence| evidence.syncs), Some(0));
+        let storage = if discard {
+            put.unwrap().storage
+        } else {
+            let failure = put.unwrap_err();
+            assert!(matches!(*failure.error, BrokerHostError::PeerDisconnected));
+            failure.storage
+        };
+        assert_eq!(storage.map(|evidence| evidence.syncs), Some(0));
         assert_eq!(host.read(), written("old"), "discard: {discard}");
     }
 }

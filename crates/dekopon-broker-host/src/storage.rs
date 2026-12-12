@@ -47,13 +47,24 @@ pub(crate) enum Settled {
 
 impl CommitHold {
     pub(crate) async fn wait(self, remaining: Duration) -> Settled {
+        if remaining.is_zero() {
+            return Settled::Expired;
+        }
+        let deadline = tokio::time::Instant::now().checked_add(remaining);
         if self.held.send(()).is_err() {
             return Settled::Gone;
         }
-        match tokio::time::timeout(remaining, self.write).await {
-            Ok(Ok(write)) => Settled::Write(write),
-            Ok(Err(_)) => Settled::Gone,
-            Err(_) => Settled::Expired,
+        let decision = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, self.write).await {
+                // A ready write wins Tokio's timeout race even when the deadline already passed.
+                Ok(decision) if tokio::time::Instant::now() < deadline => decision,
+                Ok(_) | Err(_) => return Settled::Expired,
+            },
+            None => self.write.await,
+        };
+        match decision {
+            Ok(write) => Settled::Write(write),
+            Err(_) => Settled::Gone,
         }
     }
 }
@@ -1213,12 +1224,32 @@ mod workspace_tests {
     use dekopon_storage_host::{ContinuityPolicy, StorageGrantRequest, StorageHost, StorageLimits};
     use wasmtime::component::Resource;
 
-    use super::{StorageState, Transaction, jsonl, ws};
+    use super::{CommitHold, Settled, StorageState, Transaction, jsonl, ws};
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,
     };
     use ws::{Host as _, HostStagedFile as _};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_commit_loses_to_an_elapsed_hold_deadline() {
+        use dekopon_broker_protocol::HeldWrite;
+        use tokio::sync::oneshot;
+
+        let (held, signal) = oneshot::channel();
+        let (send, write) = oneshot::channel();
+        let remaining = Duration::from_secs(1);
+        let settlement = CommitHold { held, write }.wait(remaining);
+        tokio::pin!(settlement);
+        tokio::select! {
+            biased;
+            _ = &mut settlement => panic!("the hold settled without a decision"),
+            signal = signal => signal.unwrap(),
+        }
+        tokio::time::advance(remaining).await;
+        send.send(HeldWrite::Commit).unwrap();
+        assert!(matches!(settlement.await, Settled::Expired));
+    }
 
     struct Fixture {
         _directory: tempfile::TempDir,
