@@ -23181,6 +23181,76 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
 }
 
 #[tokio::test]
+async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
+    const FLAGGED: &str =
+        "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
+    const DECLINED: &str =
+        "Stopped: the model provider declined this request. Anything I already did was not undone.";
+    for (status, body, expected) in [
+        (
+            400,
+            json!({"error":{"code":"content_filter","message":"blocked"}}),
+            DECLINED,
+        ),
+        (400, json!({"error":{"message":FLAGGED}}), DECLINED),
+        (
+            403,
+            json!({"error":{"message":format!("{FLAGGED}. Please revise your prompt.")}}),
+            DECLINED,
+        ),
+        (
+            400,
+            json!({"error":{"message":format!("Unknown parameter: {FLAGGED}")}}),
+            FAILURE_REPLY,
+        ),
+        (
+            200,
+            json!({"choices":[{"message":{"role":"assistant","content":FLAGGED},"finish_reason":"stop"}]}),
+            FLAGGED,
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let response = serde_json::to_vec(&body).unwrap();
+        let http = spawn_raw_http_mock(move |_| (status, "application/json", response.clone()));
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("{}/v1", http.base), "stream": false, "timeoutMs": 10_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            route(model),
+            message(FLAGGED),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), [expected], "{body}");
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/v1/chat/completions");
+        if let Some(diagnostic) = body["error"]["message"].as_str() {
+            assert!(
+                capture.records().iter().any(|record| {
+                    record.field("event") == Some("gateway_session_failed")
+                        && record
+                            .field("error")
+                            .is_some_and(|error| error.ends_with(diagnostic))
+                }),
+                "{}",
+                capture.text()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_model_deadline_failure_reports_deadline_exceeded() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();

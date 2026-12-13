@@ -28,8 +28,8 @@ use crate::{
         text::{RenderState, TemplateField},
     },
     session::{
-        FAILURE_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY, MODEL_RATE_LIMITED_REPLY,
-        STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
+        FAILURE_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
+        MODEL_RATE_LIMITED_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
     },
     transport::{
         CancelButton, CancelPress, ChatDriver, InboundReaction, LivenessTarget, MessageRef,
@@ -3096,7 +3096,7 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
 }
 
 #[test]
-fn a_model_stop_names_rate_limits_and_credential_failures_and_templates_the_rest() {
+fn a_model_stop_uses_the_failure_template_only_for_causes_without_a_fixed_reply() {
     let overrides = TemplateOverrides {
         failed: Some("Custom failure.".to_owned()),
         ..TemplateOverrides::default()
@@ -3105,6 +3105,7 @@ fn a_model_stop_names_rate_limits_and_credential_failures_and_templates_the_rest
     let lines: Vec<(InferenceErrorKind, &str)> = [
         InferenceErrorKind::InvalidRequest,
         InferenceErrorKind::Provider,
+        InferenceErrorKind::Declined,
         InferenceErrorKind::Transport,
         InferenceErrorKind::Protocol,
         InferenceErrorKind::Attachment,
@@ -3122,6 +3123,7 @@ fn a_model_stop_names_rate_limits_and_credential_failures_and_templates_the_rest
         vec![
             (InferenceErrorKind::InvalidRequest, "Custom failure."),
             (InferenceErrorKind::Provider, "Custom failure."),
+            (InferenceErrorKind::Declined, MODEL_DECLINED_REPLY),
             (InferenceErrorKind::Transport, "Custom failure."),
             (InferenceErrorKind::Protocol, "Custom failure."),
             (InferenceErrorKind::Attachment, "Custom failure."),

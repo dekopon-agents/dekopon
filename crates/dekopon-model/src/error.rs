@@ -45,6 +45,7 @@ pub enum InferenceError {
 pub enum InferenceErrorKind {
     InvalidRequest,
     Provider,
+    Declined,
     Transport,
     Protocol,
     Attachment,
@@ -60,6 +61,7 @@ impl InferenceErrorKind {
         match self {
             Self::InvalidRequest => "invalid-request",
             Self::Provider => "provider",
+            Self::Declined => "declined",
             Self::Transport => "transport",
             Self::Protocol => "protocol",
             Self::Attachment => "attachment",
@@ -73,9 +75,16 @@ impl InferenceErrorKind {
 }
 
 impl InferenceError {
-    pub const fn kind(&self) -> InferenceErrorKind {
+    pub fn kind(&self) -> InferenceErrorKind {
         match self {
             Self::InvalidRequest(_) => InferenceErrorKind::InvalidRequest,
+            Self::Provider(failure)
+            | Self::Authentication(AuthError::Provider(failure))
+            | Self::RateLimited(RateLimitError(failure))
+                if failure.declined() =>
+            {
+                InferenceErrorKind::Declined
+            }
             Self::Provider(_) => InferenceErrorKind::Provider,
             Self::Transport(_) => InferenceErrorKind::Transport,
             Self::Protocol(_) => InferenceErrorKind::Protocol,
@@ -135,6 +144,16 @@ impl std::fmt::Display for ProviderFailure {
 }
 
 impl ProviderFailure {
+    fn declined(&self) -> bool {
+        const FLAGGED: &str =
+            "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
+        self.code.as_deref() == Some("content_filter")
+            || self
+                .diagnostic
+                .strip_prefix(FLAGGED)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+
     pub fn new(status: u16, diagnostic: &str) -> Self {
         Self {
             phase: FailurePhase::ReadingBody,
