@@ -240,6 +240,36 @@ async fn a_stream_failure_after_observed_text_ends_the_call() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses() {
+    for status in [429, 503] {
+        let server = MockServer::start(vec![
+            MockResponse::failure(
+                status,
+                json!({"error":{"code":"content_filter","message":"blocked"}}),
+            )
+            .header("x-request-id", "filtered"),
+            MockResponse::sse(ANSWER),
+        ]);
+        let mut call = ModelCall::default();
+        let error = call
+            .run(&compatible(&server), &control(30), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), crate::error::InferenceErrorKind::Declined);
+        assert_eq!(server.connections(), 1);
+        assert_eq!(call.trace.field("http.status"), Some(status.to_string()));
+        assert_eq!(
+            call.trace.field("provider.code").as_deref(),
+            Some("\"content_filter\"")
+        );
+        assert_eq!(
+            call.trace.field("provider.request_id").as_deref(),
+            Some("\"filtered\"")
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_permanent_status_stops_retries_even_if_its_body_breaks() {
     for status in [400, 401, 402] {
         for response in [failure(status), failure(status).interrupted_at(1)] {

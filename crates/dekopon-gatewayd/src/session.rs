@@ -96,6 +96,8 @@ pub(crate) const WALL_CLOCK_REPLY: &str =
 pub(crate) const MODEL_DEADLINE_REPLY: &str =
     "Stopped: the model took too long to answer. Anything I already did was not undone.";
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. Try again in a few minutes. Anything I already did was not undone.";
+pub(crate) const MODEL_DECLINED_REPLY: &str =
+    "Stopped: the model provider declined this request. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str =
     "Stopped: the model came back with nothing. Anything I already did was not undone.";
