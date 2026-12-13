@@ -258,6 +258,35 @@ fn settling_under_the_estimate_frees_the_difference() {
 }
 
 #[test]
+fn credit_refills_at_each_rate_only_while_it_is_active_even_during_restore() {
+    let mut budget = budget(&[specs()[3]]);
+    budget.begin_restore();
+    budget.charge(at(0), Tokens(80));
+    let change = at(15 * MINUTE);
+    budget.reload_limits(
+        change,
+        &[MeterSpec::Credit {
+            capacity: Tokens(60),
+            refill: Tokens(20),
+            per: hours(1),
+            initial: Tokens(60),
+        }],
+    );
+    assert_eq!(budget.statuses(change)[0].1.remaining, 5);
+    let later = at(30 * MINUTE);
+    assert!(budget.explain(later, Tokens(10)).is_none());
+    assert_eq!(
+        budget.explain(later, Tokens(11)).unwrap().retry,
+        Retry::After(Duration::from_secs(180))
+    );
+    budget.charge(later, Tokens(4));
+    budget.restore(at(-HOUR), [(at(-3 * MINUTE), Tokens(15))].into_iter());
+    let status = budget.statuses(later)[0].1;
+    assert_eq!(status.limit, Tokens(60));
+    assert_eq!(status.remaining, -4);
+}
+
+#[test]
 fn restore_never_clamps_history_to_boot() {
     let boot = 10 * HOUR;
     let mut budget = budget(&specs()[1..2]);

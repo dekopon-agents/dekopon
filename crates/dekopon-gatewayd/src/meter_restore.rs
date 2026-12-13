@@ -106,9 +106,9 @@ pub(crate) async fn restore_once(
         if boot < CLOCK_FLOOR {
             return Err(RestoreError::ClockUnsynced);
         }
-        tokio::time::sleep(config.delay()).await;
         let lookback = metering.lookback(boot).min(config.lookback_max());
         let window = Window::at_boot(boot, lookback);
+        tokio::time::sleep(config.delay()).await;
         let mut rows =
             tokio::time::timeout(config.timeout(), query(&config, ca_certificate, window))
                 .await

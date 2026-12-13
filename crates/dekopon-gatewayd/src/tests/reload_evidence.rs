@@ -1,6 +1,111 @@
 use super::*;
 
 #[tokio::test]
+async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_model_token_governor::{
+        Call, Estimate, ModelUsage, Outcome, Tokens, UnixMillis, Via,
+    };
+    use dekopon_test_support::BrokerFixture;
+
+    let root = catalog_root();
+    let mut config = document(root.path());
+    config["broker"]["serverUid"] = json!(crate::current_uid());
+    let meters = |limit: u64| {
+        json!([
+            {"kind":"fixed", "limit":limit, "period":"1d"},
+            {"kind":"rolling", "limit":limit, "period":"5h"},
+            {"kind":"session", "limit":limit, "length":"2h"},
+            {"kind":"credit", "capacity":limit, "refill":limit, "per":"1h", "initial":"full"}
+        ])
+    };
+    config["metering"]["budgets"]["reviewer"]["meters"] = meters(100);
+    let path = write_config(root.path(), &config);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        [
+            GenerationOutcome::Refused,
+            GenerationOutcome::Active,
+            GenerationOutcome::Active,
+        ]
+        .map(|outcome| ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Generation {
+                digest: "b".repeat(64),
+                outcome,
+            },
+        }),
+    );
+    let mut runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let metering = Arc::new(crate::metering::build(
+        &candidate.config.metering,
+        Arc::new(|| UnixMillis(0)),
+    ));
+    Arc::get_mut(&mut runner).unwrap().metering = Arc::clone(&metering);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let call = Call {
+        agent: "reviewer".parse().unwrap(),
+        model: "local-qwen".into(),
+        backend: "openai-compatible",
+        via: Via::Agent,
+    };
+    let admit = |n| {
+        metering.admit(
+            call.clone(),
+            Estimate {
+                input: Tokens(n),
+                output_reserve: Tokens(0),
+            },
+        )
+    };
+    let balances = || {
+        metering
+            .statuses(&call.agent)
+            .unwrap()
+            .into_iter()
+            .map(|(_, status)| (status.limit.0, status.used.0))
+            .collect::<Vec<_>>()
+    };
+    let first = admit(80).unwrap();
+    first.observe_usage(ModelUsage {
+        input_tokens: Some(80),
+        output_tokens: Some(30),
+        ..Default::default()
+    });
+    first.settle(Outcome::Succeeded);
+    assert_eq!(admit(20).err().unwrap().remaining, -10);
+
+    config["metering"]["budgets"]["reviewer"]["meters"] = meters(150);
+    write_config(root.path(), &config);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    assert_eq!(balances(), [(100, 110); 4]);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    let held = admit(30).unwrap();
+    assert_eq!(balances(), [(150, 110); 4]);
+    assert_eq!(admit(20).err().unwrap().remaining, 10);
+
+    let digest = gateway.digest_for_test();
+    fs::write(&path, "metering: [").unwrap();
+    gateway.reconcile().await;
+    assert_eq!(gateway.digest_for_test(), digest);
+    assert_eq!(balances(), [(150, 110); 4]);
+    assert!(broker.recorded().is_empty());
+
+    config["metering"]["budgets"]["reviewer"]["meters"] = meters(100);
+    write_config(root.path(), &config);
+    reconcile_to_prepare(&mut gateway, &mut broker).await;
+    assert_eq!(admit(20).err().unwrap().remaining, -40);
+    held.observe_usage(ModelUsage {
+        input_tokens: Some(15),
+        ..Default::default()
+    });
+    held.settle(Outcome::Succeeded);
+    assert_eq!(balances(), [(100, 125); 4]);
+    assert_eq!(admit(20).err().unwrap().remaining, -25);
+}
+
+#[tokio::test]
 async fn shared_system_instructions_reload_with_the_route_table() {
     let root = catalog_root();
     let mut edited = document(root.path());
@@ -527,7 +632,6 @@ async fn gateway_refusal_identifies_each_unknown_route_without_echoing_its_value
 #[tokio::test]
 async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     use crate::proxy::tests::{JAIL, pki};
-    use dekopon_model_token_governor::Metering;
     let pki = pki();
     let tls = pki.directory.path();
     let root = catalog_root();
@@ -551,14 +655,13 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     });
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
-    let metering = Arc::new(Metering::new(Vec::new(), Metering::system_clock()));
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let proxy = dekopon_model_proxy::ModelProxy::new(
         Vec::new(),
         std::collections::HashMap::new(),
-        Arc::clone(&metering),
+        Arc::clone(&runner.metering),
     )
     .unwrap();
-    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut gateway = crate::gateway::Gateway::new(
         runner,
         Arc::new(candidate.routes.clone()),
@@ -572,7 +675,6 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
         "b".repeat(64),
         crate::gateway::ResidentModels {
             credentials: Arc::new(crate::session::ConfiguredModels::default()),
-            metering,
             proxy: Some(Arc::new(proxy)),
         },
     )

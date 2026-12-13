@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use crate::{
     ModelUsage,
     budget::{Budget, Refusal, Reservation},
-    meter::{Tokens, UnixMillis},
+    meter::{MeterSpec, Tokens, UnixMillis},
 };
 
 pub type Clock = Arc<dyn Fn() -> UnixMillis + Send + Sync>;
@@ -306,6 +306,13 @@ impl Metering {
             metering: Arc::clone(self),
             settled: false,
         })
+    }
+
+    pub fn reload_limits(&self, agent: &AgentId, specs: &[MeterSpec]) {
+        if let Some(budget) = self.budgets.get(agent) {
+            let mut budget = budget.lock();
+            budget.reload_limits(self.now(), specs);
+        }
     }
 
     pub fn begin_restore(&self) {
