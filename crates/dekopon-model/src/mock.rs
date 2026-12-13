@@ -15,7 +15,7 @@ use serde_json::Value;
 pub(crate) struct MockResponse {
     status: u16,
     content_type: &'static str,
-    body: String,
+    body: Vec<u8>,
     hang_up: bool,
     delivery: Delivery,
     headers: Vec<(&'static str, String)>,
@@ -107,7 +107,7 @@ impl MockResponse {
         Self {
             status: 200,
             content_type: "application/json",
-            body: body.to_string(),
+            body: body.to_string().into_bytes(),
             hang_up: false,
             delivery: Delivery::Whole,
             headers: Vec::new(),
@@ -116,6 +116,10 @@ impl MockResponse {
     }
 
     pub(crate) fn sse(body: &str) -> Self {
+        Self::sse_bytes(body.as_bytes())
+    }
+
+    pub(crate) fn sse_bytes(body: &[u8]) -> Self {
         Self {
             status: 200,
             content_type: "text/event-stream",
@@ -131,7 +135,7 @@ impl MockResponse {
         Self {
             status,
             content_type: "application/json",
-            body: body.to_string(),
+            body: body.to_string().into_bytes(),
             hang_up: false,
             delivery: Delivery::Whole,
             headers: Vec::new(),
@@ -143,7 +147,7 @@ impl MockResponse {
         Self {
             status: 0,
             content_type: "text/plain",
-            body: String::new(),
+            body: Vec::new(),
             hang_up: true,
             delivery: Delivery::Whole,
             headers: Vec::new(),
@@ -322,18 +326,14 @@ fn write_response(stream: &mut impl Write, response: MockResponse) {
     }
     match response.delivery {
         Delivery::Whole => {
-            let _closed = stream.write_all(response.body.as_bytes());
+            let _closed = stream.write_all(&response.body);
         }
         Delivery::Interrupted(bytes) => {
-            let prefix = response
-                .body
-                .as_bytes()
-                .get(..bytes)
-                .expect("fixture prefix");
+            let prefix = response.body.get(..bytes).expect("fixture prefix");
             let _closed = stream.write_all(prefix);
         }
         Delivery::Split(size) => {
-            for chunk in response.body.as_bytes().chunks(size) {
+            for chunk in response.body.chunks(size) {
                 if stream.write_all(chunk).is_err() {
                     break;
                 }
@@ -345,16 +345,13 @@ fn write_response(stream: &mut impl Write, response: MockResponse) {
             ready,
             release,
         } => {
-            if stream
-                .write_all(&response.body.as_bytes()[..prefix])
-                .is_err()
-            {
+            if stream.write_all(&response.body[..prefix]).is_err() {
                 return;
             }
             let _receiver_closed = ready.send(());
             let _released_or_dropped = release.recv_timeout(Duration::from_secs(5));
             if prefix > 0 {
-                let _closed = stream.write_all(&response.body.as_bytes()[prefix..]);
+                let _closed = stream.write_all(&response.body[prefix..]);
             }
         }
     }
@@ -394,4 +391,71 @@ fn read_request(stream: &mut impl Read) -> Option<String> {
     reader.read_exact(&mut body).ok()?;
     request.push_str(&String::from_utf8(body).expect("UTF-8 request"));
     Some(request)
+}
+
+#[derive(Default)]
+pub(crate) struct ModelCall {
+    pub(crate) text: Vec<String>,
+    pub(crate) trace: crate::trace_capture::TraceCapture,
+}
+
+impl ModelCall {
+    pub(crate) async fn generate(
+        &mut self,
+        client: &crate::inference::ModelClient,
+        control: &crate::control::TurnControl,
+    ) -> Result<crate::model::AssistantTurn, crate::error::InferenceError> {
+        use crate::{
+            TurnEvent,
+            inference::{GenerateRequest, InferenceModel as _},
+            model::{CompletionOptions, ModelMessage},
+        };
+        use tracing::instrument::WithSubscriber as _;
+
+        client
+            .generate(
+                GenerateRequest {
+                    messages: &[ModelMessage::user("hello")],
+                    tools: &[],
+                    options: &CompletionOptions::default().with_prompt_cache_key("conversation"),
+                },
+                &mut |TurnEvent::TextDelta(delta)| {
+                    self.text.push(delta.as_str().to_owned());
+                    std::ops::ControlFlow::Continue(())
+                },
+                control,
+            )
+            .with_subscriber(self.trace.subscriber())
+            .await
+    }
+
+    pub(crate) async fn run(
+        &mut self,
+        client: &crate::inference::ModelClient,
+        control: &crate::control::TurnControl,
+        waits: &[u64],
+    ) -> Result<crate::model::AssistantTurn, crate::error::InferenceError> {
+        let trace = self.trace.clone();
+        let mut call = std::pin::pin!(self.generate(client, control));
+        let attempts = || trace.text().matches("model.complete").count();
+        let mut finished = 0;
+        loop {
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut call) {
+                assert_eq!(finished, waits.len());
+                assert_eq!(attempts(), finished + 1);
+                return result;
+            }
+            if trace.text().matches("outcome=\"failed\"").count() > finished {
+                let wait = Duration::from_secs(*waits.get(finished).expect("unexpected retry"));
+                finished += 1;
+                tokio::time::advance(wait - Duration::from_millis(50)).await;
+                assert!(futures_util::poll!(&mut call).is_pending());
+                assert_eq!(attempts(), finished);
+                tokio::time::advance(Duration::from_millis(100)).await;
+                assert!(futures_util::poll!(&mut call).is_pending());
+                assert_eq!(attempts(), finished + 1);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 }

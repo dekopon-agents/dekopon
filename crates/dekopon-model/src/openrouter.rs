@@ -6,7 +6,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{GenerateRequest, InferenceModel, ReplayEvent},
+    inference::{Attempt, GenerateRequest, Provider, ReplayEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, ModelToolCall},
     openai::{
         CacheControl, ChunkError, FinishReason, OpenAiTool, WireMessage, WireToolCall,
@@ -287,42 +287,39 @@ impl OpenRouterClient {
             .iter()
             .any(|message| message.admits_opaque(identity));
         let mut verified = false;
-        response
-            .sse(control, &mut |event| {
-                progress.event();
-                match event {
-                    SseEvent::Done => {
-                        state.terminal = true;
-                        Ok(ControlFlow::Break(()))
-                    }
-                    SseEvent::Data(data) => {
-                        let chunk: RouterChunk = serde_json::from_str(data)
-                            .map_err(|error| secrets.decode_failure(error))?;
-                        let first_model = !verified && chunk.model.is_some();
-                        if first_model {
-                            let reported =
-                                chunk.model.as_deref().map(|model| secrets.sanitize(model));
-                            if admitted && identity.clone().with_reported(reported) != *identity {
-                                return Err(ProtocolFailure::ContinuationMismatch.into());
-                            }
-                            verified = true;
-                            if observe(ReplayEvent::ModelVerified).is_break() {
-                                return Err(InferenceError::Cancelled);
-                            }
+        let result = response
+            .sse(control, progress, &mut |event, progress| match event {
+                SseEvent::Done => {
+                    state.terminal = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                SseEvent::Data(data) => {
+                    let chunk: RouterChunk = serde_json::from_str(data)
+                        .map_err(|error| secrets.decode_failure(error))?;
+                    let first_model = !verified && chunk.model.is_some();
+                    if first_model {
+                        let reported = chunk.model.as_deref().map(|model| secrets.sanitize(model));
+                        if admitted && identity.clone().with_reported(reported) != *identity {
+                            return Err(ProtocolFailure::ContinuationMismatch.into());
                         }
-                        state.apply(
-                            chunk,
-                            &mut |event| {
-                                progress
-                                    .observe(event, &mut |event| observe(ReplayEvent::Text(event)))
-                            },
-                            secrets,
-                        )?;
-                        Ok(ControlFlow::Continue(()))
+                        verified = true;
+                        if observe(ReplayEvent::ModelVerified).is_break() {
+                            return Err(InferenceError::Cancelled);
+                        }
                     }
+                    state.apply(
+                        chunk,
+                        &mut |event| {
+                            progress.observe(event, &mut |event| observe(ReplayEvent::Text(event)))
+                        },
+                        secrets,
+                    )?;
+                    Ok(ControlFlow::Continue(()))
                 }
             })
-            .await?;
+            .await;
+        progress.usage = state.usage;
+        result?;
         control
             .check()
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
@@ -353,13 +350,13 @@ impl crate::inference::ReplayModel for OpenRouterClient {
     }
 }
 
-impl InferenceModel for OpenRouterClient {
-    async fn generate<'a>(
+impl Provider for OpenRouterClient {
+    async fn attempt<'a>(
         &'a self,
         request: GenerateRequest<'a>,
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         self.http
             .generation(
                 (&self.name, &self.model),

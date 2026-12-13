@@ -21,7 +21,7 @@ pub(crate) struct SseFramer {
     scanned: usize,
     data: String,
     bytes: u64,
-    eof: bool,
+    pub(crate) eof: bool,
     ended: bool,
 }
 
@@ -94,6 +94,7 @@ impl SseFramer {
 pub(crate) async fn read_async_stream<S, B>(
     stream: S,
     control: &crate::control::TurnControl,
+    framer: &mut SseFramer,
     on_event: &mut (
              impl FnMut(SseEvent<'_>) -> Result<std::ops::ControlFlow<()>, crate::error::InferenceError>
              + Send
@@ -105,7 +106,6 @@ where
 {
     use futures_util::StreamExt as _;
     futures_util::pin_mut!(stream);
-    let mut framer = SseFramer::default();
     loop {
         match framer.fill()? {
             Some(Filled::Eof) => return Ok(()),
@@ -175,13 +175,18 @@ mod tests {
         .unwrap();
         let stream = futures_util::stream::iter([Ok::<_, reqwest::Error>(body.into_bytes())]);
         let mut payloads = 0;
-        super::read_async_stream(stream, &control, &mut |event| {
-            if let SseEvent::Data(data) = event {
-                assert_eq!(data, "{}");
-                payloads += 1;
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        })
+        super::read_async_stream(
+            stream,
+            &control,
+            &mut super::SseFramer::default(),
+            &mut |event| {
+                if let SseEvent::Data(data) = event {
+                    assert_eq!(data, "{}");
+                    payloads += 1;
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
         .await?;
         assert_eq!(payloads, 1);
         Ok(())
@@ -218,6 +223,7 @@ mod tests {
         super::read_async_stream(
             futures_util::stream::iter(body.as_bytes().chunks(1).map(Ok::<_, reqwest::Error>)),
             &control,
+            &mut super::SseFramer::default(),
             &mut |event| {
                 actual.push(match event {
                     SseEvent::Data(data) => data.to_owned(),
@@ -249,6 +255,7 @@ mod tests {
                     .map(Ok::<_, reqwest::Error>),
             ),
             &control,
+            &mut super::SseFramer::default(),
             &mut |event| {
                 if let SseEvent::Data(data) = event {
                     assert_eq!(data, payload);

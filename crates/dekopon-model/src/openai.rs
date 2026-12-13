@@ -3,7 +3,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{InferenceError, ProtocolFailure, ProviderFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{GenerateRequest, InferenceModel},
+    inference::{Attempt, GenerateRequest, Provider},
     model::{
         AssistantTurn, ContentPart, DataUrl, JSON_CONTENT_TYPE, ModelFunctionCall, ModelMessage,
         ModelTool, ModelToolCall,
@@ -189,32 +189,31 @@ impl OpenAiClient {
         }
         response.require_sse(secrets)?;
         let mut state = ChatStream::default();
-        response
-            .sse(control, &mut |event| {
-                progress.event();
-                match event {
-                    SseEvent::Done => {
-                        state.finished = true;
-                        Ok(ControlFlow::Break(()))
+        let result = response
+            .sse(control, progress, &mut |event, progress| match event {
+                SseEvent::Done => {
+                    state.finished = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                SseEvent::Data(data) => {
+                    let chunk = serde_json::from_str(data)
+                        .map_err(|error| secrets.decode_failure(error))?;
+                    if state
+                        .apply(
+                            chunk,
+                            &mut |event| progress.observe(event, observe),
+                            secrets,
+                        )?
+                        .is_break()
+                    {
+                        return Err(InferenceError::Cancelled);
                     }
-                    SseEvent::Data(data) => {
-                        let chunk = serde_json::from_str(data)
-                            .map_err(|error| secrets.decode_failure(error))?;
-                        if state
-                            .apply(
-                                chunk,
-                                &mut |event| progress.observe(event, observe),
-                                secrets,
-                            )?
-                            .is_break()
-                        {
-                            return Err(InferenceError::Cancelled);
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    }
+                    Ok(ControlFlow::Continue(()))
                 }
             })
-            .await?;
+            .await;
+        progress.usage = state.usage;
+        result?;
         control
             .check()
             .inspect_err(|_| record_phase(crate::error::FailurePhase::ReadingBody))?;
@@ -230,13 +229,13 @@ impl OpenAiClient {
     }
 }
 
-impl InferenceModel for OpenAiClient {
-    async fn generate<'a>(
+impl Provider for OpenAiClient {
+    async fn attempt<'a>(
         &'a self,
         request: GenerateRequest<'a>,
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         self.http
             .generation(
                 (&self.name, &self.model),
