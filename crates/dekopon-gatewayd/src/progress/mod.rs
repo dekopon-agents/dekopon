@@ -5,7 +5,7 @@ use dekopon_model::error::InferenceErrorKind;
 
 use crate::session::{
     EMPTY_ANSWER_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY,
-    MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
+    MODEL_DECLINED_REPLY, MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
 };
 
 mod adapter;
@@ -88,6 +88,7 @@ impl StopCause {
             }
             Self::Model(InferenceErrorKind::DeadlineExceeded, None) => MODEL_DEADLINE_REPLY,
             Self::Model(InferenceErrorKind::RateLimited, None) => MODEL_RATE_LIMITED_REPLY,
+            Self::Model(InferenceErrorKind::Declined, None) => MODEL_DECLINED_REPLY,
             Self::Model(InferenceErrorKind::Authentication, None) => MODEL_AUTHENTICATION_REPLY,
             Self::Model(
                 InferenceErrorKind::InvalidRequest

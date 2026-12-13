@@ -2008,6 +2008,9 @@ impl GatewaySources {
                         changes.swap.push("maxConcurrent");
                     }
                 }
+                "metering" if metering_structure(before) == metering_structure(after) => {
+                    changes.swap.push(category);
+                }
                 "broker" | "shutdownGraceMs" | "telemetry" | "metering" | "proxy"
                 | "controlApi" => {
                     changes.restart_required.push(category);
@@ -2023,6 +2026,62 @@ impl GatewaySources {
             changes.swap.push("catalog");
         }
         Ok(changes)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_meter_amounts_can_change_without_a_restart() {
+    let snapshot = |yaml: &str| GatewaySources {
+        config: SourceSnapshot(BTreeMap::from([(
+            PathBuf::from("gateway.yaml"),
+            yaml.as_bytes().to_owned(),
+        )])),
+        catalog: SourceSnapshot(BTreeMap::new()),
+        ca_bundles: BTreeMap::new(),
+    };
+    let yaml = "metering:
+  budgets:
+    reviewer:
+      meteredModels: [local]
+      meters:
+        - {kind: fixed, limit: 100, period: 1d}
+        - {kind: rolling, limit: 200, period: 1h}
+        - {kind: session, limit: 300, length: 5h}
+        - {kind: credit, capacity: 400, refill: 10, per: 1h, initial: full}
+";
+    let before = snapshot(yaml);
+    for key in [
+        "limit: 100",
+        "limit: 200",
+        "limit: 300",
+        "capacity: 400",
+        "refill: 10",
+    ] {
+        let after = snapshot(&yaml.replace(key, &format!("{key}0")));
+        let changes = before.changes(&after).unwrap();
+        assert_eq!(changes.swap, ["metering"]);
+        assert!(changes.restart_required.is_empty());
+    }
+    for change in [
+        yaml.replace("period: 1d", "period: 2d"),
+        yaml.replace("length: 5h", "length: 6h"),
+        yaml.replace("per: 1h", "per: 2h"),
+        yaml.replace("initial: full", "initial: 400"),
+        yaml.replace("kind: fixed", "kind: rolling"),
+        yaml.replace("[local]", "[other]"),
+        format!("{yaml}        - {{kind: fixed, limit: 100, period: 1h}}"),
+        format!("{yaml}    other: {{meters: [{{kind: fixed, limit: 100, period: 1h}}]}}"),
+        format!(
+            "{yaml}  restore: {{kind: quickwit, endpoint: 'http://example.internal', index: logs}}"
+        ),
+    ] {
+        let after = snapshot(&change.replace("limit: 100", "limit: 500"));
+        for (old, new) in [(&before, &after), (&after, &before)] {
+            let changes = old.changes(new).unwrap();
+            assert_eq!(changes.restart_required, ["metering"], "{change}");
+            assert!(changes.swap.is_empty());
+        }
     }
 }
 
@@ -2085,6 +2144,23 @@ fn effective_value<'a>(
     key: &str,
 ) -> Option<&'a serde_yaml::Value> {
     mapping.get(key).filter(|value| !value.is_null())
+}
+
+fn metering_structure(value: Option<&serde_yaml::Value>) -> Option<serde_yaml::Value> {
+    use serde_yaml::Value;
+    let mut structure = value?.clone();
+    if let Some(budgets) = structure.get_mut("budgets").and_then(Value::as_mapping_mut) {
+        for budget in budgets.values_mut() {
+            if let Some(meters) = budget.get_mut("meters").and_then(Value::as_sequence_mut) {
+                for meter in meters.iter_mut().filter_map(Value::as_mapping_mut) {
+                    for key in ["limit", "capacity", "refill"] {
+                        meter.remove(key);
+                    }
+                }
+            }
+        }
+    }
+    Some(structure)
 }
 
 #[derive(Default)]

@@ -1,7 +1,9 @@
 use crate::{
     codex::CodexClient,
     control::TurnControl,
-    error::{InferenceError, ProtocolFailure, RateLimitError, TransportFailure},
+    error::{
+        InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError, TransportFailure,
+    },
     http::StreamEnd,
     model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
     openai::OpenAiClient,
@@ -107,6 +109,9 @@ impl InferenceError {
 }
 
 fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
+    if error.kind() == InferenceErrorKind::Declined {
+        return None;
+    }
     let (stream_retry_after, failed_at_eof) = match stream {
         StreamEnd::Read(delay) => (delay, false),
         StreamEnd::FailedAtEof(delay) => (delay, true),

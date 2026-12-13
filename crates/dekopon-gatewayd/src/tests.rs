@@ -4856,11 +4856,21 @@ pub(crate) fn append_captured(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
 ) -> crate::memory::record::RecordId {
+    append_captured_at(journal, stem, grants, captured, SystemTime::now())
+}
+
+fn append_captured_at(
+    journal: &crate::journal::Journal,
+    stem: &str,
+    grants: &[&str],
+    captured: &dekopon_agent::prompt::CapturedTurn,
+    at: SystemTime,
+) -> crate::memory::record::RecordId {
     journal
         .append(
             stem,
             &crate::journal::Entry {
-                at: SystemTime::now(),
+                at,
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
                 keep: crate::journal::Keep::Journal(None),
@@ -22277,10 +22287,6 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         "b".repeat(64),
         crate::gateway::ResidentModels {
             credentials: Arc::clone(&configured),
-            metering: Arc::new(dekopon_model_token_governor::Metering::new(
-                Vec::new(),
-                dekopon_model_token_governor::Metering::system_clock(),
-            )),
             proxy: None,
         },
     )
@@ -23212,6 +23218,76 @@ async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
                 "I stopped because the model provider asked me to wait about {minutes} minutes before retrying. Anything I already did was not undone."
             )]
         );
+    }
+}
+
+#[tokio::test]
+async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
+    const FLAGGED: &str =
+        "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
+    const DECLINED: &str =
+        "Stopped: the model provider declined this request. Anything I already did was not undone.";
+    for (status, body, expected) in [
+        (
+            400,
+            json!({"error":{"code":"content_filter","message":"blocked"}}),
+            DECLINED,
+        ),
+        (400, json!({"error":{"message":FLAGGED}}), DECLINED),
+        (
+            403,
+            json!({"error":{"message":format!("{FLAGGED}. Please revise your prompt.")}}),
+            DECLINED,
+        ),
+        (
+            400,
+            json!({"error":{"message":format!("Unknown parameter: {FLAGGED}")}}),
+            FAILURE_REPLY,
+        ),
+        (
+            200,
+            json!({"choices":[{"message":{"role":"assistant","content":FLAGGED},"finish_reason":"stop"}]}),
+            FLAGGED,
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let response = serde_json::to_vec(&body).unwrap();
+        let http = spawn_raw_http_mock(move |_| (status, "application/json", response.clone()));
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("{}/v1", http.base), "stream": false, "timeoutMs": 10_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            route(model),
+            message(FLAGGED),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), [expected], "{body}");
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/v1/chat/completions");
+        if let Some(diagnostic) = body["error"]["message"].as_str() {
+            assert!(
+                capture.records().iter().any(|record| {
+                    record.field("event") == Some("gateway_session_failed")
+                        && record
+                            .field("error")
+                            .is_some_and(|error| error.ends_with(diagnostic))
+                }),
+                "{}",
+                capture.text()
+            );
+        }
     }
 }
 

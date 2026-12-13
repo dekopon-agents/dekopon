@@ -184,7 +184,6 @@ impl CurrentProxy for CurrentGeneration {
 
 pub(crate) struct ResidentModels {
     pub(crate) credentials: Arc<session::ConfiguredModels>,
-    pub(crate) metering: Arc<Metering>,
     pub(crate) proxy: Option<Arc<ModelProxy>>,
 }
 
@@ -369,7 +368,6 @@ impl Gateway {
             broker_digest,
             ResidentModels {
                 credentials: Arc::new(session::ConfiguredModels::default()),
-                metering: Arc::new(Metering::new(Vec::new(), Metering::system_clock())),
                 proxy: None,
             },
         )
@@ -404,7 +402,7 @@ impl Gateway {
             broker_digest,
             gateway_digest,
             credentials: owners.credentials,
-            metering: owners.metering,
+            metering: Arc::clone(&self.runner.metering),
             gate: self.runner.gate.clone(),
             pending: None,
             unsettled: None,
@@ -1856,6 +1854,9 @@ impl ReloadState {
         candidate.config.emit_effective_indicators();
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
+        for budget in &candidate.config.metering.budgets {
+            self.metering.reload_limits(&budget.agent, &budget.meters);
+        }
         self.config = candidate.config;
         self.sources = sources;
         self.broker_digest = broker_digest;

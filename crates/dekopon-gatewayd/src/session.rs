@@ -96,6 +96,8 @@ pub(crate) const WALL_CLOCK_REPLY: &str =
 pub(crate) const MODEL_DEADLINE_REPLY: &str =
     "Stopped: the model took too long to answer. Anything I already did was not undone.";
 pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. Try again in a few minutes. Anything I already did was not undone.";
+pub(crate) const MODEL_DECLINED_REPLY: &str =
+    "Stopped: the model provider declined this request. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
 pub(crate) const EMPTY_ANSWER_REPLY: &str =
     "Stopped: the model came back with nothing. Anything I already did was not undone.";
@@ -2581,6 +2583,23 @@ fn task_time_reference(
     ))
 }
 
+fn thread_pause_note(
+    now: dekopon_model_token_governor::UnixMillis,
+    snapshot: &journal::records::Snapshot,
+) -> Option<String> {
+    const HOUR_MS: i64 = 60 * 60 * 1_000;
+    let elapsed = now.0.saturating_sub_unsigned(snapshot.last_answer_ms()?);
+    if elapsed < HOUR_MS {
+        return None;
+    }
+    let hours = elapsed.saturating_add(HOUR_MS / 2) / HOUR_MS;
+    let unit = if hours == 1 { "hour" } else { "hours" };
+    Some(format!(
+        "[gateway: This thread resumed after about {hours} {unit}. \
+         Recheck any live state you're relying on before acting.]"
+    ))
+}
+
 async fn session(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -2631,7 +2650,8 @@ async fn session_turn(
     }: TurnStart,
     publication: &mut Option<asset::Publication>,
 ) -> Ended {
-    let time_reference = match task_time_reference(runner.metering.now()) {
+    let now = runner.metering.now();
+    let time_reference = match task_time_reference(now) {
         Ok(reference) => reference,
         Err(error) => {
             tracing::error!(event = "gateway_session_failed", category = "time-reference", %error, "gateway.session.failed");
@@ -3261,6 +3281,10 @@ async fn session_turn(
     let text = participants::with_handle(text, asker_handle);
     let text = participants::with_join(text, asker_join.as_deref());
     let text = format!("{text}\n\n{time_reference}");
+    let pause = recalled_journal
+        .as_ref()
+        .filter(|_| message.message_id.native_id().is_some())
+        .and_then(|snapshot| thread_pause_note(now, snapshot));
     let as_sent = registered.inventory.is_empty()
         && match window.map(|window| window.recall) {
             Some(RecallSource::Journal) => room_message
@@ -3853,6 +3877,7 @@ async fn session_turn(
                 });
             }
             let mut inputs = SessionInputs::new(&text, limits)
+                .with_live_note(pause.as_deref())
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice.as_ref())

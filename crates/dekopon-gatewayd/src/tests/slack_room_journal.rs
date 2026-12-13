@@ -1242,6 +1242,59 @@ fn level_route(level: MemoryLevel) -> crate::routes::BoundRoute {
     route
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_pause_survives_restart_and_a_change_of_room_speaker() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("old state"), answer("fresh state")]);
+    let route = level_route(MemoryLevel::Thread);
+    let root = "1700000000.000001";
+    let first = said("u1", root, root, "first question");
+    let path = journal
+        .path()
+        .join(room_stem(&route, &first, Some(root)))
+        .with_extension("jsonl");
+    let restart = || {
+        journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        )
+    };
+    run_settled(
+        restart(),
+        route.clone(),
+        first,
+        Arc::new(RoomDriver::default()),
+    )
+    .await;
+    task_time::assert_pause(&models.prompts.lock()[0], None);
+    let at = journal_records(&path)[0].0["atMs"].as_i64().unwrap();
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(at + 8 * 3_600_000));
+    run_settled(
+        task_time::clocked(restart(), &clock),
+        route,
+        said("u2", "1700000000.000002", root, "second question"),
+        Arc::new(RoomDriver::default()),
+    )
+    .await;
+    task_time::assert_pause(&models.prompts.lock()[1], Some("8 hours"));
+    let rows = journal_records(&path);
+    assert_eq!(rows.len(), 2);
+    let body = rows[1].1.to_string();
+    assert!(body.contains("second question"));
+    assert!(body.contains("runtime time reference"));
+    assert!(!body.contains("This thread resumed"));
+}
+
 fn room_stem(
     route: &crate::routes::BoundRoute,
     msg: &InboundMessage,

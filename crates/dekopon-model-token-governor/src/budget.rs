@@ -10,7 +10,19 @@ pub struct Budget {
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
     reserved: Tokens,
-    live_since_boot: Option<Vec<(UnixMillis, Tokens)>>,
+    restoring: Option<Restore>,
+}
+
+#[derive(Clone, Debug)]
+struct Restore {
+    initial: Vec<MeterSpec>,
+    live: Vec<(UnixMillis, Change)>,
+}
+
+#[derive(Clone, Debug)]
+enum Change {
+    Charge(Tokens),
+    Limits(Vec<MeterSpec>),
 }
 
 #[must_use]
@@ -39,7 +51,7 @@ impl Budget {
             models,
             meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
             reserved: Tokens(0),
-            live_since_boot: None,
+            restoring: None,
         }
     }
 
@@ -106,9 +118,21 @@ impl Budget {
             meter.charge(at, actual);
         }
         if actual.0 > 0
-            && let Some(live) = self.live_since_boot.as_mut()
+            && let Some(restore) = &mut self.restoring
         {
-            live.push((at, actual));
+            restore.live.push((at, Change::Charge(actual)));
+        }
+    }
+
+    pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
+        if self.meters.iter().map(Meter::spec).eq(specs) {
+            return;
+        }
+        for (meter, spec) in self.meters.iter_mut().zip(specs) {
+            meter.reload_limits(now, *spec);
+        }
+        if let Some(restore) = &mut self.restoring {
+            restore.live.push((now, Change::Limits(specs.to_vec())));
         }
     }
 
@@ -163,12 +187,19 @@ impl Budget {
             .unwrap_or_default()
     }
 
+    fn restore_snapshot(&self) -> Restore {
+        Restore {
+            initial: self.meters.iter().map(|meter| *meter.spec()).collect(),
+            live: Vec::new(),
+        }
+    }
+
     pub(crate) fn begin_restore(&mut self) {
-        self.live_since_boot = Some(Vec::new());
+        self.restoring = Some(self.restore_snapshot());
     }
 
     pub(crate) fn abandon_restore(&mut self) {
-        self.live_since_boot = None;
+        self.restoring = None;
     }
 
     pub fn restore(
@@ -178,18 +209,24 @@ impl Budget {
     ) {
         let mut charges = history.collect::<Vec<_>>();
         charges.sort_by_key(|(at, _)| *at);
-        let mut meters = self
-            .meters
-            .iter()
-            .map(|meter| Meter::new(*meter.spec(), since))
-            .collect::<Vec<_>>();
-        let live = self.live_since_boot.take().unwrap_or_default();
-        for (at, spent) in charges.into_iter().chain(live) {
-            for meter in &mut meters {
-                meter.charge(at, spent);
+        let restore = self
+            .restoring
+            .take()
+            .unwrap_or_else(|| self.restore_snapshot());
+        self.meters = restore
+            .initial
+            .into_iter()
+            .map(|spec| Meter::new(spec, since))
+            .collect();
+        for (at, spent) in charges {
+            self.charge(at, spent);
+        }
+        for (at, change) in restore.live {
+            match change {
+                Change::Charge(spent) => self.charge(at, spent),
+                Change::Limits(specs) => self.reload_limits(at, &specs),
             }
         }
-        self.meters = meters;
     }
 }
 
