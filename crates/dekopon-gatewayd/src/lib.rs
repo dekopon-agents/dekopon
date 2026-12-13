@@ -411,7 +411,6 @@ where
         broker_digest,
         gateway::ResidentModels {
             credentials: Arc::clone(&configured),
-            metering,
             proxy: boot_proxy,
         },
     )?;

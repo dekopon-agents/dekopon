@@ -22277,10 +22277,6 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         "b".repeat(64),
         crate::gateway::ResidentModels {
             credentials: Arc::clone(&configured),
-            metering: Arc::new(dekopon_model_token_governor::Metering::new(
-                Vec::new(),
-                dekopon_model_token_governor::Metering::system_clock(),
-            )),
             proxy: None,
         },
     )

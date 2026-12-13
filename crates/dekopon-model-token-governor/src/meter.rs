@@ -250,6 +250,33 @@ impl Meter {
         &self.spec
     }
 
+    pub(crate) fn reload_limits(&mut self, now: UnixMillis, spec: MeterSpec) {
+        if let (
+            State::Credit {
+                capacity,
+                refill,
+                per,
+                scaled,
+                at,
+            },
+            MeterSpec::Credit {
+                capacity: next,
+                refill: rate,
+                ..
+            },
+        ) = (&mut self.state, spec)
+        {
+            let now = now.0.max(self.last_seen);
+            let balance = credit_balance(*scaled, *at, now, *capacity, *refill, *per);
+            *scaled = balance + (i128::from(next.0) - i128::from(*capacity)) * *per;
+            *capacity = next.0;
+            *refill = rate.0;
+            *at = now;
+            self.last_seen = now;
+        }
+        self.spec = spec;
+    }
+
     #[must_use]
     pub fn check(&self, now: UnixMillis, want: Tokens) -> Verdict {
         self.verdict(now, Tokens(0), want)
