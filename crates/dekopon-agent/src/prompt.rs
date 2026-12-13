@@ -429,6 +429,7 @@ pub enum DeclineOffer {
 
 pub struct SessionInputs<'a> {
     prompt: &'a str,
+    live_note: Option<&'a str>,
     recorded: Option<&'a str>,
     system: Option<&'a str>,
     limits: PromptLimits,
@@ -467,6 +468,7 @@ impl<'a> SessionInputs<'a> {
     pub const fn new(prompt: &'a str, limits: PromptLimits) -> Self {
         Self {
             prompt,
+            live_note: None,
             recorded: None,
             system: None,
             limits,
@@ -519,6 +521,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_capture_cap(mut self, max_item_bytes: usize) -> Self {
         self.capture_cap = max_item_bytes;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_live_note(mut self, note: Option<&'a str>) -> Self {
+        self.live_note = note;
         self
     }
 
@@ -688,6 +696,7 @@ where
 {
     let SessionInputs {
         prompt,
+        live_note,
         recorded,
         system,
         limits,
@@ -763,7 +772,10 @@ where
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
     messages.extend(trailing.as_deref().map(ModelMessage::system));
-    messages.push(ModelMessage::user(prompt));
+    messages.push(match live_note {
+        Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
+        None => ModelMessage::user(prompt),
+    });
 
     let mut record = match recorded {
         Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),

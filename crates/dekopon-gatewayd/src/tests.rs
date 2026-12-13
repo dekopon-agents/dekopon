@@ -4856,11 +4856,21 @@ pub(crate) fn append_captured(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
 ) -> crate::memory::record::RecordId {
+    append_captured_at(journal, stem, grants, captured, SystemTime::now())
+}
+
+fn append_captured_at(
+    journal: &crate::journal::Journal,
+    stem: &str,
+    grants: &[&str],
+    captured: &dekopon_agent::prompt::CapturedTurn,
+    at: SystemTime,
+) -> crate::memory::record::RecordId {
     journal
         .append(
             stem,
             &crate::journal::Entry {
-                at: SystemTime::now(),
+                at,
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
                 keep: crate::journal::Keep::Journal(None),
