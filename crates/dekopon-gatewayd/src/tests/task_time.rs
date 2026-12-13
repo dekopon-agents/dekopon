@@ -22,7 +22,7 @@ pub(super) fn payload_message(message: &ModelMessage) -> (String, String) {
     (role, payload.to_owned())
 }
 
-fn clocked(runner: Arc<SessionRunner>, clock: &Arc<AtomicI64>) -> Arc<SessionRunner> {
+pub(super) fn clocked(runner: Arc<SessionRunner>, clock: &Arc<AtomicI64>) -> Arc<SessionRunner> {
     let mut runner = Arc::into_inner(runner).expect("a fresh runner has one owner");
     let clock = Arc::clone(clock);
     runner.metering = Arc::new(Metering::new(
@@ -36,6 +36,85 @@ fn reference(text: &str) -> &str {
     text.split_once(REFERENCE)
         .expect("runtime-produced reference")
         .1
+}
+
+pub(super) fn assert_pause(prompt: &[ModelMessage], duration: Option<&str>) {
+    const PAUSE: &str = "[gateway: This thread resumed after about ";
+    let (current, history) = prompt.split_last().unwrap();
+    for message in history {
+        assert!(!message_text(message).1.contains(PAUSE));
+    }
+    let text = current.content().unwrap();
+    assert_eq!(text.matches(PAUSE).count(), usize::from(duration.is_some()));
+    if let Some(duration) = duration {
+        assert!(reference(text).ends_with(&format!(
+            "age limitation.]\n\n{PAUSE}{duration}. Recheck any live state you're relying on before acting.]"
+        )));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_pause_counts_from_the_last_answer_and_is_never_replayed() {
+    let directory = temporary();
+    let journal = temporary();
+    let grants = ["cli-probe.upper"];
+    let (broker, _) = stub_broker(directory.path(), listings(4, &grants)).await;
+    let models = ModelScript::scripted([None, None, Some(answer("refreshed")), Some(answer("ok"))]);
+    let clock = Arc::new(AtomicI64::new(0));
+    let runner = clocked(
+        journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path()),
+        &clock,
+    );
+    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut inbound = message("check");
+    inbound.conversation.kind = ConversationKind::Thread;
+    inbound.conversation.thread = Some("root".into());
+    let stem = ConversationKey::of(&route.agent, &route.transport, &inbound.conversation, None)
+        .journal_stem();
+    let at = SystemTime::now() - Duration::from_secs(1800);
+    append_captured_at(
+        runner.journal.as_ref().unwrap(),
+        &stem,
+        &grants,
+        &captured("question", Some("old answer")),
+        at,
+    );
+    let answered = i64::try_from(crate::journal::millis(at)).unwrap();
+    for (index, (seconds, expected)) in [
+        (-3600, None),
+        (3599, None),
+        (3600, Some("1 hour")),
+        (3601, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        clock.store(answered + seconds * 1000, Ordering::SeqCst);
+        inbound.message_id = MessageId::Native(index.to_string());
+        inbound.text = format!("check {index}");
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound.clone(),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        assert_pause(&models.prompts.lock()[index], expected);
+    }
+    let prompts = models.prompts.lock();
+    let resumed = prompts[2].last().unwrap().content().unwrap();
+    let recorded = resumed
+        .split_once("\n\n[gateway: This thread resumed")
+        .unwrap()
+        .0;
+    assert!(
+        prompts[3]
+            .iter()
+            .any(|message| message_text(message).1 == recorded)
+    );
+    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(rows.len(), 5);
+    assert!(!rows[3].1.to_string().contains("This thread resumed"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -62,7 +141,7 @@ async fn a_running_task_keeps_its_sample_and_the_next_task_refreshes_across_utc_
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     ));
     models.wait_until_entered().await;
-    clock.store(AFTER_MIDNIGHT, Ordering::SeqCst);
+    clock.store(AFTER_MIDNIGHT + 3_600_000, Ordering::SeqCst);
     models.release();
     running.await.unwrap();
     run_session(
@@ -86,8 +165,9 @@ async fn a_running_task_keeps_its_sample_and_the_next_task_refreshes_across_utc_
             .split_once(" (UTC).")
             .unwrap()
             .0,
-        NOVEMBER
+        "2026-11-01T01:00:00Z"
     );
+    assert_pause(&prompts[2], None);
     assert_eq!(prompts[0][0], prompts[2][0]);
     assert_eq!(
         prompts[2][2].content(),

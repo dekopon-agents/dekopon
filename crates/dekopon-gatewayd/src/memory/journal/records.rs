@@ -133,6 +133,29 @@ pub(crate) struct Snapshot {
     pub records: Vec<Head>,
 }
 
+impl Snapshot {
+    pub(crate) fn last_answer_ms(&self) -> Option<u64> {
+        self.records
+            .iter()
+            .filter_map(|head| match &head.header.spans.last()?.field {
+                Field::Assistant { original_bytes } => {
+                    (*original_bytes > 0).then_some(head.header.at_ms)
+                }
+                Field::Instruction { .. }
+                | Field::User { .. }
+                | Field::Steer { .. }
+                | Field::Plain { .. }
+                | Field::Opaque { .. }
+                | Field::CallId
+                | Field::RejectedTool
+                | Field::Step
+                | Field::Arguments { .. }
+                | Field::Result { .. } => None,
+            })
+            .max()
+    }
+}
+
 pub(crate) struct Head {
     pub header: Header,
     pub body_at: u64,
