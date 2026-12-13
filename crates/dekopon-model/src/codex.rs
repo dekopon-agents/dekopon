@@ -258,9 +258,8 @@ impl CodexClient {
             continued_model,
             ..CodexReducer::default()
         };
-        progress.stream_retry_after = response
-            .sse(control, &mut |event| {
-                progress.event();
+        let result = response
+            .sse(control, progress, &mut |event, progress| {
                 let SseEvent::Data(data) = event else {
                     return Ok(ControlFlow::Break(()));
                 };
@@ -271,7 +270,9 @@ impl CodexClient {
                     }
                 })
             })
-            .await?;
+            .await;
+        progress.usage = reducer.usage;
+        result?;
         control
             .check()
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
@@ -554,8 +555,15 @@ impl CodexReducer<'_> {
         if kind.is_none() && !failed {
             return Ok(ControlFlow::Continue(()));
         }
-        let event =
+        let mut event =
             WireEvent::deserialize(event).map_err(|error| self.secrets.decode_failure(error))?;
+        if let Some(usage) = event
+            .response
+            .as_mut()
+            .and_then(|response| response.usage.take())
+        {
+            self.usage = Some(ModelUsage::from(usage));
+        }
         if let Some(model) = event
             .response
             .as_ref()
@@ -661,7 +669,6 @@ impl CodexReducer<'_> {
                     }) {
                         return Err(invalid_event("terminal response was not completed"));
                     }
-                    self.usage = response.usage.map(ModelUsage::from);
                     let mut unindexed = self.native_items.len() - self.native_positions.len();
                     for item in response.output {
                         let received = match item.get("id").and_then(Value::as_str) {
@@ -898,8 +905,12 @@ fn credential_failure(source: ChatGptError) -> InferenceError {
         source @ ChatGptError::TokenRefused {
             status: 401 | 403, ..
         } => AuthError::Credential(source).into(),
-        source @ ChatGptError::TokenRefused { status, .. } => {
-            let failure = ProviderFailure::credential(status, source);
+        source @ ChatGptError::TokenRefused {
+            status,
+            retry_after,
+            ..
+        } => {
+            let failure = ProviderFailure::credential(status, retry_after, source);
             if status == 429 {
                 crate::error::RateLimitError(failure).into()
             } else {
@@ -1739,6 +1750,51 @@ mod tests {
         );
         assert!(trace.text().contains("model.returned"));
         assert_eq!(server.requests.lock().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_and_forced_refresh_respect_retry_after() {
+        for status in [429, 503] {
+            for expires_at in [0, u64::MAX] {
+                let directory = TempDir::new().unwrap();
+                write_credential(&directory, "initial", expires_at);
+                let mut responses = Vec::new();
+                if expires_at != 0 {
+                    responses.push(MockResponse::failure(401, serde_json::json!({})));
+                }
+                responses.push(
+                    MockResponse::failure(status, serde_json::json!({}))
+                        .header("retry-after", "60"),
+                );
+                let server = MockServer::start(responses);
+                let client = CodexClient::with_endpoints(
+                    "gpt-test",
+                    Some(&directory.path().join("auth.json")),
+                    Duration::from_secs(10),
+                    ChatGptEndpoints::local(&server.base_url()),
+                    &[],
+                )
+                .unwrap();
+                let control =
+                    TurnControl::new(watch::channel(false).1, Duration::from_secs(30)).unwrap();
+                let error = crate::mock::ModelCall::default()
+                    .run(&ModelClient::Codex(client), &control, &[])
+                    .await
+                    .unwrap_err();
+                let (InferenceError::RateLimited(crate::error::RateLimitError(context))
+                | InferenceError::Provider(context)) = error
+                else {
+                    panic!("{error:?}")
+                };
+                assert_eq!(context.status, Some(status));
+                assert_eq!(context.retry_after, Some(Duration::from_secs(60)));
+                assert_eq!(server.connections(), 1 + usize::from(expires_at != 0));
+                assert_eq!(
+                    server.request_uris().last().unwrap(),
+                    &format!("{}/token", server.base_url())
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

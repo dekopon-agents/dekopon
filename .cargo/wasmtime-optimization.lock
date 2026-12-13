@@ -1248,6 +1248,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "httpdate",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",

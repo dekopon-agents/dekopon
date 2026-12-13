@@ -12,10 +12,11 @@ use dekopon_core::AgentId;
 use dekopon_model::{
     TurnEvent,
     error::InferenceError,
+    inference::{CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
-    Budget, Call, Estimate, InputHint, MeterSpec, Metering, Outcome, Sizes, Tokens, Via,
+    Budget, Call, Estimate, InputHint, MeterSpec, Metering, Sizes, Tokens, Via,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -493,48 +494,26 @@ impl ChatModel for ChatProviderGovernor {
             )),
             self.reserve,
         );
-        let admission = self
-            .metering
-            .admit(self.call.clone(), estimate)
-            .map_err(InferenceError::OverBudget)?;
-        let result = self.inner.complete(messages, tools, options, &mut |event| {
-            match &event {
-                TurnEvent::TextDelta(text) => admission.observe_text(text.len()),
-            }
-            on_event(event)
-        });
+        let result = self.inner.complete_metered(
+            GenerateRequest {
+                messages,
+                tools,
+                options,
+            },
+            on_event,
+            CallBudget {
+                metering: &self.metering,
+                call: &self.call,
+                estimate,
+            },
+        );
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
         }) = &result
         {
-            admission.observe_usage(*usage);
             self.hint.observe(usage);
         }
-        match &result {
-            Ok(_) => admission.settle(outcome(&result)),
-            Err(error) => admission.settle_with_kind(outcome(&result), error.kind().as_str()),
-        }
         result
-    }
-}
-
-fn outcome(result: &Result<AssistantTurn, InferenceError>) -> Outcome {
-    match result {
-        Ok(_) => Outcome::Succeeded,
-        Err(
-            InferenceError::InvalidRequest(_)
-            | InferenceError::Authentication(_)
-            | InferenceError::Attachment(_)
-            | InferenceError::RateLimited(_)
-            | InferenceError::OverBudget(_),
-        ) => Outcome::NotSent,
-        Err(InferenceError::Cancelled) => Outcome::Cancelled,
-        Err(
-            InferenceError::DeadlineExceeded
-            | InferenceError::Transport(_)
-            | InferenceError::Protocol(_)
-            | InferenceError::Provider(_),
-        ) => Outcome::Failed,
     }
 }
 
@@ -788,6 +767,54 @@ mod tests {
             InferenceError::OverBudget(ref refusal) if refusal.retry == Retry::Never
         ));
         assert_eq!(inner.emitted(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_attempt_settles_usage_before_retry_admission() {
+        use dekopon_model::{
+            blocking::BlockingModel, inference::ModelClient, openai::OpenAiClient,
+        };
+        use dekopon_test_support::LoopbackServer;
+
+        let input = Tokens::from_bytes(
+            json_bytes(&[ModelMessage::user("x".repeat(400))])
+                + serialized_bytes::<[ModelTool]>(&[]),
+        );
+        let one = input.0 + model().output_reserve().0;
+        for limit in [LIMIT, one] {
+            let mut responses = vec![concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9}}\n\n",
+            ).as_bytes().to_vec()];
+            if limit == LIMIT {
+                responses.push(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+            }
+            let expected = responses.len();
+            let server = LoopbackServer::sequence(responses);
+            let timeout = Duration::from_secs(300);
+            let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[]).unwrap();
+            let inner = BlockingModel::new(
+                Arc::new(ModelClient::OpenAiCompatible(client)),
+                tokio::runtime::Handle::current(),
+                tokio::sync::watch::channel(false).1,
+                timeout,
+            );
+            let meter = metering(limit);
+            let model = governed(Arc::new(inner), &meter);
+            let task = tokio::task::spawn_blocking(move || ask(&model));
+            while !task.is_finished() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            let error = task.await.unwrap().unwrap_err();
+            assert_eq!(used(&meter), 109);
+            if limit == LIMIT {
+                assert!(matches!(error, InferenceError::RateLimited(_)));
+            } else {
+                assert!(matches!(error, InferenceError::OverBudget(_)));
+            }
+            assert_eq!(server.recorded().len(), expected);
+            server.join();
+        }
     }
 
     #[test]

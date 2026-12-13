@@ -2,16 +2,65 @@ use crate::{
     codex::CodexClient,
     control::TurnControl,
     error::{InferenceError, ProtocolFailure, RateLimitError, TransportFailure},
+    http::StreamEnd,
     model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool},
     openai::OpenAiClient,
     stream::TurnEvent,
 };
-use std::{future::Future, ops::ControlFlow, time::Duration};
+use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
+use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
 
 pub struct GenerateRequest<'a> {
     pub messages: &'a [ModelMessage],
     pub tools: &'a [ModelTool],
     pub options: &'a CompletionOptions,
+}
+
+pub struct CallBudget<'a> {
+    pub metering: &'a Arc<Metering>,
+    pub call: &'a Call,
+    pub estimate: Estimate,
+}
+
+impl CallBudget<'_> {
+    pub(crate) fn admit(&self) -> Result<Admission, InferenceError> {
+        self.metering
+            .admit(self.call.clone(), self.estimate)
+            .map_err(InferenceError::OverBudget)
+    }
+}
+
+pub(crate) fn settle(
+    admission: Admission,
+    result: &Result<AssistantTurn, InferenceError>,
+    partial_usage: Option<ModelUsage>,
+) {
+    match result {
+        Ok(turn) => {
+            if let Some(usage) = turn.usage {
+                admission.observe_usage(usage);
+            }
+            admission.settle(Outcome::Succeeded);
+        }
+        Err(error) => {
+            if let Some(usage) = partial_usage {
+                admission.observe_usage(usage);
+            }
+            let outcome = match error {
+                InferenceError::InvalidRequest(_)
+                | InferenceError::Authentication(_)
+                | InferenceError::Attachment(_)
+                | InferenceError::RateLimited(_)
+                | InferenceError::OverBudget(_) => Outcome::NotSent,
+                InferenceError::Cancelled => Outcome::Cancelled,
+                InferenceError::DeadlineExceeded
+                | InferenceError::Transport(_)
+                | InferenceError::Protocol(_)
+                | InferenceError::Provider(_) => Outcome::Failed,
+            };
+            admission.settle_with_kind(outcome, error.kind().as_str());
+        }
+    }
 }
 
 pub trait InferenceModel: Send + Sync {
@@ -45,14 +94,15 @@ impl<T: Provider> InferenceModel for T {
 
 pub(crate) struct Attempt {
     pub(crate) result: Result<AssistantTurn, InferenceError>,
-    pub(crate) stream_retry_after: Option<Duration>,
+    pub(crate) stream: StreamEnd,
+    pub(crate) usage: Option<ModelUsage>,
 }
 
-fn retry_delay(
-    error: &InferenceError,
-    backoff: Duration,
-    stream_retry_after: Option<Duration>,
-) -> Option<Duration> {
+fn retry_delay(error: &InferenceError, backoff: Duration, stream: StreamEnd) -> Option<Duration> {
+    let (stream_retry_after, failed_at_eof) = match stream {
+        StreamEnd::Read(delay) => (delay, false),
+        StreamEnd::FailedAtEof(delay) => (delay, true),
+    };
     let retry_after = match error {
         InferenceError::Transport(TransportFailure::Http { context, source })
             if context.status.is_none() =>
@@ -74,6 +124,16 @@ fn retry_delay(
             context.retry_after
         }
         InferenceError::Protocol(ProtocolFailure::MissingTerminal) => stream_retry_after,
+        InferenceError::Protocol(ProtocolFailure::Decode(source))
+            if failed_at_eof && source.is_eof() =>
+        {
+            stream_retry_after
+        }
+        InferenceError::Protocol(ProtocolFailure::Utf8(source))
+            if failed_at_eof && source.error_len().is_none() =>
+        {
+            stream_retry_after
+        }
         InferenceError::Protocol(
             ProtocolFailure::OpenRouter(_)
             | ProtocolFailure::Decode(_)
@@ -133,11 +193,29 @@ impl InferenceModel for ModelClient {
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
     ) -> Result<AssistantTurn, InferenceError> {
+        self.generate_with_budget(request, observe, control, None)
+            .await
+    }
+}
+
+impl ModelClient {
+    pub(crate) async fn generate_with_budget(
+        &self,
+        request: GenerateRequest<'_>,
+        observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        control: &TurnControl,
+        budget: Option<CallBudget<'_>>,
+    ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
         loop {
+            let admission = budget.as_ref().map(CallBudget::admit).transpose()?;
             let mut observed = false;
-            let mut forward = |event| {
+            let mut forward = |event: TurnEvent| {
                 observed = true;
+                if let Some(admission) = &admission {
+                    let TurnEvent::TextDelta(text) = &event;
+                    admission.observe_text(text.len());
+                }
                 observe(event)
             };
             let request = GenerateRequest { ..request };
@@ -148,6 +226,9 @@ impl InferenceModel for ModelClient {
                 }
                 Self::OpenRouter(client) => client.attempt(request, &mut forward, control).await,
             };
+            if let Some(admission) = admission {
+                settle(admission, &attempt.result, attempt.usage);
+            }
             let error = match attempt.result {
                 Ok(turn) => return Ok(turn),
                 Err(error) if observed => return Err(error),
@@ -155,7 +236,7 @@ impl InferenceModel for ModelClient {
             };
             let Some(delay) = backoffs
                 .next()
-                .and_then(|wait| retry_delay(&error, wait, attempt.stream_retry_after))
+                .and_then(|wait| retry_delay(&error, wait, attempt.stream))
             else {
                 return Err(error);
             };

@@ -8,7 +8,11 @@ use serde_json::Value;
 use dekopon_core::AgentId;
 use dekopon_model_token_governor::ModelUsage;
 
-use crate::{error::InferenceError, stream::TurnEvent};
+use crate::{
+    error::InferenceError,
+    inference::{CallBudget, GenerateRequest, settle},
+    stream::TurnEvent,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelTool {
@@ -663,6 +667,27 @@ impl CompletionOptions {
 pub trait ChatModel: Send + Sync {
     fn model_key(&self) -> ModelKey {
         ModelKey::new(Backend::OpenAiCompatible, "portable")
+    }
+
+    fn complete_metered(
+        &self,
+        request: GenerateRequest<'_>,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        budget: CallBudget<'_>,
+    ) -> Result<AssistantTurn, InferenceError> {
+        let admission = budget.admit()?;
+        let result = self.complete(
+            request.messages,
+            request.tools,
+            request.options,
+            &mut |event| {
+                let TurnEvent::TextDelta(text) = &event;
+                admission.observe_text(text.len());
+                on_event(event)
+            },
+        );
+        settle(admission, &result, None);
+        result
     }
 
     fn complete(

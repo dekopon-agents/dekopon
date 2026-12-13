@@ -390,3 +390,38 @@ async fn a_broken_buffered_response_retries_without_streaming() {
     assert!(call.text.is_empty());
     assert_eq!(server.connections(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_unframed_truncation_retries_with_the_stream_delay() {
+    for partial in [
+        b"data: {\"choices\":[".as_slice(),
+        b"data: {\"id\":\"\xf0\x9f",
+    ] {
+        let server = MockServer::start(vec![
+            MockResponse::sse_bytes(partial).header("retry-after", "6"),
+            MockResponse::sse(ANSWER),
+        ]);
+        let mut call = ModelCall::default();
+        call.run(&compatible(&server), &control(30), &[6])
+            .await
+            .unwrap();
+        assert_eq!(call.text, ["done"]);
+        assert_eq!(server.connections(), 2);
+
+        let framed = [partial, b"\n\n"].concat();
+        let server = MockServer::start(vec![
+            MockResponse::sse_bytes(&framed),
+            MockResponse::sse(ANSWER),
+        ]);
+        let result = ModelCall::default()
+            .run(&compatible(&server), &control(30), &[])
+            .await;
+        assert!(matches!(
+            result,
+            Err(InferenceError::Protocol(
+                ProtocolFailure::Decode(_) | ProtocolFailure::Utf8(_)
+            ))
+        ));
+        assert_eq!(server.connections(), 1);
+    }
+}

@@ -147,12 +147,16 @@ impl ProviderFailure {
         }
     }
 
-    pub(crate) fn credential(status: u16, source: ChatGptError) -> Self {
+    pub(crate) fn credential(
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+        source: ChatGptError,
+    ) -> Self {
         Self {
             phase: FailurePhase::BeforeSend,
             code: None,
             request_id: None,
-            retry_after: None,
+            retry_after,
             status: Some(status),
             diagnostic: sanitize_diagnostic(&source.to_string()),
             source: Some(Box::new(source)),

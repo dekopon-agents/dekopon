@@ -776,10 +776,12 @@ async fn request_token<'a, const N: usize>(
         .map_err(|error| ChatGptError::Request(secrets.sanitize(&error.to_string())))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
+        let retry_after = crate::http::retry_after(&response);
         let body = read_error_body(response, secrets).await;
         let code = oauth_error_code(&body).map(|value| secrets.sanitize(&value));
         return Err(ChatGptError::TokenRefused {
             status,
+            retry_after,
             detail: secrets.sanitize(&oauth_detail(&body, code.as_deref())),
             code,
         });
@@ -1178,6 +1180,7 @@ pub enum ChatGptError {
     #[error("ChatGPT token endpoint returned HTTP {status}: {detail}")]
     TokenRefused {
         status: u16,
+        retry_after: Option<Duration>,
         code: Option<String>,
         detail: String,
     },
@@ -2968,6 +2971,7 @@ mod tests {
             status,
             code,
             detail,
+            ..
         } = &refused
         else {
             panic!("a refused grant is a token-endpoint refusal: {refused:?}");

@@ -7,7 +7,7 @@ use crate::{
     },
     inference::Attempt,
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
-    sse::{SseEvent, read_async_stream},
+    sse::{SseEvent, SseFramer, read_async_stream},
     stream::TurnEvent,
 };
 use dekopon_telemetry::egress::{Timeout, client_builder};
@@ -20,7 +20,12 @@ use tracing::Instrument as _;
 
 pub(crate) const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
 
-fn retry_after(value: &str) -> Option<Duration> {
+pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
     if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
     }
@@ -107,11 +112,7 @@ impl InferenceHttp {
         if let Some(request_id) = &context.request_id {
             span.record("provider.request_id", request_id);
         }
-        context.retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(retry_after);
+        context.retry_after = retry_after(&response);
         Ok(InferenceResponse { response, context })
     }
 
@@ -422,14 +423,31 @@ impl InferenceResponse {
     pub(crate) async fn sse(
         self,
         control: &TurnControl,
-        on_event: &mut (impl FnMut(SseEvent<'_>) -> Result<ControlFlow<()>, InferenceError> + Send),
-    ) -> Result<Option<Duration>, InferenceError> {
-        let retry_after = self.context.retry_after;
-        read_async_stream(self.response.bytes_stream(), control, on_event)
-            .await
+        progress: &mut Progress,
+        on_event: &mut (
+                 impl FnMut(SseEvent<'_>, &mut Progress) -> Result<ControlFlow<()>, InferenceError>
+                 + Send
+             ),
+    ) -> Result<(), InferenceError> {
+        let mut framer = SseFramer::default();
+        let result = read_async_stream(
+            self.response.bytes_stream(),
+            control,
+            &mut framer,
+            &mut |event| {
+                progress.event();
+                on_event(event, progress)
+            },
+        )
+        .await;
+        progress.stream = if result.is_err() && framer.eof {
+            StreamEnd::FailedAtEof(self.context.retry_after)
+        } else {
+            StreamEnd::Read(self.context.retry_after)
+        };
+        result
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))
-            .map_err(|error| response_context(error, self.context))?;
-        Ok(retry_after)
+            .map_err(|error| response_context(error, self.context))
     }
 }
 
@@ -485,8 +503,14 @@ pub(crate) fn http_failure(
     TransportFailure::Http { context, source }.into()
 }
 
+pub(crate) enum StreamEnd {
+    Read(Option<Duration>),
+    FailedAtEof(Option<Duration>),
+}
+
 pub(crate) struct Progress {
-    pub(crate) stream_retry_after: Option<Duration>,
+    stream: StreamEnd,
+    pub(crate) usage: Option<dekopon_model_token_governor::ModelUsage>,
     started: Instant,
     events: u64,
     deltas: u64,
@@ -495,13 +519,14 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn new() -> Self {
         Self {
-            stream_retry_after: None,
+            stream: StreamEnd::Read(None),
+            usage: None,
             started: Instant::now(),
             events: 0,
             deltas: 0,
         }
     }
-    pub(crate) fn event(&mut self) {
+    fn event(&mut self) {
         if self.events == 0 {
             tracing::Span::current()
                 .record("timing.first_event_ms", millis(self.started.elapsed()));
@@ -538,7 +563,8 @@ impl Progress {
         }
         Attempt {
             result,
-            stream_retry_after: self.stream_retry_after,
+            stream: self.stream,
+            usage: self.usage,
         }
     }
 }

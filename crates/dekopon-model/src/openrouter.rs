@@ -287,42 +287,39 @@ impl OpenRouterClient {
             .iter()
             .any(|message| message.admits_opaque(identity));
         let mut verified = false;
-        progress.stream_retry_after = response
-            .sse(control, &mut |event| {
-                progress.event();
-                match event {
-                    SseEvent::Done => {
-                        state.terminal = true;
-                        Ok(ControlFlow::Break(()))
-                    }
-                    SseEvent::Data(data) => {
-                        let chunk: RouterChunk = serde_json::from_str(data)
-                            .map_err(|error| secrets.decode_failure(error))?;
-                        let first_model = !verified && chunk.model.is_some();
-                        if first_model {
-                            let reported =
-                                chunk.model.as_deref().map(|model| secrets.sanitize(model));
-                            if admitted && identity.clone().with_reported(reported) != *identity {
-                                return Err(ProtocolFailure::ContinuationMismatch.into());
-                            }
-                            verified = true;
-                            if observe(ReplayEvent::ModelVerified).is_break() {
-                                return Err(InferenceError::Cancelled);
-                            }
+        let result = response
+            .sse(control, progress, &mut |event, progress| match event {
+                SseEvent::Done => {
+                    state.terminal = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                SseEvent::Data(data) => {
+                    let chunk: RouterChunk = serde_json::from_str(data)
+                        .map_err(|error| secrets.decode_failure(error))?;
+                    let first_model = !verified && chunk.model.is_some();
+                    if first_model {
+                        let reported = chunk.model.as_deref().map(|model| secrets.sanitize(model));
+                        if admitted && identity.clone().with_reported(reported) != *identity {
+                            return Err(ProtocolFailure::ContinuationMismatch.into());
                         }
-                        state.apply(
-                            chunk,
-                            &mut |event| {
-                                progress
-                                    .observe(event, &mut |event| observe(ReplayEvent::Text(event)))
-                            },
-                            secrets,
-                        )?;
-                        Ok(ControlFlow::Continue(()))
+                        verified = true;
+                        if observe(ReplayEvent::ModelVerified).is_break() {
+                            return Err(InferenceError::Cancelled);
+                        }
                     }
+                    state.apply(
+                        chunk,
+                        &mut |event| {
+                            progress.observe(event, &mut |event| observe(ReplayEvent::Text(event)))
+                        },
+                        secrets,
+                    )?;
+                    Ok(ControlFlow::Continue(()))
                 }
             })
-            .await?;
+            .await;
+        progress.usage = state.usage;
+        result?;
         control
             .check()
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
