@@ -276,18 +276,69 @@ async fn dropped_connections_and_silent_streams_retry_with_the_longer_delay() {
             6,
         ),
         (failure(429).header("retry-after", "7"), 7),
+        (failure(429).header("retry-after", "300"), 300),
         (failure(599).header("retry-after", "1"), 2),
         (failure(502).header("retry-after", "invalid"), 2),
         (failure(503).header("retry-after", "8").interrupted_at(1), 8),
     ] {
         let server = MockServer::start(vec![response, MockResponse::sse(ANSWER)]);
         let mut call = ModelCall::default();
-        call.run(&compatible(&server), &control(30), &[delay])
+        call.run(&compatible(&server), &control(600), &[delay])
             .await
             .unwrap();
         assert_eq!(call.text, ["done"]);
         assert_eq!(server.connections(), 2);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_retry_after_returns_the_failure_without_waiting() {
+    use crate::error::InferenceErrorKind;
+    for (response, kind) in [
+        (failure(429), InferenceErrorKind::RateLimited),
+        (failure(503), InferenceErrorKind::Provider),
+        (
+            failure(503).interrupted_at(1),
+            InferenceErrorKind::Transport,
+        ),
+        (
+            MockResponse::sse(": waiting\n\n"),
+            InferenceErrorKind::Protocol,
+        ),
+    ] {
+        let server = MockServer::start(vec![
+            response.header("retry-after", "301"),
+            MockResponse::sse(ANSWER),
+        ]);
+        let started = time::Instant::now();
+        let error = ModelCall::default()
+            .run(&compatible(&server), &control(600), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(server.connections(), 1);
+        assert_eq!(error.long_retry_after(), Some(Duration::from_secs(301)));
+        assert_eq!(error.kind(), kind);
+        if let InferenceError::Protocol(ProtocolFailure::RetryAfter { source, .. }) = error {
+            assert!(matches!(*source, ProtocolFailure::MissingTerminal));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_request_can_run_past_five_minutes() {
+    let (answer, accepted, release) = MockResponse::sse(ANSWER).held_before_headers();
+    let server = MockServer::start(vec![answer]);
+    let client = compatible(&server);
+    let control = control(600);
+    let mut call = ModelCall::default();
+    let (turn, ()) = tokio::join!(call.run(&client, &control, &[]), async {
+        accepted.await.unwrap();
+        time::advance(Duration::from_secs(301)).await;
+        release.send(()).unwrap();
+    });
+    assert_eq!(turn.unwrap().content.as_deref(), Some("done"));
+    assert_eq!(server.connections(), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -184,6 +184,12 @@ pub enum TransportFailure {
 
 #[derive(Debug, Error)]
 pub enum ProtocolFailure {
+    #[error("{source}")]
+    RetryAfter {
+        delay: std::time::Duration,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("invalid OpenRouter response: {0}")]
     OpenRouter(String),
     #[error("invalid JSON: {0}")]

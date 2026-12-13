@@ -4242,9 +4242,9 @@ async fn session_turn(
                     Terminal::Failed(bound_outbound(liveness.templates.failed()))
                 }
                 SessionError::Model(error) | SessionError::Prompt(PromptError::Model(error)) => {
-                    let cause = StopCause::Model(error.kind());
+                    let cause = StopCause::Model(error.kind(), error.long_retry_after());
                     if room_follow {
-                        Terminal::Failed(follow_failure(cause.line(&liveness.templates)))
+                        Terminal::Failed(follow_failure(&cause.line(&liveness.templates)))
                     } else if is_follow {
                         Terminal::Silent
                     } else {
