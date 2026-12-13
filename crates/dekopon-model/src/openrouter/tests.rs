@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    inference::InferenceModel,
     mock::{MockResponse, MockServer},
     model::{CompletionOptions, ModelTool, assistant_message},
 };
@@ -93,6 +94,28 @@ fn requests_have_only_the_authored_headers(server: &MockServer) {
             assert!(!headers.contains(forbidden));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_retry_discards_unfinished_tool_calls() {
+    let delta = json!({"tool_calls":[{"index":0,"id":"partial","type":"function",
+        "function":{"name":"run","arguments":"{"}}]});
+    let chunk = json!({"model":"vendor/model","choices":[{"delta":delta}]});
+    let server = MockServer::start(vec![
+        MockResponse::sse(&format!("data: {chunk}\n\n")).header("retry-after", "4"),
+        MockResponse::sse(ANSWER),
+    ]);
+    let client = crate::inference::ModelClient::OpenRouter(client(&server, Settings::default()));
+    let control = TurnControl::new(
+        tokio::sync::watch::channel(false).1,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let mut call = crate::mock::ModelCall::default();
+    let turn = call.run(&client, &control, &[4]).await.unwrap();
+    assert!(turn.tool_calls.is_empty());
+    assert_eq!(call.text, ["done"]);
+    assert_eq!(server.connections(), 2);
 }
 
 #[tokio::test]

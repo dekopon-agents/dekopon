@@ -6,7 +6,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{FailurePhase, InferenceError, ProtocolFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{GenerateRequest, InferenceModel, ReplayEvent},
+    inference::{Attempt, GenerateRequest, Provider, ReplayEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, ModelToolCall},
     openai::{
         CacheControl, ChunkError, FinishReason, OpenAiTool, WireMessage, WireToolCall,
@@ -287,7 +287,7 @@ impl OpenRouterClient {
             .iter()
             .any(|message| message.admits_opaque(identity));
         let mut verified = false;
-        response
+        progress.stream_retry_after = response
             .sse(control, &mut |event| {
                 progress.event();
                 match event {
@@ -353,13 +353,13 @@ impl crate::inference::ReplayModel for OpenRouterClient {
     }
 }
 
-impl InferenceModel for OpenRouterClient {
-    async fn generate<'a>(
+impl Provider for OpenRouterClient {
+    async fn attempt<'a>(
         &'a self,
         request: GenerateRequest<'a>,
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         self.http
             .generation(
                 (&self.name, &self.model),

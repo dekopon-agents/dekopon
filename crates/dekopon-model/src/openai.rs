@@ -3,7 +3,7 @@ use crate::{
     diagnostic::DiagnosticSecrets,
     error::{InferenceError, ProtocolFailure, ProviderFailure, RequestError, TransportFailure},
     http::{InferenceHttp, Progress, record_phase},
-    inference::{GenerateRequest, InferenceModel},
+    inference::{Attempt, GenerateRequest, Provider},
     model::{
         AssistantTurn, ContentPart, DataUrl, JSON_CONTENT_TYPE, ModelFunctionCall, ModelMessage,
         ModelTool, ModelToolCall,
@@ -189,7 +189,7 @@ impl OpenAiClient {
         }
         response.require_sse(secrets)?;
         let mut state = ChatStream::default();
-        response
+        progress.stream_retry_after = response
             .sse(control, &mut |event| {
                 progress.event();
                 match event {
@@ -230,13 +230,13 @@ impl OpenAiClient {
     }
 }
 
-impl InferenceModel for OpenAiClient {
-    async fn generate<'a>(
+impl Provider for OpenAiClient {
+    async fn attempt<'a>(
         &'a self,
         request: GenerateRequest<'a>,
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         self.http
             .generation(
                 (&self.name, &self.model),

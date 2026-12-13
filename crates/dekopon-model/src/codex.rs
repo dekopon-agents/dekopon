@@ -7,7 +7,7 @@ use crate::{
         TransportFailure,
     },
     http::{InferenceHttp, Progress, record_phase},
-    inference::{GenerateRequest, InferenceModel, ReplayEvent},
+    inference::{Attempt, GenerateRequest, Provider, ReplayEvent},
     model::{
         AssistantTurn, CompletionOptions, ContentPart, DataUrl, JSON_CONTENT_TYPE,
         ModelFunctionCall, ModelKey, ModelMessage, ModelTool, ModelToolCall, sanitize_diagnostic,
@@ -258,7 +258,7 @@ impl CodexClient {
             continued_model,
             ..CodexReducer::default()
         };
-        response
+        progress.stream_retry_after = response
             .sse(control, &mut |event| {
                 progress.event();
                 let SseEvent::Data(data) = event else {
@@ -305,13 +305,13 @@ impl crate::inference::ReplayModel for CodexClient {
     }
 }
 
-impl InferenceModel for CodexClient {
-    async fn generate<'a>(
+impl Provider for CodexClient {
+    async fn attempt<'a>(
         &'a self,
         request: GenerateRequest<'a>,
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         self.http
             .generation(
                 (&self.name, &self.model),
@@ -1232,7 +1232,7 @@ mod tests {
     use crate::chatgpt::ChatGptEndpoints;
     use crate::{
         blocking::BlockingModel,
-        inference::ModelClient,
+        inference::{InferenceModel, ModelClient},
         mock::{MockResponse, MockServer},
         model::ChatModel,
     };
@@ -1739,6 +1739,24 @@ mod tests {
         );
         assert!(trace.text().contains("model.returned"));
         assert_eq!(server.requests.lock().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_resend_and_a_silent_stream_fit_in_the_first_try() {
+        let (directory, server, client) = fixture(vec![
+            MockResponse::failure(401, serde_json::json!({})),
+            MockResponse::sse(": waiting\n\n").header("retry-after", "6"),
+            MockResponse::failure(502, serde_json::json!({})),
+            MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
+        ]);
+        write_credential(&directory, "rotated", u64::MAX);
+        let control = TurnControl::new(watch::channel(false).1, Duration::from_secs(30)).unwrap();
+        let mut call = crate::mock::ModelCall::default();
+        call.run(&ModelClient::Codex(client), &control, &[6, 5])
+            .await
+            .unwrap();
+        assert_eq!(call.text, ["Echoed hello."]);
+        assert_eq!(server.connections(), 4);
     }
 
     #[tokio::test]

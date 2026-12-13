@@ -1,9 +1,13 @@
 use super::*;
 use crate::{
+    error::AuthError,
     http::Progress,
+    mock::{MockResponse, MockServer, ModelCall},
     model::{ModelKey, assistant_message},
     stream::ModelText,
 };
+use serde_json::json;
+use tokio::{sync::watch, time};
 
 struct CancelledBeforeModel;
 
@@ -132,4 +136,257 @@ async fn a_mismatch_after_verification_never_appends_a_second_attempt() {
     ));
     assert_eq!(seen, "visible");
     assert_eq!(model.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+const ANSWER: &str = include_str!("../fixtures/openrouter-answer.sse");
+const PARTIAL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+
+fn compatible_client(server: &MockServer) -> OpenAiClient {
+    OpenAiClient::new(
+        server.base_url(),
+        "fixture",
+        None,
+        Duration::from_secs(10),
+        &[],
+    )
+    .unwrap()
+}
+
+fn compatible(server: &MockServer) -> ModelClient {
+    ModelClient::OpenAiCompatible(compatible_client(server))
+}
+
+fn failure(status: u16) -> MockResponse {
+    MockResponse::failure(status, json!({"error":{"message":"temporary"}}))
+}
+
+fn control(seconds: u64) -> TurnControl {
+    TurnControl::new(watch::channel(false).1, Duration::from_secs(seconds)).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_520_repeats_the_same_request_and_delivers_one_answer() {
+    let server = MockServer::start(vec![
+        failure(520).header("x-request-id", "first"),
+        MockResponse::sse(ANSWER).header("x-request-id", "second"),
+    ]);
+    let mut call = ModelCall::default();
+    let turn = call
+        .run(&compatible(&server), &control(30), &[2])
+        .await
+        .unwrap();
+    assert_eq!(turn.content.as_deref(), Some("done"));
+    assert_eq!(call.text, ["done"]);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["prompt_cache_key"], "conversation");
+    let trace = call.trace.text();
+    for field in [
+        "http.status=520",
+        "provider.request_id=\"first\"",
+        "http.status=200",
+        "provider.request_id=\"second\"",
+    ] {
+        assert!(trace.contains(field), "{trace}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn three_520s_return_the_last_failure_with_its_cause() {
+    let server = MockServer::start(vec![
+        failure(520),
+        failure(520),
+        MockResponse::failure(
+            520,
+            json!({"error":{"message":"last failure","code":"busy"}}),
+        )
+        .header("x-request-id", "last"),
+        MockResponse::sse(ANSWER),
+    ]);
+    let mut call = ModelCall::default();
+    let error = call
+        .run(&compatible(&server), &control(30), &[2, 5])
+        .await
+        .unwrap_err();
+    let InferenceError::Provider(context) = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(context.status, Some(520));
+    assert_eq!(context.request_id.as_deref(), Some("last"));
+    assert_eq!(context.diagnostic, "last failure");
+    assert_eq!(context.code.as_deref(), Some("busy"));
+    assert!(call.text.is_empty());
+    assert_eq!(server.connections(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_failure_after_observed_text_ends_the_call() {
+    let server = MockServer::start(vec![
+        failure(503),
+        MockResponse::sse(PARTIAL),
+        MockResponse::sse(ANSWER),
+    ]);
+    let mut call = ModelCall::default();
+    let result = call.run(&compatible(&server), &control(30), &[2]).await;
+    assert!(matches!(
+        result,
+        Err(InferenceError::Protocol(ProtocolFailure::MissingTerminal))
+    ));
+    assert_eq!(call.text, ["partial"]);
+    assert_eq!(server.connections(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanent_status_stops_retries_even_if_its_body_breaks() {
+    for status in [400, 401, 402] {
+        for response in [failure(status), failure(status).interrupted_at(1)] {
+            let server = MockServer::start(vec![failure(500), response, MockResponse::sse(ANSWER)]);
+            let mut call = ModelCall::default();
+            let error = call
+                .run(&compatible(&server), &control(30), &[2])
+                .await
+                .unwrap_err();
+            let (InferenceError::Provider(context)
+            | InferenceError::Authentication(AuthError::Provider(context))
+            | InferenceError::Transport(TransportFailure::Http { context, .. })) = error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(context.status, Some(status));
+            assert_eq!(server.connections(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_connections_and_silent_streams_retry_with_the_longer_delay() {
+    for (response, delay) in [
+        (MockResponse::hang_up(), 2),
+        (
+            MockResponse::sse(ANSWER)
+                .interrupted_at(1)
+                .header("retry-after", "4"),
+            4,
+        ),
+        (
+            MockResponse::sse(": waiting\n\n").header("retry-after", "6"),
+            6,
+        ),
+        (failure(429).header("retry-after", "7"), 7),
+        (failure(599).header("retry-after", "1"), 2),
+        (failure(502).header("retry-after", "invalid"), 2),
+        (failure(503).header("retry-after", "8").interrupted_at(1), 8),
+    ] {
+        let server = MockServer::start(vec![response, MockResponse::sse(ANSWER)]);
+        let mut call = ModelCall::default();
+        call.run(&compatible(&server), &control(30), &[delay])
+            .await
+            .unwrap();
+        assert_eq!(call.text, ["done"]);
+        assert_eq!(server.connections(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_cannot_fit_returns_the_failure_immediately() {
+    let later = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(3600));
+    for retry in ["9", "18446744073709551615", "18446744073709551616", &later] {
+        let server = MockServer::start(vec![
+            failure(520),
+            failure(429).header("retry-after", retry),
+        ]);
+        let mut call = ModelCall::default();
+        let result = call.run(&compatible(&server), &control(10), &[2]).await;
+        assert!(matches!(result, Err(InferenceError::RateLimited(_))));
+        assert_eq!(server.connections(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_and_deadline_interrupt_backoff_without_another_request() {
+    enum Interrupt {
+        Stop,
+        Deadline,
+    }
+    for interrupt in [Interrupt::Stop, Interrupt::Deadline] {
+        let server = MockServer::start(vec![failure(520), MockResponse::sse(ANSWER)]);
+        let client = compatible(&server);
+        let (stop, cancel) = watch::channel(false);
+        let control = TurnControl::new(cancel, Duration::from_secs(3)).unwrap();
+        let mut call = ModelCall::default();
+        let trace = call.trace.clone();
+        let mut request = std::pin::pin!(call.generate(&client, &control));
+        while trace.field("outcome").is_none() {
+            assert!(futures_util::poll!(&mut request).is_pending());
+            tokio::task::yield_now().await;
+        }
+        match interrupt {
+            Interrupt::Stop => {
+                let started = time::Instant::now();
+                stop.send(true).unwrap();
+                assert!(matches!(request.await, Err(InferenceError::Cancelled)));
+                assert_eq!(started.elapsed(), Duration::ZERO);
+            }
+            Interrupt::Deadline => {
+                time::advance(Duration::from_secs(4)).await;
+                assert!(matches!(
+                    request.await,
+                    Err(InferenceError::DeadlineExceeded)
+                ));
+            }
+        }
+        assert_eq!(trace.text().matches("model.complete").count(), 1);
+        assert_eq!(server.connections(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_connection_retries_and_keeps_the_transport_source() {
+    let server = MockServer::start(Vec::new());
+    let client = compatible(&server);
+    drop(server);
+    let error = ModelCall::default()
+        .run(&client, &control(30), &[2, 5])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, InferenceError::Transport(TransportFailure::Http { source, .. }) if source.is_connect())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_stream_data_and_in_band_errors_do_not_retry() {
+    for data in ["data: invalid\n\n", "data: {\"error\":{\"code\":520}}\n\n"] {
+        let server = MockServer::start(vec![
+            failure(520),
+            MockResponse::sse(data),
+            MockResponse::sse(ANSWER),
+        ]);
+        let result = ModelCall::default()
+            .run(&compatible(&server), &control(30), &[2])
+            .await;
+        assert!(matches!(
+            result,
+            Err(InferenceError::Protocol(ProtocolFailure::Decode(_)) | InferenceError::Provider(_))
+        ));
+        assert_eq!(server.connections(), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_buffered_response_retries_without_streaming() {
+    let answer = json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]});
+    let server = MockServer::start(vec![
+        MockResponse::json(answer.clone()).interrupted_at(1),
+        MockResponse::json(answer),
+    ]);
+    let client = ModelClient::OpenAiCompatible(compatible_client(&server).with_streaming(false));
+    let mut call = ModelCall::default();
+    let turn = call.run(&client, &control(30), &[2]).await.unwrap();
+    assert_eq!(turn.content.as_deref(), Some("done"));
+    assert!(call.text.is_empty());
+    assert_eq!(server.connections(), 2);
 }

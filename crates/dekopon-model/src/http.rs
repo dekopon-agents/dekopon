@@ -5,6 +5,7 @@ use crate::{
         AuthError, FailurePhase, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
         RequestError, TransportFailure,
     },
+    inference::Attempt,
     model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, read_async_stream},
     stream::TurnEvent,
@@ -18,6 +19,16 @@ use std::{
 use tracing::Instrument as _;
 
 pub(crate) const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
+
+fn retry_after(value: &str) -> Option<Duration> {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(std::time::SystemTime::now())
+        .ok()
+}
 
 pub(crate) fn record_phase(phase: FailurePhase) {
     tracing::Span::current().record("error.phase", phase.as_str());
@@ -100,8 +111,7 @@ impl InferenceHttp {
             .headers()
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok())
-            .map(Duration::from_secs);
+            .and_then(retry_after);
         Ok(InferenceResponse { response, context })
     }
 
@@ -112,7 +122,7 @@ impl InferenceHttp {
         dialect: &str,
         options: &CompletionOptions,
         operation: impl Future<Output = (Result<AssistantTurn, InferenceError>, Progress)> + Send,
-    ) -> Result<AssistantTurn, InferenceError> {
+    ) -> Attempt {
         let session = options.session.as_ref();
         let span = tracing::info_span!(
             "model.complete",
@@ -173,7 +183,6 @@ impl InferenceHttp {
         let started = Instant::now();
         let (result, progress) = operation.instrument(span.clone()).await;
         span.record("timing.total_ms", millis(started.elapsed()));
-        progress.finish(&span, &result);
         match &result {
             Ok(turn) => {
                 span.record("outcome", "succeeded");
@@ -261,7 +270,7 @@ impl InferenceHttp {
                 }
             }
         }
-        result
+        progress.finish(&span, result)
     }
 }
 
@@ -414,11 +423,13 @@ impl InferenceResponse {
         self,
         control: &TurnControl,
         on_event: &mut (impl FnMut(SseEvent<'_>) -> Result<ControlFlow<()>, InferenceError> + Send),
-    ) -> Result<(), InferenceError> {
+    ) -> Result<Option<Duration>, InferenceError> {
+        let retry_after = self.context.retry_after;
         read_async_stream(self.response.bytes_stream(), control, on_event)
             .await
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))
-            .map_err(|error| response_context(error, self.context))
+            .map_err(|error| response_context(error, self.context))?;
+        Ok(retry_after)
     }
 }
 
@@ -475,6 +486,7 @@ pub(crate) fn http_failure(
 }
 
 pub(crate) struct Progress {
+    pub(crate) stream_retry_after: Option<Duration>,
     started: Instant,
     events: u64,
     deltas: u64,
@@ -483,6 +495,7 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn new() -> Self {
         Self {
+            stream_retry_after: None,
             started: Instant::now(),
             events: 0,
             deltas: 0,
@@ -509,7 +522,11 @@ impl Progress {
         }
         observer(event)
     }
-    fn finish(self, span: &tracing::Span, result: &Result<AssistantTurn, InferenceError>) {
+    fn finish(
+        self,
+        span: &tracing::Span,
+        result: Result<AssistantTurn, InferenceError>,
+    ) -> Attempt {
         span.record("stream.events", self.events);
         if self.deltas > 0 {
             span.record("stream.deltas", self.deltas);
@@ -518,6 +535,10 @@ impl Progress {
         // finish reason.
         if result.is_err() {
             span.record("output.partial", self.deltas > 0);
+        }
+        Attempt {
+            result,
+            stream_retry_after: self.stream_retry_after,
         }
     }
 }
@@ -585,7 +606,7 @@ mod tests {
             TurnControl::new(tokio::sync::watch::channel(false).1, Duration::from_secs(2)).unwrap();
         use tracing::instrument::WithSubscriber as _;
         let capture = crate::trace_capture::TraceCapture::default();
-        let result = http
+        let attempt = http
             .generation(
                 ("refusal", "fixture"),
                 "fixture",
@@ -611,7 +632,7 @@ mod tests {
             )
             .with_subscriber(capture.subscriber())
             .await;
-        let Err(InferenceError::Provider(error)) = result else {
+        let Err(InferenceError::Provider(error)) = attempt.result else {
             panic!("expected provider refusal");
         };
         let recorded = bytes.min(MAX_ERROR_BODY_BYTES as usize + 1);
@@ -641,7 +662,7 @@ mod tests {
         let http = InferenceHttp::new(Duration::from_secs(2), &[]).unwrap();
         let control =
             TurnControl::new(tokio::sync::watch::channel(false).1, Duration::from_secs(2)).unwrap();
-        let (result, span) = crate::trace_capture::exported_model_span(http.generation(
+        let (attempt, span) = crate::trace_capture::exported_model_span(http.generation(
             ("tls", "fixture"),
             "fixture",
             "fixture",
@@ -662,7 +683,8 @@ mod tests {
         ))
         .await;
         server.await.unwrap();
-        let Err(InferenceError::Transport(TransportFailure::Http { context, .. })) = result else {
+        let Err(InferenceError::Transport(TransportFailure::Http { context, .. })) = attempt.result
+        else {
             panic!("expected a transport failure");
         };
         assert!(

@@ -28,6 +28,20 @@ impl TurnControl {
         Ok(())
     }
 
+    pub(crate) async fn wait_to_retry(
+        &self,
+        delay: Duration,
+        failure: InferenceError,
+    ) -> Result<(), InferenceError> {
+        let Some(wake) = Instant::now()
+            .checked_add(delay)
+            .filter(|wake| *wake < self.deadline)
+        else {
+            return Err(failure);
+        };
+        self.run(tokio::time::sleep_until(wake)).await
+    }
+
     async fn cancelled(&self) {
         let mut cancel = self.cancel.clone();
         loop {
