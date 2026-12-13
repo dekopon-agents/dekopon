@@ -100,7 +100,15 @@ pub(crate) struct Attempt {
     pub(crate) usage: Option<ModelUsage>,
 }
 
-fn retry_delay(error: &InferenceError, backoff: Duration, stream: StreamEnd) -> Option<Duration> {
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
+
+impl InferenceError {
+    pub fn long_retry_after(&self) -> Option<Duration> {
+        retry_delay(self, StreamEnd::Read(None)).filter(|delay| *delay > MAX_RETRY_WAIT)
+    }
+}
+
+fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
     if error.kind() == InferenceErrorKind::Declined {
         return None;
     }
@@ -113,7 +121,7 @@ fn retry_delay(error: &InferenceError, backoff: Duration, stream: StreamEnd) -> 
             if context.status.is_none() =>
         {
             return (source.is_request() || source.is_connect() || source.is_timeout())
-                .then_some(backoff);
+                .then_some(Duration::ZERO);
         }
         InferenceError::Transport(TransportFailure::Http { context, .. })
             if matches!(context.status, Some(200..=299)) =>
@@ -139,6 +147,7 @@ fn retry_delay(error: &InferenceError, backoff: Duration, stream: StreamEnd) -> 
         {
             stream_retry_after
         }
+        InferenceError::Protocol(ProtocolFailure::RetryAfter { delay, .. }) => Some(*delay),
         InferenceError::Protocol(
             ProtocolFailure::OpenRouter(_)
             | ProtocolFailure::Decode(_)
@@ -165,7 +174,7 @@ fn retry_delay(error: &InferenceError, backoff: Duration, stream: StreamEnd) -> 
         | InferenceError::Cancelled
         | InferenceError::OverBudget(_) => return None,
     };
-    Some(backoff.max(retry_after.unwrap_or_default()))
+    Some(retry_after.unwrap_or_default())
 }
 
 pub enum ModelClient {
@@ -239,13 +248,23 @@ impl ModelClient {
                 Err(error) if observed => return Err(error),
                 Err(error) => error,
             };
-            let Some(delay) = backoffs
-                .next()
-                .and_then(|wait| retry_delay(&error, wait, attempt.stream))
-            else {
+            let Some(delay) = retry_delay(&error, attempt.stream) else {
                 return Err(error);
             };
-            control.wait_to_retry(delay, error).await?;
+            if delay > MAX_RETRY_WAIT {
+                if let InferenceError::Protocol(source) = error {
+                    return Err(ProtocolFailure::RetryAfter {
+                        delay,
+                        source: Box::new(source),
+                    }
+                    .into());
+                }
+                return Err(error);
+            }
+            let Some(backoff) = backoffs.next() else {
+                return Err(error);
+            };
+            control.wait_to_retry(backoff.max(delay), error).await?;
         }
     }
 }

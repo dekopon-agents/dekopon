@@ -23187,6 +23187,41 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
 }
 
 #[tokio::test]
+async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
+    use dekopon_model::error::{ProtocolFailure, ProviderFailure, RateLimitError};
+
+    let mut limited = ProviderFailure::new(429, "busy");
+    limited.retry_after = Some(Duration::from_secs(301));
+    for (failure, minutes) in [
+        (InferenceError::RateLimited(RateLimitError(limited)), 5),
+        (
+            InferenceError::Protocol(ProtocolFailure::RetryAfter {
+                delay: Duration::from_secs(715),
+                source: Box::new(ProtocolFailure::MissingTerminal),
+            }),
+            12,
+        ),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        run_session(
+            runner(broker, ModelScript::results([Err(failure)]), 4),
+            route(model_config()),
+            message("answer the question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(
+            driver.replies(),
+            [format!(
+                "I stopped because the model provider asked me to wait about {minutes} minutes before retrying. Anything I already did was not undone."
+            )]
+        );
+    }
+}
+
+#[tokio::test]
 async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
     const FLAGGED: &str =
         "Invalid prompt: your prompt was flagged as potentially violating our usage policy";

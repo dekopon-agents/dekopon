@@ -65,25 +65,31 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StopCause {
     Cancelled(CancelSource),
-    Model(InferenceErrorKind),
+    Model(InferenceErrorKind, Option<Duration>),
     EmptyAnswer,
     MaxSteps,
     SessionTask,
 }
 
 impl StopCause {
-    pub(crate) fn line(self, templates: &Templates) -> &str {
-        match self {
+    pub(crate) fn line(self, templates: &Templates) -> String {
+        crate::transport::bound_outbound(match self {
             Self::Cancelled(CancelSource::User { .. } | CancelSource::Operator) => {
                 templates.stopped()
             }
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => WALL_CLOCK_REPLY,
-            Self::Model(InferenceErrorKind::DeadlineExceeded) => MODEL_DEADLINE_REPLY,
-            Self::Model(InferenceErrorKind::RateLimited) => MODEL_RATE_LIMITED_REPLY,
-            Self::Model(InferenceErrorKind::Declined) => MODEL_DECLINED_REPLY,
-            Self::Model(InferenceErrorKind::Authentication) => MODEL_AUTHENTICATION_REPLY,
+            Self::Model(_, Some(delay)) => {
+                let minutes = delay.as_secs().saturating_add(30) / 60;
+                return format!(
+                    "I stopped because the model provider asked me to wait about {minutes} minutes before retrying. Anything I already did was not undone."
+                );
+            }
+            Self::Model(InferenceErrorKind::DeadlineExceeded, None) => MODEL_DEADLINE_REPLY,
+            Self::Model(InferenceErrorKind::RateLimited, None) => MODEL_RATE_LIMITED_REPLY,
+            Self::Model(InferenceErrorKind::Declined, None) => MODEL_DECLINED_REPLY,
+            Self::Model(InferenceErrorKind::Authentication, None) => MODEL_AUTHENTICATION_REPLY,
             Self::Model(
                 InferenceErrorKind::InvalidRequest
                 | InferenceErrorKind::Provider
@@ -92,11 +98,12 @@ impl StopCause {
                 | InferenceErrorKind::Attachment
                 | InferenceErrorKind::Cancelled
                 | InferenceErrorKind::OverBudget,
+                None,
             ) => templates.failed(),
             Self::EmptyAnswer => EMPTY_ANSWER_REPLY,
             Self::MaxSteps => MAX_STEPS_REPLY,
             Self::SessionTask => SESSION_TASK_REPLY,
-        }
+        })
     }
 }
 
@@ -108,7 +115,7 @@ impl StopCause {
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => "it reached its time limit".to_owned(),
-            Self::Model(kind) => format!("the model call failed ({})", kind.as_str()),
+            Self::Model(kind, _) => format!("the model call failed ({})", kind.as_str()),
             Self::EmptyAnswer => "the model returned an empty answer".to_owned(),
             Self::MaxSteps => "it reached its step limit".to_owned(),
             Self::SessionTask => "the gateway lost its task".to_owned(),

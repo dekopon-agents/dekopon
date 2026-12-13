@@ -3102,41 +3102,24 @@ fn a_model_stop_uses_the_failure_template_only_for_causes_without_a_fixed_reply(
         ..TemplateOverrides::default()
     };
     let templates = Templates::resolve(&overrides, STOPPED_REPLY, FAILURE_REPLY).0;
-    let lines: Vec<(InferenceErrorKind, &str)> = [
-        InferenceErrorKind::InvalidRequest,
-        InferenceErrorKind::Provider,
-        InferenceErrorKind::Declined,
-        InferenceErrorKind::Transport,
-        InferenceErrorKind::Protocol,
-        InferenceErrorKind::Attachment,
-        InferenceErrorKind::Authentication,
-        InferenceErrorKind::RateLimited,
-        InferenceErrorKind::DeadlineExceeded,
-        InferenceErrorKind::Cancelled,
-        InferenceErrorKind::OverBudget,
-    ]
-    .into_iter()
-    .map(|kind| (kind, StopCause::Model(kind).line(&templates)))
-    .collect();
-    assert_eq!(
-        lines,
-        vec![
-            (InferenceErrorKind::InvalidRequest, "Custom failure."),
-            (InferenceErrorKind::Provider, "Custom failure."),
-            (InferenceErrorKind::Declined, MODEL_DECLINED_REPLY),
-            (InferenceErrorKind::Transport, "Custom failure."),
-            (InferenceErrorKind::Protocol, "Custom failure."),
-            (InferenceErrorKind::Attachment, "Custom failure."),
-            (
-                InferenceErrorKind::Authentication,
-                MODEL_AUTHENTICATION_REPLY
-            ),
-            (InferenceErrorKind::RateLimited, MODEL_RATE_LIMITED_REPLY),
-            (InferenceErrorKind::DeadlineExceeded, MODEL_DEADLINE_REPLY),
-            (InferenceErrorKind::Cancelled, "Custom failure."),
-            (InferenceErrorKind::OverBudget, "Custom failure."),
-        ]
-    );
+    for (kind, expected) in [
+        (InferenceErrorKind::InvalidRequest, "Custom failure."),
+        (InferenceErrorKind::Provider, "Custom failure."),
+        (InferenceErrorKind::Declined, MODEL_DECLINED_REPLY),
+        (InferenceErrorKind::Transport, "Custom failure."),
+        (InferenceErrorKind::Protocol, "Custom failure."),
+        (InferenceErrorKind::Attachment, "Custom failure."),
+        (
+            InferenceErrorKind::Authentication,
+            MODEL_AUTHENTICATION_REPLY,
+        ),
+        (InferenceErrorKind::RateLimited, MODEL_RATE_LIMITED_REPLY),
+        (InferenceErrorKind::DeadlineExceeded, MODEL_DEADLINE_REPLY),
+        (InferenceErrorKind::Cancelled, "Custom failure."),
+        (InferenceErrorKind::OverBudget, "Custom failure."),
+    ] {
+        assert_eq!(StopCause::Model(kind, None).line(&templates), expected);
+    }
 }
 
 fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {

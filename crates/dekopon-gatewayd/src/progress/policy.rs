@@ -491,7 +491,7 @@ impl Pending {
         let reply = match terminal {
             Terminal::Answered(reply) => Some(reply),
             Terminal::Stopped(cause) => Some(OutboundReply::text(
-                crate::transport::bound_outbound(cause.line(&self.inputs.liveness.templates)),
+                cause.line(&self.inputs.liveness.templates),
             )),
             Terminal::Failed(line) => Some(OutboundReply::text(line)),
             Terminal::Silent => None,
@@ -1112,8 +1112,7 @@ impl Live {
                 }
             },
             Terminal::Stopped(cause) => {
-                let stopped =
-                    crate::transport::bound_outbound(cause.line(&self.liveness.templates));
+                let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
                     (StopCause::Cancelled(_), Some(partial)) => {
                         self.finalize(
@@ -1127,7 +1126,7 @@ impl Live {
                             .await
                     }
                     (
-                        StopCause::Model(_)
+                        StopCause::Model(..)
                         | StopCause::EmptyAnswer
                         | StopCause::MaxSteps
                         | StopCause::SessionTask,
@@ -1140,7 +1139,7 @@ impl Live {
                         .await
                     }
                     (
-                        StopCause::Model(_)
+                        StopCause::Model(..)
                         | StopCause::EmptyAnswer
                         | StopCause::MaxSteps
                         | StopCause::SessionTask,
@@ -1384,13 +1383,13 @@ fn record_terminal(terminal: &Terminal, counters: &ProgressCounters, edits: u32,
             kind = match terminal {
                 Terminal::Answered(_) => "terminal_answered",
                 Terminal::Stopped(StopCause::Cancelled(_)) => "terminal_cancelled",
-                Terminal::Stopped(StopCause::Model(_) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
+                Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Failed(_) => "terminal_failed",
                 Terminal::Silent => "terminal_silent",
             },
             by = match terminal {
                 Terminal::Stopped(StopCause::Cancelled(by)) => Some(cancel_label(*by)),
-                Terminal::Stopped(StopCause::Model(_) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
+                Terminal::Stopped(StopCause::Model(..) | StopCause::EmptyAnswer | StopCause::MaxSteps | StopCause::SessionTask)
                 | Terminal::Answered(_) | Terminal::Failed(_) | Terminal::Silent => None,
             },
             edits = edits,
