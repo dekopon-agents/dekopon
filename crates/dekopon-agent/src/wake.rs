@@ -325,7 +325,7 @@ pub(crate) fn wake_tool() -> ModelTool {
                 "action": {
                     "type": "string",
                     "enum": ["schedule", "watch", "repeat", "digest", "list", "cancel", "listSubscriptions", "cancelSubscription"],
-                    "description": "`repeat` takes `note` and `everySeconds` until cancelled (journal chats only, unavailable on WhatsApp). Omit `script` for a repeating reminder. Supply a watch script for a repeating check. Print a stable finding on success. Empty or unchanged findings stay silent. Report probe failures."
+                    "description": "`repeat` takes `note` and `everySeconds` until cancelled (journal chats only, unavailable on WhatsApp). Omit `script` for a repeating reminder. Supply a watch script for a repeating check. Print a stable finding on exit 0. The baseline and consecutive identical findings stay silent. Exit 1 or blank output clears the finding so its return wakes you again. Report probe failures."
                 },
                 "note": { "type": "string", "description": "What to do when you wake." },
                 "afterSeconds": { "type": "integer", "minimum": 1 },

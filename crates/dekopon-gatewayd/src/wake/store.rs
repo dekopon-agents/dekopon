@@ -21,9 +21,9 @@ use crate::{
     config::WakeBounds,
     pr_subscription::PullRequestLinkTarget,
     store::{
-        AnchorRow, Change, CheckState, ConversationKey, Durability, DurableStore, JobRow,
-        PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind, WatchRow,
-        millis,
+        AnchorRow, Change, CheckOutput, CheckState, ConversationKey, Durability, DurableStore,
+        JobRow, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed, WakeRow, WakeRowKind,
+        WatchRow, millis,
     },
     transport::{InboundMessage, ReplyTarget},
 };
@@ -72,6 +72,21 @@ struct Wake {
 struct Pending {
     delivery: PendingDelivery,
     offer: Offer,
+}
+
+impl Pending {
+    fn new(id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
+        Self {
+            delivery: PendingDelivery {
+                text: fired_text(id, note, reason, output),
+                notice: match output {
+                    Some(output) => format!("{note}\n\n{output}"),
+                    None => note.to_owned(),
+                },
+            },
+            offer: Offer::InFlight,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,7 +184,10 @@ impl Wake {
                 WakeKind::Once | WakeKind::Subscription { .. } => None,
                 WakeKind::Repeat(repeat) => Some(WatchSummary::Repeat {
                     every: repeat.every(),
-                    last_output: repeat.check.as_ref().map(|check| check.prev.clone()),
+                    last_output: repeat
+                        .check
+                        .as_ref()
+                        .map(|check| check.prev.text().to_owned()),
                 }),
                 WakeKind::Watch {
                     probe,
@@ -178,7 +196,7 @@ impl Wake {
                 } => Some(WatchSummary::Bounded {
                     every: *every,
                     ends_in: until(*end),
-                    last_output: probe.prev.clone(),
+                    last_output: probe.prev.text().to_owned(),
                 }),
             },
         }
@@ -197,17 +215,7 @@ impl Wake {
     }
 
     fn fire(&mut self, reason: &str, output: Option<&str>) -> WakeId {
-        let delivery = PendingDelivery {
-            text: fired_text(self.id, &self.note, reason, output),
-            notice: match output {
-                Some(output) => format!("{}\n\n{output}", self.note),
-                None => self.note.clone(),
-            },
-        };
-        self.pending = Some(Pending {
-            delivery,
-            offer: Offer::InFlight,
-        });
+        self.pending = Some(Pending::new(self.id, &self.note, reason, output));
         self.id
     }
 
@@ -259,7 +267,7 @@ impl Wake {
                 } => {
                     let watch = WatchRow {
                         script: probe.script.clone(),
-                        prev: probe.prev.clone(),
+                        prev: probe.prev.text().to_owned(),
                         every_ms: u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
                         until_ms: millis(*until),
                     };
@@ -283,7 +291,7 @@ impl Wake {
         let watch = |watch: WatchRow, purpose: WatchPurpose| WakeKind::Watch {
             probe: Probe {
                 script: watch.script,
-                prev: watch.prev,
+                prev: CheckOutput::Waiting(watch.prev),
                 purpose,
             },
             every: Duration::from_millis(watch.every_ms),
@@ -466,36 +474,33 @@ impl Tick {
                 let wake = &mut wakes[index];
                 if let WakeKind::Repeat(repeat) = &mut wake.kind {
                     let check = repeat.check.as_mut()?;
-                    return Some(match verdict {
+                    let next = match verdict {
+                        Verdict::Wait { output } => CheckOutput::Waiting(output),
+                        Verdict::Fire { output } => CheckOutput::success(output),
                         Verdict::Failed { exit, output } => {
                             if check.state == CheckState::Failed {
                                 return Some(None);
                             }
                             check.state = CheckState::Failed;
-                            Some(wake.fire(
+                            return Some(Some(wake.fire(
                                 &format!(
                                     "probe failed (exit {}). Report this failure to the chat",
                                     exit.get()
                                 ),
                                 Some(&output),
-                            ))
+                            )));
                         }
-                        Verdict::Wait { output } => {
-                            check.state = CheckState::Ready;
-                            check.prev = output;
-                            None
+                    };
+                    check.state = CheckState::Ready;
+                    let changed = next != check.prev;
+                    check.prev = next;
+                    return Some(match &check.prev {
+                        CheckOutput::Finding(output) if changed => {
+                            wake.pending =
+                                Some(Pending::new(wake.id, &wake.note, "fired", Some(output)));
+                            Some(wake.id)
                         }
-                        Verdict::Fire { output } => {
-                            check.state = CheckState::Ready;
-                            let changed = !output.trim().is_empty() && output != check.last_finding;
-                            if !changed {
-                                check.prev = output;
-                                return Some(None);
-                            }
-                            check.prev.clone_from(&output);
-                            check.last_finding.clone_from(&output);
-                            Some(wake.fire("fired", Some(&output)))
-                        }
+                        CheckOutput::Finding(_) | CheckOutput::Waiting(_) => None,
                     });
                 }
                 if wakes[index].is_digest() {
@@ -513,7 +518,7 @@ impl Tick {
                     };
                     let changed = match &wakes[index].kind {
                         WakeKind::Watch { probe, .. } => {
-                            !output.trim().is_empty() && output != probe.prev
+                            !output.trim().is_empty() && output != probe.prev.text()
                         }
                         WakeKind::Once | WakeKind::Repeat(_) | WakeKind::Subscription { .. } => {
                             false
@@ -527,7 +532,7 @@ impl Tick {
                         until,
                     } = &mut wakes[index].kind
                     {
-                        probe.prev = output;
+                        probe.prev = CheckOutput::Waiting(output);
                         wakes[index].next_at = (now + *every).min(*until);
                     }
                     return Some(fired);
@@ -537,7 +542,7 @@ impl Tick {
                 };
                 Some(Some(match verdict {
                     Verdict::Wait { output } if now < *until => {
-                        probe.prev = output;
+                        probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
                     Verdict::Wait { output } => wakes[index].fire("gave up waiting", Some(&output)),
@@ -949,7 +954,6 @@ impl WakeStore {
                     check: probe.map(|probe| RepeatCheck {
                         script: probe.script,
                         state: CheckState::Ready,
-                        last_finding: probe.prev.clone(),
                         prev: probe.prev,
                     }),
                 };

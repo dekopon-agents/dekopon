@@ -971,7 +971,7 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
     let models = ModelScript::new([
         wake_call(&json!({
             "action": "repeat", "note": "check the build", "everySeconds": 60,
-            "script": "if [ -z \"$PREV\" ]; then echo baseline; exit 1; fi; echo after-$PREV",
+            "script": "if [ -z \"$PREV\" ]; then echo build-1; exit 1; fi; echo \"$PREV\"",
         })),
         answer("watching"),
         script_call("probe upper --text details"),
@@ -996,13 +996,12 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
         dekopon_test_support::shell_threads(),
     );
     for (exit, output, hit) in [
-        (0, "baseline", None),
-        (0, "after-baseline", Some(2)),
+        (0, "build-1", Some(2)),
+        (0, "build-1", None),
         (0, "  \n", None),
         (1, "", None),
-        (0, "after-baseline", None),
-        (1, "waiting", None),
-        (0, "after-waiting", Some(4)),
+        (1, "build-2", None),
+        (0, "build-2", Some(4)),
     ] {
         let store = wake_store(directory.path());
         let mut due = store.take_due(now).unwrap();
@@ -1090,6 +1089,62 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
     ));
     drop(store);
     assert!(wake_store(directory.path()).next_at().is_none());
+}
+
+#[test]
+fn a_repeat_wakes_again_for_the_same_finding_only_after_it_clears() {
+    use crate::wake::DeliveryDisposition;
+    let directory = temporary();
+    let mut now = SystemTime::now();
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let probe = Probe::baseline("echo red".into(), &NoProviders, &shell).unwrap();
+    wake_store(directory.path())
+        .register(
+            anchor(),
+            "report regressions".into(),
+            now,
+            Schedule::Repeat {
+                every_seconds: 60.try_into().unwrap(),
+                probe: Some(probe),
+            },
+        )
+        .unwrap();
+    for (exit, output, expected) in [
+        (0, "red", None),
+        (0, "another failure", Some("another failure")),
+        (0, "red", Some("red")),
+        (0, "red", None),
+        (1, "green", None),
+        (1, "green", None),
+        (0, "red", Some("red")),
+        (0, "red", None),
+        (0, "  \n", None),
+        (0, "red", Some("red")),
+    ] {
+        now += Duration::from_secs(61);
+        let store = wake_store(directory.path());
+        let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+        let verdict = Verdict::from(outcome(exit, output, false));
+        match (tick.resolve(&store, verdict, now).unwrap(), expected) {
+            (Resolved::Rearmed, None) => {}
+            (Resolved::Fired(delivery), Some(finding)) => {
+                assert_eq!(
+                    delivery.fired.into_inbound().text.lines().last(),
+                    Some(finding)
+                );
+                delivery
+                    .ticket
+                    .settle(DeliveryDisposition::Handled)
+                    .unwrap();
+            }
+            _ => panic!(
+                "unexpected result for exit {exit} and output {output:?}, expected {expected:?}"
+            ),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1285,7 +1340,8 @@ async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
     let mut bound = wake_route();
     bound.transport = inbound.transport.clone();
     let driver = Arc::new(RecordingDriver::default());
-    let models = ModelScript::new([answer("The build check failed.")]);
+    bound.follow = true;
+    let models = ModelScript::new([decline_reply(), answer("The build check failed.")]);
     run_session(
         runner(broker, models, 4),
         bound,

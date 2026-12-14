@@ -20,7 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
-    store::Durability,
+    store::{CheckOutput, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
 
@@ -365,7 +365,7 @@ impl Anchor {
 #[derive(Clone, Debug)]
 pub(crate) struct Probe {
     script: String,
-    prev: String,
+    prev: CheckOutput,
     purpose: WatchPurpose,
 }
 
@@ -373,6 +373,22 @@ pub(crate) struct Probe {
 enum WatchPurpose {
     Ordinary,
     Digest,
+}
+
+impl CheckOutput {
+    fn success(output: String) -> Self {
+        if output.trim().is_empty() {
+            Self::Waiting(output)
+        } else {
+            Self::Finding(output)
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Self::Waiting(output) | Self::Finding(output) => output,
+        }
+    }
 }
 
 impl Probe {
@@ -394,7 +410,7 @@ impl Probe {
     pub(crate) fn scripted_for_test(script: &str) -> Self {
         Self {
             script: script.to_owned(),
-            prev: String::new(),
+            prev: CheckOutput::Waiting(String::new()),
             purpose: WatchPurpose::Ordinary,
         }
     }
@@ -409,21 +425,25 @@ impl Probe {
         } else {
             script
         };
-        match Verdict::from(shell.run(&script, leg)) {
-            Verdict::Fire { output } | Verdict::Wait { output } => Ok(Self {
-                script,
-                prev: output,
-                purpose: WatchPurpose::Ordinary,
-            }),
-            Verdict::Failed { exit, output } => Err(WakeRefusal::Broken {
-                exit: exit.get(),
-                output,
-            }),
-        }
+        let prev = match Verdict::from(shell.run(&script, leg)) {
+            Verdict::Fire { output } => CheckOutput::success(output),
+            Verdict::Wait { output } => CheckOutput::Waiting(output),
+            Verdict::Failed { exit, output } => {
+                return Err(WakeRefusal::Broken {
+                    exit: exit.get(),
+                    output,
+                });
+            }
+        };
+        Ok(Self {
+            script,
+            prev,
+            purpose: WatchPurpose::Ordinary,
+        })
     }
 
     pub(crate) fn tick(&self, leg: &dyn CapabilityInvoker, shell: &Interpreter) -> Verdict {
-        Verdict::from(shell.run_with_prev(&self.script, &self.prev, leg))
+        Verdict::from(shell.run_with_prev(&self.script, self.prev.text(), leg))
     }
 }
 

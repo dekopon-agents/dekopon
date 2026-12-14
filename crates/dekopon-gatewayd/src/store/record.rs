@@ -197,9 +197,15 @@ pub(crate) struct RepeatRow {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct RepeatCheck {
     pub(crate) script: String,
-    pub(crate) prev: String,
-    pub(crate) last_finding: String,
+    pub(crate) prev: CheckOutput,
     pub(crate) state: CheckState,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CheckOutput {
+    Waiting(String),
+    Finding(String),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

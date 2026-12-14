@@ -2706,10 +2706,15 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let is_space_wake = crate::wake::space_wake(message);
-    let repeating_check = matches!(
-        message.message_id.wake_origin(),
-        Some(crate::wake::WakeOrigin::Repeat)
-    );
+    let repeating_check = match message.message_id.wake_origin() {
+        Some(crate::wake::WakeOrigin::Repeat) => true,
+        Some(
+            crate::wake::WakeOrigin::Scheduled
+            | crate::wake::WakeOrigin::Subscription(_)
+            | crate::wake::WakeOrigin::Digest,
+        )
+        | None => false,
+    };
     let is_digest = message
         .message_id
         .wake_origin()
