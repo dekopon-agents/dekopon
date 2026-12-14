@@ -14,10 +14,6 @@
 {{- $storageRoot := .Values.providerStorage.rootPath -}}
 {{- $assetsRoot := .Values.brokerAssets.rootPath -}}
 {{- $providerSetDir := include "dekopon.providerSetDir" . -}}
-{{- $configDirs := list -}}
-{{- if .Values.broker.configDirectory.configMap -}}
-{{- $configDirs = append $configDirs (dict "dest" (printf "%s/broker.d" $cfg) "src" "/dekopon-broker-d-source" "volume" "broker-config-directory" "configMap" .Values.broker.configDirectory.configMap "owner" "$uid" "group" "$gid" "globs" "*.yaml *.cedar" "peers" .Values.broker.configDirectory.peers) -}}
-{{- end -}}
 {{- $sources := concat $bootstrap $seed $private -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -96,11 +92,9 @@ spec:
                 chown 0:0 "$d"
                 chmod 0700 "$d"
               done
-{{- range $configDirs }}
-              if [ -d "{{ .dest }}" ]; then
-                chown 0:0 "{{ .dest }}"
-                chmod 0700 "{{ .dest }}"
-                rm -rf "{{ .dest }}"
+{{- if .Values.broker.configDirectory.configMap }}
+              if [ -d "{{ $cfg }}/broker.d" ]; then
+                rmdir "{{ $cfg }}/broker.d"
               fi
 {{- end }}
 {{- if $private }}
@@ -111,6 +105,9 @@ spec:
               fi
 {{- end }}
               rm -f {{ $cfg }}/*
+{{- if .Values.broker.configDirectory.configMap }}
+              mkdir "{{ $cfg }}/broker.d"
+{{- end }}
 {{- if $projected }}
               # Keep paths used in authored broker configs while kubelet replaces the projected generation.
               mkdir -p "{{ $cfg }}/.@live"
@@ -161,52 +158,6 @@ spec:
                 rc=1
               fi
               {{- end }}
-{{- range $dir := $configDirs }}
-
-              mkdir -m 0700 "{{ .dest }}"
-{{- if .peers }}
-              cat > "{{ .dest }}/peers.yaml" <<'PEERS'
-              {{- include "dekopon.peersFragment" $ | nindent 14 }}
-              PEERS
-              chown "{{ .owner }}:{{ .group }}" "{{ .dest }}/peers.yaml"
-              chmod 0600 "{{ .dest }}/peers.yaml"
-{{- end }}
-              found=0
-              # The globs skip ..data and the ..<timestamp> directory a ConfigMap volume carries.
-              for f in{{ range splitList " " $dir.globs }} {{ $dir.src }}/{{ . }}{{ end }}; do
-                [ -f "$f" ] || continue
-                name=${f##*/}
-{{- if .peers }}
-                if [ "$name" = peers.yaml ]; then
-                  echo "{{ .configMap }}: key peers.yaml collides with the chart-rendered peers.yaml; rename it or set broker.configDirectory.peers=false" >&2
-                  rc=1
-                  continue
-                fi
-{{- end }}
-                install -m 0600 -o "{{ .owner }}" -g "{{ .group }}" "$f" "{{ .dest }}/$name"
-                case "$name" in *.yaml) found=1 ;; esac
-              done
-              if [ "$found" -eq 0 ]; then
-                echo "{{ .configMap }}: no *.yaml keys to copy into {{ .dest }}" >&2
-                rc=1
-              fi
-              for f in "{{ .dest }}"/*; do
-                [ -e "$f" ] || continue
-                got=$(stat -c '%u:%g:%a:%h:%F' "$f")
-                if [ "$got" != "{{ .owner }}:{{ .group }}:600:1:regular file" ]; then
-                  echo "$f: got $got, want {{ .owner }}:{{ .group }}:600:1:regular file" >&2
-                  rc=1
-                fi
-              done
-              # Handed over only after the assertions above, which root without CAP_DAC_OVERRIDE
-              # can no longer make once the directory is 0700 and not its own.
-              chown "{{ .owner }}:{{ .group }}" "{{ .dest }}"
-              got=$(stat -c '%u:%a:%F' "{{ .dest }}")
-              if [ "$got" != "{{ .owner }}:700:directory" ]; then
-                echo "{{ .dest }}: got $got, want {{ .owner }}:700:directory" >&2
-                rc=1
-              fi
-{{- end }}
 
 {{- range $seed }}
 {{- $seedUid := ternary "$gateway_uid" "$uid" (eq .owner "gateway") }}
@@ -355,11 +306,6 @@ spec:
 {{- if $sources }}
             - name: config-source
               mountPath: {{ $src }}
-              readOnly: true
-{{- end }}
-{{- range $configDirs }}
-            - name: {{ .volume }}
-              mountPath: {{ .src }}
               readOnly: true
 {{- end }}
             - name: config
@@ -613,11 +559,9 @@ spec:
 {{- end }}
 {{- end }}
 {{- end }}
-{{- range $configDirs }}
-        - name: {{ .volume }}
-          configMap:
-            name: {{ .configMap }}
-            defaultMode: 0400
+{{- with .Values.broker.configDirectory.configMap }}
+        - name: broker-config-directory
+          {{- include "dekopon.brokerDirectoryVolume" (dict "source" . "peers" $.Values.broker.configDirectory.peers "name" (printf "%s-broker-peers" (include "dekopon.fullname" $))) | nindent 10 }}
 {{- end }}
         # Memory-backed, so the broker's private files never reach the node's disk.
         - name: config

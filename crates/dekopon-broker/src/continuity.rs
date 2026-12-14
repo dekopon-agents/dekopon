@@ -340,7 +340,7 @@ impl Broker {
     ) -> Result<LegacyContinuity, BrokerError> {
         let configured = self
             .chat_memory
-            .as_ref()
+            .durable()
             .and_then(|memory| memory.continuity_migration.as_ref())
             .and_then(|migration| migration.authority_digest.as_ref());
         let (Some(state), Some(configured)) = (self.continuity.as_ref(), configured) else {

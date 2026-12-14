@@ -2038,10 +2038,17 @@ fn chat_memory_config_refuses_each_invalid_limit() {
 }
 
 #[test]
-fn chat_memory_is_enabled_only_for_its_listed_agents() {
-    let config = valid_memory_config();
-    assert!(config.enabled_for(&"reviewer".parse().expect("agent")));
-    assert!(!config.enabled_for(&"stranger".parse().expect("agent")));
+fn relaxed_continuity_applies_only_to_the_enabled_agents() {
+    use dekopon_storage_host::ContinuityPolicy::{Paranoid, Relaxed};
+    let memory = super::ChatMemory::Durable(ChatMemoryConfig {
+        continuity_policy: Relaxed,
+        ..valid_memory_config()
+    });
+    assert_eq!(memory.continuity_for(&"reviewer".parse().unwrap()), Relaxed);
+    assert_eq!(
+        memory.continuity_for(&"stranger".parse().unwrap()),
+        Paranoid
+    );
 }
 
 #[test]
@@ -2437,6 +2444,7 @@ fn the_http_calls_digest_is_the_digest_of_the_calls() {
         upstream_request_id: None,
         vm_session: None,
         credential_injected: false,
+        usage: None,
     };
     let digest = super::http_calls_digest(&[call(200)]);
     assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);

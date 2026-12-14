@@ -882,16 +882,18 @@ impl wit::Host for StoreState {
                 "asset.send failed because the asset was removed",
             )));
         }
-        if info.sent || self.assets.outputs.sent.contains(&id) {
+        if self.assets.outputs.sent.contains(&id) {
             return Ok(Ok(()));
         }
-        if self.assets.sends_remaining == 0 {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::SendsExhausted,
-                "asset send allowance is exhausted for this reply. Keep the original for a later reply.",
-            )));
+        if !info.sent {
+            if self.assets.sends_remaining == 0 {
+                return Ok(self.assets.refuse(error(
+                    wit::ErrorCode::SendsExhausted,
+                    "asset send allowance is exhausted for this reply. Keep the original for a later reply.",
+                )));
+            }
+            self.assets.sends_remaining -= 1;
         }
-        self.assets.sends_remaining -= 1;
         self.assets.outputs.sent.push(id);
         Ok(Ok(()))
     }
@@ -1741,6 +1743,39 @@ mod tests {
                 .code,
             wit::ErrorCode::AlreadySent
         );
+    }
+
+    #[tokio::test]
+    async fn a_previously_marked_send_reports_the_id_once_without_spending_allowance() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for remaining in [0, 1] {
+            let mut inputs = input(File::open(file.path()).unwrap(), 0, true);
+            inputs.sends_remaining = remaining;
+            let mut state = state(
+                None,
+                AssetConstraints {
+                    send: true,
+                    ..Default::default()
+                },
+                inputs,
+                vec![1],
+            )
+            .await;
+            let handle = state
+                .open("chat-asset:1".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                state
+                    .send(Resource::new_borrow(handle.rep()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(state.assets.outputs.sent, [1]);
+            assert_eq!(state.assets.sends_remaining, remaining);
+        }
     }
 
     #[tokio::test]

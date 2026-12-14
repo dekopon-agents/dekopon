@@ -175,7 +175,9 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         }
         InferenceError::Protocol(ProtocolFailure::RetryAfter { delay, .. }) => Some(*delay),
         InferenceError::Protocol(
-            ProtocolFailure::OpenRouter(_)
+            ProtocolFailure::Bedrock(_)
+            | ProtocolFailure::EventStream(_)
+            | ProtocolFailure::OpenRouter(_)
             | ProtocolFailure::Decode(_)
             | ProtocolFailure::BufferedTooLarge
             | ProtocolFailure::NoChoices
@@ -204,6 +206,7 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
 }
 
 pub enum ModelClient {
+    Bedrock(crate::bedrock::BedrockClient),
     Codex(CodexClient),
     OpenAiCompatible(OpenAiClient),
     OpenRouter(crate::openrouter::OpenRouterClient),
@@ -213,12 +216,13 @@ impl ModelClient {
     pub async fn drain_credentials(&self) {
         match self {
             Self::Codex(client) => client.drain_credentials().await,
-            Self::OpenAiCompatible(_) | Self::OpenRouter(_) => {}
+            Self::Bedrock(_) | Self::OpenAiCompatible(_) | Self::OpenRouter(_) => {}
         }
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
         match self {
+            Self::Bedrock(client) => client.model_key(),
             Self::Codex(client) => client.model_key(),
             Self::OpenRouter(client) => client.model_key(),
             Self::OpenAiCompatible(client) => client.model_key(),
@@ -266,6 +270,11 @@ impl ModelClient {
             };
             let request = GenerateRequest { ..request };
             let attempt = match self {
+                Self::Bedrock(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
                 Self::Codex(client) => {
                     client
                         .attempt(request, &mut forward, &attempt_control)

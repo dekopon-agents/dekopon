@@ -53,7 +53,7 @@ pub(crate) struct InboundMessage {
     pub control_text: Option<String>,
     pub slack_private_follow: bool,
     pub slack_room_text: Option<SlackRoomText>,
-    pub trigger_instructions: Option<String>,
+    pub trigger_instructions: Option<slack::SlackTrigger>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
     pub input_refusal: Option<InputRefusal>,
@@ -83,6 +83,13 @@ impl SlackRoomText {
 }
 
 impl InboundMessage {
+    pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
+        match &self.trigger_instructions {
+            Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
+            Some(slack::SlackTrigger::Message(_)) | None => None,
+        }
+    }
+
     pub(crate) fn slack_authored(&self) -> Option<&str> {
         self.slack_room_text.as_ref().map(SlackRoomText::authored)
     }
@@ -140,6 +147,7 @@ impl InputRefusal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
+    QuestionAnswer(String),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     Wake {
@@ -156,7 +164,7 @@ pub(crate) enum MessageId {
 impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
         }
     }
@@ -164,19 +172,25 @@ impl MessageId {
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Follow(..) | Self::Github(_) => {
+                Trigger::Message
+            }
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Subscription(_),
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } => Trigger::Job,
@@ -187,7 +201,9 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => {
+                formatter.write_str(id)
+            }
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -207,6 +223,9 @@ pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
         conversation.container = tracing::field::Empty,
         conversation.id = tracing::field::Empty,
         conversation.thread = tracing::field::Empty,
+        slack.connection.first_envelope_unix_ms = tracing::field::Empty,
+        slack.retry_attempt = tracing::field::Empty,
+        slack.retry_reason = tracing::field::Empty,
         slack.event.subtype = tracing::field::Empty,
         slack.attachments.count = tracing::field::Empty,
         slack.attachments.msg_unfurl = tracing::field::Empty,
@@ -239,6 +258,7 @@ pub(crate) enum TransportEvent {
     LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
+    Question(Box<slack::question::Press>),
     FollowLeave {
         subject: Box<AttestedSubject>,
         transport: String,
@@ -591,6 +611,7 @@ pub(crate) trait ThreadOwnership: Send + Sync {
 
 #[derive(Debug)]
 pub(crate) struct OutboundReply {
+    pub slack_turn: Option<Arc<slack::AnswerTurn>>,
     pub footer: Option<crate::progress::Footer>,
     pub text: String,
     pub images: Vec<GeneratedImage>,
@@ -603,15 +624,12 @@ impl OutboundReply {
     }
 
     pub(crate) fn text(text: impl Into<String>) -> Self {
-        Self {
-            footer: None,
-            text: text.into(),
-            images: Vec::new(),
-        }
+        Self::with_images(text, Vec::new())
     }
 
     pub(crate) fn with_images(text: impl Into<String>, images: Vec<GeneratedImage>) -> Self {
         Self {
+            slack_turn: None,
             footer: None,
             text: text.into(),
             images,
@@ -717,6 +735,10 @@ pub(crate) trait CancelButton: Send + Sync {
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
+
+    fn slack(&self) -> Option<&slack::SlackReplier> {
+        None
+    }
 
     fn text_posts<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::TextPosts<'a>> {
         None

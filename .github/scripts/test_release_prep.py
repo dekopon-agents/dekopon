@@ -1,17 +1,23 @@
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from release_prep import (
+    CHANGELOG,
     CHART,
+    MANIFEST,
+    OPTIMIZED_LOCK,
     chart_entries,
     edit_chart,
     edit_workspace,
     git,
     parse_trailers,
+    prepare,
     prepare_changelog,
+    release_from_main,
     release_section,
 )
 
@@ -142,24 +148,6 @@ version = "0.100.0"
 
         self.assertEqual(entries["Changed"][1:], ["Entry 2.", "Entry 1.", "Entry 0."])
 
-    def test_chart_version_must_differ_from_the_previous_release(self):
-        responses = {
-            "describe": "v0.101.0\n",
-            "rev-parse": "previous-sha\n",
-            "show": "version: 0.88.0\n",
-            "log": "Changelog: Changed: Reload chart configuration.\n",
-            "for-each-ref": "2026-11-28T19:26:01Z\n",
-        }
-
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            chdir(directory),
-            patch("release_prep.git", side_effect=lambda command, *args: responses[command]),
-        ):
-            Path("CHANGELOG.md").write_text("## [Unreleased]\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, r"chart version 0\.88\.0 matches the chart at v0\.101\.0"):
-                prepare_changelog("0.102.0", "0.88.0", "cut-sha")
-
     def test_existing_release_wording_survives_while_expected_wording_is_reported(self):
         base = "# Changelog\n\n## [Unreleased]\n\n## [0.100.0] - 2026-11-25\n\n- Older.\n"
         entries = parse_trailers("Changelog: Fixed: Fix a bug.\nChangelog: Added: Add an option.\n")
@@ -172,6 +160,119 @@ version = "0.100.0"
             release_section(edited, "## [Unreleased]", "0.101.0", "2026-11-28", entries),
             (edited, expected),
         )
+
+
+class ReleaseFromMainTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        git("init", "--quiet", "-b", "main")
+        git("config", "user.name", "Release prep tests")
+        git("config", "user.email", "release-prep@example.invalid")
+        git("config", "core.hooksPath", "/dev/null")
+        git("config", "commit.gpgsign", "false")
+        CHART.parent.mkdir(parents=True)
+        CHART.write_text('version: 0.88.0\nappVersion: "0.101.0"\n')
+        CHANGELOG.write_text("## [Unreleased]\n\n## [0.101.0] - 2026-11-25\n\n- Older.\n")
+        MANIFEST.write_text(
+            '[workspace]\nmembers = ["crates/a"]\n[workspace.package]\nversion = "0.101.0"\n'
+            '[workspace.dependencies]\na = { path = "crates/a", version = "=0.101.0" }\n'
+        )
+        OPTIMIZED_LOCK.parent.mkdir()
+        OPTIMIZED_LOCK.touch()
+        Path("Cargo.lock").touch()
+        git("add", ".")
+        git("commit", "--quiet", "-m", "Previous release")
+        git("tag", "--no-sign", "v0.101.0")
+        CHART.write_text(CHART.read_text() + "description: A chart\n")
+        git("commit", "--quiet", "-am", "Chart change", "-m", "Changelog: Fixed: Wrong.")
+        self.source = git("rev-parse", "HEAD").strip()
+        git("update-ref", "refs/remotes/origin/main", self.source)
+        self.enterContext(patch("release_prep.prepare_cargo"))
+        self.locks = self.enterContext(patch("release_prep.regenerate_locks"))
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+
+    def preview(self, **options):
+        return release_from_main("0.102.0", "0.89.0", self.source[:8], **options)
+
+    def test_preview_is_repeatable_and_only_the_reviewed_commit_can_ship(self):
+        refs = git("show-ref")
+        MANIFEST.write_text("Local work")
+        original = self.preview()
+        self.assertEqual(self.preview(expect_commit=original), original)
+        self.assertEqual(self.preview(), original)
+        self.assertEqual(git("show-ref"), refs)
+        self.assertEqual(MANIFEST.read_text(), "Local work")
+        self.assertEqual(git("show", "-s", "--format=%P", original).strip(), self.source)
+        self.assertIn("Changed files relative to", self.output.getvalue())
+        self.assertIn('+appVersion: "0.102.0"', self.output.getvalue())
+        self.assertIn('+version = "0.102.0"', self.output.getvalue())
+        self.assertIn("- Wrong.", self.output.getvalue())
+        with self.assertRaisesRegex(ValueError, "differs from preview"):
+            self.preview(expect_commit=original, correction=("Wrong.", "Correct."))
+
+    def test_next_cut_uses_the_main_parent_and_keeps_both_corrected_sections(self):
+        commit = self.preview(correction=("Wrong.", "Correct."))
+        self.assertEqual(self.output.getvalue().count("- Correct."), 2)
+        self.assertNotIn("- Wrong.", self.output.getvalue())
+        git("tag", "--no-sign", "-a", "v0.102.0", "-m", "v0.102.0", commit)
+        git("commit", "--quiet", "--allow-empty", "-m", "Next", "-m", "Changelog: Added: Next.")
+        head = git("rev-parse", "HEAD").strip()
+        git("update-ref", "refs/remotes/origin/main", head)
+        unrelated = git("commit-tree", "HEAD^{tree}", "-p", head, "-m", "Unrelated").strip()
+        git("tag", "--no-sign", "v0.999.0", unrelated)
+        with self.assertRaisesRegex(ValueError, r"matches the chart at v0\.102\.0"):
+            prepare_changelog("0.103.0", "0.89.0", head)
+        next_commit = release_from_main("0.103.0", "0.90.0", head)
+        text = git("show", f"{next_commit}:{CHANGELOG}")
+        self.assertEqual(text.count("- Correct."), 2)
+        self.assertNotIn("- Wrong.", text)
+        self.assertEqual(text.count("- Next."), 1)
+        self.assertTrue(text.endswith(git("show", f"{commit}:{CHANGELOG}").split("\n\n", 1)[1]))
+
+    def test_either_existing_tag_stops_publication_but_allows_replay(self):
+        commit = self.preview()
+        for tag in ("dekopon-chart-0.89.0", "v0.102.0"):
+            with self.subTest(tag=tag):
+                git("tag", "--no-sign", tag, commit)
+                self.assertEqual(self.preview(), commit)
+                with self.assertRaisesRegex(ValueError, f"already tagged: .*{tag}"):
+                    self.preview(expect_commit=commit)
+
+    def test_unmatched_or_multiline_corrections_fail_before_building(self):
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            self.preview(correction=("Missing.", "Correct."))
+        with self.assertRaisesRegex(ValueError, "single nonempty"):
+            self.preview(correction=("Wrong.", "Two\nlines."))
+        self.locks.assert_not_called()
+
+    def test_an_unmerged_source_fails_before_building(self):
+        git("commit", "--quiet", "--allow-empty", "-m", "Off main")
+        self.source = git("rev-parse", "HEAD").strip()
+        with self.assertRaisesRegex(ValueError, "first-parent history"):
+            self.preview()
+        self.locks.assert_not_called()
+
+    def test_interrupt_leaves_no_worktree_or_refs(self):
+        before = git("worktree", "list", "--porcelain")
+        refs = git("show-ref")
+        self.locks.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.preview()
+        self.assertEqual(git("worktree", "list", "--porcelain"), before)
+        self.assertEqual(git("show-ref"), refs)
+        self.assertEqual(git("status", "--porcelain"), "")
+        self.locks.side_effect = None
+        self.preview()
+
+    def test_legacy_prep_still_edits_in_place_and_requires_a_new_chart_version(self):
+        refs = git("show-ref")
+        with self.assertRaisesRegex(ValueError, r"chart version 0\.88\.0 matches the chart at v0\.101\.0"):
+            prepare("0.102.0", "0.88.0")
+        prepare("0.102.0", "0.89.0")
+        self.assertIn("## [0.102.0]", CHANGELOG.read_text())
+        self.assertIn('appVersion: "0.102.0"', CHART.read_text())
+        self.assertEqual(git("show-ref"), refs)
 
 
 if __name__ == "__main__":

@@ -651,6 +651,17 @@ impl TransportConfig {
     rename_all_fields = "camelCase"
 )]
 pub enum ModelConfig {
+    Bedrock {
+        #[serde(skip)]
+        ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
+        name: String,
+        region: String,
+        model: String,
+        api_key_env: Option<String>,
+        timeout_ms: u64,
+        #[serde(default)]
+        classes: Vec<String>,
+    },
     OpenaiCompatible {
         #[serde(skip)]
         ca_bundles: Arc<[dekopon_core::Redacted<String>]>,
@@ -735,6 +746,7 @@ impl ModelConfig {
     pub(crate) fn ca_bundles(&self) -> &[dekopon_core::Redacted<String>] {
         match self {
             Self::OpenaiCompatible { ca_bundles, .. }
+            | Self::Bedrock { ca_bundles, .. }
             | Self::Openrouter { ca_bundles, .. }
             | Self::ChatgptSubscription { ca_bundles, .. }
             | Self::Anthropic { ca_bundles, .. } => ca_bundles,
@@ -744,6 +756,7 @@ impl ModelConfig {
     fn set_ca_bundles(&mut self, bundles: &Arc<[dekopon_core::Redacted<String>]>) {
         match self {
             Self::OpenaiCompatible { ca_bundles, .. }
+            | Self::Bedrock { ca_bundles, .. }
             | Self::Openrouter { ca_bundles, .. }
             | Self::ChatgptSubscription { ca_bundles, .. }
             | Self::Anthropic { ca_bundles, .. } => *ca_bundles = Arc::clone(bundles),
@@ -770,6 +783,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { name, .. }
             | Self::ChatgptSubscription { name, .. }
+            | Self::Bedrock { name, .. }
             | Self::Openrouter { name, .. }
             | Self::Anthropic { name, .. } => name,
         }
@@ -779,6 +793,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { model, .. }
             | Self::ChatgptSubscription { model, .. }
+            | Self::Bedrock { model, .. }
             | Self::Openrouter { model, .. }
             | Self::Anthropic { model, .. } => model,
         }
@@ -790,7 +805,7 @@ impl ModelConfig {
             Self::OpenaiCompatible { modalities, .. }
             | Self::ChatgptSubscription { modalities, .. }
             | Self::Openrouter { modalities, .. } => modalities.contains(&Modality::Image),
-            Self::Anthropic { .. } => false,
+            Self::Anthropic { .. } | Self::Bedrock { .. } => false,
         }
     }
 
@@ -799,6 +814,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { classes, .. }
             | Self::ChatgptSubscription { classes, .. }
+            | Self::Bedrock { classes, .. }
             | Self::Openrouter { classes, .. } => classes,
             Self::Anthropic { .. } => &[],
         }
@@ -808,6 +824,7 @@ impl ModelConfig {
         match self {
             Self::OpenaiCompatible { timeout_ms, .. }
             | Self::ChatgptSubscription { timeout_ms, .. }
+            | Self::Bedrock { timeout_ms, .. }
             | Self::Openrouter { timeout_ms, .. } => Some(*timeout_ms),
             Self::Anthropic { .. } => None,
         }
@@ -999,6 +1016,8 @@ pub(crate) struct MessageTrigger {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteConfig {
     #[serde(default)]
+    pub(crate) wake_on_thumbs_up: bool,
+    #[serde(default)]
     pub(crate) trigger: Option<MessageTriggerConfig>,
     #[serde(default, rename = "ambient", deserialize_with = "refuse_ambient")]
     _retired_ambient: (),
@@ -1187,6 +1206,7 @@ impl MemoryPolicy {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub(crate) wake_on_thumbs_up: bool,
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
@@ -2800,8 +2820,18 @@ fn resolve_with_service(
         if model.timeout_ms() == Some(0) {
             problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
         }
+        if let ModelConfig::Bedrock { region, .. } = model
+            && !dekopon_model::bedrock::valid_region(region)
+        {
+            problems.push(ConfigProblem::InvalidBedrockRegion { name: name.clone() });
+        }
+        if let ModelConfig::Bedrock { model: id, .. } | ModelConfig::Openrouter { model: id, .. } =
+            model
+            && id.trim().is_empty()
+        {
+            problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
+        }
         if let ModelConfig::Openrouter {
-            model: id,
             generation,
             reasoning,
             routing,
@@ -2809,9 +2839,6 @@ fn resolve_with_service(
             ..
         } = model
         {
-            if id.trim().is_empty() {
-                problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
-            }
             let settings = dekopon_model::openrouter::settings::Settings {
                 generation: generation.clone(),
                 reasoning: reasoning.clone(),
@@ -2825,7 +2852,11 @@ fn resolve_with_service(
                 }
             }));
         }
-        if let ModelConfig::OpenaiCompatible {
+        if let ModelConfig::Bedrock {
+            api_key_env: Some(variable),
+            ..
+        }
+        | ModelConfig::OpenaiCompatible {
             api_key_env: Some(variable),
             ..
         }
@@ -2956,26 +2987,39 @@ fn resolve_with_service(
                 indicators.insert(kind, Arc::new(resolved));
             }
         }
+        let slack = transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Slack);
+        if route.wake_on_thumbs_up && !slack {
+            problems.push(ConfigProblem::UnsupportedReactionWake { route: index });
+        }
         let trigger = route.trigger.take().and_then(|trigger| {
-            let slack = transports.iter().any(|transport| {
-                matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
-            });
             if !slack
                 || !matches!(&conversation.kind, ConversationKindMatch::Kinds(kinds)
                     if kinds.as_slice() == [RouteKind::Channel])
             {
                 problems.push(ConfigProblem::UnsupportedMessageTriggerRoute { route: index });
             }
-            match regex::RegexBuilder::new(&trigger.pattern).size_limit(256 * 1024).build() {
+            match regex::RegexBuilder::new(&trigger.pattern)
+                .size_limit(256 * 1024)
+                .build()
+            {
                 Ok(pattern) if !trigger.pattern.trim().is_empty() && !pattern.is_match("") => {
-                    Some(MessageTrigger { pattern, instructions: trigger.instructions })
+                    Some(MessageTrigger {
+                        pattern,
+                        instructions: trigger.instructions,
+                    })
                 }
                 Ok(_) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: "pattern must not match empty text".to_owned() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: "pattern must not match empty text".to_owned(),
+                    });
                     None
                 }
                 Err(error) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger { route: index, reason: error.to_string() });
+                    problems.push(ConfigProblem::InvalidMessageTrigger {
+                        route: index,
+                        reason: error.to_string(),
+                    });
                     None
                 }
             }
@@ -3197,6 +3241,7 @@ fn resolve_with_service(
             }
         };
         routes.push(ResolvedRoute {
+            wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
             conversation,
@@ -3473,14 +3518,6 @@ fn resolve_liveness(
             reason,
         })
     };
-    if matches!(transport, TransportConfig::WhatsappCloudApi { .. })
-        && settings.working != WorkingReaction::Off
-    {
-        unsupported(
-            "reaction.working",
-            "WhatsApp cannot clear a working reaction",
-        );
-    }
     if settings.mode == LivenessMode::Native {
         if settings.status_text
             && !matches!(
@@ -3826,6 +3863,8 @@ pub enum ConfigProblem {
     ControlApi(#[from] crate::control::ConfigError),
     #[error("model {name:?} requires a nonempty model identifier")]
     EmptyModelId { name: String },
+    #[error("model {name:?} requires a valid Bedrock region")]
+    InvalidBedrockRegion { name: String },
     #[error("model {name:?}: {problem}")]
     OpenRouterSetting {
         name: String,
@@ -3874,6 +3913,8 @@ pub enum ConfigProblem {
         "routes[{route}]: trigger requires a Slack route with `kind: [channel]`, whose top-level posts it fires on"
     )]
     UnsupportedMessageTriggerRoute { route: usize },
+    #[error("routes[{route}]: wakeOnThumbsUp requires a Slack route")]
+    UnsupportedReactionWake { route: usize },
     #[error("routes[{route}]: invalid trigger.match: {reason}")]
     InvalidMessageTrigger { route: usize, reason: String },
     #[error(
@@ -5233,12 +5274,15 @@ routes:
     }
 
     #[test]
-    fn whatsapp_working_refuses_both_on_and_auto_even_when_typing_exists() {
-        for working in ["on", "auto"] {
-            let error = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).unwrap_err();
-            assert!(
-                matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "reaction.working", .. })))
-            );
+    fn whatsapp_routes_can_add_a_working_reaction_or_use_it_as_a_fallback() {
+        use super::WorkingReaction;
+        use dekopon_broker_protocol::ConversationKind;
+
+        for (working, expected) in [("on", WorkingReaction::On), ("auto", WorkingReaction::Auto)] {
+            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
+            let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
+            assert_eq!(settings.working, expected);
+            assert_eq!(settings.seen, SeenReaction::Off);
         }
     }
 
@@ -5445,6 +5489,35 @@ routes:
     }
 
     #[test]
+    fn bedrock_collects_invalid_region_model_timeout_and_credential_reference() {
+        use super::ConfigProblem;
+        let document = router_document("bedrock", "    region: 'bad/region'\n")
+            .replace("any/model", "''")
+            .replace("1000", "0")
+            .replace("OPENROUTER_API_KEY", "bad key");
+        let error = resolve(
+            super::decode(document.as_bytes()).unwrap(),
+            PathBuf::from("/tmp/gateway.yaml"),
+            &BrokerSocketDiscovery::new(None, None, Some(PathBuf::from("/run/user/501")), None),
+            501,
+            LoadMode::Boot,
+        )
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("expected semantic problems");
+        };
+        assert!(matches!(
+            problems.as_slice(),
+            [
+                ConfigProblem::InvalidModelTimeout { .. },
+                ConfigProblem::InvalidBedrockRegion { .. },
+                ConfigProblem::EmptyModelId { .. },
+                ConfigProblem::InvalidEnvironmentName,
+            ]
+        ));
+    }
+
+    #[test]
     fn openrouter_defaults_and_every_authored_block_decode_without_new_legacy_keys() {
         let default = super::decode(router_document("openrouter", "").as_bytes()).unwrap();
         assert!(
@@ -5538,6 +5611,7 @@ routes:
             Some(
                 ModelConfig::OpenaiCompatible { .. }
                 | ModelConfig::ChatgptSubscription { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::Anthropic { .. },
             )
             | None => panic!("the fixture resolves one openrouter model"),
@@ -5677,6 +5751,7 @@ routes:
                 ModelConfig::OpenaiCompatible { stream, .. } => Some(*stream),
                 ModelConfig::ChatgptSubscription { .. }
                 | ModelConfig::Openrouter { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::Anthropic { .. } => None,
             })
             .collect();

@@ -72,12 +72,11 @@ probe can only read.
   history. Agent storage spans people and sessions. Instance storage spans one person's transports
   and sessions with that agent.
 - **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
-  tool arguments and results. In shared Slack journals this includes new speakers and people who
-  lost the original capability. Fresh calls use the current speaker’s authority. Live files are
-  shared and workspace files can follow a group DM move.
-- **Revocation.** Grant changes drop grant-scoped history before the next turn. The comparison uses
-  capability names, so tighter constraints alone preserve earlier results. Transcripts and telemetry
-  keep their own copies.
+  tool arguments and results. Fresh calls use the current speaker’s authority. Shared Slack
+  rooms share live files and workspace files can follow a group DM move.
+- **Revocation.** Shared Slack rooms and relaxed journals retain history across grant changes.
+  Grant-scoped replay compares capability names, so tighter constraints alone preserve earlier
+  results. Transcripts and telemetry keep their own copies.
 - **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
   that UID can read them.
 

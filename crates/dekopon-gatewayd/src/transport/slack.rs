@@ -1,4 +1,10 @@
+pub(crate) mod plan;
+pub(crate) mod question;
+mod reactions;
 mod trailer;
+
+use reactions::{Answer, Reaction};
+pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 
 use parking_lot::Mutex;
 use std::{
@@ -15,6 +21,7 @@ use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
+use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
@@ -123,7 +130,10 @@ struct Observation {
     invitations: Arc<[u64]>,
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+struct Socket {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    first_envelope: Option<UnixMillis>,
+}
 
 pub(crate) fn group_scope(team: &str, room: &str) -> String {
     format!("group/{team}/{room}")
@@ -175,7 +185,9 @@ impl SlackTransport {
                 agent_status_available: AtomicBool::new(true),
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
+                questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
+                answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 progress_cooldown_until: Mutex::new(None),
                 bot_user: OnceLock::new(),
             }),
@@ -246,7 +258,7 @@ impl SlackTransport {
     async fn pump(&mut self) -> Result<(), TransportError> {
         let deadline = self.deadline;
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
-        let frame = match timeout(deadline, socket.next()).await {
+        let frame = match timeout(deadline, socket.stream.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => text,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)))) => {
                 return Ok(());
@@ -264,23 +276,45 @@ impl SlackTransport {
                 return Err(TransportError::Closed);
             }
         };
+        let read_at = UnixMillis::now();
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
         let envelope = frame["envelope_id"].as_str();
-        let received = envelope.map_or_else(Span::none, |_| receive_span(ChatTransportKind::Slack));
+        let received = envelope.map_or_else(Span::none, |_| {
+            let first = socket.first_envelope.get_or_insert(read_at);
+            let span = receive_span(ChatTransportKind::Slack);
+            span.record("slack.connection.first_envelope_unix_ms", first.0);
+            span.record(
+                "slack.retry_attempt",
+                frame["retry_attempt"].as_i64().filter(|n| *n >= 0),
+            );
+            if let Some(reason) = frame["retry_reason"].as_str() {
+                span.record(
+                    "slack.retry_reason",
+                    dekopon_core::bounded_attribute(reason).as_ref(),
+                );
+            }
+            span
+        });
         let observed = self.observe_receipt(&frame, &received);
         if let Some(envelope) = envelope {
             let ack = json!({ "envelope_id": envelope }).to_string();
             self.socket
                 .as_mut()
                 .ok_or(TransportError::Closed)?
+                .stream
                 .send(Message::text(ack))
                 .instrument(received.clone())
                 .await
                 .map_err(|source| TransportError::Request(Box::new(source)))?;
         }
         if frame["type"].as_str() == Some("interactive") {
+            if let Some(press) = self.question_press(&frame, &received)? {
+                self.pending
+                    .push_back(TransportEvent::Question(Box::new(press)));
+                return Ok(());
+            }
             return self
                 .cancel_pressed(&frame)
                 .instrument(received.clone())
@@ -384,19 +418,7 @@ impl SlackTransport {
             }
             format!("message:{team}:{channel}:{ts}:{user}")
         } else if event["type"].as_str() == Some("reaction_added") {
-            let team = team?;
-            if let Some(id) = payload["event_id"].as_str() {
-                format!("reaction:{team}:{id}")
-            } else {
-                format!(
-                    "reaction:{team}:{}:{}:{}:{}:{}",
-                    event["item"]["channel"].as_str()?,
-                    event["item"]["ts"].as_str()?,
-                    event["user"].as_str()?,
-                    event["reaction"].as_str()?,
-                    event["event_ts"].as_str().unwrap_or_default()
-                )
-            }
+            reactions::receipt_key(team?, payload)?
         } else {
             return None;
         };
@@ -561,7 +583,7 @@ impl SlackTransport {
             record_attachment_shape(event, received);
         }
         if event["type"].as_str() == Some("reaction_added") {
-            self.reaction_added(&team, event, received, observed)
+            self.reaction_added(&team, payload, received, observed)
                 .await?;
         } else if self.experience == SlackExperience::Agent
             && event["type"].as_str() == Some("agent_session_stopped")
@@ -593,28 +615,24 @@ impl SlackTransport {
     async fn reaction_added(
         &mut self,
         team: &str,
-        event: &Value,
+        payload: &Value,
         received: &Span,
         observed: Option<Observation>,
     ) -> Result<(), TransportError> {
-        if !matches!(event["reaction"].as_str(), Some("-1" | "thumbsdown"))
-            || event["item"]["type"].as_str() != Some("message")
-            || event["item_user"].as_str() != self.identity.user_id.as_deref()
-        {
-            return Ok(());
-        }
-        let (Some(channel), Some(ts), Some(user)) = (
-            event["item"]["channel"].as_str(),
-            event["item"]["ts"].as_str(),
-            event["user"].as_str(),
-        ) else {
+        let Some(reaction) = Reaction::parse(payload, self.identity.user_id.as_deref()) else {
             return Ok(());
         };
-        if self.identity.user_id.as_deref() == Some(user)
-            || !canonical_timestamp(ts)
-            || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Ok(());
+        let event = &payload["event"];
+        let Reaction {
+            channel, ts, user, ..
+        } = reaction;
+        match reaction.gesture {
+            reactions::Gesture::Leave => {}
+            reactions::Gesture::Wake | reactions::Gesture::Rate(_) => {
+                return self
+                    .answer_reaction(team, payload, reaction, received)
+                    .await;
+            }
         }
         let Some(generation) = self.generation.clone() else {
             return Ok(());
@@ -624,10 +642,7 @@ impl SlackTransport {
         }
         let message = match self
             .replier
-            .liveness_call(
-                "reactions.get",
-                &json!({"channel": channel, "timestamp": ts}),
-            )
+            .reaction_lookup("reactions.get", &[("channel", channel), ("timestamp", ts)])
             .await
         {
             Ok(body) => body,
@@ -647,7 +662,10 @@ impl SlackTransport {
         let root = target["thread_ts"]
             .as_str()
             .filter(|root| canonical_timestamp(root));
-        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
+        let Some(posted_in) = self
+            .channel_kind(team, channel, event, received, None)
+            .await
+        else {
             return Ok(());
         };
         if root.is_none() && posted_in != SlackChannelKind::Mpim {
@@ -679,21 +697,7 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let reactor = match self
-            .replier
-            .liveness_call("users.info", &json!({"user": user}))
-            .await
-        {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::debug!(event = "gateway_follow_reaction_ignored", cause = "user-unresolved", error = %error, "gateway.follow.reaction.ignored");
-                return Ok(());
-            }
-        };
-        if reactor["user"]["id"].as_str() != Some(user)
-            || reactor["user"]["is_bot"].as_bool() != Some(false)
-            || reactor["user"]["is_app_user"].as_bool() == Some(true)
-        {
+        if !self.human_reactor(user).await {
             return Ok(());
         }
         let subject = Subject::slack_user(team, user)
@@ -767,7 +771,11 @@ impl SlackTransport {
         if self.seen.contains(&delivery_key) {
             return Ok(None);
         }
-        let Some(posted_in) = self.channel_kind(team, channel, event, received).await else {
+        let mention_ts = explicitly_addressed.then_some(ts);
+        let Some(posted_in) = self
+            .channel_kind(team, channel, event, received, mention_ts)
+            .await
+        else {
             return Ok(None);
         };
         let kind = posted_in.conversation_kind(thread_ts.is_some());
@@ -893,7 +901,7 @@ impl SlackTransport {
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
         Ok(Some(InboundMessage {
-            trigger_instructions,
+            trigger_instructions: trigger_instructions.map(SlackTrigger::Message),
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject,
@@ -1049,6 +1057,7 @@ impl SlackTransport {
         channel: &str,
         event: &Value,
         received: &Span,
+        mention_ts: Option<&str>,
     ) -> Option<SlackChannelKind> {
         let key = format!("{team}:{channel}");
         let kind = if let Some(kind) = event["channel_type"]
@@ -1062,7 +1071,7 @@ impl SlackTransport {
             match self.lookup_channel_kind(channel).await {
                 Ok(kind) => kind,
                 Err(error) => {
-                    error.record_drop(received);
+                    error.record_drop(received, &self.name, team, channel, mention_ts);
                     return None;
                 }
             }
@@ -1099,9 +1108,24 @@ impl SlackTransport {
             self.replier.begin_cooldown(retry_after(response.headers()));
             return Err(ChannelKindLookupError::RateLimited);
         }
-        let body = check_ok(response)
+        let status = response.status();
+        let body = read_json(response)
             .await
             .map_err(ChannelKindLookupError::Response)?;
+        if let Err(error) = check_status(status, &body) {
+            if let TransportError::Service { code } = &error
+                && code == "missing_scope"
+            {
+                return Err(ChannelKindLookupError::MissingScope {
+                    needed: body["needed"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|scope| !scope.is_empty())
+                        .map(|scope| dekopon_core::bounded_attribute(scope).into_owned()),
+                });
+            }
+            return Err(ChannelKindLookupError::Response(error));
+        }
         if body["channel"]["id"].as_str() != Some(channel) {
             return Err(ChannelKindLookupError::Flags);
         }
@@ -1143,22 +1167,61 @@ enum ChannelKindLookupError {
     InvalidChannelId,
     RateLimited,
     Request(reqwest::Error),
+    MissingScope { needed: Option<String> },
     Response(TransportError),
     Flags,
 }
 
 impl ChannelKindLookupError {
-    fn record_drop(&self, received: &Span) {
+    fn record_drop(
+        &self,
+        received: &Span,
+        transport: &str,
+        team: &str,
+        channel: &str,
+        mention_ts: Option<&str>,
+    ) {
+        let mut slack_error = None;
+        let mut needed = None;
+        let mut hint = None;
         let (cause, cause_type) = match self {
             Self::InvalidChannelId => ("channel-id", None),
             Self::RateLimited => ("rate-limited", None),
             Self::Request(error) if error.is_timeout() => ("request", Some("timeout")),
             Self::Request(error) if error.is_connect() => ("request", Some("connect")),
             Self::Request(_) => ("request", None),
+            Self::MissingScope { needed: scope } => {
+                slack_error = Some("missing_scope");
+                needed = scope.as_deref();
+                if needed.is_none() {
+                    hint = Some("For private channels, check the groups:read bot scope");
+                }
+                ("response", Some("service"))
+            }
+            Self::Response(TransportError::Service { code }) => {
+                slack_error = Some(code.as_str());
+                ("response", Some("service"))
+            }
             Self::Response(error) => ("response", Some(error.category())),
             Self::Flags => ("channel-flags", None),
         };
         received.record("drop.reason", "conversation-unresolved");
+        if let Some(ts) = mention_ts {
+            tracing::warn!(
+                event = "gateway_conversation_unresolved",
+                transport,
+                conversation.container = %dekopon_core::bounded_attribute(team),
+                conversation.id = %dekopon_core::bounded_attribute(channel),
+                message.id = %dekopon_core::bounded_attribute(ts),
+                slack.error = slack_error,
+                slack.needed = needed,
+                hint,
+                cause,
+                cause_type,
+                "Ignored Slack mention because conversations.info could not resolve the conversation"
+            );
+            return;
+        }
         tracing::debug!(
             event = "gateway_conversation_unresolved",
             transport = "slack",
@@ -1235,7 +1298,10 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
             Some(Err(source)) => return Err(TransportError::Request(Box::new(source))),
         }
     }
-    Ok(socket)
+    Ok(Socket {
+        stream: socket,
+        first_envelope: None,
+    })
 }
 
 impl ChatTransport for SlackTransport {
@@ -1302,7 +1368,9 @@ pub(crate) struct SlackReplier {
     agent_status_available: AtomicBool,
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
+    questions: Mutex<Tracked<question::State>>,
     added_reactions: Mutex<Tracked<()>>,
+    answers: Mutex<Tracked<Answer>>,
     progress_cooldown_until: Mutex<Option<Instant>>,
     bot_user: OnceLock<String>,
 }
@@ -1329,7 +1397,6 @@ impl TextPosts<'_> {
     ) -> Result<(), TransportError> {
         if !self.needs_split() {
             return self
-                .driver
                 .post_answer(
                     target,
                     &self.reply.text,
@@ -1353,7 +1420,6 @@ impl TextPosts<'_> {
                 None
             };
             let result = self
-                .driver
                 .post_answer(target, &part.text, footer, stop, confirmed)
                 .await;
             match result {
@@ -1390,6 +1456,10 @@ fn smaller_markdown_budget(text: &str) -> Option<usize> {
 
 #[async_trait]
 impl ChatDriver for SlackReplier {
+    fn slack(&self) -> Option<&SlackReplier> {
+        Some(self)
+    }
+
     fn text_posts<'a>(&'a self, reply: &'a OutboundReply) -> Option<TextPosts<'a>> {
         reply.images.is_empty().then_some(TextPosts {
             driver: self,
@@ -1418,6 +1488,7 @@ impl ChatDriver for SlackReplier {
             text,
             images,
             footer,
+            ..
         } = reply;
         super::hydration::validate_file_types(&images)?;
         let images = super::hydration::ImageQueue::new(images);
@@ -1603,7 +1674,8 @@ impl ChatHistory for SlackReplier {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let page = parse_ok(status, &bytes)?;
+        let page = serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)?;
+        check_status(status, &page)?;
         Ok(thread_attachment(&page, root, message_ts, file_id))
     }
 
@@ -1881,7 +1953,7 @@ impl ProgressMessage for SlackReplier {
             "text": text.as_str(),
             "unfurl_links": false,
             "unfurl_media": false,
-            "blocks": self.progress_blocks(text.as_str(), cancel, conversation_id),
+            "blocks": self.progress_blocks(text, cancel, conversation_id),
         });
         let body = self.liveness_call("chat.postMessage", &body).await?;
         let (Some(posted_channel), Some(timestamp)) =
@@ -1918,7 +1990,7 @@ impl ProgressMessage for SlackReplier {
             "text": text.as_str(),
             "unfurl_links": false,
             "unfurl_media": false,
-            "blocks": self.progress_blocks(text.as_str(), cancel, conversation_id),
+            "blocks": self.progress_blocks(text, cancel, conversation_id),
         });
         self.liveness_call("chat.update", &body).await.map(|_| ())
     }
@@ -1959,7 +2031,14 @@ impl ProgressMessage for SlackReplier {
             "text": reply.text,
             "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_block_id)?,
         });
-        self.liveness_call("chat.update", &body).await.map(|_| ())
+        self.liveness_call("chat.update", &body).await?;
+        self.remember_answer(
+            channel_id,
+            &message.id,
+            &reply.text,
+            reply.slack_turn.as_ref(),
+        );
+        Ok(())
     }
 }
 
@@ -1976,7 +2055,7 @@ impl CancelButton for SlackReplier {
     }
 }
 
-impl SlackReplier {
+impl TextPosts<'_> {
     async fn post_answer(
         &self,
         target: &ReplyTarget,
@@ -2006,11 +2085,12 @@ impl SlackReplier {
             if stop.is_cancelled() {
                 return Err(TransportError::AnswerStopped { confirmed });
             }
-            self.http
-                .post(format!("{}/api/chat.postMessage", self.endpoint))
+            self.driver
+                .http
+                .post(format!("{}/api/chat.postMessage", self.driver.endpoint))
                 .header(
                     "authorization",
-                    format!("Bearer {}", self.bot_token.expose()),
+                    format!("Bearer {}", self.driver.bot_token.expose()),
                 )
                 .header("content-type", "application/json; charset=utf-8")
                 .body(encoded.clone())
@@ -2041,9 +2121,13 @@ impl SlackReplier {
         if response_channel != channel || !canonical_timestamp(timestamp) {
             return Err(TransportError::Response);
         }
+        self.driver
+            .remember_answer(channel, timestamp, text, self.reply.slack_turn.as_ref());
         Ok(())
     }
+}
 
+impl SlackReplier {
     async fn upload_attachments(
         &self,
         channel: String,
@@ -2327,8 +2411,11 @@ impl SlackReplier {
         .map(|_| ())
     }
 
-    fn progress_blocks(&self, text: &str, cancel: bool, conversation_id: &str) -> Value {
-        let mut blocks = vec![markdown_block(text)];
+    fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
+        let mut blocks = vec![match text {
+            ProgressText::Line(line) => markdown_block(line),
+            ProgressText::Plan { plan, .. } => plan.block(),
+        }];
         if cancel && self.experience == SlackExperience::Classic {
             blocks.push(json!({
                 "type": "actions",
@@ -2348,27 +2435,47 @@ impl SlackReplier {
         *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
     }
 
+    async fn reaction_lookup(
+        &self,
+        method: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value, TransportError> {
+        let request = self
+            .http
+            .get(format!("{}/api/{method}", self.endpoint))
+            .query(query);
+        self.liveness_request(request).await
+    }
+
     async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
-        if self.progress_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
-            });
-        }
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let response = self
+        let request = self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
+            .header("content-type", "application/json; charset=utf-8")
+            .body(encoded);
+        self.liveness_request(request).await
+    }
+
+    async fn liveness_request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value, TransportError> {
+        if self.progress_cooldown().is_some() {
+            return Err(TransportError::Service {
+                code: "ratelimited".to_owned(),
+            });
+        }
+        let response = request
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
             )
-            .header("content-type", "application/json; charset=utf-8")
-            .body(encoded)
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
@@ -3741,17 +3848,22 @@ fn canonical_timestamp(value: &str) -> bool {
 
 async fn check_ok(response: reqwest::Response) -> Result<Value, TransportError> {
     let status = response.status();
+    let body = read_json(response).await?;
+    check_status(status, &body)?;
+    Ok(body)
+}
+
+async fn read_json(response: reqwest::Response) -> Result<Value, TransportError> {
     let bytes = response
         .bytes()
         .await
         .map_err(|source| TransportError::Request(Box::new(source)))?;
-    parse_ok(status, &bytes)
+    serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)
 }
 
-fn parse_ok(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, TransportError> {
-    let body = serde_json::from_slice::<Value>(bytes).map_err(TransportError::MalformedResponse)?;
+fn check_status(status: reqwest::StatusCode, body: &Value) -> Result<(), TransportError> {
     if status.is_success() && body["ok"] == Value::Bool(true) {
-        return Ok(body);
+        return Ok(());
     }
     Err(TransportError::Service {
         code: if status.is_success() {
@@ -3850,7 +3962,9 @@ mod driver_tests {
             agent_status_available: AtomicBool::new(true),
             assistant_status_available: AtomicBool::new(true),
             reaction_available: AtomicBool::new(true),
+            questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
+            answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             progress_cooldown_until: Mutex::new(None),
             bot_user: OnceLock::from(BOT_USER.to_owned()),
         }
@@ -4757,6 +4871,55 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn a_stop_while_slack_posts_a_question_closes_it_before_any_press_can_resume() {
+        let installed = Arc::new(OnceLock::<Arc<SlackReplier>>::new());
+        let driver = Arc::clone(&installed);
+        let mock = spawn_slack_mock(move |path, body| {
+            if path == "/api/chat.postMessage" {
+                let replier = driver.get().unwrap();
+                replier.cancel_questions(
+                    &super::CancelRequest {
+                        transport: replier.name.clone(),
+                        conversation_id: CONVERSATION.to_owned(),
+                        subject: SUBJECT.to_owned(),
+                        via: CancelVia::Button,
+                    },
+                    crate::transport::OwnerStop::All,
+                );
+            }
+            accepting(path, body)
+        });
+        let slack =
+            installed.get_or_init(|| Arc::new(replier(&mock.base, SlackExperience::Classic)));
+        let task = super::question::Pending {
+            question: dekopon_agent::prompt::Question {
+                question: "Which format?".to_owned(),
+                choices: vec!["Text".to_owned(), "JSON".to_owned()],
+                snippet: None,
+                diff_url: None,
+            },
+            request: "Format the result".to_owned(),
+            agent: "reviewer".parse().unwrap(),
+            received: std::time::Instant::now(),
+            conversation: thread_conversation(),
+            subject: SUBJECT.parse().unwrap(),
+            room: false,
+            private_follow: false,
+        };
+        slack.ask(&target(), Box::new(task)).await.unwrap();
+        let edit = mock.body("/api/chat.update");
+        assert_eq!(edit["ts"], POSTED_TS);
+        assert_eq!(edit["text"], "Question cancelled.");
+        assert!(matches!(
+            slack
+                .questions
+                .lock()
+                .get(&format!("{CHANNEL}:{INBOUND_TS}")),
+            Some(super::question::State::Closed)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_stop_press_is_acknowledged_by_the_envelope_and_routed_to_its_conversation() {
         let mock = spawn_slack_mock(accepting);
         let mut transport = transport(&mock.base, SlackExperience::Classic);
@@ -5060,11 +5223,12 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_mention_retries_conversation_lookup_after_a_transient_failure() {
-        for (status, code) in [
-            (503, "service_unavailable"),
-            (200, "internal_error"),
-            (429, "ratelimited"),
+        for (status, code, cause, slack_error) in [
+            (503, "service_unavailable", "response", Some("http-503")),
+            (200, "internal_error", "response", Some("internal_error")),
+            (429, "ratelimited", "rate-limited", None),
         ] {
+            let (capture, _guard) = crate::tests::capture_spans();
             let failure = Mutex::new(Some((status, json!({"ok": false, "error": code}))));
             let mock = spawn_slack_mock(move |path, body| {
                 failure
@@ -5086,6 +5250,19 @@ mod driver_tests {
                 .await
                 .expect("readable");
             assert!(first.is_none(), "{status} {code}");
+            let drops = capture.events_where(
+                "dekopon_gatewayd::transport::slack",
+                &[("event", "gateway_conversation_unresolved")],
+            );
+            assert_eq!(drops.len(), 1);
+            assert!(matches!(
+                drops[0],
+                dekopon_test_support::Record::Event { level: "WARN", .. }
+            ));
+            assert_eq!(drops[0].field("cause"), Some(cause));
+            assert_eq!(drops[0].field("slack.error"), slack_error);
+            assert_eq!(drops[0].field("slack.needed"), None);
+            assert_eq!(drops[0].field("hint"), None);
             assert!(
                 transport
                     .channel_kinds

@@ -492,11 +492,7 @@ impl ChatDriver for LocalDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply {
-            text,
-            images,
-            footer: _,
-        } = reply;
+        let OutboundReply { text, images, .. } = reply;
         super::hydration::validate_file_types(&images)?;
         let images = super::hydration::hydrate_images(images).await?;
         let &ReplyTarget::Local { connection } = target else {

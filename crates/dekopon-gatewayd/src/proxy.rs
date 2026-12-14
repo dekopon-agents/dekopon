@@ -143,7 +143,7 @@ pub(crate) fn resolve(
                     subject: subject.clone(),
                     position,
                 }),
-                Some(ModelConfig::OpenaiCompatible { .. }) => {
+                Some(ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. }) => {
                     problems.push(ProxyProblem::UnservableModel {
                         subject: subject.clone(),
                         model: name.clone(),
@@ -206,7 +206,13 @@ pub(crate) fn grants(
                         });
                         continue;
                     }
-                    (Some((name, ModelConfig::OpenaiCompatible { .. })), None) => {
+                    (
+                        Some((
+                            name,
+                            ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. },
+                        )),
+                        None,
+                    ) => {
                         problems.push(ProxyProblem::UnservableModel {
                             subject: subject.clone(),
                             model: name.to_owned(),
@@ -356,11 +362,11 @@ fn build_with(
                         source: Box::new(source),
                     })?,
             },
-            ModelConfig::OpenaiCompatible { .. } => continue,
+            ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. } => continue,
         };
         upstreams.push(ProxyModel {
             name: model.name().to_owned(),
-            wire_model: wire_model(model).to_owned(),
+            wire_model: model.vendor_model().to_owned(),
             backend: model.backend(),
             reserve: model.output_reserve(),
             upstream,
@@ -406,15 +412,6 @@ pub(crate) async fn listen(
         "gateway.proxy.listening"
     );
     Ok(address)
-}
-
-fn wire_model(model: &ModelConfig) -> &str {
-    match model {
-        ModelConfig::OpenaiCompatible { model, .. }
-        | ModelConfig::Openrouter { model, .. }
-        | ModelConfig::ChatgptSubscription { model, .. }
-        | ModelConfig::Anthropic { model, .. } => model,
-    }
 }
 
 #[cfg(test)]

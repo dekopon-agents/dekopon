@@ -595,6 +595,11 @@ impl Journal {
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
+            if let Audience::Relaxed(grant) = audience
+                && newest.header.grant != *grant
+            {
+                return (Vec::new(), newest.header.next_asset_id);
+            }
             let assets = newest
                 .header
                 .assets
@@ -620,6 +625,9 @@ impl Journal {
             (assets, newest.header.next_asset_id())
         });
         snapshot.records.retain(|head| current(&head.header));
+        for head in &mut snapshot.records {
+            audience.filter_reasoning(&mut head.header);
+        }
         Ok(Recalled {
             snapshot: Some(snapshot),
             assets,

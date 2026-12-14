@@ -8,6 +8,10 @@ from pathlib import Path
 
 CHART = Path(__file__).resolve().parents[1]
 DIRECTORY = CHART / "ci" / "values-config-directory.yaml"
+BROKER_ONLY = (
+    "--set", "broker.config.inline=", "--set", "broker.configDirectory.configMap=dekopon-broker-d",
+    "--set", "drainBudget.assumedBrokerShutdownGraceMs=120000",
+)
 
 
 def render(*args):
@@ -182,7 +186,12 @@ def test_restart_notice_names_only_copied_sources():
     assert "rollout restart" not in notes(*gateway_args)
     broker_args = ("--set", "broker.config.inline=", "--set", "broker.config.existingSecret=broker-authored")
     assert "rollout restart" not in notes(*gateway_args, *broker_args)
-    assert "rollout restart" in notes("-f", str(DIRECTORY))
+    directory = ("-f", str(DIRECTORY))
+    assert "rollout restart" not in notes(*directory)
+    assert "restart-required" in notes(*directory)
+    assert "rollout restart" in notes(*BROKER_ONLY)
+    assert "rollout restart" in notes(*directory, "--set-json",
+        'broker.privateFiles=[{"file":"app-key","existingSecret":"app","existingSecretKey":"key"}]')
 
 
 def test_broker_projections_and_init_copies():
@@ -234,12 +243,6 @@ def test_broker_projections_and_init_copies():
     assert directory[1]["metadata"]["annotations"]["reloader.stakater.com/search"] == "true"
     assert "checksum/config" not in (directory[2]["metadata"].get("annotations") or {})
     assert "host.yaml" not in directory[4]["args"]
-    assert directory[3]["broker-config-directory"]["configMap"]["name"] == "dekopon-broker-d"
-    assert mounts(directory[6])["broker-config-directory"]["readOnly"] is True
-    assert "*.yaml" in directory[6]["args"][0]
-    assert 'install -m 0600 -o "$uid"' in directory[6]["args"][0]
-    assert "/etc/dekopon/broker.d" in directory[6]["args"][0]
-    assert "broker-config-directory" not in mounts(directory[4])
     live = directory[3]["broker-config-projection"]["projected"]
     assert live["defaultMode"] == 0o444
     assert [s["secret"]["items"][0]["path"] for s in live["sources"]] == ["secret-map.yaml"]
@@ -248,6 +251,45 @@ def test_broker_projections_and_init_copies():
     _, _, _, volumes, _, broker, _ = render(*args, "--set-json", "broker.secretSourceVolumes=" + json.dumps(existing))
     assert volumes["broker-config-projection"]["secret"] == existing[0]["volume"]["secret"]
     assert mounts(broker)["broker-config-projection-1"]["mountPath"] == "/etc/dekopon/.@live"
+
+
+def test_only_brokers_mount_the_live_directory_and_chart_peers():
+    for peers in (True, False):
+        docs, _, pod, _, _, _, _ = render(
+            "-f", str(DIRECTORY), "--set", f"broker.configDirectory.peers={str(peers).lower()}",
+            "--set", "configCheck.enabled=true", "--set", "configCheck.broker.configMap=candidate",
+            "--set", "configCheck.gateway.configMap=gateway", "--set", "configCheck.gateway.catalogConfigMap=agents",
+        )
+        job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+        for spec, broker, volume, source, path, generated in (
+            (pod["spec"], "broker", "broker-config-directory", "dekopon-broker-d", "/etc/dekopon/broker.d", "dekopon-broker-peers"),
+            (job["spec"]["template"]["spec"], "check-broker", "broker-source", "candidate", "/check/broker.d", "dekopon-check-peers"),
+        ):
+            containers = spec["initContainers"] + spec["containers"]
+            assert [(c["name"], m) for c in containers for m in c["volumeMounts"]
+                    if m["name"] == volume or m["mountPath"] == path] == [
+                (broker, {"name": volume, "mountPath": path, "readOnly": True}),
+            ]
+            assert path in next(c["args"] for c in containers if c["name"] == broker)
+            sources = [{"configMap": {"name": source}}]
+            fragments = [d["data"]["peers.yaml"] for d in docs if d["metadata"]["name"] == generated]
+            if peers:
+                sources.append({"configMap": {"name": generated, "items": [
+                    {"key": "peers.yaml", "path": "peers@chart.yaml"},
+                ]}})
+                assert len(fragments) == 1
+                for principal in ("dekopon-probe", "dekopon-gatewayd", "dekopon-console"):
+                    assert f"principal: {principal}" in fragments[0]
+                assert 'namespaces: ["drn:discord:user::1"]' in fragments[0]
+            else:
+                assert not fragments
+            assert next(v for v in spec["volumes"] if v["name"] == volume) == {
+                "name": volume, "projected": {"defaultMode": 0o444, "sources": sources},
+            }
+    _, _, pod, _, _, _, init = render(*BROKER_ONLY)
+    broker = next(c for c in pod["spec"]["containers"] if c["name"] == "broker")
+    assert mounts(broker)["broker-config-directory"]["mountPath"] == "/etc/dekopon/broker.d"
+    assert "broker-config-directory" not in mounts(init)
 
 
 def test_retired_source_names_and_paths_are_not_reserved():
@@ -504,6 +546,7 @@ if __name__ == "__main__":
     test_inline_broker_checksum_follows_the_reload_driver()
     test_restart_notice_names_only_copied_sources()
     test_broker_projections_and_init_copies()
+    test_only_brokers_mount_the_live_directory_and_chart_peers()
     test_retired_source_names_and_paths_are_not_reserved()
     test_config_check_mounts_gateway_candidates_as_the_deployment_does()
     test_a_config_check_skill_without_items_inherits_the_live_items()

@@ -24,7 +24,8 @@ use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, ChatMemorySurface, ClientError, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationRequest, SessionSurface, Upcall, UpcallExit, UpcallStreams,
+    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
+    UpcallStreams,
 };
 #[cfg(unix)]
 use dekopon_core::{CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -358,7 +359,8 @@ pub struct BrokerLeg {
     identifiers: IdSequence,
     attestation: Option<Attestation>,
     chat_memory: Option<ChatMemorySurface>,
-    principal: Option<PrincipalId>,
+    continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
+    participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
@@ -395,7 +397,8 @@ impl BrokerLeg {
             command_words,
             command_word_help,
             chat_memory,
-            principal,
+            continuity_policy,
+            participant,
             space,
         } = surface;
         let reuse = available
@@ -414,7 +417,8 @@ impl BrokerLeg {
             identifiers: IdSequence::for_session(),
             attestation,
             chat_memory,
-            principal,
+            continuity_policy,
+            participant,
             space,
             cancel: CancelSignal::never(),
             script_tree: parking_lot::Mutex::new(None),
@@ -537,13 +541,18 @@ impl BrokerLeg {
     }
 
     #[must_use]
+    pub fn continuity_policy(&self) -> dekopon_broker_protocol::ContinuityPolicy {
+        self.continuity_policy
+    }
+
+    #[must_use]
     pub fn space_grants(&self) -> Option<&[dekopon_core::CapabilityId]> {
         self.space.as_deref()
     }
 
     #[must_use]
-    pub fn principal(&self) -> Option<&PrincipalId> {
-        self.principal.as_ref()
+    pub fn participant(&self) -> Option<&SessionParticipant> {
+        self.participant.as_ref()
     }
 
     #[must_use]
@@ -938,7 +947,7 @@ impl BrokerLeg {
                 invocation,
                 tree,
                 claim: self.attestation.as_ref(),
-                principal: self.principal.as_ref(),
+                principal: self.participant().map(|speaker| &speaker.principal),
                 gate: self.client.send_gate(),
             })
         })
@@ -2649,7 +2658,8 @@ mod tests {
                 identifiers: IdSequence::for_session(),
                 attestation,
                 chat_memory: None,
-                principal: None,
+                continuity_policy: Default::default(),
+                participant: None,
                 space: None,
                 cancel: CancelSignal::never(),
                 script_tree: parking_lot::Mutex::new(None),

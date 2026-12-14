@@ -58,9 +58,9 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
   grant. Inline configuration writes it into the broker's `identities` itself and sets the gateway's
   `broker.socketPath: /run/dekopon/broker.sock` and `broker.serverUid: 65532`; otherwise the broker
   refuses the gateway.
-- **Broker file updates.** The broker reloads projected configuration, policy and secret-map
-  edits through the gateway. Restart the pod for changes the broker refuses as restart-required,
-  edits to a `broker.d` ConfigMap, or updates to credentials copied by init. `prepare-files` needs
+- **Broker file updates.** The gateway drives reloads of projected configuration (including
+  `broker.d`), policy and secret maps. Restart the pod for restart-required changes, credentials
+  copied by init or any edit with the gateway disabled. `prepare-files` needs
   `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a

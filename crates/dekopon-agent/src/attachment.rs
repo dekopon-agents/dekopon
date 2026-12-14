@@ -276,6 +276,13 @@ pub enum SendRefusal {
     Media(#[from] MediaSendRefusal),
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum SendOutcome {
+    Queued(usize),
+    AlreadyQueued,
+    AlreadyMarkedSent,
+}
+
 struct Queued {
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
@@ -323,15 +330,20 @@ impl ReplyAttachments {
     pub fn take(&self) -> Vec<GeneratedImage> {
         std::mem::take(&mut self.queued.lock().images)
     }
-    fn admit(&self, id: u64, mut image: GeneratedImage) -> Result<usize, SendRefusal> {
-        let verified = self.preflight.map_or(Ok(()), |verify| {
-            verify(AttachmentReference::ChatAsset(id), &image)
-        });
-        let decoded = match self.limit.holding {
-            Holding::OneAtATime => Ok(0),
-            Holding::AllAtOnce { .. } => image.decoded_len().map_err(SendRefusal::Storage),
-        };
+    fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
+        // Concurrent commands must not see the store's sent flag before this reply records the ID.
         let mut queued = self.queued.lock();
+        if queued.ids.contains(&id) {
+            return Ok(SendOutcome::AlreadyQueued);
+        }
+        let mut image = match self.registrar.send(id) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(SendOutcome::AlreadyMarkedSent),
+            Err(error) => {
+                queued.spent = queued.spent.saturating_add(1);
+                return Err(SendRefusal::Storage(error));
+            }
+        };
         if queued.spent >= self.limit.count {
             return Err(SendRefusal::Allowance {
                 limit: self.limit.count,
@@ -339,22 +351,24 @@ impl ReplyAttachments {
         }
         // The broker already spent this send's allowance, so a refusal below still costs a slot.
         queued.spent += 1;
-        verified?;
-        let bytes = match self.limit.holding {
-            Holding::OneAtATime => queued.bytes,
+        if let Some(verify) = self.preflight {
+            verify(AttachmentReference::ChatAsset(id), &image)?;
+        }
+        match self.limit.holding {
+            Holding::OneAtATime => {}
             Holding::AllAtOnce { bytes: limit } => {
-                let size = queued.bytes.saturating_add(decoded?);
+                let decoded = image.decoded_len().map_err(SendRefusal::Storage)?;
+                let size = queued.bytes.saturating_add(decoded);
                 if size > limit {
                     return Err(SendRefusal::ByteBudget { size, limit });
                 }
-                size
+                queued.bytes = size;
             }
-        };
-        queued.bytes = bytes;
+        }
         queued.ids.push(id);
         image.chat_asset = Some(id);
         queued.images.push(image);
-        Ok(queued.ids.len())
+        Ok(SendOutcome::Queued(queued.ids.len()))
     }
     #[expect(
         clippy::too_many_arguments,
@@ -376,30 +390,23 @@ impl ReplyAttachments {
             }
         }
         for id in sent {
-            let refusal = match self.registrar.send(id) {
-                Ok(Some(image)) => match self.admit(id, image) {
-                    Ok(position) => {
-                        note.push_str(&format!(
-                            "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
-                            self.limit.count
-                        ));
-                        continue;
-                    }
-                    Err(refusal) => refusal,
-                },
-                Ok(None) => continue,
-                Err(error) => {
-                    let mut queued = self.queued.lock();
-                    // This accepted send spent broker allowance even though no upload can start.
-                    queued.spent = queued.spent.saturating_add(1);
-                    SendRefusal::Storage(error)
+            match self.admit(id) {
+                Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
+                    self.limit.count
+                )),
+                Ok(SendOutcome::AlreadyQueued) => {}
+                Ok(SendOutcome::AlreadyMarkedSent) => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} is already marked sent. It will not be attached to this reply. Do not assume earlier delivery.]\n"
+                )),
+                Err(refusal) => {
+                    tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
+                    note.push_str(&format!(
+                        "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
+                    ));
+                    self.registrar.delivery_failed();
                 }
-            };
-            tracing::warn!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
-            note.push_str(&format!(
-                "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
-            ));
-            self.registrar.delivery_failed();
+            }
         }
         for (metadata, descriptor) in attached.into_iter().zip(descriptors) {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
@@ -989,19 +996,20 @@ mod tests {
                 unreachable!()
             }
             fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
-                unreachable!()
+                GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
             }
             fn delivery_failed(&self) {}
         }
-        let six = || GeneratedImage::from_png(b"sixsix".to_vec()).unwrap();
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),
             Arc::new(Store),
             "discord".into(),
         );
-        assert_eq!(queue.admit(1, six()), Ok(1));
+        assert_eq!(queue.admit(1), Ok(SendOutcome::Queued(1)));
+        assert_eq!(queue.admit(1), Ok(SendOutcome::AlreadyQueued));
+        assert_eq!(queue.remaining(), 9);
         assert_eq!(
-            queue.admit(2, six()),
+            queue.admit(2),
             Err(SendRefusal::ByteBudget {
                 size: 12,
                 limit: 10

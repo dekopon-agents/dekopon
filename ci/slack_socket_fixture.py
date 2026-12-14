@@ -31,6 +31,7 @@ class SlackSocketFixture:
         self.handlers = []
         self._calls, self._replies, self._statuses, self._failures = [], [], [], []
         self._acks, self._sent = set(), set()
+        self._posts, self._edits = {}, []
         self.sequence = 0
         self.http = self.websocket = None
         self.http_started = False
@@ -162,6 +163,13 @@ class SlackSocketFixture:
                     self._fail("Slack reply omitted channel or text")
                 self._replies.append(body)
                 result = {"ok": True, "channel": body.get("channel"), "ts": f"1800000000.{len(self._replies):06d}"}
+                self._posts[result["ts"]] = body
+            elif method == "POST" and path.path == "/api/chat.update":
+                post = self._posts.get(body.get("ts"))
+                if not post or post["channel"] != body.get("channel") or not isinstance(body.get("text"), str):
+                    self._fail("Slack edit did not address a posted message")
+                self._edits.append(body)
+                result = {"ok": True, "channel": body.get("channel"), "ts": body.get("ts")}
             elif method == "POST" and path.path == "/api/agents.sessions.setStatus":
                 if not all(isinstance(body.get(key), str) for key in ("channel_id", "thread_ts", "status")):
                     self._fail("Agent status omitted its thread or state")
@@ -247,7 +255,7 @@ class SlackSocketFixture:
     def wait_disconnected(self, timeout=15):
         self._wait(lambda: self.connection is None, "disconnection", timeout)
 
-    def _emit(self, event, timeout=15):
+    def _emit(self, event, timeout=15, *, action=None):
         connection = self.wait_connected(timeout)
         with self.condition:
             if self.sequence >= self.MAX_EVENTS:
@@ -255,15 +263,36 @@ class SlackSocketFixture:
             self.sequence += 1
             envelope = f"fixture-envelope-{self.sequence}"
             timestamp = f"1700000000.{self.sequence:06d}"
-            event.setdefault("ts", timestamp)
-            frame = {"envelope_id": envelope, "type": "events_api", "accepts_response_payload": False,
-                     "payload": {"team_id": self.TEAM, "event": event}}
+            if action is None:
+                event.setdefault("ts", timestamp)
+                frame = {"type": "events_api", "payload": {"team_id": self.TEAM, "event": event}}
+            else:
+                frame = {"type": "interactive", "payload": {
+                    **event, "type": "block_actions", "team": {"id": self.TEAM},
+                    "actions": [{**action, "action_ts": timestamp}],
+                }}
+            frame.update(envelope_id=envelope, accepts_response_payload=False)
             encoded = json.dumps(frame)
             if self._contains_secret(encoded, self.body_forbidden):
                 raise RuntimeError("Secret appeared in a synthetic Slack event")
             self._sent.add(envelope)
         connection.send(encoded)
         return envelope, timestamp
+
+    def press(self, user, post, index):
+        with self.condition:
+            timestamp = next(ts for ts, body in self._posts.items() if body is post)
+        buttons = next(block["elements"] for block in post["blocks"] if block["type"] == "actions")
+        envelope, _ = self._emit({
+            "channel": {"id": post["channel"]}, "user": {"id": user.upper()},
+            "message": {**post, "ts": timestamp, "user": self.BOT},
+        }, action=buttons[index])
+        self.wait_ack(envelope)
+        return timestamp
+
+    def wait_edit(self, timestamp, timeout=15):
+        return self._wait(lambda: next((body for body in self._edits if body["ts"] == timestamp), None),
+                          "message update", timeout)
 
     def emit_mention(self, user, text, thread_ts=None, channel=CHANNEL):
         event = {"type": "app_mention", "channel": channel.upper(), "user": user.upper(), "text": f"<@{self.BOT}> {text}"}

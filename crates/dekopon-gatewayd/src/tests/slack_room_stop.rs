@@ -1012,9 +1012,10 @@ async fn slack_events(
         "/api/conversations.info?channel=g0123abc" => {
             json!({"ok": true, "channel": {"id": ROOM, "is_group": true, "is_private": true}})
         }
-        "/api/reactions.get" => json!({"ok": true, "type": "message", "channel": ROOM,
-            "message": {"user": BOT_USER, "ts": NEXT, "thread_ts": SECOND}}),
-        "/api/users.info" => json!({"ok": true, "user": {"id": BOB, "is_bot": false}}),
+        "/api/reactions.get?channel=g0123abc&timestamp=1700000000.000004" => {
+            json!({"ok": true, "type": "message", "channel": ROOM,
+            "message": {"user": BOT_USER, "ts": NEXT, "thread_ts": SECOND}})
+        }
         _ => standard(path, body),
     });
     let mut transport = crate::transport::slack::SlackTransport::new(
