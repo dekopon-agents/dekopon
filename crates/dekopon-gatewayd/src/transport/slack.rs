@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
+use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
@@ -121,7 +122,10 @@ struct Observation {
     invitations: Arc<[u64]>,
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+struct Socket {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    first_envelope: Option<UnixMillis>,
+}
 
 pub(crate) fn group_scope(team: &str, room: &str) -> String {
     format!("group/{team}/{room}")
@@ -244,7 +248,7 @@ impl SlackTransport {
     async fn pump(&mut self) -> Result<(), TransportError> {
         let deadline = self.deadline;
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
-        let frame = match timeout(deadline, socket.next()).await {
+        let frame = match timeout(deadline, socket.stream.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => text,
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)))) => {
                 return Ok(());
@@ -262,17 +266,34 @@ impl SlackTransport {
                 return Err(TransportError::Closed);
             }
         };
+        let read_at = UnixMillis::now();
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
 
         let envelope = frame["envelope_id"].as_str();
-        let received = envelope.map_or_else(Span::none, |_| receive_span(ChatTransportKind::Slack));
+        let received = envelope.map_or_else(Span::none, |_| {
+            let first = socket.first_envelope.get_or_insert(read_at);
+            let span = receive_span(ChatTransportKind::Slack);
+            span.record("slack.connection.first_envelope_unix_ms", first.0);
+            span.record(
+                "slack.retry_attempt",
+                frame["retry_attempt"].as_i64().filter(|n| *n >= 0),
+            );
+            if let Some(reason) = frame["retry_reason"].as_str() {
+                span.record(
+                    "slack.retry_reason",
+                    dekopon_core::bounded_attribute(reason).as_ref(),
+                );
+            }
+            span
+        });
         let observed = self.observe_receipt(&frame, &received);
         if let Some(envelope) = envelope {
             let ack = json!({ "envelope_id": envelope }).to_string();
             self.socket
                 .as_mut()
                 .ok_or(TransportError::Closed)?
+                .stream
                 .send(Message::text(ack))
                 .instrument(received.clone())
                 .await
@@ -1230,7 +1251,10 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
             Some(Err(source)) => return Err(TransportError::Request(Box::new(source))),
         }
     }
-    Ok(socket)
+    Ok(Socket {
+        stream: socket,
+        first_envelope: None,
+    })
 }
 
 impl ChatTransport for SlackTransport {
