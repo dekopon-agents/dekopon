@@ -177,6 +177,10 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
         (heic, ["document", "image/heic", "admitted"]),
         (
+            document_webhook(json!({"id":"789", "mime_type":"Text/CSV; charset=utf-8"})),
+            ["document", "text/csv", "admitted"],
+        ),
+        (
             photo_webhook("image/heif", Some(CAPTION)),
             ["image", "image/heif", "admitted"],
         ),
@@ -1093,11 +1097,11 @@ async fn pdf_fetch_refusals_carry_their_typed_cause_without_the_token_url_or_bod
 
 #[tokio::test]
 async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched() {
-    for case in ["word", "media-id", "no-mime", "caption"] {
+    for case in ["archive", "media-id", "no-mime", "caption"] {
         let peer = MediaPeer::new(|_, _| panic!("a refused document is never fetched")).await;
         let mut document = json!({"id":"789", "mime_type":"application/pdf", "filename":"a.pdf"});
         match case {
-            "word" => document["mime_type"] = json!("application/msword"),
+            "archive" => document["mime_type"] = json!("application/zip"),
             "media-id" => document["id"] = json!("../trap?token"),
             "no-mime" => document = json!({"id":"789"}),
             _ => document["caption"] = json!(32),
