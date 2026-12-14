@@ -20019,6 +20019,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
     }
 }
 
+mod agent_spawn;
 mod anthropic;
 #[path = "tests/attribution.rs"]
 mod attribution;
