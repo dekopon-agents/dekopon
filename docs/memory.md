@@ -94,8 +94,10 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-Direct messages belong to their sender. Other conversations normally share history across
-participants with matching grants.
+Direct messages belong to their sender. Ordinary channels share history among participants
+with matching grants. With [relaxed continuity](#durable-memory), journal replay and record
+reads cross grant changes within the conversation. A participant can recall results from
+tools they cannot run.
 
 On journal routes, registered participants in a Slack group DM or invited or followed private
 thread share retained turns across grant changes. This includes tool results and record reads.
@@ -110,9 +112,10 @@ the chat service accepted the answer, and the model may retrieve but never recor
 turns never enter a prompt on their own. Recording does not deduplicate, and there is no deletion,
 export or encryption at rest.
 
-`continuityPolicy: paranoid` starts a new durable-memory generation when the sender's effective
-authority changes, even between turns whose GitHub facts or trigger a policy reads, though message
-and probe turns share one; `relaxed` never does.
+The broker's `chatMemory.continuityPolicy` covers journals and durable memory for the enabled
+agents. Set it alone for journals on all agents without durable storage.
+`paranoid` starts a new durable generation when effective authority changes, including GitHub
+facts or triggers a policy reads. Message and probe turns share one. `relaxed` never rotates.
 
 | `paranoid` [rotates](../crates/dekopon-broker/src/continuity.rs) on | Neither rotates on |
 |---|---|

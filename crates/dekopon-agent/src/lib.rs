@@ -358,6 +358,7 @@ pub struct BrokerLeg {
     identifiers: IdSequence,
     attestation: Option<Attestation>,
     chat_memory: Option<ChatMemorySurface>,
+    continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
     principal: Option<PrincipalId>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
@@ -395,6 +396,7 @@ impl BrokerLeg {
             command_words,
             command_word_help,
             chat_memory,
+            continuity_policy,
             principal,
             space,
         } = surface;
@@ -414,6 +416,7 @@ impl BrokerLeg {
             identifiers: IdSequence::for_session(),
             attestation,
             chat_memory,
+            continuity_policy,
             principal,
             space,
             cancel: CancelSignal::never(),
@@ -534,6 +537,11 @@ impl BrokerLeg {
     #[must_use]
     pub fn chat_memory_surface(&self) -> Option<&ChatMemorySurface> {
         self.chat_memory.as_ref()
+    }
+
+    #[must_use]
+    pub fn continuity_policy(&self) -> dekopon_broker_protocol::ContinuityPolicy {
+        self.continuity_policy
     }
 
     #[must_use]
@@ -2649,6 +2657,7 @@ mod tests {
                 identifiers: IdSequence::for_session(),
                 attestation,
                 chat_memory: None,
+                continuity_policy: Default::default(),
                 principal: None,
                 space: None,
                 cancel: CancelSignal::never(),

@@ -1575,6 +1575,19 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
     row
 }
 
+#[test]
+fn relaxed_admission_still_checks_room_membership_expiry_and_seals() {
+    let audience = Audience::Relaxed(GrantDigest([1; 8]));
+    let header = encode_record(&mut std::io::sink(), &fixture(), vec![]).unwrap();
+    assert!(audience.admits(&header, 0, None));
+    assert!(!audience.admits(&header, 2, None));
+    assert!(!audience.admits(&header, 0, Some(1)));
+    let room = room_row(1, "1700000000.000010", 1);
+    let header = encode_record(&mut std::io::sink(), &room, vec![]).unwrap();
+    assert!(!audience.admits(&header, 0, None));
+    assert!(Audience::SlackRoom.admits(&header, 0, None));
+}
+
 fn completed(journal: &Journal, stem: &str) -> Vec<(u64, u64)> {
     journal
         .record_snapshot(stem, true)

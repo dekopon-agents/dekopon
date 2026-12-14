@@ -492,6 +492,21 @@ pub enum ConversationLevel {
     Channel,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContinuityPolicy {
+    Relaxed,
+    #[default]
+    Paranoid,
+}
+
+impl ContinuityPolicy {
+    #[must_use]
+    pub fn is_paranoid(&self) -> bool {
+        *self == Self::Paranoid
+    }
+}
+
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
 )]

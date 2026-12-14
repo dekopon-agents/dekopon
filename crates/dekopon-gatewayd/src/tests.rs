@@ -19821,6 +19821,7 @@ mod jobs_e2e;
 mod late_forward;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
+mod memory_continuity;
 #[path = "tests/memory_notice.rs"]
 mod memory_notice;
 mod participants;
@@ -19851,6 +19852,72 @@ mod wakes;
 
 fn recall_window(recall: RecallSource) -> MemoryWindow {
     MemoryWindow { recall, ..window() }
+}
+
+fn read_record(id: &str, record: u64) -> AssistantTurn {
+    AssistantTurn::new(
+        None,
+        vec![ModelToolCall {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ModelFunctionCall {
+                name: "read_memory_record".to_owned(),
+                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
+            },
+        }],
+        None,
+    )
+}
+
+async fn start_chat_broker(
+    directory: &Path,
+    policy: &str,
+    mut config: Value,
+    stopped: tokio::sync::oneshot::Receiver<()>,
+) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
+    use tracing::instrument::WithSubscriber as _;
+
+    let socket = directory.join("broker.sock");
+    let config_path = directory.join("broker.json");
+    let policy_path = directory.join("policies.cedar");
+    config["apiVersion"] = json!(dekopon_brokerd::CONFIG_API_VERSION);
+    config["socketPath"] = json!(socket);
+    config["policiesPath"] = json!(policy_path);
+    config["identities"] = json!([{"uid": crate::current_uid(), "principal": "gateway",
+        "actor": {"type":"service", "principal":"gateway"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}]);
+    fs::write(&policy_path, policy).unwrap();
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    dekopon_brokerd::enable_test_component_memoization();
+    let broker_task = tokio::spawn(
+        async move {
+            dekopon_brokerd::run(
+                config_path,
+                async move {
+                    stopped.await.unwrap();
+                },
+                dekopon_brokerd::ShutdownDeadline::default(),
+            )
+            .await
+            .expect("broker runs");
+        }
+        .with_current_subscriber(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !socket.exists() {
+            assert!(!broker_task.is_finished(), "broker starts");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("broker socket ready");
+    let broker = ResolvedBroker {
+        socket_path: socket,
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    };
+    (broker, broker_task)
 }
 
 fn journaled_runner(

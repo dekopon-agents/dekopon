@@ -690,6 +690,36 @@ fn an_opaque_item_with_a_multiline_data_field_stays_on_one_line() {
 }
 
 #[test]
+fn relaxed_replay_keeps_the_transcript_but_does_not_rebind_live_files_to_another_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let mut row = records::tests::fixture();
+    row.assets.push(AssetRow {
+        id: 1,
+        at_ms: row.at_ms,
+        name: "photo.jpg".into(),
+        mime: "image/jpeg".into(),
+        size: None,
+        source: Some(AssetSourceRef::WhatsApp {
+            media_id: "photo".into(),
+            mime: "image/jpeg".into(),
+        }),
+    });
+    row.next_asset_id = 2;
+    journal.append_record(STEM, &row, vec![]).unwrap();
+    let now = UNIX_EPOCH + Duration::from_millis(row.at_ms);
+    for (digest, files) in [(row.grant, 1), (grant(), 0)] {
+        let recalled = journal
+            .recall(STEM, &Audience::Relaxed(digest), window(), now)
+            .unwrap();
+        assert_eq!(recalled.snapshot.unwrap().records.len(), 1);
+        assert_eq!(recalled.assets.len(), files);
+        assert_eq!(recalled.next_asset_id, 2);
+        assert!(!recalled.grant_boundary);
+    }
+}
+
+#[test]
 fn a_source_less_row_survives_two_append_reopen_cycles() {
     let key = ConversationKey::private(
         &"reviewer".parse().unwrap(),

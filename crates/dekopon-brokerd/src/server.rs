@@ -530,6 +530,10 @@ async fn handle(
             }
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
                 Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                    let policy = attestation
+                        .as_ref()
+                        .map(|claim| broker.chat_memory().continuity_for(&claim.agent))
+                        .unwrap_or_default();
                     ResponseEnvelope::chat_capabilities(
                         capabilities,
                         command_words,
@@ -539,6 +543,7 @@ async fn handle(
                             .as_ref()
                             .and_then(|claim| broker.display_principal(&claim.subjects)),
                     )
+                    .with_continuity_policy(policy)
                     .with_space(broker.space_grants(
                         context,
                         peer.attestor.as_ref(),

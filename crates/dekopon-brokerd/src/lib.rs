@@ -2106,6 +2106,7 @@ fn validate_capability_responses(
         broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
     )
+    .with_continuity_policy(broker.chat_memory().continuity_policy())
     .with_space(Some(space));
     let length = encoded_capability_response(&response)?;
     if length > maximum {

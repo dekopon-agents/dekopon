@@ -1405,6 +1405,37 @@ fn host_limits_deserialize_positive_exact_capability_fuel_overrides() {
 }
 
 #[tokio::test]
+async fn a_journal_only_policy_reaches_the_session_without_granting_durable_memory() {
+    use dekopon_broker_protocol::{BrokerClient, ContinuityPolicy, FrameLimits};
+    let fixture = ManagedBroker::gateway();
+    fixture.publish_lock('1');
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    for invalid in [
+        json!({"continuityPolicy": "unknown"}),
+        json!({"continuityPolicy": "relaxed", "enabledAgents": ["chat-agent"]}),
+    ] {
+        document["chatMemory"] = invalid;
+        assert!(serde_json::from_value::<config::BrokerdConfig>(document.clone()).is_err());
+    }
+    document["chatMemory"] = json!({"continuityPolicy": "relaxed"});
+    write_config(&fixture.config(), &document);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = fixture.serve(async { stopped.await.unwrap() });
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let session = client
+        .session_surface(Some(mapped_slack_channel_claim()))
+        .await
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(session.continuity_policy, ContinuityPolicy::Relaxed);
+    assert!(session.chat_memory.is_none());
+}
+
+#[tokio::test]
 async fn chat_memory_rejects_a_host_fuel_ceiling_that_cannot_reach_compaction() {
     let uid = current_uid();
     let directory = tempfile::tempdir().expect("configuration fixture");

@@ -1203,6 +1203,7 @@ pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError
 #[derive(Clone, Debug)]
 pub(crate) enum Audience {
     Grant(GrantDigest),
+    Relaxed(GrantDigest),
     SlackRoom,
 }
 
@@ -1210,6 +1211,7 @@ impl Audience {
     pub(crate) fn matches(&self, header: &Header) -> bool {
         match self {
             Self::Grant(grant) => header.room_message.is_none() && header.grant == *grant,
+            Self::Relaxed(_) => header.room_message.is_none(),
             Self::SlackRoom => header.room_message.is_some(),
         }
     }
