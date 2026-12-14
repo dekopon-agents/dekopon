@@ -52,6 +52,13 @@ struct SlackStandIn {
 
 impl SlackStandIn {
     fn start(refused_upload: Option<usize>) -> Self {
+        Self::with_completion(
+            refused_upload,
+            |request| json!({"ok": true, "files": request["files"]}),
+        )
+    }
+
+    fn with_completion(refused_upload: Option<usize>, complete: fn(&Value) -> Value) -> Self {
         let base = Arc::new(Mutex::new(String::new()));
         let response_base = Arc::clone(&base);
         let described = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -71,7 +78,7 @@ impl SlackStandIn {
             "/upload" => json!({"uploaded": true}),
             "/api/files.completeUploadExternal" => {
                 let request: Value = serde_json::from_str(body).expect("completion JSON");
-                json!({"ok": true, "files": request["files"]})
+                complete(&request)
             }
             _ => json!({"ok": true, "channel": "d0123abc", "ts": "1712345678.000101"}),
         });
@@ -485,4 +492,402 @@ async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one()
     let capture = run_three_images_on_telegram(1, "Three kittens.").await;
     assert_eq!(dispatched(&capture, "true"), ids([1]));
     assert_eq!(dispatched(&capture, "false"), ids([2, 3]));
+}
+
+fn post_listing() -> ResponseEnvelope {
+    ResponseEnvelope::capabilities(
+        vec![
+            capability("cli-probe.upper"),
+            capability("gateway-actions.post"),
+        ],
+        vec!["probe".into(), "chat-progress".into()],
+        BTreeMap::new(),
+    )
+}
+
+fn post_proposal(text: &str) -> ResponseEnvelope {
+    ResponseEnvelope::command_run(
+        serde_json::from_value(json!({
+            "outcome": "proposed", "capability": "gateway-actions.post", "input": {"text": text}
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_slack_posts_precede_the_short_answer_even_with_a_progress_message() {
+    for progress in [false, true] {
+        let directory = temporary();
+        let mut responses = vec![post_listing()];
+        let mut script = String::new();
+        for text in ["one", "two", "three", "four"] {
+            script.push_str(&format!("chat-progress --post {text}\n"));
+            responses.push(post_proposal(text));
+            responses.push(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![],
+            ));
+        }
+        responses.push(post_listing());
+        let (broker, _) = stub_broker(directory.path(), responses).await;
+        let model = ModelScript::new([script_call(&script), answer("five"), answer("six")]);
+        let runner = runner(broker, Arc::clone(&model), 4);
+        let mut inbound = owned_slack_message("Count to five", false);
+        if progress {
+            inbound.liveness = Some(LivenessTarget::Slack {
+                channel_id: inbound.conversation.id.clone(),
+                thread_ts: inbound.conversation.thread.clone().unwrap(),
+                message_ts: "1700000000.000002".into(),
+                initiator_user_id: "u9xyz".into(),
+                conversation_id: inbound.conversation.key(),
+            });
+        }
+        let count = AtomicUsize::new(0);
+        let http = spawn_http_mock(move |path, body| {
+            if path == "/api/chat.postMessage"
+                && serde_json::from_str::<Value>(body).unwrap()["blocks"][1]["type"] == "actions"
+            {
+                return json!({"ok":true,"channel":"c0123abc","ts":"1700000001.100000"});
+            }
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            json!({"ok": true, "channel": "c0123abc", "ts":format!("1700000001.{n:06}")})
+        });
+        let driver = slack(&http.base).driver();
+        let route = persistent_route(model_config(), window());
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver),
+        )
+        .await;
+        let calls = http.calls();
+        let posts = calls
+            .iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 5 + usize::from(progress), "{calls:?}");
+        let written = posts
+            .iter()
+            .filter(|body| body["blocks"][1]["type"] != "actions")
+            .map(|body| {
+                assert_eq!(body["channel"], "c0123abc");
+                assert_eq!(body["thread_ts"], "1700000000.000001");
+                body["text"].as_str().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            written,
+            ["one", "two", "three", "four", "five"],
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(path, body)| path == "/api/chat.delete"
+                    && serde_json::from_str::<Value>(body).unwrap()["ts"] == "1700000001.100000")
+                .count(),
+            usize::from(progress)
+        );
+        assert_eq!(
+            tool_message(&model, 1)
+                .matches("Slack confirmed the post")
+                .count(),
+            4
+        );
+        let mut next = owned_slack_message("continue", false);
+        next.message_id = MessageId::Native("1700000000.000003".into());
+        run_session(runner, route, next, driver).await;
+        assert!(
+            model
+                .prompt(2)
+                .iter()
+                .any(|(role, text)| role == "assistant"
+                    && text == "one\n\ntwo\n\nthree\n\nfour\n\nfive"),
+            "{:?}",
+            model.prompt(2)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_posts_require_a_separate_grant_and_a_successful_invocation() {
+    for listed in [false, true] {
+        let directory = temporary();
+        let listing = if listed {
+            post_listing()
+        } else {
+            ResponseEnvelope::capabilities(
+                vec![capability("gateway-actions.progress")],
+                vec!["chat-progress".into()],
+                BTreeMap::new(),
+            )
+        };
+        let mut responses = vec![listing, post_proposal("private")];
+        if listed {
+            responses.push(ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Denied, Some("posting denied")),
+                vec![],
+                vec![],
+                vec![],
+            ));
+        }
+        let (broker, mut requests) = stub_broker(directory.path(), responses).await;
+        let model = ModelScript::new([script_call("chat-progress --post private"), answer("done")]);
+        let service = SlackStandIn::start(None);
+        run_session(
+            runner(broker, Arc::clone(&model), 4),
+            route(model_config()),
+            slack_inbound(),
+            slack(&service.mock.base).driver(),
+        )
+        .await;
+        assert_eq!(std::iter::from_fn(|| requests.try_recv().ok()).count(), 2);
+        assert_eq!(
+            model
+                .prompt(0)
+                .iter()
+                .any(|(_, text)| text.contains("chat-progress --post")),
+            listed
+        );
+        let posts = service.calls_to("/api/chat.postMessage");
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&posts[0]).unwrap()["text"],
+            "done"
+        );
+        assert!(service.completions().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unclear_slack_post_is_reported_once_and_never_replayed_as_delivered() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            post_listing(),
+            post_proposal("unconfirmed"),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            post_listing(),
+        ],
+    )
+    .await;
+    let model = ModelScript::new([
+        script_call("chat-progress --post unconfirmed"),
+        answer("done"),
+        answer("next"),
+    ]);
+    let http = spawn_http_mock(|_, body| {
+        if body.contains("unconfirmed") {
+            return json!({"ok":true,"channel":"wrong","ts":"1700000000.000003"});
+        }
+        json!({"ok":true,"channel":"d0123abc","ts":"1700000000.000004"})
+    });
+    let runner = runner(broker, Arc::clone(&model), 4);
+    let route = persistent_route(model_config(), window());
+    let driver = slack(&http.base).driver();
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        slack_inbound(),
+        Arc::clone(&driver),
+    )
+    .await;
+    assert!(tool_message(&model, 1).contains("Slack delivery unclear (response). Do not retry"));
+    assert_eq!(http.calls().len(), 2);
+    let mut next = slack_inbound();
+    next.message_id = MessageId::Native("next".into());
+    run_session(runner, route, next, driver).await;
+    assert!(
+        model
+            .prompt(2)
+            .iter()
+            .any(|(role, text)| role == "assistant" && text == "done")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_confirms_each_batch_before_the_next_starts_and_stop_keeps_the_first() {
+    for (stop, size) in [(false, 3), (true, 3), (false, 10)] {
+        let directory = temporary();
+        let mut replies = vec![plain_response(post_listing())];
+        let mut turns = Vec::new();
+        for (batch, caption) in [(0, "first"), (1, "")] {
+            let mut script = String::new();
+            let ids = (batch * size + 1)..=(batch * size + size);
+            for id in ids.clone() {
+                let name = format!("image-{id}");
+                script.push_str(&format!("probe upper --text {name}\n"));
+                replies.push(plain_response(upper_proposal(&name)));
+                let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+                png.extend_from_slice(name.as_bytes());
+                replies.push(asset_response(&png, "image/png"));
+            }
+            replies.push(plain_response(upper_proposal("send")));
+            replies.push(queued_response_of(ids.collect()));
+            replies.push(plain_response(post_proposal(caption)));
+            replies.push(queued_response_of(vec![]));
+            script.push_str(&format!(
+                "probe upper --text send\nchat-progress --post {caption}"
+            ));
+            turns.push(script_call(&script));
+        }
+        turns.push(answer("done"));
+        let (broker, mut requests) = stub_broker_assets(directory.path(), replies).await;
+        let model = InterruptibleModel::at_request(turns, 2);
+        let journal = temporary();
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_capability_calls = 24;
+        let service = SlackStandIn::start(None);
+        let driver = slack(&service.mock.base).driver();
+        let session = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            slack_inbound(),
+            Arc::clone(&driver),
+        ));
+        model.wait_until_entered().await;
+        let shares = service.completions();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0]["initial_comment"], "first");
+        assert_eq!(shares[0]["files"].as_array().unwrap().len() as u64, size);
+        assert_eq!(shares[0]["channel_id"], "d0123abc");
+        assert_eq!(shares[0]["thread_ts"], "1712345678.000100");
+        assert!(
+            model
+                .prompt(1)
+                .iter()
+                .any(|(role, text)| role == "tool" && text.contains("Slack confirmed the post"))
+        );
+        if stop {
+            assert_eq!(
+                runner
+                    .gate
+                    .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+                    .running,
+                CancelOutcome::Cancelled
+            );
+        } else {
+            model.release();
+        }
+        session.await.unwrap();
+        assert!(matches!(
+            requests.try_recv().unwrap().request,
+            BrokerRequest::Capabilities { .. }
+        ));
+        let allowances = std::iter::from_fn(|| requests.try_recv().ok())
+            .map(|request| {
+                let BrokerRequest::Run {
+                    sends_remaining, ..
+                } = request.request
+                else {
+                    panic!("expected a command after the capability listing");
+                };
+                sends_remaining
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![10; size as usize + 1];
+        expected.push(10 - size as u8);
+        assert_eq!(allowances, expected.repeat(if stop { 1 } else { 2 }));
+        if stop {
+            assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
+            assert_eq!(service.completions(), shares);
+            assert!(service.calls_to("/api/chat.postMessage").is_empty());
+        } else {
+            let shares = service.completions();
+            assert_eq!(shares.len(), 2);
+            assert!(shares[1].get("initial_comment").is_none());
+            let files = shares
+                .iter()
+                .flat_map(|share| share["files"].as_array().unwrap())
+                .map(|file| file["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            let expected = (0..2 * size).map(|n| format!("f-{n}")).collect::<Vec<_>>();
+            assert_eq!(files, expected);
+            let posts = service.calls_to("/api/chat.postMessage");
+            assert_eq!(posts.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&posts[0]).unwrap()["text"],
+                "done"
+            );
+        }
+
+        drop(runner);
+        let restarted = temporary();
+        let (broker, _) = stub_broker(restarted.path(), vec![post_listing()]).await;
+        let model = ModelScript::new([answer("next")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+        let mut next = slack_inbound();
+        next.message_id = MessageId::Native("next".into());
+        run_session(runner, route, next, driver).await;
+        let history = model
+            .prompt(0)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            history.contains("first\n[attached chat-asset:1]"),
+            "{history}"
+        );
+        assert_eq!(
+            history.matches("[attached chat-asset:").count() as u64,
+            if stop { size } else { size * 2 },
+            "{history}"
+        );
+        assert_eq!(
+            history.lines().any(|line| line == "done"),
+            !stop,
+            "{history}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_and_unconfirmed_slack_shares_never_resend_files_with_the_answer() {
+    for (service, notice, sent, missing) in [
+        (
+            SlackStandIn::start(Some(1)),
+            "except for file indices [1]",
+            ids([1, 3]),
+            ids([2]),
+        ),
+        (
+            SlackStandIn::with_completion(None, |_| json!({"ok":true})),
+            "Slack delivery unclear",
+            vec![],
+            ids(1..=3),
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let mut replies = three_image_broker_replies();
+        replies[0] = plain_response(post_listing());
+        replies.push(plain_response(post_proposal("")));
+        replies.push(queued_response_of(vec![]));
+        let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+        let model = ModelScript::new([
+            script_call("probe upper --text a; probe upper --text b; probe upper --text c"),
+            script_call("probe upper --text send; chat-progress --post"),
+            answer("done"),
+        ]);
+        run_session(
+            runner(broker, Arc::clone(&model), 4),
+            route(model_config()),
+            slack_inbound(),
+            slack(&service.mock.base).driver(),
+        )
+        .await;
+        assert!(tool_message(&model, 2).contains(notice));
+        assert_eq!(service.completions().len(), 1);
+        assert_eq!(service.calls_to("/api/files.getUploadURLExternal").len(), 3);
+        assert_eq!(service.calls_to("/api/chat.postMessage").len(), 1);
+        assert_eq!(dispatched(&capture, "true"), sent);
+        assert_eq!(dispatched(&capture, "false"), missing);
+    }
 }

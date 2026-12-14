@@ -110,6 +110,7 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     );
     assert!(before["schema"]["properties"]["footer"]["description"].is_string());
     assert_refuses_invalid_requests(&router, &owner, &signer).await;
+    assert_refuses_unlisted_models(&router, &owner, &signer).await;
     assert!(
         store
             .settings(&owner.principal, &owner.agent)
@@ -169,6 +170,31 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
     .await;
     assert_eq!(after["effective"]["progressDetail"], "plain");
     assert!(after["overrides"].as_object().unwrap().is_empty());
+}
+
+async fn assert_refuses_unlisted_models(router: &Router, classic: &Scope, signer: &Signer) {
+    let mut threaded = classic.clone();
+    threaded.conversation.thread = Some("1700000000.000001".to_owned());
+    let mut disabled = threaded.clone();
+    disabled.agent = "writer".parse().unwrap();
+    disabled.conversation.id = "second".to_owned();
+    let alternate = br#"{"set":{"threadModel":"second-model"}}"#.as_slice();
+    let unlisted = br#"{"set":{"threadModel":"local-qwen","progressDetail":"off"}}"#.as_slice();
+    for (scope, body) in [
+        (classic, alternate),
+        (&disabled, alternate),
+        (&threaded, unlisted),
+    ] {
+        assert_eq!(
+            patch(router, signer, scope, body).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let conflict = br#"{"set":{"threadModel":"second-model"},"reset":["threadModel"]}"#;
+    assert_eq!(
+        patch(router, signer, &threaded, conflict).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 async fn assert_refuses_invalid_requests(router: &Router, owner: &Scope, signer: &Signer) {

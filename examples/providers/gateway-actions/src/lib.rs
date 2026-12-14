@@ -14,7 +14,14 @@ struct GatewayActions;
     about = "Send a short note to the current chat"
 )]
 struct ProgressArgs {
-    text: String,
+    #[arg(required_unless_present = "post")]
+    text: Option<String>,
+    #[arg(
+        long,
+        conflicts_with = "eta",
+        help = "Post a separate Slack message now with all queued files. Omit TEXT for files alone."
+    )]
+    post: bool,
     #[arg(long, value_parser = dekopon_provider_sdk::clap::value_parser!(u32).range(1..=3600))]
     eta: Option<u32>,
 }
@@ -24,6 +31,30 @@ struct ProgressArgs {
 struct NoteInput {
     text: String,
     eta: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PostInput {
+    text: String,
+}
+
+struct Post;
+
+impl Capability for Post {
+    type Provider = GatewayActions;
+    const NAME: &'static str = "post";
+    const DESCRIPTION: &'static str =
+        "Post text and queued files to the current Slack conversation";
+    const EFFECT: EffectKind = EffectKind::ExternalWrite;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = PostInput;
+    type Needs = ();
+    type Error = std::convert::Infallible;
+
+    fn run(_: PostInput, (): (), _: &mut Stdout) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 struct Note;
@@ -186,6 +217,7 @@ impl Provider for GatewayActions {
     type Args = ProgressArgs;
     type Capabilities = (
         Note,
+        Post,
         Inspect,
         StartJob,
         StartProbeJob,
@@ -208,13 +240,17 @@ impl Provider for GatewayActions {
         if stdin_piped {
             return Err(Usage::new("progress does not read stdin"));
         }
-        if args.text.trim().is_empty() || args.text.len() > 2_048 {
+        let text = args.text.unwrap_or_default();
+        if args.post {
+            return Ok(Proposal::to::<Post>(PostInput { text }));
+        }
+        if text.trim().is_empty() || text.len() > 2_048 {
             return Err(Usage::new(
                 "progress text must be nonempty and at most 2048 bytes",
             ));
         }
         Ok(Proposal::to::<Note>(NoteInput {
-            text: args.text,
+            text,
             eta: args.eta,
         }))
     }
@@ -223,4 +259,39 @@ impl Provider for GatewayActions {
 #[allow(unsafe_code)]
 mod export {
     dekopon_provider_sdk::export!(super::GatewayActions);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dekopon_provider_sdk::{CommandRunOutcome, provider::command};
+
+    #[test]
+    fn only_explicit_posts_propose_an_external_write_without_a_destination() {
+        for (args, name, text) in [
+            (vec!["note"], "gateway-actions.progress", "note"),
+            (vec!["--post", "hello"], "gateway-actions.post", "hello"),
+            (vec!["--post"], "gateway-actions.post", ""),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let CommandRunOutcome::Proposed {
+                capability,
+                input,
+                secret_use: None,
+            } = command::<GatewayActions>(&args, false)
+            else {
+                panic!("expected a proposal for {args:?}")
+            };
+            assert_eq!(capability.as_str(), name);
+            assert_eq!(input["text"], text);
+            assert!(input.get("channel").is_none() && input.get("thread_ts").is_none());
+        }
+        assert_eq!(Post::EFFECT, EffectKind::ExternalWrite);
+        for flag in ["--channel", "--thread-ts", "--eta"] {
+            assert!(matches!(
+                command::<GatewayActions>(&["--post".into(), flag.into(), "30".into()], false),
+                CommandRunOutcome::Rendered { status: 2, .. }
+            ));
+        }
+    }
 }

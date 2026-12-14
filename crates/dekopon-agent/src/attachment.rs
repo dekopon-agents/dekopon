@@ -283,6 +283,31 @@ enum SendOutcome {
     AlreadyMarkedSent,
 }
 
+#[derive(Debug, Error)]
+pub enum PostError {
+    #[error("posting is unavailable in this conversation")]
+    Unavailable,
+    #[error("a post needs text or queued files")]
+    Empty,
+    #[error("the post is too long for one message")]
+    TooLong,
+    #[error("posting stopped before delivery")]
+    Stopped,
+    #[error("Slack refused the post ({code})")]
+    Refused { code: String },
+    #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
+    Unclear { cause: &'static str },
+    #[error(
+        "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
+    )]
+    Partial { failed: Vec<usize> },
+}
+
+type Post = dyn Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> Result<(), PostError>
+    + Send
+    + Sync;
+
+#[derive(Default)]
 struct Queued {
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
@@ -296,6 +321,7 @@ pub struct ReplyAttachments {
     registrar: Arc<dyn GeneratedAssetStore>,
     transport: String,
     preflight: Option<AttachmentPreflight>,
+    post: Option<Box<Post>>,
 }
 impl ReplyAttachments {
     pub fn new(
@@ -308,14 +334,41 @@ impl ReplyAttachments {
             registrar,
             transport,
             preflight: None,
-            queued: Mutex::new(Queued {
-                images: Vec::new(),
-                ids: Vec::new(),
-                spent: 0,
-                bytes: 0,
-                finished: false,
-            }),
+            post: None,
+            queued: Mutex::default(),
         }
+    }
+    pub fn with_post(mut self, post: Box<Post>) -> Self {
+        self.post = Some(post);
+        self
+    }
+    pub(crate) fn post(
+        &self,
+        text: &str,
+        tree: &dekopon_process::TreeContext,
+    ) -> Result<(), PostError> {
+        let post = self.post.as_ref().ok_or(PostError::Unavailable)?;
+        let batch = std::mem::take(&mut *self.queued.lock());
+        if batch.images.is_empty() && text.trim().is_empty() {
+            return Err(PostError::Empty);
+        }
+        let result = post(text, batch.images, tree);
+        let disposition = match &result {
+            Ok(()) => AssetDeliveryDisposition::Delivered,
+            Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
+                failed: failed.clone(),
+            },
+            Err(
+                PostError::Unclear { .. }
+                | PostError::Refused { .. }
+                | PostError::Stopped
+                | PostError::TooLong
+                | PostError::Empty
+                | PostError::Unavailable,
+            ) => AssetDeliveryDisposition::Failed,
+        };
+        self.record(&batch.ids, disposition);
+        result
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
         self.preflight = preflight;
@@ -391,6 +444,10 @@ impl ReplyAttachments {
         }
         for id in sent {
             match self.admit(id) {
+                Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next --post or final answer]\n",
+                    self.limit.count
+                )),
                 Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
                     "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
                     self.limit.count
@@ -425,8 +482,11 @@ impl ReplyAttachments {
             return;
         }
         queued.finished = true;
+        self.record(&queued.ids, disposition);
+    }
+    fn record(&self, ids: &[u64], disposition: AssetDeliveryDisposition) {
         let mut undelivered = false;
-        for (index, id) in queued.ids.iter().enumerate() {
+        for (index, id) in ids.iter().enumerate() {
             let error = match &disposition {
                 AssetDeliveryDisposition::Abandoned => Some("turn ended before reply"),
                 AssetDeliveryDisposition::Failed => Some("delivery failed"),

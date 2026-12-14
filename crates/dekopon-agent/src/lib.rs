@@ -753,7 +753,7 @@ impl BrokerLeg {
             });
             (word, Instant::now())
         });
-        let (outcome, held) = self.run_call(call, streams, tree, hold);
+        let (mut outcome, held) = self.run_call(call, streams, tree, hold);
         // A command can return help without invoking a capability, leaving decline available.
         match &outcome {
             dekopon_shell::RunResult::Invoked { .. } | dekopon_shell::RunResult::Uncertain(_) => {
@@ -766,10 +766,10 @@ impl BrokerLeg {
             input,
             secret_use: None,
             result,
-        } = &outcome
-            && capability == "gateway-actions.progress"
+        } = &mut outcome
+            && held.is_none()
         {
-            self.emit_authorized_note(input, result);
+            self.gateway_action(capability, input, tree, result);
         }
         let Some((word, started)) = reported else {
             return (outcome, held);
@@ -845,11 +845,12 @@ impl BrokerLeg {
                 ToolOutcome::Cancelled,
             )
         } else {
-            let note = (capability == "gateway-actions.progress" && secret_use.is_none())
-                .then(|| input.clone());
-            let result = self.submit(capability, input, secret_use, streams, tree);
-            if let Some(input) = note {
-                self.emit_authorized_note(&input, &result);
+            let action = (matches!(capability, "gateway-actions.progress" | Self::POST)
+                && secret_use.is_none())
+            .then(|| input.clone());
+            let mut result = self.submit(capability, input, secret_use, streams, tree);
+            if let Some(input) = action {
+                self.gateway_action(capability, &input, tree, &mut result);
             }
             let outcome = call_outcome(&result);
             (result, outcome)
@@ -870,14 +871,45 @@ impl BrokerLeg {
 
 #[cfg(unix)]
 impl BrokerLeg {
-    fn emit_authorized_note(&self, input: &serde_json::Value, result: &CapabilityCallResult) {
+    pub const POST: &'static str = "gateway-actions.post";
+
+    fn gateway_action(
+        &self,
+        capability: &str,
+        input: &Value,
+        tree: &TreeContext,
+        result: &mut CapabilityCallResult,
+    ) {
         if !matches!(
             result,
             CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
         ) {
             return;
         }
-        if let Some(text) = input.get("text").and_then(serde_json::Value::as_str) {
+        if capability == Self::POST {
+            let text = input.get("text").and_then(Value::as_str);
+            let posted = match (text, &self.attachments) {
+                _ if self.cancel.is_cancelled()
+                    || tree.is_cancelled()
+                    || tree.remaining().is_zero() =>
+                {
+                    Err(attachment::PostError::Stopped)
+                }
+                (Some(text), Some(slot)) => slot.post(text, tree),
+                _ => Err(attachment::PostError::Unavailable),
+            };
+            *result = match posted {
+                Ok(()) => CapabilityCallResult::SucceededWithStderr(
+                    "[gateway: Slack confirmed the post]".to_owned(),
+                ),
+                Err(error) => CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN,
+                    stderr: error.to_string(),
+                },
+            };
+        } else if capability == "gateway-actions.progress"
+            && let Some(text) = input.get("text").and_then(serde_json::Value::as_str)
+        {
             let eta = input
                 .get("eta")
                 .and_then(serde_json::Value::as_u64)
