@@ -561,6 +561,8 @@ impl Delivery {
             Err(error) => {
                 let category = error.category();
                 let mut cause = None;
+                let mut service_code = None;
+                let mut status = None;
                 let delivery = match error {
                     TransportError::AnswerStopped { confirmed } => {
                         return Self::Stopped { confirmed };
@@ -572,7 +574,19 @@ impl Delivery {
                     TransportError::AttachmentsMissing { failed } => {
                         Self::MissingAttachments(failed)
                     }
-                    TransportError::PartialDelivery { failed_attachments } => {
+                    TransportError::PartialDelivery {
+                        failed_attachments,
+                        source,
+                    } => {
+                        cause = Some(source.category());
+                        if let TransportError::ReplyRefused {
+                            status: http,
+                            service_code: code,
+                        } = *source
+                        {
+                            status = Some(http);
+                            service_code = code;
+                        }
                         Self::Partial { failed_attachments }
                     }
                     TransportError::Attachment(_)
@@ -584,6 +598,7 @@ impl Delivery {
                     | TransportError::NonUtf8Credential { .. }
                     | TransportError::Request(_)
                     | TransportError::Service { .. }
+                    | TransportError::ReplyRefused { .. }
                     | TransportError::AssetTooLarge { .. }
                     | TransportError::AssetRefused { .. }
                     | TransportError::DisallowedIntents
@@ -602,6 +617,8 @@ impl Delivery {
                     event = "gateway_reply_failed",
                     category,
                     cause,
+                    service_code,
+                    http.response.status_code = status,
                     "gateway.reply.failed"
                 );
                 delivery

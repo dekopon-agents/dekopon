@@ -4494,6 +4494,7 @@ impl ChatDriver for PartialDeliveryDriver {
     ) -> Result<(), TransportError> {
         Err(TransportError::PartialDelivery {
             failed_attachments: Vec::new(),
+            source: Box::new(TransportError::Response),
         })
     }
 }
@@ -15786,37 +15787,142 @@ async fn telegram_retries_only_the_rate_limited_photo_or_text_part() {
     peer.finish().await;
 }
 
+async fn partial_reply_event(
+    driver: Arc<dyn ChatDriver>,
+    reply: ReplyTarget,
+) -> dekopon_test_support::Record {
+    use crate::progress::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility};
+
+    let (capture, _guard) = capture_spans();
+    let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
+        tracking: Default::default(),
+        driver,
+        target: None,
+        reply,
+        transport: "chat".into(),
+        detail: ProgressDetail::Plain,
+        settings: LivenessSettings::default(),
+        keep_alive: KeepAlive::default(),
+        liveness: Arc::new(ResolvedLiveness::default()),
+        cancellation: crate::session::SessionCancellation::new(),
+        max_duration: None,
+        visibility: Visibility::Normal,
+    });
+    let answer = OutboundReply::text("private-answer".repeat(300));
+    assert_eq!(
+        policy.terminal(Terminal::Answered(answer)).await,
+        Delivery::Partial {
+            failed_attachments: vec![]
+        }
+    );
+    let mut failures = capture.events_where(
+        "dekopon_gatewayd",
+        &[
+            ("event", "gateway_reply_failed"),
+            ("category", "partial-delivery"),
+        ],
+    );
+    assert_eq!(failures.len(), 1);
+    assert!(
+        capture
+            .events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")])
+            .is_empty()
+    );
+    let log = capture.events_text();
+    for forbidden in [
+        "private-answer",
+        "private-body",
+        "test-token",
+        "discord-test-bot-token",
+        "http://",
+        "https://",
+    ] {
+        assert!(!log.contains(forbidden), "logged {forbidden}");
+    }
+    failures.pop().unwrap()
+}
+
+#[tokio::test]
+async fn discord_partial_delivery_logs_the_second_posts_service_code() {
+    for (status, code) in [(403, 50013), (429, 20028), (400, 0)] {
+        let calls = AtomicUsize::new(0);
+        let http = spawn_raw_http_mock(move |_| {
+            let (status, body) = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                (
+                    200,
+                    json!({"id": DISCORD_MESSAGE, "channel_id": DISCORD_CHANNEL}),
+                )
+            } else {
+                (
+                    status,
+                    json!({"code":code, "retry_after":60, "message":"private-body https://example.invalid"}),
+                )
+            };
+            (status, "application/json", body.to_string().into_bytes())
+        });
+        let event = partial_reply_event(
+            discord(&http.base).driver(),
+            ReplyTarget::Discord {
+                channel_id: DISCORD_CHANNEL.into(),
+                reply_to: None,
+            },
+        )
+        .await;
+        assert_eq!(http.calls().len(), 2);
+        assert_eq!(event.field("cause"), Some("service"));
+        assert_eq!(event.field("service_code"), Some(code.to_string().as_str()));
+        assert_eq!(
+            event.field("http.response.status_code"),
+            Some(status.to_string().as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn discord_partial_delivery_logs_a_dropped_request_without_its_url() {
+    let calls = AtomicUsize::new(0);
+    let endpoint = serve_http(move |_, _, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let body = json!({"id": DISCORD_MESSAGE, "channel_id": DISCORD_CHANNEL});
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+        } else {
+            Vec::new()
+        }
+    });
+    let event = partial_reply_event(
+        discord(&endpoint).driver(),
+        ReplyTarget::Discord {
+            channel_id: DISCORD_CHANNEL.into(),
+            reply_to: None,
+        },
+    )
+    .await;
+    assert_eq!(event.field("cause"), Some("request"));
+    assert_eq!(event.field("service_code"), None);
+}
+
 #[tokio::test]
 async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
-    use tracing_subscriber::prelude::*;
-
-    let capture = dekopon_test_support::CaptureLayer::workspace();
-    let _subscriber = tracing_subscriber::registry()
-        .with(capture.clone())
-        .set_default();
     let calls = AtomicUsize::new(0);
     let http = spawn_http_mock(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
         0 => json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}}),
         1 => json!({"ok":false,"parameters":{"retry_after":0}}),
-        _ => json!({"ok":false,"error_code":429,"description":"chat flooded 12345:test-token"}),
+        _ => {
+            json!({"ok":false,"error_code":429,"description":"private-body https://example.invalid 12345:test-token"})
+        }
     });
-    let error = telegram(&http.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Telegram {
-                chat_id: -1001,
-                reply_to: Some(21),
-                message_thread_id: None,
-            },
-            OutboundReply::text("x".repeat(4100)),
-        )
-        .await
-        .expect_err("only the first part was accepted");
-    assert!(matches!(error, TransportError::PartialDelivery { .. }));
+    let event = partial_reply_event(
+        telegram(&http.base).driver(),
+        ReplyTarget::Telegram {
+            chat_id: -1001,
+            reply_to: Some(21),
+            message_thread_id: None,
+        },
+    )
+    .await;
     assert_eq!(http.calls().len(), 3);
-    let log = capture.events_text();
-    assert!(log.contains("chat flooded"), "{log}");
-    assert!(!log.contains("test-token"));
+    assert_eq!(event.field("cause"), Some("service"));
+    assert_eq!(event.field("service_code"), Some("429"));
 }
 
 #[test]
@@ -16195,7 +16301,7 @@ async fn telegram_reports_partial_delivery_when_long_image_text_fails_after_the_
         .await
         .expect_err("the photo succeeded before the text failed");
     assert!(
-        matches!(&error, TransportError::PartialDelivery { failed_attachments } if failed_attachments.is_empty()),
+        matches!(&error, TransportError::PartialDelivery { failed_attachments, .. } if failed_attachments.is_empty()),
         "the photo was delivered: {error:?}"
     );
     assert_eq!(http.calls().len(), 2);
@@ -16215,7 +16321,7 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
                 "result": {"message_id": 12, "chat": {"id": 42}, "photo": [{"file_id": "photo"}]}
             })
         } else {
-            json!({"ok": false, "description": "photo rejected"})
+            json!({"ok": false, "error_code": 400, "description": "photo rejected"})
         }
     });
     let error = telegram(&http.base)
@@ -16231,7 +16337,8 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
         .await
         .expect_err("the second photo fails after the first was delivered");
     assert!(
-        matches!(&error, TransportError::PartialDelivery { failed_attachments } if failed_attachments == &[1, 2]),
+        matches!(&error, TransportError::PartialDelivery { failed_attachments, source }
+            if failed_attachments == &[1, 2] && matches!(**source, TransportError::ReplyRefused { service_code: Some(400), .. })),
         "{error:?}"
     );
     assert_eq!(
@@ -22833,12 +22940,16 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
                 outcome: GenerationOutcome::Prepared,
             },
             2 => BrokerResponse::Error {
-                code: "confirmation-lost".into(),
+                code: dekopon_broker_protocol::ERROR_BROKER_UNAVAILABLE.into(),
                 message: "unavailable".into(),
             },
             3 => BrokerResponse::Error {
-                code: "observation-lost".into(),
+                code: "private-code".into(),
                 message: "unavailable".into(),
+            },
+            4 => BrokerResponse::Generation {
+                digest: "a".repeat(64),
+                outcome: GenerationOutcome::Aborted,
             },
             _ => BrokerResponse::Generation {
                 digest: "a".repeat(64),
@@ -22883,6 +22994,22 @@ async fn a_lost_commit_confirmation_requires_observation_before_gateway_publicat
         broker.request().await.request,
         BrokerRequest::ObserveGeneration
     ));
+    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].field("cause"), Some("broker-unavailable"));
+    assert_eq!(refused[0].field("observation"), Some("remote-error"));
+    assert!(!capture.events_text().contains("private-code"));
+    gateway.reconcile().await;
+    assert!(matches!(
+        broker.request().await.request,
+        BrokerRequest::ObserveGeneration
+    ));
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_reload_monitor_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("cause"), Some("aborted"));
     gateway.reconcile().await;
     assert_eq!(
         gateway

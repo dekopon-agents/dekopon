@@ -547,6 +547,15 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_reload_monitor_failed")],
+    );
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].field("cause"),
+        Some("could not inspect broker socket (NotFound)")
+    );
     let response = ResponseEnvelope {
         api_version: ProtocolVersion::V1Alpha2,
         response: BrokerResponse::Generation {
@@ -554,21 +563,28 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
             outcome: GenerationOutcome::Refused,
         },
     };
-    let mut broker = BrokerFixture::answering(root.path(), [response.clone(), response]);
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
-    reconcile_to_prepare(&mut gateway, &mut broker).await;
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("event", "gateway_reload_monitor_failed")]
-            )
-            .len(),
-        1
+    let busy = ResponseEnvelope::error(
+        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+        "private-body https://example.invalid",
     );
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        [response.clone(), response, busy.clone(), busy],
+    );
+    for _ in 0..4 {
+        reconcile_to_prepare(&mut gateway, &mut broker).await;
+    }
+    let failed = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_reload_monitor_failed")],
+    );
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[1].field("cause"), Some("capacity-exhausted"));
+    assert!(!capture.events_text().contains("private-body"));
     let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("reason"), Some("broker-prepare"));
+    assert_eq!(refused[0].field("cause"), Some("refused"));
 }
 
 #[tokio::test]

@@ -974,7 +974,8 @@ impl ChatDriver for TelegramDriver {
         let (chat_id, reply_to, message_thread_id) = (*chat_id, *reply_to, *message_thread_id);
         if !images.is_empty() {
             let total = images.len();
-            let unsent = |sent: usize| TransportError::PartialDelivery {
+            let unsent = |sent: usize, error| TransportError::PartialDelivery {
+                source: Box::new(error),
                 failed_attachments: (sent..total).collect(),
             };
             let caption_fits = text.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS;
@@ -991,7 +992,7 @@ impl ChatDriver for TelegramDriver {
             for kind in media {
                 let (index, image) = match images.next().await.ok_or(TransportError::Response)? {
                     Ok(read) => read,
-                    Err(_) if sent > 0 => return Err(unsent(sent)),
+                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
                     Err(error) => return Err(error),
                 };
                 let caption = (index == 0 && caption_fits)
@@ -1001,8 +1002,8 @@ impl ChatDriver for TelegramDriver {
                     .await
                 {
                     Ok(()) => sent += 1,
-                    Err(_) if sent > 0 => return Err(unsent(sent)),
-                    Err(error) => return Err(error),
+                    Err(error) if sent > 0 => return Err(unsent(sent, error)),
+                    Err(error) => return Err(first_part_failure(error)),
                 }
             }
             if caption_fits && (footer.is_none() || caption.is_some()) {
@@ -1081,12 +1082,13 @@ impl TelegramDriver {
                     accepted = true;
                     delivered = true;
                 }
-                Err(_) if accepted => {
+                Err(error) if accepted => {
                     return Err(TransportError::PartialDelivery {
+                        source: Box::new(error),
                         failed_attachments: Vec::new(),
                     });
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(first_part_failure(error)),
             }
         }
         delivered.then_some(()).ok_or(TransportError::Response)
@@ -1201,14 +1203,28 @@ impl TelegramDriver {
             if flooded && retry.wait(delay.or(header)).await {
                 continue;
             }
-            return Err(super::reply_refused(
-                status,
-                code,
-                body["description"].as_str(),
-                &self.token,
-            ));
+            return Err(TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: code,
+            });
         }
     }
+}
+
+fn first_part_failure(error: TransportError) -> TransportError {
+    if let TransportError::ReplyRefused {
+        status,
+        service_code,
+    } = &error
+    {
+        tracing::warn!(
+            event = "gateway_reply_refused",
+            http.response.status_code = status,
+            service_code,
+            "gateway.reply.refused"
+        );
+    }
+    error
 }
 
 fn request_failed(source: reqwest::Error) -> TransportError {

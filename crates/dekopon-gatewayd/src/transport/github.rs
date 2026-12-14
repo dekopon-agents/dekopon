@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::{
@@ -30,7 +27,6 @@ use crate::{config::GithubEvent, gateway::CurrentGeneration};
 const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
 const QUEUE: usize = 64;
-const REFUSAL_WINDOW: Duration = Duration::from_secs(60);
 
 mod facts;
 use dekopon_core::github::{GithubBatch, GithubEvent as TypedGithubEvent, GithubWord};
@@ -162,28 +158,7 @@ impl Refusal {
     }
 }
 
-struct RefusalLog {
-    windows: [Option<Instant>; 7],
-    suppressed: [u64; 7],
-}
-impl RefusalLog {
-    const fn new() -> Self {
-        Self {
-            windows: [None; 7],
-            suppressed: [0; 7],
-        }
-    }
-    fn admit(&mut self, reason: Refusal) -> Option<u64> {
-        let index = reason.index();
-        let now = Instant::now();
-        if self.windows[index].is_some_and(|last| now.duration_since(last) < REFUSAL_WINDOW) {
-            self.suppressed[index] = self.suppressed[index].saturating_add(1);
-            return None;
-        }
-        self.windows[index] = Some(now);
-        Some(std::mem::take(&mut self.suppressed[index]))
-    }
-}
+type RefusalLog = [webhook::RefusalWindow; 7];
 
 #[derive(Clone)]
 struct StateData {
@@ -198,7 +173,7 @@ struct StateData {
 }
 
 fn refuse(state: &StateData, reason: Refusal, status: StatusCode) -> Response {
-    if let Some(suppressed) = state.refusals.lock().admit(reason) {
+    if let Some(suppressed) = state.refusals.lock()[reason.index()].admit() {
         tracing::warn!(event = "gateway_github_webhook_refused", transport = %state.name,
             reason = reason.reason(), status = status.as_u16(), suppressed, "gateway.github.webhook.refused");
     }
@@ -564,7 +539,7 @@ impl GithubTransport {
                 generation,
                 sender,
                 accepted: Arc::new(Mutex::new(SeenIds::new(RECENT_DELIVERIES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::new())),
+                refusals: Arc::new(Mutex::new(RefusalLog::default())),
                 concurrent: Arc::new(Semaphore::new(webhook::MAX_WEBHOOK_CONCURRENCY)),
             },
             receiver,
@@ -661,6 +636,7 @@ impl ChatTransport for GithubTransport {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn github_offers_no_attachment_sends() {
@@ -681,7 +657,7 @@ pub(crate) mod tests {
                 generation: CurrentGeneration::boot(Arc::default(), Arc::default()),
                 sender,
                 accepted: Arc::new(Mutex::new(SeenIds::new(RECENT_DELIVERIES))),
-                refusals: Arc::new(Mutex::new(RefusalLog::new())),
+                refusals: Arc::new(Mutex::new(RefusalLog::default())),
                 concurrent: Arc::new(Semaphore::new(1)),
             },
             receiver,
