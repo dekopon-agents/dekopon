@@ -429,7 +429,7 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
         .summaries
         .clone()
         .or_else(|| agent.and_then(|agent| agent.summaries.clone()))
-        .unwrap_or_else(|| SummariesConfig::On(SummaryParts::default()));
+        .unwrap_or(SummariesConfig::Off(Off::Off));
     let summaries = match (summaries, inputs.journal_recall) {
         (SummariesConfig::Off(Off::Off), _) | (SummariesConfig::On(_), JournalRecall::Never) => {
             None

@@ -2563,8 +2563,23 @@ async fn a_configured_journal_makes_journal_recall_the_default_and_resolves_its_
         .expect("journal defaults");
     assert_eq!(knobs.hot_turns.get(), 10);
     assert_eq!(knobs.capture_max_item_bytes.get(), 256 * 1024);
-    assert!(knobs.summaries.is_some(), "summaries are on by default");
+    assert!(knobs.summaries.is_none());
     assert_eq!(knobs.selection, crate::config::memory::Selection::Ladder);
+
+    document["routes"][0]["memory"]["summaries"] = json!({});
+    let resolved = load(directory.path(), &document)
+        .await
+        .expect("route opts into summaries");
+    let knobs = resolved.routes[0].memory_knobs.as_ref().expect("knobs");
+    let summaries = knobs.summaries.as_ref().expect("default summary parts");
+    assert_eq!(
+        summaries
+            .parts
+            .iter()
+            .map(|part| part.get())
+            .collect::<Vec<_>>(),
+        [200, 1024, 4096]
+    );
 }
 
 #[tokio::test]
