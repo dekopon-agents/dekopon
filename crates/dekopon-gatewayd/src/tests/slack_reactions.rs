@@ -36,25 +36,25 @@ fn slack_api(socket: &SocketMock) -> HttpMock {
                 json!({"ok":false,"error":"cant_update_message"})
             }
             "/api/chat.update" => json!({"ok":true}),
-            "/api/users.info" if request["user"] == "umissing" => {
-                json!({"ok":false,"error":"user_not_found"})
-            }
-            "/api/users.info" => json!({"ok":true,"user":{
-                "id": request["user"], "is_bot": request["user"] == "urobot",
-                "is_app_user": request["user"] == "uapp"
-            }}),
+            "/api/users.info?user=umissing" => json!({"ok":false,"error":"user_not_found"}),
             _ => standard(path, body),
         }
     })
 }
 
 async fn enabled_routes(directory: &Path) -> Arc<RoutingTable> {
+    reaction_routes(directory, json!({"mode":"oneShot"})).await
+}
+
+async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
     let mut doc = document(directory);
     doc["transports"][0] = json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"});
     doc["routes"][0] = json!({
-        "transport":"scientist-slack", "conversation":{"kind":["channel"]},
-        "agent":"reviewer", "wakeOnThumbsUp":true, "memory":{"mode":"oneShot"}
+        "transport":"scientist-slack", "conversation":{"kind":"any"},
+        "agent":"reviewer", "wakeOnThumbsUp":true, "memory":memory
     });
+    doc["sessions"] = json!({"journal":{"path":directory.join("journal")},
+        "assets":{"path":directory.join("assets")}});
     let config = resolved(directory, &doc).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
 }
@@ -141,7 +141,17 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     assert_eq!(wake.subject.name(), &subject);
     assert_eq!(wake.conversation.thread.as_deref(), Some(ROOT));
     assert_eq!(wake.control_text(), "");
+    let mut waiting = owned_slack_message("waiting follow-up", false);
+    waiting.subject = wake.subject.clone();
+    waiting.addressed = Some(false);
+    let key = routes.routes()[0].follow_key(&waiting.conversation);
+    assert!(
+        dispatcher
+            .pending
+            .offer(key, 1, waiting, tokio::time::Instant::now())
+    );
     dispatch(&mut dispatcher, wake).await;
+    assert!(dispatcher.pending.deadline().is_some());
     assert_eq!(models.requests(), 3);
     let prompt = models.prompt(2);
     assert!(prompt.iter().any(|(role, text)| role == "user"
@@ -156,7 +166,9 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     assert!(
         matches!(requests.try_recv().unwrap().request, BrokerRequest::Capabilities {
         attestation: Some(Attestation { subjects, scope: Some(scope), .. })
-    } if subjects.name() == &subject && scope.trigger == dekopon_broker_protocol::Trigger::Message)
+    } if subjects.name() == &subject && scope.trigger == dekopon_broker_protocol::Trigger::Message
+        && scope.conversation.kind == ConversationKind::Thread
+        && scope.conversation.thread.as_deref() == Some(ROOT))
     );
     let posts = http
         .calls()
@@ -215,6 +227,11 @@ async fn only_finalized_answers_take_fire_and_thumbs_up_defaults_off() {
         &[("audit.event", "gateway.slack.rating")],
     );
     assert_eq!(ratings.len(), 1);
+    assert!(
+        http.headers()
+            .iter()
+            .any(|headers| headers.starts_with("GET /api/users.info?user=u8other HTTP/"))
+    );
     assert_eq!(ratings[0].field("reaction"), Some("fire"));
     assert_eq!(ratings[0].field("slack.reply_ts"), Some(LATE));
     assert_eq!(
@@ -295,4 +312,122 @@ async fn a_reaction_queues_a_fresh_turn_and_cannot_steer_or_outlive_opt_in_at_di
     ));
     dispatcher.dispatch(&[], wake);
     assert!(dispatcher.sessions.is_empty());
+}
+
+#[tokio::test]
+async fn a_wake_on_the_first_private_reply_joins_the_invited_thread_journal() {
+    let directory = temporary();
+    let routes = reaction_routes(
+        directory.path(),
+        json!({"mode":"persistent","recall":"journal"}),
+    )
+    .await;
+    let route = &routes.routes()[0];
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        Vec::new(),
+        SystemTime::now(),
+    ));
+    generation.set_follow(Some(Arc::clone(&table)));
+    let mut mention = app_mention("u9xyz", ROOT, None, "first");
+    mention["channel_type"] = json!("group");
+    let socket = spawn_socket_mock(vec![
+        events_envelope("root", mention),
+        reaction("thumbsup", EARLY, REACTOR),
+        end(),
+    ]);
+    let http = slack_api(&socket);
+    let mut transport = slack(&http.base).with_generation(generation);
+    transport.connect().await.unwrap();
+    let root = next_message(&mut transport).await;
+    assert_eq!(root.conversation.kind, ConversationKind::Channel);
+    let key = route.follow_key(&root.conversation);
+    let stem = ConversationKey::of(&route.agent, &route.transport, &root.conversation, None)
+        .slack_room(Some(ROOT))
+        .journal_stem();
+    let (broker, _) = stub_broker(directory.path(), principal_listings(&["alice", "bob"])).await;
+    let journal = temporary();
+    let models = ModelScript::new([answer("first reply"), answer("revisited")]);
+    let mut running = journaled_runner(broker, Arc::new(models), journal.path());
+    Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&table));
+    let mut dispatcher = Dispatcher::new(&running, &routes).with_drivers(BTreeMap::from([(
+        root.transport.clone(),
+        transport.driver(),
+    )]));
+    dispatch(&mut dispatcher, root).await;
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    let wake = next_message(&mut transport).await;
+    assert!(wake.slack_private_follow);
+    dispatch(&mut dispatcher, wake).await;
+    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    assert_eq!(rows.len(), 1);
+    let (header, body) = &rows[0];
+    assert_eq!(
+        header["roomMessage"]["author"],
+        json!(Subject::slack_user(TEAM, REACTOR).unwrap())
+    );
+    assert_eq!(header["roomMessage"]["nativeRoot"], ROOT);
+    let authored = body[0]["user"]["text"].as_str().unwrap();
+    assert!(authored.contains(EARLY));
+    assert!(!authored.contains("first reply"));
+    assert_eq!(body[1]["assistant"]["text"], "revisited");
+}
+
+#[tokio::test]
+async fn both_thumbs_up_names_accept_only_slack_skin_tones() {
+    let directory = temporary();
+    let routes = enabled_routes(directory.path()).await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    for (name, channel, channel_type, kind) in [
+        ("+1", "d0123abc", "im", ConversationKind::DirectMessage),
+        (
+            "thumbsup",
+            "g0123abc",
+            "mpim",
+            ConversationKind::GroupDirectMessage,
+        ),
+    ] {
+        let mut message = channel_message(REACTOR, ROOT, None, "<@u0botbot> first");
+        message["channel"] = json!(channel);
+        message["channel_type"] = json!(channel_type);
+        let mut frames = vec![events_envelope("root", message)];
+        for tone in 1..=7 {
+            let mut event = reaction(&format!("{name}::skin-tone-{tone}"), EARLY, REACTOR);
+            event["payload"]["event"]["item"]["channel"] = json!(channel);
+            event["payload"]["event"]["event_ts"] = json!(format!("1700000000.00020{tone}"));
+            frames.push(event);
+        }
+        frames.push(end());
+        let socket = spawn_socket_mock(frames);
+        let http = slack_api(&socket);
+        let mut transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        )
+        .with_generation(generation.clone());
+        transport.connect().await.unwrap();
+        let root = next_message(&mut transport).await;
+        let mut reply = OutboundReply::text("answer");
+        reply.slack_turn = Some(Arc::new(AnswerTurn::new(
+            &root,
+            &routes.routes()[0].agent,
+            dekopon_core::TraceId::new([2; 16]).unwrap(),
+        )));
+        transport.driver().reply(&root.reply, reply).await.unwrap();
+        for tone in 2..=6 {
+            let wake = next_message(&mut transport).await;
+            assert_eq!(wake.conversation.kind, kind);
+            assert_eq!(wake.conversation.thread.as_deref(), Some(ROOT));
+            assert_eq!(
+                wake.message_id.to_string(),
+                format!("1700000000.00020{tone}")
+            );
+            assert_eq!(wake.reaction_agent(), Some(&routes.routes()[0].agent));
+        }
+        assert_eq!(next_message(&mut transport).await.text, "done");
+    }
 }

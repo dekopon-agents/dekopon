@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AgentId, AttestedSubject, Subject, TraceId};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::Instant;
 use tracing::Span;
 
@@ -47,8 +47,12 @@ pub(crate) struct AnswerTurn {
 
 impl AnswerTurn {
     pub(crate) fn new(message: &InboundMessage, agent: &AgentId, trace: TraceId) -> Self {
+        let mut conversation = message.conversation.clone();
+        if conversation.kind == ConversationKind::Channel && conversation.thread.is_some() {
+            conversation.kind = ConversationKind::Thread;
+        }
         Self {
-            conversation: message.conversation.clone(),
+            conversation,
             agent: agent.clone(),
             message: message.message_id.to_string(),
             trace,
@@ -114,10 +118,11 @@ pub(super) struct Reaction<'a> {
 impl<'a> Reaction<'a> {
     pub(super) fn parse(payload: &'a Value, bot: Option<&str>) -> Option<Self> {
         let event = &payload["event"];
-        let gesture = match event["reaction"].as_str()? {
-            "-1" | "thumbsdown" => Gesture::Leave,
-            "+1" | "thumbsup" => Gesture::Wake,
-            name @ ("heart" | "fire") => Gesture::Rate(name),
+        let mut name = event["reaction"].as_str()?.splitn(2, "::skin-tone-");
+        let gesture = match (name.next()?, name.next()) {
+            ("-1" | "thumbsdown", None) => Gesture::Leave,
+            ("+1" | "thumbsup", None | Some("2" | "3" | "4" | "5" | "6")) => Gesture::Wake,
+            (rating @ ("heart" | "fire"), None) => Gesture::Rate(rating),
             _ => return None,
         };
         let channel = event["item"]["channel"].as_str()?;
@@ -143,7 +148,7 @@ impl SlackTransport {
     pub(super) async fn human_reactor(&self, user: &str) -> bool {
         let reactor = match self
             .replier
-            .liveness_call("users.info", &json!({"user": user}))
+            .reaction_lookup("users.info", &[("user", user)])
             .await
         {
             Ok(body) => body,

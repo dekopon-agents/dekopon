@@ -11239,6 +11239,10 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
             let post: Value = serde_json::from_str(body).unwrap();
             json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"})
         }
+        _ if let Some(user) = path.strip_prefix("/api/users.info?user=") => {
+            json!({"ok":true, "user": {"id": user, "is_bot": matches!(user, "urobot" | "uotherbot"),
+                "is_app_user": user == "uapp"}})
+        }
         _ if path.starts_with("/api/conversations.info?channel=") => {
             let channel = path.rsplit('=').next().unwrap_or_default();
             json!({"ok": true, "channel": {
@@ -25870,23 +25874,13 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
         ),
     ]);
     let standard = slack_handler(vec![socket.url.clone()]);
-    let http = spawn_http_mock(move |path, body| {
-        let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-        match path {
-            "/api/reactions.get" => {
-                assert_eq!(
-                    request,
-                    json!({"channel": "c0123abc", "timestamp": "1700000000.000100"})
-                );
-                json!({"ok": true, "type": "message", "channel": "c0123abc", "message": {
-                    "user": BOT_USER, "ts": "1700000000.000100", "thread_ts": "1700000000.000001"
-                }})
-            }
-            "/api/users.info" => {
-                json!({"ok": true, "user": {"id": request["user"], "is_bot": request["user"] == "uotherbot"}})
-            }
-            _ => standard(path, body),
+    let http = spawn_http_mock(move |path, body| match path {
+        "/api/reactions.get?channel=c0123abc&timestamp=1700000000.000100" => {
+            json!({"ok": true, "type": "message", "channel": "c0123abc", "message": {
+                "user": BOT_USER, "ts": "1700000000.000100", "thread_ts": "1700000000.000001"
+            }})
         }
+        _ => standard(path, body),
     });
     let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
@@ -25898,16 +25892,17 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
             if transport == "scientist-slack" && conversation.key() == "c0123abc:1700000000.000001")
         );
     }
-    let lookups: Vec<_> = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path == "/api/users.info")
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap()["user"].clone())
+    let calls = http.calls();
+    let lookups: Vec<_> = calls
+        .iter()
+        .filter_map(|(path, _)| path.strip_prefix("/api/users.info?user="))
         .collect();
-    assert_eq!(
-        lookups,
-        [json!("uotherbot"), json!("u8other"), json!("u8other")]
-    );
+    assert_eq!(lookups, ["uotherbot", "u8other", "u8other"]);
+    assert!(http.headers().iter().any(|headers| {
+        headers.starts_with(
+            "GET /api/reactions.get?channel=c0123abc&timestamp=1700000000.000100 HTTP/",
+        )
+    }));
     let (broker, _observed) = stub_broker(fixture.directory.path(), vec![]).await;
     let mut running = Arc::into_inner(runner(broker, ModelScript::forbidden(), 4)).unwrap();
     running.follow = Some(Arc::clone(&fixture.table));

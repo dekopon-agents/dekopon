@@ -647,9 +647,10 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
                 changed.set(invitation).unwrap();
             }
             match path {
-                "/api/reactions.get" => json!({"ok":true,"type":"message","channel":ROOM,
-                    "message":{"user":BOT_USER,"ts":ROOT}}),
-                "/api/users.info" => json!({"ok":true,"user":{"id":BOB.user,"is_bot":false}}),
+                "/api/reactions.get?channel=g0123abc&timestamp=1700000000.000001" => {
+                    json!({"ok":true,"type":"message","channel":ROOM,
+                    "message":{"user":BOT_USER,"ts":ROOT}})
+                }
                 _ => standard(path, body),
             }
         });

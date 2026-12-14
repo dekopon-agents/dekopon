@@ -612,10 +612,7 @@ impl SlackTransport {
         }
         let message = match self
             .replier
-            .liveness_call(
-                "reactions.get",
-                &json!({"channel": channel, "timestamp": ts}),
-            )
+            .reaction_lookup("reactions.get", &[("channel", channel), ("timestamp", ts)])
             .await
         {
             Ok(body) => body,
@@ -2329,27 +2326,47 @@ impl SlackReplier {
         *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
     }
 
+    async fn reaction_lookup(
+        &self,
+        method: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value, TransportError> {
+        let request = self
+            .http
+            .get(format!("{}/api/{method}", self.endpoint))
+            .query(query);
+        self.liveness_request(request).await
+    }
+
     async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
-        if self.progress_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
-            });
-        }
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let response = self
+        let request = self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
+            .header("content-type", "application/json; charset=utf-8")
+            .body(encoded);
+        self.liveness_request(request).await
+    }
+
+    async fn liveness_request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value, TransportError> {
+        if self.progress_cooldown().is_some() {
+            return Err(TransportError::Service {
+                code: "ratelimited".to_owned(),
+            });
+        }
+        let response = request
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
             )
-            .header("content-type", "application/json; charset=utf-8")
-            .body(encoded)
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
