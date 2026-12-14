@@ -80,6 +80,9 @@ and credentials shown in [`examples/conditional-write`](../examples/conditional-
 
 ## Mac
 
+Copy the [thread reader](authorization.md#limit-reads-to-the-current-thread) to limit requests,
+grant reads without writes and give one agent a different credential.
+
 On Apple silicon:
 
 ```console
