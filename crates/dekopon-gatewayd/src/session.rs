@@ -178,7 +178,8 @@ pub(crate) fn model_bearer_token_with(
     resolve: impl FnOnce(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Option<String>, ModelCredentialError> {
     let variable = match model {
-        ModelConfig::OpenaiCompatible { api_key_env, .. } => api_key_env.as_deref(),
+        ModelConfig::Bedrock { api_key_env, .. }
+        | ModelConfig::OpenaiCompatible { api_key_env, .. } => api_key_env.as_deref(),
         ModelConfig::Openrouter { api_key_env, .. }
         | ModelConfig::Anthropic { api_key_env, .. } => Some(api_key_env.as_str()),
         ModelConfig::ChatgptSubscription { .. } => None,
@@ -233,6 +234,7 @@ impl ConfiguredModels {
                 }
                 ModelConfig::OpenaiCompatible { .. }
                 | ModelConfig::Openrouter { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::Anthropic { .. } => None,
             })
             .collect();
@@ -278,6 +280,25 @@ impl ConfiguredModels {
     ) -> Result<Arc<ModelClient>, SessionError> {
         let ca_bundles = model.ca_bundles();
         match model {
+            ModelConfig::Bedrock {
+                name,
+                model: id,
+                region,
+                timeout_ms,
+                ..
+            } => {
+                let token = model_bearer_token_with(model, resolve)?;
+                Ok(Arc::new(ModelClient::Bedrock(
+                    dekopon_model::bedrock::BedrockClient::new(
+                        name,
+                        id,
+                        region,
+                        token,
+                        Duration::from_millis(*timeout_ms),
+                        ca_bundles,
+                    )?,
+                )))
+            }
             ModelConfig::OpenaiCompatible {
                 name,
                 endpoint,
@@ -4748,6 +4769,7 @@ fn route_model_key(route: &BoundRoute) -> Option<dekopon_model::model::ModelKey>
     let backend = match route.model.as_ref() {
         ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
         ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
+        ModelConfig::Bedrock { .. } => Backend::Bedrock,
         ModelConfig::Openrouter { .. } => Backend::OpenRouter,
         ModelConfig::Anthropic { .. } => return None, // proxy-only models cannot serve a chat route
     };
@@ -5377,7 +5399,9 @@ mod model_factory_tests {
                 ModelClient::OpenRouter(client) => {
                     ModelClient::OpenRouter(client.with_loopback_endpoint(&endpoint).unwrap())
                 }
-                client @ (ModelClient::OpenAiCompatible(_) | ModelClient::Codex(_)) => client,
+                client @ (ModelClient::Bedrock(_)
+                | ModelClient::OpenAiCompatible(_)
+                | ModelClient::Codex(_)) => client,
             };
             client
                 .generate(

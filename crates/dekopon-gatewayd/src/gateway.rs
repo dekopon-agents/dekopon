@@ -1574,7 +1574,9 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
                         | InferenceError::Transport(_)
                         | InferenceError::Protocol(_)
                         | InferenceError::Attachment(_)
-                        | InferenceError::Authentication(AuthError::Credential(_))
+                        | InferenceError::Authentication(
+                            AuthError::Credential(_) | AuthError::Aws(_),
+                        )
                         | InferenceError::DeadlineExceeded
                         | InferenceError::Cancelled
                         | InferenceError::OverBudget(_) => None,
