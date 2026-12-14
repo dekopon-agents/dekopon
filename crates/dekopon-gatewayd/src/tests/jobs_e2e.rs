@@ -158,6 +158,7 @@ pub(super) fn job_triggers(
             attestation: Some(Attestation {
                 scope: Some(scope), ..
             }),
+            ..
         } = request.request
         {
             triggers.push(scope.trigger);
@@ -1649,6 +1650,7 @@ pub(super) fn attested(
                     Some(Attestation {
                         scope: Some(scope), ..
                     }),
+                ..
             } => surfaces.push(scope.trigger),
             BrokerRequest::Invoke {
                 attestation:

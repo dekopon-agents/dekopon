@@ -382,7 +382,9 @@ impl BrokerLeg {
         client: BrokerClient,
         attestation: Option<Attestation>,
     ) -> Result<Self, BrokerLegError> {
-        let surface = client.session_surface(attestation.clone()).await?;
+        let surface = client
+            .session_surface_with_trace(attestation.clone(), current_trace_parent())
+            .await?;
         Self::build(client, surface, attestation)
     }
 

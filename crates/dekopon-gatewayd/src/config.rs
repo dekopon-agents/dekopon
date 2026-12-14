@@ -493,6 +493,8 @@ pub enum TransportConfig {
     Local {
         name: String,
         socket_path: PathBuf,
+        #[serde(default, deserialize_with = "null_as_default")]
+        allowed_subjects: BTreeSet<Subject>,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
@@ -613,6 +615,7 @@ impl TransportConfig {
             Self::Local {
                 name: _,
                 socket_path: _,
+                allowed_subjects: _,
                 liveness: _,
             } => Vec::new(),
         }

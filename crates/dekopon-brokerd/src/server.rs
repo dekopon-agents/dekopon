@@ -524,12 +524,30 @@ async fn handle(
     let context = &peer.context;
     let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
     let response = match request.request {
-        BrokerRequest::Capabilities { attestation } => {
+        BrokerRequest::Capabilities {
+            attestation,
+            trace_parent,
+        } => {
             if !claim_is_valid(attestation.as_ref(), None) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
+            let span = trace_parent.map(|parent| {
+                let span = tracing::info_span!("broker.capabilities");
+                adopt_trace_parent(&span, parent);
+                span
+            });
+            let _entered = span.as_ref().map(tracing::Span::enter);
             match broker.session_surface(context, peer.attestor.as_ref(), attestation.as_ref()) {
                 Ok((capabilities, command_words, command_word_help, chat_memory)) => {
+                    if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
+                        tracing::info!(
+                            event = "broker_capabilities_listed",
+                            subject = %claim.subjects.name(),
+                            agent = %claim.agent,
+                            via = %context.principal(),
+                            "broker.capabilities.listed"
+                        );
+                    }
                     let policy = attestation
                         .as_ref()
                         .map(|claim| broker.chat_memory().continuity_for(&claim.agent))

@@ -226,12 +226,18 @@ mod tests {
             client.session_surface(None).await.unwrap().command_words,
             ["probe"]
         );
-        assert_eq!(broker.request().await, RequestEnvelope::capabilities(None));
+        assert_eq!(
+            broker.request().await,
+            RequestEnvelope::capabilities(None, None)
+        );
         assert!(client.capabilities().await.is_err());
         assert!(matches!(
             &broker.recorded()[..],
             [RequestEnvelope {
-                request: BrokerRequest::Capabilities { attestation: None },
+                request: BrokerRequest::Capabilities {
+                    attestation: None,
+                    ..
+                },
                 ..
             }]
         ));

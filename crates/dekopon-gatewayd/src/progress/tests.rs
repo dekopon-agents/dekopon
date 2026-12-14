@@ -2687,18 +2687,17 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
                 .unwrap();
             let path = directory.path().join("dev.sock");
             let config = liveness(stream);
-            let mut transport =
-                LocalTransport::new("dev".to_owned(), path.clone(), config.settings);
+            let subject = "drn:tel:number::16034700182";
+            let mut transport = LocalTransport::new(
+                "dev".to_owned(),
+                path.clone(),
+                [subject.parse().unwrap()].into(),
+                config.settings,
+            );
             transport.connect().await.unwrap();
             let mut client = tokio::net::UnixStream::connect(path).await.unwrap();
             client
-                .write_all(
-                    format!(
-                        "{}\n",
-                        json!({"subject": "drn:tel:number::16034700182", "text": "hello"})
-                    )
-                    .as_bytes(),
-                )
+                .write_all(format!("{}\n", json!({"subject": subject, "text": "hello"})).as_bytes())
                 .await
                 .unwrap();
             let TransportEvent::Message(inbound) =

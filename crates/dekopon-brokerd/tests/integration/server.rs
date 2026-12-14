@@ -1494,7 +1494,7 @@ async fn a_non_invoke_frame_with_descriptors_is_refused_without_a_broker_decisio
     let file = tempfile::tempfile().unwrap();
     stream
         .write_frame(
-            &RequestEnvelope::capabilities(None),
+            &RequestEnvelope::capabilities(None, None),
             &[file.as_fd()],
             limits.frame,
         )
@@ -2825,7 +2825,7 @@ async fn abandon_workspace_write(socket: &Path, claim: &Attestation, limits: Fra
         );
         if invalid_frame {
             stream
-                .write_frame(&RequestEnvelope::capabilities(None), &[], limits)
+                .write_frame(&RequestEnvelope::capabilities(None, None), &[], limits)
                 .await
                 .unwrap();
         } else {
