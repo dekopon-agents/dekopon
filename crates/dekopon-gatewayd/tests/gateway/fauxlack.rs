@@ -414,6 +414,50 @@ async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_comp
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_send_reports_an_omission_only_on_a_later_reply() {
+    let _audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let send = "httpprobe asset-send chat-asset:1";
+    let fixture = boot_fauxlack(
+        &chat,
+        vec![
+            bash_tool_call("first", send),
+            bash_tool_call("same-reply", send),
+            final_answer("Here is the chart."),
+            bash_tool_call("later-reply", send),
+            final_answer("No new copy is attached."),
+        ],
+        &["acme"],
+    )
+    .await;
+    let alice = chat.server("acme").user("ualice");
+    let post = alice
+        .post_with("dalice", "send the chart", &["chart.png"])
+        .await
+        .unwrap();
+    let first = post.thread().next_from("udekopon", WAIT).await;
+    assert_eq!(first.files.len(), 1);
+    assert_eq!(
+        first.files[0].bytes,
+        post.thread().transcript().messages[0].files[0].bytes
+    );
+    let next = alice.post("dalice", "send it again").await.unwrap();
+    let later = next.thread().next_from("udekopon", WAIT).await;
+    assert!(later.files.is_empty());
+    let omission = "[gateway: chat-asset:1 is already marked sent. It will not be attached to this reply. Do not assume earlier delivery.]";
+    for call in ["first", "same-reply", "later-reply"] {
+        let result = fixture.tool_result(call);
+        assert!(result.trim().ends_with("[exit code: 0]"), "{result}");
+        assert_eq!(
+            result.contains(omission),
+            call == "later-reply",
+            "{call}: {result}"
+        );
+    }
+    let _directory = fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_send_grant_explains_why_the_png_was_left_out() {
     let _audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
