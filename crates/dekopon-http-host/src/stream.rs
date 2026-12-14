@@ -69,13 +69,21 @@ struct ActiveFile {
     part: FilePart,
     cursor: u64,
     digest: Sha256,
+    wire_bytes: u64,
+    read_time: std::time::Duration,
+    encode_time: std::time::Duration,
+    failure: Option<io::ErrorKind>,
+    span: tracing::Span,
+    dispatch: tracing::Dispatch,
 }
 struct Chunk {
     active: ActiveFile,
+    decoded: usize,
     bytes: Bytes,
 }
 struct StreamBody {
     span: tracing::Span,
+    dispatch: tracing::Dispatch,
     parts: VecDeque<Part>,
     active: Option<ActiveFile>,
     pending: Option<dekopon_core::Offload<Completed<Result<Chunk, AssetIoError>>>>,
@@ -231,6 +239,7 @@ impl StreamBody {
         Ok((
             Self {
                 span: tracing::Span::current(),
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
                 parts: parts.into(),
                 active: None,
                 pending: None,
@@ -255,7 +264,7 @@ impl Body for StreamBody {
             if let Some(pending) = &mut this.pending {
                 let result = ready!(Pin::new(pending).poll(cx)).map(|completed| completed.value);
                 this.pending = None;
-                let chunk = match result {
+                let mut chunk = match result {
                     Ok(Ok(chunk)) => chunk,
                     Ok(Err(failure)) => return Poll::Ready(Some(Err(failure))),
                     Err(failure) => {
@@ -267,28 +276,23 @@ impl Body for StreamBody {
                     }
                 };
                 this.remaining -= chunk.bytes.len() as u64;
-                if chunk.active.cursor == chunk.active.part.decoded_bytes {
-                    this.span.in_scope(|| record_asset(chunk.active));
-                } else {
+                chunk.active.cursor += chunk.decoded as u64;
+                chunk.active.wire_bytes += chunk.bytes.len() as u64;
+                if chunk.active.cursor < chunk.active.part.decoded_bytes {
                     this.active = Some(chunk.active);
                 }
                 return Poll::Ready(Some(Ok(Frame::data(chunk.bytes))));
             }
-            if let Some(active) = this.active.take() {
-                if active.cursor == active.part.decoded_bytes {
-                    this.span.in_scope(|| record_asset(active));
-                } else {
-                    let span = this.span.clone();
-                    let jobs = active.part.file.jobs().clone();
-                    let Some(reading) = this.upload.start() else {
-                        this.parts.clear();
-                        return Poll::Ready(None);
-                    };
-                    this.pending = Some(
-                        jobs.spawn(move || span.in_scope(|| reading.finish(read_chunk(active)))),
-                    );
-                    continue;
-                }
+            if let Some(active) = this.active.take()
+                && active.cursor < active.part.decoded_bytes
+            {
+                let jobs = active.part.file.jobs().clone();
+                let Some(reading) = this.upload.start() else {
+                    this.parts.clear();
+                    return Poll::Ready(None);
+                };
+                this.pending = Some(jobs.spawn(move || reading.finish(read_chunk(active))));
+                continue;
             }
             match this.parts.pop_front() {
                 Some(Part::Literal(bytes)) => {
@@ -303,6 +307,12 @@ impl Body for StreamBody {
                         part,
                         cursor: 0,
                         digest: Sha256::new(),
+                        wire_bytes: 0,
+                        read_time: Default::default(),
+                        encode_time: Default::default(),
+                        failure: None,
+                        span: this.span.clone(),
+                        dispatch: this.dispatch.clone(),
                     })
                 }
                 None => return Poll::Ready(None),
@@ -318,39 +328,75 @@ impl Body for StreamBody {
     }
 }
 
-fn record_asset(active: ActiveFile) {
-    tracing::info!("asset.id" = active.part.id, "asset.content_type" = active.part.content_type,
-        "asset.bytes" = active.cursor,
-        "asset.sha256" = %active.digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-        "http.asset.streamed");
+impl Drop for ActiveFile {
+    fn drop(&mut self) {
+        let outcome = match self.failure {
+            Some(_) => "failed",
+            None if self.cursor == self.part.decoded_bytes => "complete",
+            None => "partial",
+        };
+        let digest = (self.cursor == self.part.decoded_bytes).then(|| {
+            self.digest
+                .finalize_reset()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        let stored = match self.part.stored {
+            Representation::Identity => Some(self.cursor as usize),
+            Representation::Base64 => ::base64::encoded_len(self.cursor as usize, true),
+        };
+        tracing::dispatcher::with_default(&self.dispatch, || {
+            self.span.in_scope(|| {
+                tracing::info!(
+                    "asset.id" = self.part.id,
+                    "asset.content_type" = self.part.content_type,
+                    "asset.stored" = ?self.part.stored,
+                    "asset.wire" = ?self.part.wire,
+                    "asset.bytes" = self.cursor,
+                    "asset.stored_bytes" = stored,
+                    "asset.decoded_bytes" = self.cursor,
+                    "asset.wire_bytes" = self.wire_bytes,
+                    "asset.expected_bytes" = self.part.decoded_bytes,
+                    "asset.chunk_limit" = RAW_ENCODE_CHUNK,
+                    "asset.invocation_limit" = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES,
+                    "asset.read_us" = self.read_time.as_micros() as u64,
+                    "asset.encode_us" = self.encode_time.as_micros() as u64,
+                    "asset.sha256" = digest,
+                    "error.kind" = self.failure.map(tracing::field::debug),
+                    "error.offset" = self.failure.map(|_| self.cursor),
+                    outcome,
+                    "http.asset.streamed"
+                );
+            })
+        });
+    }
 }
 
 fn read_chunk(mut active: ActiveFile) -> io::Result<Chunk> {
     let count = (active.part.decoded_bytes - active.cursor).min(RAW_ENCODE_CHUNK as u64) as usize;
+    let started = std::time::Instant::now();
     let decoded = read_decoded(
         active.part.file.file(),
         active.part.stored,
         active.cursor,
         count,
-    )?;
+    );
+    active.read_time += started.elapsed();
+    let decoded = decoded.inspect_err(|error| active.failure = Some(error.kind()))?;
     active.digest.update(&decoded);
-    active.cursor += decoded.len() as u64;
     let bytes = match active.part.wire {
         Representation::Identity => decoded,
         Representation::Base64 => {
             let started = std::time::Instant::now();
-            let span = tracing::info_span!(
-                "asset.encode",
-                bytes = decoded.len(),
-                duration_us = tracing::field::Empty
-            );
-            let encoded = span.in_scope(|| base64::STANDARD.encode(&decoded).into_bytes());
-            span.record("duration_us", started.elapsed().as_micros() as u64);
+            let encoded = base64::STANDARD.encode(&decoded).into_bytes();
+            active.encode_time += started.elapsed();
             encoded
         }
     };
     Ok(Chunk {
         active,
+        decoded: count,
         bytes: Bytes::from(bytes),
     })
 }
@@ -383,25 +429,16 @@ pub fn read_decoded(
     match representation {
         Representation::Identity => file.read_exact_at(&mut bytes, offset)?,
         Representation::Base64 => {
-            let started = std::time::Instant::now();
-            let span = tracing::info_span!(
-                "asset.decode",
-                bytes = count,
-                duration_us = tracing::field::Empty
-            );
-            span.in_scope(|| {
-                let aligned = base64::read_offset(offset)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-                let reader = PositionalReader {
-                    file,
-                    offset: aligned.encoded,
-                };
-                let mut decoder = base64::DecoderReader::new(reader, &base64::STANDARD);
-                let mut skip = [0; 2];
-                decoder.read_exact(&mut skip[..usize::from(aligned.skip)])?;
-                decoder.read_exact(&mut bytes)
-            })?;
-            span.record("duration_us", started.elapsed().as_micros() as u64);
+            let aligned = base64::read_offset(offset)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let reader = PositionalReader {
+                file,
+                offset: aligned.encoded,
+            };
+            let mut decoder = base64::DecoderReader::new(reader, &base64::STANDARD);
+            let mut skip = [0; 2];
+            decoder.read_exact(&mut skip[..usize::from(aligned.skip)])?;
+            decoder.read_exact(&mut bytes)?;
         }
     }
     Ok(bytes)
@@ -1652,6 +1689,11 @@ mod tests {
                 id: None,
                 content_type: "text/plain".to_owned(),
             };
+            use tracing_subscriber::layer::SubscriberExt as _;
+            let capture = dekopon_test_support::CaptureLayer::workspace();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
             let (mut body, _) = StreamBody::new(vec![Part::Asset(part)]).unwrap();
             let (started, running) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -1680,6 +1722,12 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(1), directory.drain())
                 .await
                 .unwrap();
+            let events = capture.events_where("dekopon_http_host", &[]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].field("outcome"), Some("partial"));
+            assert_eq!(events[0].field("asset.decoded_bytes"), Some("0"));
+            assert_eq!(events[0].field("asset.wire_bytes"), Some("0"));
+            assert_eq!(events[0].field("asset.sha256"), None);
             directory
                 .allocate()
                 .await
@@ -1730,6 +1778,88 @@ mod tests {
                 .is_none()
         );
     }
+    #[tokio::test]
+    async fn upload_trace_counts_only_returned_frames_and_preserves_the_request_parent() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        for (frames, expected, outcome) in [
+            (1, 1, "complete"),
+            (10, 10, "complete"),
+            (1, 2, "failed"),
+            (1, 2, "partial"),
+        ] {
+            let capture = CaptureLayer::workspace();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::registry().with(capture.clone()),
+            );
+            let available = if outcome == "failed" {
+                frames
+            } else {
+                expected
+            };
+            let payload = vec![5; RAW_ENCODE_CHUNK * available];
+            let encoded = base64::STANDARD.encode(&payload);
+            let mut part = input_part(
+                root.path(),
+                encoded.as_bytes(),
+                (RAW_ENCODE_CHUNK * expected) as u64,
+            );
+            part.stored = Representation::Base64;
+            part.wire = Representation::Base64;
+            let (mut body, _) = tracing::info_span!("http.request")
+                .in_scope(|| StreamBody::new(vec![Part::Asset(part)]).unwrap());
+            for _ in 0..frames {
+                let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.into_data().unwrap().len(), CHUNK_BYTES);
+            }
+            if outcome == "failed" {
+                assert!(matches!(
+                    std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await,
+                    Some(Err(AssetIoError::Io {
+                        kind: io::ErrorKind::UnexpectedEof
+                    }))
+                ));
+            }
+            drop(body);
+            let events = capture.events_where("dekopon_http_host", &[]);
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert_eq!(event.parent(), Some("http.request"));
+            assert_eq!(event.field("message"), Some("http.asset.streamed"));
+            assert_eq!(event.field("outcome"), Some(outcome));
+            assert_eq!(event.field("asset.id"), Some("1"));
+            let decoded = (frames * RAW_ENCODE_CHUNK).to_string();
+            let encoded = (frames * CHUNK_BYTES).to_string();
+            assert_eq!(event.field("asset.decoded_bytes"), Some(decoded.as_str()));
+            assert_eq!(event.field("asset.stored_bytes"), Some(encoded.as_str()));
+            assert_eq!(event.field("asset.wire_bytes"), Some(encoded.as_str()));
+            assert_eq!(
+                event.field("asset.chunk_limit"),
+                Some(RAW_ENCODE_CHUNK.to_string().as_str())
+            );
+            for field in ["asset.read_us", "asset.encode_us"] {
+                event.field(field).unwrap().parse::<u64>().unwrap();
+            }
+            if outcome == "failed" {
+                assert_eq!(event.field("error.kind"), Some("UnexpectedEof"));
+                assert_eq!(event.field("error.offset"), Some(decoded.as_str()));
+            }
+            let digest = (outcome == "complete").then(|| {
+                Sha256::digest(&payload)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            });
+            assert_eq!(event.field("asset.sha256"), digest.as_deref());
+            assert_eq!(capture.spans().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn encoded_chunk_edge_is_one_frame_and_one_more_byte_requires_a_second() {
         for count in [RAW_ENCODE_CHUNK, RAW_ENCODE_CHUNK + 1] {

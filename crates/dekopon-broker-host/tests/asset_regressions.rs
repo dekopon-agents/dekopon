@@ -148,13 +148,20 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             ));
             assert_eq!(stdout.json(), json!({"caught":true}));
         }
-        assert!(capture.events().iter().any(|(fields, _)| {
-            fields.contains(&format!("asset.write.guest_bytes={bytes}"))
-                && fields.contains(&format!(
-                    "asset.write.copied_bytes={}",
-                    if bytes == 65536 { bytes } else { 0 }
-                ))
-        }));
+        let summaries = capture.events_where(
+            "dekopon_broker_host::asset",
+            &[("asset.write.guest_bytes", &bytes.to_string())],
+        );
+        assert_eq!(summaries.len(), 1);
+        let summary = &summaries[0];
+        let copied = if bytes == 65536 { "65536" } else { "0" };
+        assert_eq!(summary.field("asset.write.copied_bytes"), Some(copied));
+        assert_eq!(summary.field("asset.stored_bytes"), Some(copied));
+        if bytes > 65536 {
+            assert_eq!(summary.field("outcome"), Some("failed"));
+            assert_eq!(summary.field("error.offset"), Some("0"));
+            assert_eq!(summary.field("asset.sha256"), None);
+        }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         directory
             .allocate()
@@ -177,26 +184,8 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             STANDARD.encode(payload).into_bytes(),
         ),
     ] {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), &bytes).unwrap();
         let (piped, stdout) = fixture::piped_stdout();
-        let inputs = AssetInputs {
-            rows: vec![AssetRow {
-                id,
-                content_type: "text/plain".to_owned(),
-                encoding,
-                bytes: Some(bytes.len() as u64),
-                origin: "chat".to_owned(),
-                sent: false,
-                derived: None,
-            }],
-            descriptors: vec![std::fs::File::open(file.path()).unwrap().into()],
-            sends_remaining: 0,
-            streams: piped.streams,
-            cancel: None,
-            upcalls: None,
-            hold: None,
-        };
+        let inputs = with_asset(piped, id, encoding, &bytes);
         let _result = registry
             .invoke(
                 authorized(
@@ -223,6 +212,13 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             .count();
         assert_eq!(hashes, 1);
     }
+    streamed_asset_trace(&registry, &capture).await;
+    assert!(
+        !capture
+            .spans()
+            .iter()
+            .any(|(name, _)| matches!(*name, "asset.decode" | "asset.encode"))
+    );
     assert!(
         !capture
             .events_text()
@@ -279,4 +275,74 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         server.join();
     }
+}
+
+fn with_asset(
+    mut inputs: AssetInputs,
+    id: u64,
+    encoding: AssetEncoding,
+    bytes: &[u8],
+) -> AssetInputs {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    inputs.rows.push(AssetRow {
+        id,
+        content_type: "text/plain".to_owned(),
+        encoding,
+        bytes: Some(bytes.len() as u64),
+        origin: "chat".to_owned(),
+        sent: false,
+        derived: None,
+    });
+    inputs
+        .descriptors
+        .push(std::fs::File::open(file.path()).unwrap().into());
+    inputs
+}
+
+async fn streamed_asset_trace(registry: &BrokerProviderRegistry, capture: &CaptureLayer) {
+    let server = LoopbackServer::once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let mut constraints = http_constraints(server.authority().to_owned(), "POST");
+    constraints.asset = Some(AssetConstraints {
+        attach: true,
+        ..Default::default()
+    });
+    let uri = format!("{}/upload?part=1", server.url());
+    let payload = vec![5; 100_000];
+    let (piped, stdout) = fixture::piped_stdout();
+    let output = registry
+        .invoke(
+            authorized(
+                "http-probe.fetch".parse().unwrap(),
+                json!({"assetMode":"stream", "references":["chat-asset:43"], "uri":uri}),
+                constraints,
+            ),
+            None,
+            with_asset(piped, 43, AssetEncoding::Identity, &payload),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stdout.json(), json!({"status":200}));
+    assert_eq!(output.assets.attached[0].bytes, 2);
+    let request = server.request_text();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /upload?part=1 HTTP/1.1\r\n"));
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("host: {}", server.authority()))
+    );
+    assert!(!head.to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(body, STANDARD.encode(&payload));
+    assert!(server.recorded().is_empty());
+    server.join();
+    let uploads = capture.events_where("dekopon_http_host", &[("message", "http.asset.streamed")]);
+    assert_eq!(uploads.len(), 1);
+    let upload = &uploads[0];
+    assert_eq!(upload.parent(), Some("http.request"));
+    assert_eq!(upload.field("asset.id"), Some("43"));
+    assert_eq!(upload.field("asset.stored_bytes"), Some("100000"));
+    assert_eq!(upload.field("asset.wire_bytes"), Some("133336"));
+    assert_eq!(upload.field("outcome"), Some("complete"));
 }
