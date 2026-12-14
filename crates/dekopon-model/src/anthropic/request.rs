@@ -173,20 +173,17 @@ pub(super) async fn encode(
         }
         body.raw(b"]");
     }
-    let system: Vec<_> = request
-        .messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            if let ModelMessage::System { content } = message
-                && !content.trim().is_empty()
-            {
-                Some((index, content))
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut remaining = request.messages.iter().enumerate().peekable();
+    let mut system = Vec::new();
+    let prefix = request.options.stable_prefix().unwrap_or(usize::MAX);
+    while let Some(&(index, ModelMessage::System { content })) = remaining.peek()
+        && index < prefix
+    {
+        if !content.trim().is_empty() {
+            system.push((index, content));
+        }
+        remaining.next();
+    }
     if !system.is_empty() {
         let stable = request.options.stable_system().unwrap_or(usize::MAX);
         let anchor = system.iter().rposition(|(index, _)| *index < stable);
@@ -210,15 +207,15 @@ pub(super) async fn encode(
         .stable_prefix()
         .and_then(|end| newest(request.messages, end));
     let last = newest(request.messages, usize::MAX);
-    for (index, message) in request.messages.iter().enumerate() {
+    for (index, message) in remaining {
         let cache = if Some(index) == stable || Some(index) == last {
             CACHE
         } else {
             b""
         };
         match message {
-            ModelMessage::System { .. } => continue,
-            ModelMessage::User {
+            ModelMessage::System { content: text }
+            | ModelMessage::User {
                 content: MessageContent::Text(text),
             } => messages.text(Role::User, text, cache),
             ModelMessage::User {

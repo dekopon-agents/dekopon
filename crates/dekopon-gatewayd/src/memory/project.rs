@@ -274,16 +274,26 @@ fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     })
 }
 
-fn replays_instructions(model: &ModelKey) -> bool {
-    model.is_for(Backend::OpenRouter, model.upstream())
-}
-
-fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, JournalError> {
-    let offset = head
-        .body_at
-        .checked_add(span.rel_offset)
-        .ok_or(JournalError::Corrupt)?;
-    whole(file, offset, span.len).map(ModelMessage::system)
+fn instruction(
+    file: &Arc<File>,
+    head: &Head,
+    span: &Span,
+    model: &ModelKey,
+) -> Result<Option<ModelMessage>, JournalError> {
+    if model.is_for(Backend::Anthropic, model.upstream()) {
+        let text = slice(file, head, span.rel_offset, span.len)?;
+        Ok(Some(ModelMessage::Journal {
+            message: ReplayMessage::User(vec![text]),
+        }))
+    } else if model.is_for(Backend::OpenRouter, model.upstream()) {
+        let offset = head
+            .body_at
+            .checked_add(span.rel_offset)
+            .ok_or(JournalError::Corrupt)?;
+        Ok(Some(ModelMessage::system(whole(file, offset, span.len)?)))
+    } else {
+        Ok(None)
+    }
 }
 
 fn whole(file: &File, offset: u64, len: u64) -> Result<String, JournalError> {
@@ -323,9 +333,9 @@ fn native(file: &Arc<File>, head: &Head, model: &ModelKey) -> Result<Native, Jou
         match &first.field {
             Field::Instruction { .. } => {
                 step.flush(&mut out, model);
-                if replays_instructions(model) {
+                if let Some(message) = instruction(file, head, first, model)? {
                     bytes = bytes.saturating_add(first.len);
-                    out.push(instruction(file, head, first)?);
+                    out.push(message);
                 }
             }
             Field::Step => step.flush(&mut out, model),

@@ -224,6 +224,60 @@ async fn tool_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn anthropic_keeps_the_cached_prefix_when_the_journal_notice_changes() {
+    const TURNS: usize = 7;
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::serving(&reply(), TURNS);
+    let (broker, _) = stub_broker(directory.path(), listings(TURNS, &["cli-probe.upper"])).await;
+    let mut window = recall_window(RecallSource::Journal);
+    window.limits.max_turns = 2;
+    let route = persistent_route(serde_json::from_value(config()).unwrap(), window);
+    let models = Models::new(&route.model, &server, |_| Some("fixture-anthropic".into()));
+    let runner = journaled_runner(broker, models, journal.path());
+    let driver = Arc::new(RecordingDriver::default());
+    for turn in 1..=TURNS {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(&format!("question {turn}")),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["Tool finished."; TURNS]);
+    let requests = server.recorded();
+    server.join();
+    assert_eq!(requests.len(), TURNS);
+    let [mut previous, next] = [TURNS - 2, TURNS - 1].map(|index| {
+        let request = std::str::from_utf8(&requests[index]).unwrap();
+        serde_json::from_str::<Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    });
+    assert_eq!(previous["tools"], next["tools"]);
+    assert_eq!(previous["system"], next["system"]);
+    let previous = previous["messages"].as_array_mut().unwrap();
+    let next = next["messages"].as_array().unwrap();
+    fn notice(messages: &[Value]) -> &str {
+        let current = messages.last().unwrap();
+        assert_eq!(current["role"], "user");
+        let blocks = current["content"].as_array().unwrap();
+        assert_eq!(blocks.last().unwrap()["cache_control"]["type"], "ephemeral");
+        let text = blocks[0]["text"].as_str().unwrap();
+        assert!(text.contains("Turns before record"));
+        text
+    }
+    assert_ne!(notice(previous), notice(next));
+    let (_, history) = previous.split_last_mut().unwrap();
+    assert!(!history.is_empty());
+    for message in history {
+        for block in message["content"].as_array_mut().unwrap() {
+            block.as_object_mut().unwrap().remove("cache_control");
+        }
+    }
+    assert_eq!(previous, &next[..previous.len()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn anthropic_low_credit_continues_the_same_turn_on_the_next_model() {
     let first = LoopbackServer::once(&failover::response(
         400,
