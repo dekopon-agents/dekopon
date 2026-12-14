@@ -24,7 +24,8 @@ use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, ChatMemorySurface, ClientError, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationRequest, SessionSurface, Upcall, UpcallExit, UpcallStreams,
+    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
+    UpcallStreams,
 };
 #[cfg(unix)]
 use dekopon_core::{CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -359,7 +360,7 @@ pub struct BrokerLeg {
     attestation: Option<Attestation>,
     chat_memory: Option<ChatMemorySurface>,
     continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
-    principal: Option<PrincipalId>,
+    participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
@@ -397,7 +398,7 @@ impl BrokerLeg {
             command_word_help,
             chat_memory,
             continuity_policy,
-            principal,
+            participant,
             space,
         } = surface;
         let reuse = available
@@ -417,7 +418,7 @@ impl BrokerLeg {
             attestation,
             chat_memory,
             continuity_policy,
-            principal,
+            participant,
             space,
             cancel: CancelSignal::never(),
             script_tree: parking_lot::Mutex::new(None),
@@ -550,8 +551,8 @@ impl BrokerLeg {
     }
 
     #[must_use]
-    pub fn principal(&self) -> Option<&PrincipalId> {
-        self.principal.as_ref()
+    pub fn participant(&self) -> Option<&SessionParticipant> {
+        self.participant.as_ref()
     }
 
     #[must_use]
@@ -978,7 +979,7 @@ impl BrokerLeg {
                 invocation,
                 tree,
                 claim: self.attestation.as_ref(),
-                principal: self.principal.as_ref(),
+                principal: self.participant().map(|speaker| &speaker.principal),
                 gate: self.client.send_gate(),
             })
         })
@@ -2690,7 +2691,7 @@ mod tests {
                 attestation,
                 chat_memory: None,
                 continuity_policy: Default::default(),
-                principal: None,
+                participant: None,
                 space: None,
                 cancel: CancelSignal::never(),
                 script_tree: parking_lot::Mutex::new(None),

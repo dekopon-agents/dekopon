@@ -55,12 +55,12 @@ pub(super) async fn record_refusal(
     route: &BoundRoute,
     key: &ConversationKey,
     message: &InboundMessage,
-    principal: Option<&PrincipalId>,
+    participant: Option<&SessionParticipant>,
 ) {
     let room = Room {
         key,
         message,
-        principal,
+        participant,
     };
     record_message(runner, route, room, &Previews::default(), None).await;
 }
@@ -69,7 +69,7 @@ pub(super) async fn record_refusal(
 pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
-    pub(super) principal: Option<&'a PrincipalId>,
+    pub(super) participant: Option<&'a SessionParticipant>,
 }
 
 #[derive(Default)]
@@ -98,6 +98,10 @@ impl Previews {
 
     pub(super) fn sent(&mut self) {
         self.sent.extend(self.staged.drain(..));
+    }
+
+    pub(super) fn any_sent(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     fn keep(&self, id: &str, mut text: String, cap: usize) -> Kept {
@@ -141,7 +145,6 @@ impl Previews {
             }
             true
         });
-        retain_completed_work(captured);
     }
 }
 
@@ -153,7 +156,7 @@ pub(super) async fn keep_reply(
     previews: &Previews,
     reply: Option<&str>,
 ) {
-    if opens_private_room(route, room.message, deferred) && room.principal.is_some() {
+    if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
         record_message(runner, route, room, previews, reply).await;
         return;
@@ -172,7 +175,7 @@ pub(super) async fn keep_reply(
                 .push(Item::Assistant(Kept::new(reply, capture_cap(route))));
         }
         Some(_) => {}
-        None if enabled(route, room.message) && room.principal.is_some() => {
+        None if enabled(route, room.message) && room.participant.is_some() => {
             // The drain resets a corrupt journal; resetting it later would delete this record.
             if let (Some(corrupt), Some(journal)) =
                 (deferred.corrupt.take(), runner.journal.clone())
@@ -208,33 +211,34 @@ async fn record_message(
     let Room {
         key,
         message,
-        principal,
+        participant,
     } = room;
-    let (Some(journal), Some(window), Some(source), Some(model)) = (
+    let (Some(journal), Some(window), Some(source)) = (
         runner.journal.clone(),
         route.memory.window(),
         source(message),
-        route_model_key(route),
     ) else {
         return;
     };
-    let text = match principal {
-        Some(principal) => {
+    let text = match participant {
+        Some(participant) => {
             let Some(authored) = message.slack_authored() else {
                 return;
             };
-            attributed_prompt(Some(principal), authored)
+            attributed_prompt(Some(participant), authored)
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
+    let model = route_model_key(route);
     let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     let result = offload(move || {
         let at = SystemTime::now();
+        let audience = Audience::SlackRoom(GrantDigest::of(&[]));
         let prior = journal
-            .recall(&stem, &Audience::SlackRoom, window, at)
+            .recall(&stem, &audience, window, at)
             .map_err(|err| err.label())?;
         if prior.contains_message(&source) {
             return Ok(());

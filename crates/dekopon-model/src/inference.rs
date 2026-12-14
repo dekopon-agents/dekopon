@@ -23,6 +23,13 @@ pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
+    pub report: &'a (dyn Fn(AttemptOutcome, Option<Duration>) + Sync),
+}
+
+pub enum AttemptOutcome {
+    Succeeded(Option<ModelUsage>),
+    Cancelled(Option<ModelUsage>),
+    Failed(Option<ModelUsage>),
 }
 
 impl CallBudget<'_> {
@@ -34,12 +41,15 @@ impl CallBudget<'_> {
 }
 
 pub(crate) fn settle(
+    budget: &CallBudget<'_>,
     admission: Admission,
+    retry_wait: Option<Duration>,
     result: &Result<AssistantTurn, InferenceError>,
     partial_usage: Option<ModelUsage>,
 ) {
     match result {
         Ok(turn) => {
+            (budget.report)(AttemptOutcome::Succeeded(turn.usage), retry_wait);
             if let Some(usage) = turn.usage {
                 admission.observe_usage(usage);
             }
@@ -61,6 +71,12 @@ pub(crate) fn settle(
                 | InferenceError::Protocol(_)
                 | InferenceError::Provider(_) => Outcome::Failed,
             };
+            let attempt = if outcome == Outcome::Cancelled {
+                AttemptOutcome::Cancelled(partial_usage)
+            } else {
+                AttemptOutcome::Failed(partial_usage)
+            };
+            (budget.report)(attempt, retry_wait);
             admission.settle_with_kind(outcome, error.kind().as_str());
         }
     }
@@ -102,6 +118,7 @@ pub(crate) struct Attempt {
 }
 
 struct Retry {
+    waited: Duration,
     deadline: Instant,
     cause: InferenceError,
 }
@@ -114,7 +131,8 @@ impl InferenceError {
         match self {
             Self::DeadlineExceeded => true,
             Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
-                if context.status == Some(402) =>
+                if context.status == Some(402)
+                    || context.billing == crate::error::Billing::OutOfCredit =>
             {
                 self.kind() != InferenceErrorKind::Declined
             }
@@ -175,7 +193,10 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         }
         InferenceError::Protocol(ProtocolFailure::RetryAfter { delay, .. }) => Some(*delay),
         InferenceError::Protocol(
-            ProtocolFailure::OpenRouter(_)
+            ProtocolFailure::Anthropic(_)
+            | ProtocolFailure::Bedrock(_)
+            | ProtocolFailure::EventStream(_)
+            | ProtocolFailure::OpenRouter(_)
             | ProtocolFailure::Decode(_)
             | ProtocolFailure::BufferedTooLarge
             | ProtocolFailure::NoChoices
@@ -204,6 +225,8 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
 }
 
 pub enum ModelClient {
+    Anthropic(crate::anthropic::AnthropicClient),
+    Bedrock(crate::bedrock::BedrockClient),
     Codex(CodexClient),
     OpenAiCompatible(OpenAiClient),
     OpenRouter(crate::openrouter::OpenRouterClient),
@@ -213,12 +236,17 @@ impl ModelClient {
     pub async fn drain_credentials(&self) {
         match self {
             Self::Codex(client) => client.drain_credentials().await,
-            Self::OpenAiCompatible(_) | Self::OpenRouter(_) => {}
+            Self::Anthropic(_)
+            | Self::Bedrock(_)
+            | Self::OpenAiCompatible(_)
+            | Self::OpenRouter(_) => {}
         }
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
         match self {
+            Self::Anthropic(client) => client.model_key(),
+            Self::Bedrock(client) => client.model_key(),
             Self::Codex(client) => client.model_key(),
             Self::OpenRouter(client) => client.model_key(),
             Self::OpenAiCompatible(client) => client.model_key(),
@@ -266,6 +294,16 @@ impl ModelClient {
             };
             let request = GenerateRequest { ..request };
             let attempt = match self {
+                Self::Anthropic(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
+                Self::Bedrock(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
                 Self::Codex(client) => {
                     client
                         .attempt(request, &mut forward, &attempt_control)
@@ -282,8 +320,14 @@ impl ModelClient {
                         .await
                 }
             };
-            if let Some(admission) = admission {
-                settle(admission, &attempt.result, attempt.usage);
+            if let (Some(budget), Some(admission)) = (&budget, admission) {
+                settle(
+                    budget,
+                    admission,
+                    retry.as_ref().map(|retry| retry.waited),
+                    &attempt.result,
+                    attempt.usage,
+                );
             }
             let mut error = match attempt.result {
                 Ok(turn) => return Ok(turn),
@@ -321,11 +365,13 @@ impl ModelClient {
             if observe(TurnEvent::Retrying { deadline }).is_break() {
                 return Err(InferenceError::Cancelled);
             }
+            let waiting = Instant::now();
             control.run(sleep_until(wake.min(deadline))).await?;
             if Instant::now() >= deadline {
                 return Err(error);
             }
             retry = Some(Retry {
+                waited: waiting.elapsed(),
                 deadline,
                 cause: error,
             });

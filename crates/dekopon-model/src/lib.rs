@@ -8,8 +8,10 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
+pub mod anthropic;
 pub mod asset;
 
+pub mod bedrock;
 pub mod blocking;
 pub mod body;
 pub mod chatgpt;

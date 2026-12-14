@@ -143,7 +143,7 @@ pub(crate) fn resolve(
                     subject: subject.clone(),
                     position,
                 }),
-                Some(ModelConfig::OpenaiCompatible { .. }) => {
+                Some(ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. }) => {
                     problems.push(ProxyProblem::UnservableModel {
                         subject: subject.clone(),
                         model: name.clone(),
@@ -206,7 +206,13 @@ pub(crate) fn grants(
                         });
                         continue;
                     }
-                    (Some((name, ModelConfig::OpenaiCompatible { .. })), None) => {
+                    (
+                        Some((
+                            name,
+                            ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. },
+                        )),
+                        None,
+                    ) => {
                         problems.push(ProxyProblem::UnservableModel {
                             subject: subject.clone(),
                             model: name.to_owned(),
@@ -356,13 +362,16 @@ fn build_with(
                         source: Box::new(source),
                     })?,
             },
-            ModelConfig::OpenaiCompatible { .. } => continue,
+            ModelConfig::Bedrock { .. } | ModelConfig::OpenaiCompatible { .. } => continue,
         };
         upstreams.push(ProxyModel {
             name: model.name().to_owned(),
-            wire_model: wire_model(model).to_owned(),
+            wire_model: model.vendor_model().to_owned(),
             backend: model.backend(),
-            reserve: model.output_reserve(),
+            reserve: match upstream {
+                Upstream::Anthropic { .. } => dekopon_model_token_governor::DEFAULT_OUTPUT_RESERVE,
+                Upstream::OpenRouter { .. } | Upstream::Codex { .. } => model.output_reserve(),
+            },
             upstream,
         });
     }
@@ -406,15 +415,6 @@ pub(crate) async fn listen(
         "gateway.proxy.listening"
     );
     Ok(address)
-}
-
-fn wire_model(model: &ModelConfig) -> &str {
-    match model {
-        ModelConfig::OpenaiCompatible { model, .. }
-        | ModelConfig::Openrouter { model, .. }
-        | ModelConfig::ChatgptSubscription { model, .. }
-        | ModelConfig::Anthropic { model, .. } => model,
-    }
 }
 
 #[cfg(test)]
@@ -560,17 +560,15 @@ pub(crate) mod tests {
         let document = document(
             pki.directory.path(),
             "  maxConnections: 0\n  guests:\n    'dekopon:ghost-vm': {agent: ghost, models: [nope, local]}\n",
-        )
-        .replace("agent: gylmar}", "agent: gylmar, model: claude-opus}");
+        );
         let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
             panic!("the proxy block is refused");
         };
-        let expected: [fn(&ConfigProblem) -> bool; 6] = [
+        let expected: [fn(&ConfigProblem) -> bool; 5] = [
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnknownAgent { subject }) if subject == "dekopon:ghost-vm"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnknownModel { subject, position: 0 }) if subject == "dekopon:ghost-vm"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::UnservableModel { subject, model }) if subject == "dekopon:ghost-vm" && model == "local"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::Tls(_))),
-            |problem| matches!(problem, ConfigProblem::ProxyOnlyRouteModel { model } if model == "claude-opus"),
             |problem| matches!(problem, ConfigProblem::Proxy(ProxyProblem::NoConnections)),
         ];
         for expected in expected {
