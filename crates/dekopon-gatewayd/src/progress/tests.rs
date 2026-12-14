@@ -87,6 +87,7 @@ struct Recorder {
     stall_progress: AtomicU32,
     stall_finalize: AtomicU32,
     stall_status: AtomicU32,
+    stall_reaction: AtomicU32,
     stall_reply: AtomicU32,
     slow_post: AtomicU32,
     post_attempts: AtomicU32,
@@ -246,6 +247,7 @@ impl StatusText for Surfaces {
 impl InboundReaction for Surfaces {
     async fn set(&self, _target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
         self.recorder.push(Call::Reaction(present));
+        self.recorder.stalled(&self.recorder.stall_reaction).await;
         Ok(())
     }
 }
@@ -1509,6 +1511,63 @@ async fn a_one_turn_answer_posts_no_progress_message() {
             .contains(&Call::Reply("done".to_owned())),
         "with no surface to finalize, the answer is a plain reply: {:?}",
         harness.recorder.calls()
+    );
+}
+
+async fn pending_reaction() -> Harness {
+    let harness = start(
+        Offers {
+            status: false,
+            ..Offers::default()
+        },
+        ProgressDetail::Plain,
+        additive(liveness(false)),
+    );
+    harness.recorder.stall_reaction.store(1, Ordering::Relaxed);
+    harness.sink.emit(started());
+    settle().await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [Call::Reaction(true), Call::Typing]
+    );
+    harness
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_reaction_does_not_hold_up_a_stop() {
+    let mut harness = pending_reaction().await;
+    assert!(harness.cancellation.cancel(CancelSource::Operator));
+    settle().await;
+    assert_eq!(
+        harness.recorder.writes(),
+        [Call::Reply(STOPPED_REPLY.to_owned())]
+    );
+    advance(CALL_DEADLINE).await;
+    assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
+    assert_eq!(
+        harness.recorder.calls().last(),
+        Some(&Call::Reaction(false))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_reaction_does_not_hold_up_typing_or_the_answer() {
+    let mut harness = pending_reaction().await;
+    let delivery = harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")));
+    tokio::pin!(delivery);
+    tokio::select! {
+        biased;
+        result = &mut delivery => panic!("cleanup overtook the pending reaction: {result:?}"),
+        () = settle() => {}
+    }
+    assert_eq!(harness.recorder.writes(), [Call::Reply("done".to_owned())]);
+    advance(CALL_DEADLINE).await;
+    assert!(delivery.await.accepted());
+    assert_eq!(
+        harness.recorder.calls().last(),
+        Some(&Call::Reaction(false))
     );
 }
 
