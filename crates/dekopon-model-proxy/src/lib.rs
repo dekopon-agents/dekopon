@@ -59,7 +59,7 @@ const RETURNED_HEADERS: [&str; 5] = [
     "retry-after",
 ];
 
-pub const ANTHROPIC_ENDPOINT: &str = "https://api.anthropic.com";
+pub use dekopon_model::anthropic::ENDPOINT as ANTHROPIC_ENDPOINT;
 pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api";
 pub const CODEX_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex";
 

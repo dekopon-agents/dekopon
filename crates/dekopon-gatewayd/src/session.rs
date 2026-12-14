@@ -141,25 +141,6 @@ pub(crate) trait ModelFactory: Send + Sync {
 
 type BoundClients = HashMap<usize, (std::sync::Weak<ModelConfig>, Arc<ModelClient>)>;
 
-fn blocking_model(
-    model: &ModelConfig,
-    client: Arc<ModelClient>,
-    runtime: tokio::runtime::Handle,
-    cancel: tokio::sync::watch::Receiver<bool>,
-) -> Result<SharedModel, SessionError> {
-    let timeout_ms = model
-        .timeout_ms()
-        .ok_or_else(|| SessionError::ProxyOnlyModel {
-            model: model.name().to_owned(),
-        })?;
-    Ok(Arc::new(BlockingModel::new(
-        client,
-        runtime,
-        cancel,
-        Duration::from_millis(timeout_ms),
-    )))
-}
-
 #[derive(Default)]
 pub(crate) struct ConfiguredModels {
     bound_clients: Mutex<BoundClients>,
@@ -371,9 +352,23 @@ impl ConfiguredModels {
                         .with_name(name),
                 )))
             }
-            ModelConfig::Anthropic { name, .. } => Err(SessionError::ProxyOnlyModel {
-                model: name.clone(),
-            }),
+            ModelConfig::Anthropic {
+                name,
+                model: id,
+                api_key_env,
+                ..
+            } => {
+                let token = model_credential(name, api_key_env, resolve(api_key_env))?;
+                Ok(Arc::new(ModelClient::Anthropic(
+                    dekopon_model::anthropic::AnthropicClient::new(
+                        name,
+                        id,
+                        token,
+                        Duration::from_millis(model.timeout_ms()),
+                        ca_bundles,
+                    )?,
+                )))
+            }
         }
     }
 }
@@ -416,7 +411,12 @@ impl ModelFactory for ConfiguredModels {
                 )
             }
         };
-        blocking_model(model, client, runtime, cancel)
+        Ok(Arc::new(BlockingModel::new(
+            client,
+            runtime,
+            cancel,
+            Duration::from_millis(model.timeout_ms()),
+        )))
     }
 
     fn retire(&self) {
@@ -3333,11 +3333,14 @@ async fn session_turn(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let images_supported = route
-        .models()
-        .iter()
-        .skip(start)
-        .all(|model| model.accepts_images());
+    let mut remaining_models = route.models().iter().skip(start);
+    let images_supported = remaining_models.clone().all(|model| model.accepts_images());
+    let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
+        ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
+        ModelConfig::ChatgptSubscription { .. }
+        | ModelConfig::OpenaiCompatible { .. }
+        | ModelConfig::Openrouter { .. } => false,
+    });
     *publication = room
         .is_none()
         .then(|| runner.assets.publication(&asset_access))
@@ -3928,7 +3931,14 @@ async fn session_turn(
                                 }
                             },
                         },
-                    ) {
+                    )
+                    .and_then(|projected| {
+                        if needs_tool_objects {
+                            projected.decode_tool_inputs()
+                        } else {
+                            Ok(projected)
+                        }
+                    }) {
                         Ok(projected) => {
                             if let Some(root) = &reply_to {
                                 remembers_root = projected.remembers_root(snapshot, root);
@@ -4330,7 +4340,7 @@ async fn session_turn(
                     original: vec![dekopon_agent::memory::Item::User(
                         dekopon_agent::memory::Kept::new(&request?, cap),
                     )],
-                    model: route_model_key(route)?,
+                    model: route_model_key(route),
                 })
             })
             .map(|captured| stopped_record(captured, stop_reply.as_deref(), cap))
@@ -4582,7 +4592,6 @@ async fn session_turn(
                 | SessionError::BrokerLeg(_)
                 | SessionError::TransportId(_)
                 | SessionError::ModelCredential(_)
-                | SessionError::ProxyOnlyModel { .. }
                 | SessionError::Prompt(
                     PromptError::Cancelled
                     | PromptError::ZeroSteps
@@ -4992,16 +5001,16 @@ fn retain_completed_work(
     captured.original = original;
 }
 
-fn route_model_key(route: &BoundRoute) -> Option<dekopon_model::model::ModelKey> {
+fn route_model_key(route: &BoundRoute) -> dekopon_model::model::ModelKey {
     use dekopon_model::model::{Backend, ModelKey};
     let backend = match route.model.as_ref() {
         ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
         ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
         ModelConfig::Bedrock { .. } => Backend::Bedrock,
         ModelConfig::Openrouter { .. } => Backend::OpenRouter,
-        ModelConfig::Anthropic { .. } => return None, // proxy-only models cannot serve a chat route
+        ModelConfig::Anthropic { .. } => Backend::Anthropic,
     };
-    Some(ModelKey::new(backend, route.model.vendor_model()))
+    ModelKey::new(backend, route.model.vendor_model())
 }
 
 const fn seals(by: CancelSource) -> bool {
@@ -5557,8 +5566,6 @@ pub enum SessionError {
     ModelCredential(#[from] ModelCredentialError),
     #[error(transparent)]
     Prompt(#[from] PromptError),
-    #[error("model {model:?} is served only through the guest model proxy")]
-    ProxyOnlyModel { model: String },
 }
 
 impl SessionError {
@@ -5569,7 +5576,6 @@ impl SessionError {
             Self::TransportId(_) => "transport-id",
             Self::Model(error) | Self::Prompt(PromptError::Model(error)) => error.kind().as_str(),
             Self::ModelCredential(_) => "model-credential",
-            Self::ProxyOnlyModel { .. } => "proxy-only-model",
             Self::Prompt(error) => error.telemetry_kind(),
         }
     }
@@ -5644,7 +5650,8 @@ mod model_factory_tests {
                 ModelClient::OpenRouter(client) => {
                     ModelClient::OpenRouter(client.with_loopback_endpoint(&endpoint).unwrap())
                 }
-                client @ (ModelClient::Bedrock(_)
+                client @ (ModelClient::Anthropic(_)
+                | ModelClient::Bedrock(_)
                 | ModelClient::OpenAiCompatible(_)
                 | ModelClient::Codex(_)) => client,
             };

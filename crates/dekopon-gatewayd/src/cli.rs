@@ -61,8 +61,7 @@ pub struct CheckArgs {
     /// Agent catalog file or directory to check instead of the configured catalogPath.
     #[arg(long, value_name = "PATH")]
     pub catalog: Option<PathBuf>,
-    /// Send one short completion to the vendor of each changed API-key model, reading its
-    /// credential variable; subscription and proxy-only models are reported as not probed.
+    /// Send one short completion for each changed OpenRouter model using its credential variable.
     #[arg(long)]
     pub probe: bool,
     /// Live configuration file or directory; a model is changed when its name is absent there or

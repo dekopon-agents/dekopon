@@ -12,7 +12,6 @@ use crate::{
     stream::{ModelText, TurnEvent},
 };
 use dekopon_core::Redacted;
-use dekopon_core::offload;
 use dekopon_model_token_governor::ModelUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -549,29 +548,15 @@ impl<'a> WireMessage<'a> {
             for part in parts {
                 let bytes = match part {
                     ContentPart::Image { data, .. } | ContentPart::File { data, .. } => {
-                        let reference = data.clone();
-                        let span = tracing::Span::current();
-                        match offload(move || span.in_scope(|| reference.read()))
-                            .await
-                            .map_err(|source| {
-                                TransportFailure::Blocking(dekopon_core::TaskOutcome::from(source))
-                            })? {
-                            Ok(bytes) => {
-                                data.record_preparation(crate::asset::Preparation::Original);
-                                Some(bytes)
-                            }
-                            Err(
-                                crate::asset::BlobError::Reclaimed
-                                | crate::asset::BlobError::Unauthorized,
-                            ) => {
-                                data.record_preparation(crate::asset::Preparation::ReleaseNotice);
+                        match data.prepare().await? {
+                            crate::asset::Prepared::Original(bytes) => Some(bytes),
+                            crate::asset::Prepared::ReleaseNotice(text) => {
                                 wire.push(WirePart::Text {
-                                    text: data.release_notice().into(),
+                                    text: text.into(),
                                     cache_control: None,
                                 });
                                 continue;
                             }
-                            Err(error) => return Err(error.into()),
                         }
                     }
                     ContentPart::Text(_) => None,

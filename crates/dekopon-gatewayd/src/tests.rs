@@ -1224,7 +1224,7 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
 }
 
 #[tokio::test]
-async fn summaries_refuse_unknown_and_proxy_only_models_and_parts_past_a_rung() {
+async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
@@ -1244,20 +1244,10 @@ async fn summaries_refuse_unknown_and_proxy_only_models_and_parts_past_a_rung() 
         .as_array_mut()
         .expect("models fixture")
         .push(json!({
-            "name": "proxy-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
+            "name": "direct-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
             "apiKeyEnv": "ANTHROPIC_API_KEY"
         }));
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("proxy-claude");
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("proxy-only model");
-    assert!(reports(
-        &error,
-        |problem| matches!(problem, ConfigProblem::MemoryPolicy {
-        problem: crate::config::memory::PolicyProblem::ProxyOnlyModel(model), ..
-    } if model == "proxy-claude")
-    ));
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("local-qwen");
+    input["routes"][0]["memory"]["summaries"]["model"] = json!("direct-claude");
     assert!(
         load(directory.path(), &input).await.is_ok(),
         "known direct model resolves"
@@ -19961,6 +19951,7 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
     }
 }
 
+mod anthropic;
 #[path = "tests/attribution.rs"]
 mod attribution;
 mod bedrock;
