@@ -2,14 +2,6 @@ name: Homebrew tap
 
 # A published release ends by pointing dekopon-agents/homebrew-tap at it.
 #
-# `release.yml` calls this workflow with `needs: github-release` rather than this workflow
-# triggering on `release: published`. That event cannot fire in this repository: the release is
-# created by `softprops/action-gh-release` authenticated with `GITHUB_TOKEN`, and GitHub does not
-# start workflow runs from events raised by its own token. At v0.4.0 the release was published,
-# `release.yml` went green, and this workflow produced no run at all — not skipped, never created.
-# A `needs` edge states the ordering instead of inferring it from event plumbing, and it still
-# cannot race the release the formula has to describe: every asset is attached before this starts.
-#
 # It remains a separate workflow file rather than steps inside the release job because re-running
 # only the tap update costs nothing, while re-running `release.yml` repeats the whole build matrix.
 # The `needs` edge does change one thing: the release object already exists when this runs, so a

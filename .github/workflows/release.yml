@@ -76,7 +76,7 @@ jobs:
             --changelog CHANGELOG.md \
             --tag "$RELEASE_TAG"
 
-  artifacts:
+  linux-artifacts:
     name: build ${{ matrix.target }}
     if: github.event_name == 'push'
     needs: validate
@@ -92,9 +92,7 @@ jobs:
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-15
-    steps:
+    steps: &build-stock-archive
       - name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,6 +146,19 @@ jobs:
             dekopon-*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
+
+  macos-artifacts:
+    name: build ${{ matrix.target }}
+    if: github.event_name == 'push'
+    needs: validate
+    runs-on: macos-15
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin]
+    steps: *build-stock-archive
 
   optimized-artifacts:
     name: build optimized ${{ matrix.target }}
@@ -223,7 +234,7 @@ jobs:
   github-release:
     name: publish GitHub release
     if: github.event_name == 'push'
-    needs: [validate, artifacts]
+    needs: [validate, linux-artifacts]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -237,10 +248,11 @@ jobs:
       - name: Download CLI archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: dekopon-stock-*
+          pattern: dekopon-stock-*-unknown-linux-gnu
           path: dist
           merge-multiple: true
-      - name: Attest release binaries
+      - &attest-archives
+        name: Attest release binaries
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
@@ -325,18 +337,6 @@ jobs:
           subject-digest: ${{ steps.provider.outputs.digest }}
           push-to-registry: true
 
-  # `release: published` never reaches these two. GitHub does not create workflow runs from
-  # events raised by `GITHUB_TOKEN`, and the job above publishes the release with exactly that
-  # token, so its `release` event is dispatched to nothing: at v0.4.0 both workflows produced no
-  # run at all. Calling them as jobs makes the ordering a declared dependency instead of an
-  # emergent property of event plumbing. `needs: github-release` is what guarantees the archives
-  # and their `.sha256` sidecars are attached — and their attestations recorded, one step
-  # earlier in the same job — before either one downloads and verifies them.
-  #
-  # Both keep their own `workflow_dispatch` for recovery, and each is called only from the tag
-  # push. A `workflow_dispatch` of this workflow exists to publish crates against an already
-  # released tag; republishing the image there would overwrite an immutable release tag with a
-  # freshly built digest, and the tap render would be a no-op.
   container-image:
     name: publish container image
     needs: github-release
@@ -370,11 +370,9 @@ jobs:
           pattern: dekopon-wasmtime-optimization-*
           path: dist
           merge-multiple: true
-      - name: Attest optimized release binaries
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-path: dist/*.tar.gz
-      - name: Attach optimized archives to the existing release
+      - *attest-archives
+      - &attach-archives
+        name: Attach archives to the existing release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -388,7 +386,7 @@ jobs:
             if grep -Fxq -- "$name" <<< "$published"; then
               gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$existing"
               if ! cmp --silent "$asset" "$existing/$name"; then
-                echo "::error::published optimized asset differs: $name"
+                echo "::error::published release asset differs: $name"
                 exit 1
               fi
             else
@@ -441,9 +439,30 @@ jobs:
           } | tee -a "$notes" >> "$GITHUB_STEP_SUMMARY"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
 
+  macos-release-assets:
+    name: publish macOS release assets
+    if: github.event_name == 'push'
+    needs: [github-release, macos-artifacts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download macOS CLI archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: dekopon-stock-aarch64-apple-darwin
+          path: dist
+      - name: Verify macOS archive checksum
+        working-directory: dist
+        run: sha256sum -c ./*.tar.gz.sha256
+      - *attest-archives
+      - *attach-archives
+
   homebrew-tap:
     name: update Homebrew tap
-    needs: github-release
+    needs: [github-release, macos-release-assets]
     if: github.event_name == 'push'
     permissions:
       contents: read
