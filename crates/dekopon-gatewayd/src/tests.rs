@@ -12238,6 +12238,10 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
         .filter(|(role, _)| role == "user")
         .map(|(_, text)| text.clone())
         .collect::<String>();
+    assert!(
+        answered.contains("Slack added a link preview to the opening post (1700000000.000001)")
+    );
+    assert!(!answered.contains("sent while you were working"));
     assert_eq!(
         answered
             .matches("[quoted Slack forward — author: \"UBOT123\"; channel: \"d0123abc\"; time: \"1700000000.000100\"]\nthe original answer")

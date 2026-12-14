@@ -42,7 +42,10 @@ struct GateMailbox {
     cancellation: SessionCancellation,
 }
 
-fn person(message: InboundMessage) -> Steer {
+fn person(queued: crate::session::Queued) -> Steer {
+    let crate::session::Queued::Request(message) = queued else {
+        panic!("expected a human contribution");
+    };
     Steer::Person {
         prompt: message.text.clone(),
         recorded: message.text,
