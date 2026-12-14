@@ -3,22 +3,29 @@ use std::time::Duration;
 use crate::transport::{TextUnit, split_message};
 
 #[derive(Clone, Debug)]
-pub(crate) struct Footer(String);
+pub(crate) enum Footer {
+    Standard(String),
+    Custom(String),
+}
+
+const DISCORD_MARK: char = '\u{2063}';
 
 impl Footer {
     pub(crate) fn new(models: &[String], turns: u32, elapsed: Duration) -> Self {
-        let steps = if turns == 1 { "step" } else { "steps" };
-        Self(format!(
-            "{} · {turns} {steps} · {} s",
-            models.join(" + "),
-            elapsed
-                .as_secs()
-                .saturating_add(u64::from(elapsed.subsec_nanos() >= 500_000_000))
-        ))
+        Self::Standard(super::FooterFields::standard(models, turns, elapsed))
     }
 
     pub(crate) fn line(&self) -> &str {
-        &self.0
+        match self {
+            Self::Standard(line) | Self::Custom(line) => line,
+        }
+    }
+
+    pub(crate) fn discord_suffix(&self) -> String {
+        match self {
+            Self::Standard(line) => format!("-# {line}"),
+            Self::Custom(line) => format!("-# {DISCORD_MARK}{line}{DISCORD_MARK}"),
+        }
     }
 
     pub(crate) fn chunks(

@@ -97,6 +97,18 @@ async fn the_settings_handler_binds_the_absolute_patch_and_uses_only_authenticat
         .unwrap();
     assert_eq!(count, 0);
 
+    let preview =
+        br#"{"preview":true,"set":{"footer":["queueWait","workTime","cache","effort","tokens"]}}"#;
+    let proposed = json(patch(&router, &signer, &owner, preview).await).await;
+    assert_eq!(
+        proposed["effective"]["footerPreview"],
+        "queue 180 s · 10 s · 🔥 (retry ☃️) · effort high · 1234 tokens"
+    );
+    assert_eq!(
+        before["effective"]["footerPreview"],
+        "model-a · 2 steps · 10 s"
+    );
+    assert!(before["schema"]["properties"]["footer"]["description"].is_string());
     assert_refuses_invalid_requests(&router, &owner, &signer).await;
     assert!(
         store

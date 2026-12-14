@@ -25,8 +25,8 @@ them.
 
 ## The ladder
 
-The newest records, the hot window, replay as originals, tool results cut to fit. An older record
-replays at one rung: the original, then each summary from fullest to shortest, then a metadata line
+The newest records, the hot window, replay as originals. An older record replays at one rung.
+The ladder descends from the original through summaries of decreasing detail to a metadata line
 (number, time, size, and each tool call's outcome). Summary and metadata rungs are text in one
 leading `[gateway: earlier conversation]` message, never executable tool calls.
 
@@ -37,19 +37,18 @@ original. It changes rung only when:
 - it leaves the hot window;
 - the model changes its pin.
 
-A repack runs when the history outgrows the route's byte or turn bounds. It keeps the newest
-`maxTurns` records and steps down attachments, then older records one rung at a time, then hot
-records whole, until the history fits three quarters of `maxBytes`. A record with no rung left is
-omitted and the model is told which, never silently lost.
+A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
+the gateway steps down attachments, then older records, aiming to leave a quarter free.
+Hot records can use the full budget. The gateway drops them oldest first until they fit.
+If the newest record alone is too large, it trims tool results before dropping that record.
+The model sees which records were omitted.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
 than the hot edge is byte-identical from one request to the next, and a summary that finishes late
-waits for the next repack rather than rewriting a record in place. A repack changes those bytes, and
-with a hot window of four or more turns the quarter of headroom means one never follows another. The
-memory notice before the history describes the route's replay and is the same on every turn. Notes
-about a turn's own memory sit just before its message and replay with that turn when it was recorded
-as sent and replays natively on OpenRouter.
+waits for the next repack. The memory notice before the history describes the route's replay and
+is the same on every turn. Notes about a turn's own memory sit just before its message and replay
+with that turn when it was recorded as sent and replays natively on OpenRouter.
 
 On an OpenRouter model whose `cache.style` is `automatic` (the default, except that `anthropic/`
 models default to `explicitPrefix`), a turn whose record reached the journal, with no steer, job

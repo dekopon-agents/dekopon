@@ -23,7 +23,7 @@ use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
     ConversationKind, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY,
     ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
-    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionRefusal,
+    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionParticipant, SessionRefusal,
 };
 use dekopon_core::OffloadTrace;
 use dekopon_core::{AttestedSubject, PrincipalId, Subject, offload};
@@ -542,14 +542,14 @@ struct TurnId {
 }
 
 pub(crate) enum Queued {
-    Request(InboundMessage),
+    Request(InboundMessage, tokio::time::Instant),
     Enrichment(InboundMessage),
 }
 
 impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
-            Self::Request(message) | Self::Enrichment(message) => message,
+            Self::Request(message, _) | Self::Enrichment(message) => message,
         }
     }
 }
@@ -588,7 +588,11 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
 }
 
 impl Running {
-    pub(crate) fn queue_request(&mut self, message: InboundMessage) {
+    pub(crate) fn queue_request(
+        &mut self,
+        message: InboundMessage,
+        admitted_at: tokio::time::Instant,
+    ) {
         if let Some(id) = message.message_id.native_id() {
             self.turn.push_back(TurnId {
                 id: id.to_owned(),
@@ -598,7 +602,7 @@ impl Running {
                 self.turn.pop_front();
             }
         }
-        self.steers.push_back(Queued::Request(message));
+        self.steers.push_back(Queued::Request(message, admitted_at));
     }
 
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
@@ -629,6 +633,7 @@ enum FollowUpKind {
 }
 
 pub(crate) struct FollowUp {
+    admitted_at: tokio::time::Instant,
     kind: FollowUpKind,
     pub route: BoundRoute,
     pub message: InboundMessage,
@@ -784,6 +789,7 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
+        let admitted_at = tokio::time::Instant::now();
         let key = admission_key(&message);
         let mut entries = self.in_flight.lock();
         if let Some(holder) = entries.get_mut(&key) {
@@ -831,7 +837,7 @@ impl SessionGate {
                 && running.participation == TurnParticipation::Ordinary
                 && running.follow_invitation.is_none();
             if participant && running.mapping == participants::Mapping::Mapped {
-                running.queue_request(message);
+                running.queue_request(message, admitted_at);
                 return Admit::Steered(receipts);
             }
             let notice = match &message.message_id {
@@ -852,7 +858,7 @@ impl SessionGate {
                 && (!message.is_slack_room() || running.follow_ups.is_empty())
             {
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
-                running.queue_request(message);
+                running.queue_request(message, admitted_at);
                 if running.steering == Steering::Abort && chat && running.aborts < MAX_INTERRUPTS {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
@@ -866,6 +872,7 @@ impl SessionGate {
                 FollowUpKind::Turn
             };
             running.follow_ups.push_back(FollowUp {
+                admitted_at,
                 kind,
                 route: route.clone(),
                 message,
@@ -882,6 +889,7 @@ impl SessionGate {
         entries.insert(key.clone(), Holder::Session(Box::new(running)));
         Admit::Admitted(
             SessionAdmission {
+                admitted_at,
                 kind: TurnAdmission::New,
                 _permit: permit,
                 key,
@@ -1082,7 +1090,7 @@ impl Running {
                 || queued.message().conversation.key() != request.conversation_id;
             if !keep {
                 match queued {
-                    Queued::Request(message) => {
+                    Queued::Request(message, _) => {
                         for receipt in &message.constituents {
                             crate::collection::disposition(receipt, "stopped");
                         }
@@ -1171,6 +1179,7 @@ impl SessionGate {
 }
 
 struct TurnStart {
+    timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     admission: TurnAdmission,
     calls: Option<TurnCalls>,
@@ -1182,6 +1191,7 @@ pub(crate) struct Serving {
 }
 
 pub(crate) struct SessionAdmission {
+    admitted_at: tokio::time::Instant,
     kind: TurnAdmission,
     _permit: OwnedSemaphorePermit,
     key: AdmissionKey,
@@ -1230,9 +1240,11 @@ impl SessionAdmission {
             let mut requests = VecDeque::with_capacity(running.steers.len());
             for queued in running.steers.drain(..) {
                 match queued {
-                    Queued::Request(message) => requests.push_back(message),
+                    Queued::Request(message, admitted_at) => {
+                        requests.push_back((message, admitted_at))
+                    }
                     Queued::Enrichment(late) => {
-                        if let Some(post) = requests.iter_mut().find(|post| {
+                        if let Some((post, _)) = requests.iter_mut().find(|(post, _)| {
                             post.message_id.native_id() == late.message_id.native_id()
                                 && post.subject == late.subject
                                 && same_native_conversation(&post.conversation, &late.conversation)
@@ -1245,17 +1257,18 @@ impl SessionAdmission {
                 }
             }
             let mut leftovers = Vec::new();
-            while let Some(mut message) = requests.pop_front() {
+            while let Some((mut message, admitted_at)) = requests.pop_front() {
                 if folds_in(&message) {
                     let mut grouped = Vec::new();
-                    while let Some(next) = requests
-                        .pop_front_if(|steer| folds_in(steer) && steer.subject == message.subject)
-                    {
+                    while let Some((next, _)) = requests.pop_front_if(|(steer, _)| {
+                        folds_in(steer) && steer.subject == message.subject
+                    }) {
                         grouped.push(next);
                     }
                     fold(&mut message, grouped);
                 }
                 leftovers.push(FollowUp {
+                    admitted_at,
                     kind: FollowUpKind::Turn,
                     route: (*self.route).clone(),
                     receipts: crate::collection::Dispositions::new(message.constituents.clone()),
@@ -1304,6 +1317,7 @@ impl SessionAdmission {
                     follow_ups: std::mem::take(&mut running.follow_ups),
                     ..Running::new(&next.route, &next.message)
                 };
+                self.admitted_at = next.admitted_at;
                 self.kind = TurnAdmission::FollowUp;
                 self.cancellation = running.cancellation.clone();
                 *self.route = next.route.clone();
@@ -1654,15 +1668,26 @@ fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn attribution_header(principal: Option<&PrincipalId>) -> String {
-    match principal {
-        Some(principal) => format!("[gateway: authenticated participant: {principal}]\n"),
+fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
+    let principal = &speaker.principal;
+    match &speaker.github_login {
+        Some(login) => format!("[gateway: {source} {principal}, GitHub login: {login}]"),
+        None => format!("[gateway: {source} {principal}]"),
+    }
+}
+
+fn attribution_header(participant: Option<&SessionParticipant>) -> String {
+    match participant {
+        Some(speaker) => format!(
+            "{}\n",
+            participant_label("authenticated participant:", speaker)
+        ),
         None => "[gateway: unmapped participant]\n".to_owned(),
     }
 }
 
-fn attributed_prompt(principal: Option<&PrincipalId>, text: &str) -> String {
-    bound_inbound(&format!("{}{text}", attribution_header(principal)))
+fn attributed_prompt(participant: Option<&SessionParticipant>, text: &str) -> String {
+    bound_inbound(&format!("{}{text}", attribution_header(participant)))
 }
 
 #[derive(Clone, Copy)]
@@ -1674,7 +1699,7 @@ enum InventoryPath {
 
 struct PromptFrame<'a> {
     inventory: Option<&'a Mutex<asset::InventoryUsage>>,
-    principal: Option<&'a PrincipalId>,
+    participant: Option<&'a SessionParticipant>,
     delivery: Option<&'a str>,
     stop: Option<&'a str>,
 }
@@ -1694,7 +1719,7 @@ impl PromptFrame<'_> {
         let budget = crate::transport::MAX_INBOUND_TEXT_BYTES
             .saturating_sub(text.len())
             .saturating_sub(separator.len())
-            .saturating_sub(attribution_header(self.principal).len())
+            .saturating_sub(attribution_header(self.participant).len())
             .saturating_sub(notice_bytes);
         let note = asset::reference_note(registered, images_supported, reader, budget);
         if let Some(inventory) = self.inventory {
@@ -1734,7 +1759,7 @@ impl PromptFrame<'_> {
             },
             InventoryPath::Follow | InventoryPath::Steer => text,
         };
-        attributed_prompt(self.principal, &text)
+        attributed_prompt(self.participant, &text)
     }
 }
 
@@ -2044,6 +2069,7 @@ async fn run_admitted(
         driver,
         TurnStart {
             cancellation,
+            timing: crate::progress::TurnTiming::start(admission.admitted_at),
             admission: admission.kind,
             calls: serving.calls.clone(),
         },
@@ -2142,7 +2168,7 @@ struct SessionSteers {
     text_reader: asset::TextReader,
     delivery_notice: Option<&'static str>,
     stop_notice: Option<String>,
-    principal: Option<PrincipalId>,
+    participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
@@ -2185,9 +2211,9 @@ impl SteerSource for SessionSteers {
 impl SessionSteers {
     fn stage(&self, steers: Vec<Queued>) -> Vec<Steer> {
         self.stage_participants(steers.into_iter().map(|queued| match queued {
-            Queued::Request(message) => participants::Authorized::Request {
+            Queued::Request(message, _) => participants::Authorized::Request {
                 message,
-                principal: self.principal.clone(),
+                participant: self.participant.clone(),
                 join: None,
                 handle: None,
             },
@@ -2204,10 +2230,10 @@ impl SessionSteers {
             .map(|steer| match steer {
                 participants::Authorized::Request {
                     message,
-                    principal,
+                    participant,
                     join,
                     handle,
-                } => self.stage_request(message, principal.as_ref(), join.as_deref(), handle),
+                } => self.stage_request(message, participant.as_ref(), join.as_deref(), handle),
                 participants::Authorized::Preview(late) => self.stage_preview(late),
             })
             .collect()
@@ -2236,7 +2262,7 @@ impl SessionSteers {
         let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
-            principal: None,
+            participant: None,
             delivery: None,
             stop: None,
         }
@@ -2258,7 +2284,7 @@ impl SessionSteers {
     fn stage_request(
         &self,
         steer: InboundMessage,
-        principal: Option<&PrincipalId>,
+        participant: Option<&SessionParticipant>,
         join: Option<&str>,
         handle: Option<participants::Handle>,
     ) -> Steer {
@@ -2289,7 +2315,7 @@ impl SessionSteers {
         let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
-            principal,
+            participant,
             delivery: self.delivery_notice,
             stop: self.stop_notice.as_deref(),
         }
@@ -2302,7 +2328,7 @@ impl SessionSteers {
         );
         let prompt = participants::with_handle(prompt, handle);
         let prompt = participants::with_join(prompt, join);
-        let recorded = participants::with_handle(attributed_prompt(principal, &recorded), handle);
+        let recorded = participants::with_handle(attributed_prompt(participant, &recorded), handle);
         let room_text = steer
             .message_id
             .native_id()
@@ -2311,7 +2337,10 @@ impl SessionSteers {
                 if room.preview_visible(&prompt) {
                     self.previews.lock().stage(id);
                 }
-                (id.to_owned(), attributed_prompt(principal, room.authored()))
+                (
+                    id.to_owned(),
+                    attributed_prompt(participant, room.authored()),
+                )
             });
         self.raw_texts.lock().push(TakenSteer {
             room_text,
@@ -2404,6 +2433,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        timing,
         cancellation,
         admission,
         calls: turn_calls,
@@ -2552,7 +2582,10 @@ async fn session_turn(
                             route,
                             &key,
                             message,
-                            Some(&principal),
+                            Some(&SessionParticipant {
+                                principal,
+                                github_login: None,
+                            }),
                         )
                         .await;
                     }
@@ -2704,13 +2737,13 @@ async fn session_turn(
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
-    if shared_room && leg.principal().is_none() {
+    if shared_room && leg.participant().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
         return MessageOutcome::Unauthorized.into();
     }
     if granted.is_empty() {
         if shared_room {
-            slack_history::record_refusal(runner, route, &key, message, leg.principal()).await;
+            slack_history::record_refusal(runner, route, &key, message, leg.participant()).await;
         }
         revoke_thread_ownership(runner, message).await;
         if space_grants.is_none() {
@@ -2755,8 +2788,9 @@ async fn session_turn(
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one.
     claim_thread_ownership(runner, route, message).await;
-    let principal = leg.principal().cloned();
-    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
+    let participant = leg.participant().cloned();
+    let principal = participant.as_ref().map(|speaker| &speaker.principal);
+    let personalization = personal_settings(runner, route, message, principal).await;
     let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
     {
         Some("") => None,
@@ -2800,7 +2834,7 @@ async fn session_turn(
         MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..) => {
             WakeReasonView::Chat {
                 transport_kind: message.transport_kind,
-                principal: principal.clone(),
+                principal: principal.cloned(),
                 admission,
                 steers: 0,
             }
@@ -2814,7 +2848,7 @@ async fn session_turn(
             scheduled_by: if is_space_wake {
                 None
             } else {
-                principal.clone()
+                principal.cloned()
             },
         },
         MessageId::Job { id, .. } => WakeReasonView::Job { job: *id },
@@ -3007,7 +3041,7 @@ async fn session_turn(
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let text = PromptFrame {
         inventory: Some(&inventory),
-        principal: principal.as_ref(),
+        participant: participant.as_ref(),
         delivery: delivery_notice,
         stop: stop_notice.as_deref(),
     }
@@ -3050,11 +3084,11 @@ async fn session_turn(
             Some(note) => bound_inbound(&format!("{note}\n{text}")),
             None => text,
         };
-        participants::with_handle(attributed_prompt(principal.as_ref(), &text), asker_handle)
+        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| {
         if is_follow {
-            attributed_prompt(principal.as_ref(), &recorded)
+            attributed_prompt(participant.as_ref(), &recorded)
         } else {
             frame(recorded)
         }
@@ -3066,7 +3100,7 @@ async fn session_turn(
         tokio::runtime::Handle::current(),
         images_supported,
     )
-    .requested_by(principal.clone());
+    .requested_by(principal.cloned());
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
@@ -3080,7 +3114,7 @@ async fn session_turn(
         text_reader,
         delivery_notice,
         stop_notice,
-        principal: principal.clone(),
+        participant: participant.clone(),
         participants: participant_drain,
         received_at: message.received_at,
         raw_texts: Mutex::new(Vec::new()),
@@ -3192,6 +3226,9 @@ async fn session_turn(
         max_duration: route.max_duration,
         visibility,
     });
+    if let Some(fields) = personalization.footer() {
+        sink.custom_footer(fields, timing);
+    }
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
@@ -3345,7 +3382,7 @@ async fn session_turn(
     let leg = Arc::new(leg);
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
-        && leg.principal().is_some()
+        && leg.participant().is_some()
         && leg.has_command_word("turso"))
     .then(|| ShellRuntime {
         invoker: Arc::clone(&leg),
@@ -3451,7 +3488,7 @@ async fn session_turn(
         let text = if as_sent {
             text.clone()
         } else {
-            attributed_prompt(principal.as_ref(), authored)
+            attributed_prompt(participant.as_ref(), authored)
         };
         (source, text)
     });
@@ -3461,7 +3498,15 @@ async fn session_turn(
             let bind = |config: &Arc<ModelConfig>| {
                 models
                     .client_bound(config, model_runtime.clone(), model_cancel.clone())
-                    .map(|model| ChatProviderGovernor::wrap(model, &metering, &agent_id, config))
+                    .map(|model| {
+                        ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent_id,
+                            config,
+                            Some(Arc::clone(&adapter)),
+                        )
+                    })
             };
             let model = match bind(&model_config) {
                 Ok(model) => model,
@@ -3809,7 +3854,7 @@ async fn session_turn(
                         &progress,
                         StoppedTurn {
                             by,
-                            principal: principal.as_ref(),
+                            participant: participant.as_ref(),
                             seal_key: &seal_key,
                             deferred,
                         },
@@ -3844,7 +3889,7 @@ async fn session_turn(
                 slack_history::Room {
                     key: &key,
                     message,
-                    principal: principal.as_ref(),
+                    participant: participant.as_ref(),
                 },
                 &mut deferred,
                 &slack_history::Previews::default(),
@@ -3995,7 +4040,7 @@ async fn session_turn(
             &progress,
             StoppedTurn {
                 by,
-                principal: principal.as_ref(),
+                participant: participant.as_ref(),
                 seal_key: &seal_key,
                 deferred,
             },
@@ -4225,7 +4270,7 @@ async fn session_turn(
         slack_history::Room {
             key: &key,
             message,
-            principal: principal.as_ref(),
+            participant: participant.as_ref(),
         },
         &mut deferred,
         &previews,
@@ -4600,7 +4645,7 @@ async fn deliver_stop(
 
 struct StoppedTurn<'a> {
     by: CancelSource,
-    principal: Option<&'a PrincipalId>,
+    participant: Option<&'a SessionParticipant>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
 }
@@ -4615,7 +4660,7 @@ async fn stopped(
 ) -> MessageOutcome {
     let StoppedTurn {
         by,
-        principal,
+        participant,
         seal_key,
         mut deferred,
     } = turn;
@@ -4625,7 +4670,7 @@ async fn stopped(
         slack_history::Room {
             key,
             message,
-            principal,
+            participant,
         },
         &mut deferred,
         &slack_history::Previews::default(),
@@ -4670,12 +4715,10 @@ async fn personal_settings(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) -> Overrides {
-    if message.transport_kind != ChatTransportKind::Slack
-        || message.conversation.kind != ConversationKind::DirectMessage
-        || !matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
+    if !matches!(
+        message.transport_kind,
+        ChatTransportKind::Slack | ChatTransportKind::Discord
+    ) || message.message_id.native_id().is_none()
     {
         return Overrides::default();
     }
@@ -4686,7 +4729,18 @@ async fn personal_settings(
     let principal = principal.clone();
     let agent = route.agent.clone();
     match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(overrides)) => overrides,
+        Ok(Ok(mut overrides)) => {
+            if message.transport_kind != ChatTransportKind::Slack
+                || message.conversation.kind != ConversationKind::DirectMessage
+                || !matches!(
+                    message.message_id,
+                    MessageId::Native(_) | MessageId::QuestionAnswer(_)
+                )
+            {
+                overrides.retain_footer();
+            }
+            overrides
+        }
         Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
         Err(error) => {
             tracing::warn!(
@@ -5473,7 +5527,10 @@ mod inventory_prompt_tests {
 
     fn check(path: InventoryPath, empty: bool) {
         let registered = registered();
-        let principal = "mapped-participant-with-a-longer-name".parse().unwrap();
+        let participant = SessionParticipant {
+            principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
+            github_login: None,
+        };
         let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
         let stop = StopCause::MaxSteps.notice();
         let text = if empty {
@@ -5489,7 +5546,7 @@ mod inventory_prompt_tests {
         };
         let prompt = PromptFrame {
             inventory: None,
-            principal: Some(&principal),
+            participant: Some(&participant),
             delivery: Some(delivery),
             stop: Some(&stop),
         }
@@ -5529,17 +5586,20 @@ mod inventory_prompt_tests {
     fn a_message_near_the_limit_keeps_arrivals_in_a_shrunken_note() {
         let mut registered = registered();
         registered.arrived = vec![200];
-        let principal = "mapped-participant".parse().unwrap();
+        let participant = SessionParticipant {
+            principal: "mapped-participant".parse().unwrap(),
+            github_login: Some(dekopon_core::github::GithubLogin::new("alice-dev").unwrap()),
+        };
         let expected_note = "\n  chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
         let text = "x".repeat(
             MAX_INBOUND_TEXT_BYTES
-                - attribution_header(Some(&principal)).len()
+                - attribution_header(Some(&participant)).len()
                 - 2
                 - expected_note.len(),
         );
         let prompt = PromptFrame {
             inventory: None,
-            principal: Some(&principal),
+            participant: Some(&participant),
             delivery: None,
             stop: None,
         }
@@ -5554,7 +5614,7 @@ mod inventory_prompt_tests {
             prompt,
             format!(
                 "{}{}\n\n{expected_note}",
-                attribution_header(Some(&principal)),
+                attribution_header(Some(&participant)),
                 text
             )
         );

@@ -76,8 +76,25 @@ impl HereDocument {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Assignment {
     pub name: String,
-    pub value: Word,
+    pub value: Assigned,
     pub append: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Assigned {
+    Word(Word),
+    Element { subscript: Word, value: Word },
+    List(Vec<ListItem>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ListItem {
+    Plain(Word),
+    Keyed {
+        subscript: Word,
+        value: Word,
+        append: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

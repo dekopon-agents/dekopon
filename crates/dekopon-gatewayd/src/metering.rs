@@ -444,6 +444,8 @@ pub(crate) struct ChatProviderGovernor {
     reserve: Tokens,
     hint: InputHint,
     seen: AtomicUsize,
+    progress: Option<Arc<crate::progress::ProgressAdapter>>,
+    effort: Option<dekopon_model::openrouter::settings::Effort>,
 }
 
 impl ChatProviderGovernor {
@@ -452,9 +454,18 @@ impl ChatProviderGovernor {
         metering: &Arc<Metering>,
         agent: &AgentId,
         model: &ModelConfig,
+        progress: Option<Arc<crate::progress::ProgressAdapter>>,
     ) -> SharedModel {
         Arc::new(Self {
             inner,
+            progress,
+            effort: match model {
+                ModelConfig::Openrouter { reasoning, .. } => reasoning.as_ref().map(|r| r.effort),
+                ModelConfig::OpenaiCompatible { .. }
+                | ModelConfig::Bedrock { .. }
+                | ModelConfig::ChatgptSubscription { .. }
+                | ModelConfig::Anthropic { .. } => None,
+            },
             metering: Arc::clone(metering),
             call: Call {
                 agent: agent.clone(),
@@ -508,6 +519,11 @@ impl ChatModel for ChatProviderGovernor {
                 metering: &self.metering,
                 call: &self.call,
                 estimate,
+                report: &|outcome, wait| {
+                    if let Some(progress) = &self.progress {
+                        progress.attempt(outcome, wait, self.effort);
+                    }
+                },
             },
         );
         if let Ok(AssistantTurn {
@@ -609,7 +625,13 @@ mod tests {
     }
 
     fn governed(inner: SharedModel, metering: &Arc<Metering>) -> SharedModel {
-        ChatProviderGovernor::wrap(inner, metering, &"reviewer".parse().unwrap(), &model())
+        ChatProviderGovernor::wrap(
+            inner,
+            metering,
+            &"reviewer".parse().unwrap(),
+            &model(),
+            None,
+        )
     }
 
     fn turn(usage: Option<ModelUsage>) -> AssistantTurn {

@@ -1843,6 +1843,7 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
         &runner.metering,
         &route.agent,
         &route.model,
+        None,
     );
     let cancelled = tokio::task::spawn_blocking(move || {
         model.complete(
@@ -2526,6 +2527,194 @@ fn exchange(
     })
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_follow_up_keeps_the_whole_review_as_the_window_grows() {
+    for max_turns in [2, 10] {
+        check_review_follow_up(max_turns, None).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_turn_limit_keeps_the_whole_review_on_follow_up() {
+    check_review_follow_up(2, Some("One more question")).await;
+}
+
+async fn check_review_follow_up(max_turns: usize, warm_up: Option<&str>) {
+    use dekopon_agent::memory::Tool;
+
+    let directory = temporary();
+    let grants = &["cli-probe.upper"];
+    let requests = 1 + usize::from(warm_up.is_some());
+    let (broker, _) = stub_broker(directory.path(), listings(requests, grants)).await;
+    let diff = "@@ -1 +1 @@\n-old\n+new é\n".repeat(2000);
+    let exchanges = [
+        ("diff", r#"{"command":"git diff"}"#, diff.as_str()),
+        ("check", r#"{ "command": "git status" }"#, "clean"),
+    ];
+    let mut review = captured("Review this change", Some("Reviewed"));
+    review.original.splice(
+        1..1,
+        exchanges.map(|(id, args, result)| exchange(id, Tool::Bash, args, result)),
+    );
+    let journal_dir = temporary();
+    let vendor = vendor(vec![router_answer("explained"); requests]).await;
+    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal_dir.path());
+    let journal = runner.journal.as_ref().unwrap();
+    for user in ["First", "Second", "Third"] {
+        append_captured(journal, &dev_stem(), grants, &captured(user, Some("Hi")));
+    }
+    let mut window = window();
+    window.limits.max_turns = max_turns;
+    let route = router_route(window);
+    if let Some(user) = warm_up {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message(user),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    }
+    append_captured(journal, &dev_stem(), grants, &review);
+    run_session(
+        runner,
+        route,
+        message("Explain the last hunk"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+
+    let bodies = vendor.bodies.lock();
+    assert_eq!(bodies.len(), requests);
+    let request = bodies.last().unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    let calls = messages
+        .iter()
+        .find_map(|m| m["tool_calls"].as_array())
+        .unwrap();
+    let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(calls.len(), exchanges.len());
+    assert_eq!(results.len(), exchanges.len());
+    for (index, (id, args, result)) in exchanges.into_iter().enumerate() {
+        assert_eq!(calls[index]["id"], id);
+        assert_eq!(calls[index]["function"]["arguments"], args);
+        assert_eq!(results[index]["tool_call_id"], id);
+        assert_eq!(
+            results[index]["content"].as_str().unwrap().len(),
+            result.len()
+        );
+        assert_eq!(results[index]["content"], result);
+    }
+    let includes = |text: &str| messages.iter().any(|m| m["content"] == text);
+    assert_eq!(includes("First"), max_turns == 10);
+    assert!(includes(if warm_up.is_some() {
+        "explained"
+    } else {
+        "Third"
+    }));
+}
+
+fn over_budget_reviews(
+    journal: &crate::journal::Journal,
+    budget: usize,
+) -> [crate::memory::project::Projected; 2] {
+    use crate::config::memory::JournalProjection::{Ladder, NativeOnly};
+    use crate::memory::project::{ProjectionInput, file_slices, project};
+
+    let snapshot = journal
+        .record_snapshot(&dev_stem(), false)
+        .unwrap()
+        .unwrap();
+    [Ladder, NativeOnly].map(|projection| {
+        let projected = project(&ProjectionInput {
+            projection,
+            file: &snapshot.file,
+            records: &snapshot.records,
+            prior: &[],
+            hot_turns: 8,
+            max_turns: 8,
+            max_bytes: budget,
+            model: &snapshot.records.last().unwrap().header.model,
+            assets: None,
+        })
+        .unwrap();
+        assert!(projected.repacked);
+        assert!(projected.bytes <= budget as u64);
+        assert_eq!(projected.bytes, file_slices(&projected.messages).bytes);
+        projected
+    })
+}
+
+#[test]
+fn combined_tool_results_over_budget_repack_the_oldest_turn() {
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    let diff = "x".repeat(2048);
+    let append_review = |id| {
+        let mut review = captured("Review", Some("Done"));
+        review.original.insert(
+            1,
+            exchange(id, dekopon_agent::memory::Tool::Bash, "{}", &diff),
+        );
+        append_captured(&journal, &dev_stem(), &[], &review)
+    };
+    let first = append_review("first");
+    append_captured(&journal, &dev_stem(), &[], &captured("Hello", Some("Hi")));
+    append_review("second");
+    for projected in over_budget_reviews(&journal, 2500) {
+        assert_eq!(projected.omitted, [first]);
+        assert_eq!(message_text(&projected.messages[0]).1, "Hello");
+        assert_eq!(message_text(&projected.messages[4]).1, diff);
+    }
+}
+
+#[test]
+fn an_oversized_latest_review_keeps_dialogue_and_ordered_call_pairs() {
+    use dekopon_agent::memory::Tool;
+    use dekopon_model::replay::ReplayMessage;
+
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    let mut review = captured("Review", Some("Done"));
+    let diff = "é".repeat(1024);
+    let ids = ["diff", "check", "status"];
+    review
+        .original
+        .splice(1..1, ids.map(|id| exchange(id, Tool::Bash, "{}", &diff)));
+    append_captured(&journal, &dev_stem(), &[], &review);
+    for projected in over_budget_reviews(&journal, 3073) {
+        assert!(projected.omitted.is_empty());
+        assert_eq!(projected.bytes, 3072);
+        let [
+            question,
+            ModelMessage::Journal {
+                message: ReplayMessage::Assistant { calls, .. },
+            },
+            results @ ..,
+            answer,
+        ] = projected.messages.as_slice()
+        else {
+            panic!("expected the review and its tool results");
+        };
+        assert_eq!(message_text(question).1, "Review");
+        assert_eq!(message_text(answer).1, "Done");
+        assert_eq!(calls.len(), ids.len());
+        assert_eq!(results.len(), ids.len());
+        for ((call, result), expected) in calls.iter().zip(results).zip(ids) {
+            assert_eq!(call.id.as_str(), expected);
+            assert_eq!(text_of(&call.arguments), "{}");
+            let ModelMessage::Journal {
+                message: ReplayMessage::Tool { id, .. },
+            } = result
+            else {
+                panic!("expected a tool result");
+            };
+            assert_eq!(id, &call.id);
+        }
+        assert_eq!(message_text(&results[0]).1, diff);
+        assert_eq!(message_text(&results[1]).1, "é".repeat(504));
+        assert_eq!(message_text(&results[2]).1, "");
+    }
+}
+
 fn call_pairs(body: &Value) -> (BTreeMap<String, usize>, BTreeMap<String, usize>) {
     let mut calls = BTreeMap::new();
     let mut results = BTreeMap::new();
@@ -2647,6 +2836,7 @@ async fn a_degrade_never_orphans_a_call() {
             assets: None,
         })
         .unwrap();
+        assert!(projected.bytes <= budget as u64);
         let mut messages = vec![ModelMessage::system("Answer briefly.")];
         messages.extend(projected.messages);
         messages.push(ModelMessage::user("next question"));

@@ -32,7 +32,15 @@ impl DurableStore {
         agent: &AgentId,
         patch: Patch,
     ) -> Result<Overrides, SettingsWriteError> {
+        let preview = patch.preview;
         let patch = patch.validate()?;
+        if preview {
+            let mut overrides = self
+                .settings(principal, agent)
+                .map_err(|StoreFailed| SettingsWriteError::Store)?;
+            overrides.apply(patch);
+            return Ok(overrides);
+        }
         self.commit_settings(principal, agent, patch)
     }
 
@@ -164,7 +172,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             invalid.validate(),
-            Err(PatchError::SetAndReset("progressDetail"))
+            Err(PatchError::SetAndReset(names)) if names == ["progressDetail"]
         ));
         assert_eq!(
             load(&db, &alice, &agent).unwrap().progress_detail(),

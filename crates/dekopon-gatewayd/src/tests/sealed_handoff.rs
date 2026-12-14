@@ -43,7 +43,7 @@ struct GateMailbox {
 }
 
 fn person(queued: crate::session::Queued) -> Steer {
-    let crate::session::Queued::Request(message) = queued else {
+    let crate::session::Queued::Request(message, _) = queued else {
         panic!("expected a human contribution");
     };
     Steer::Person {

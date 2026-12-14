@@ -205,13 +205,16 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
 async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     let directory = temporary();
     let journal = temporary();
+    let alice = mapped("alice", "cli-probe.upper").with_github_login(Some(
+        dekopon_core::github::GithubLogin::new("alice-dev").unwrap(),
+    ));
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
-            mapped("alice", "cli-probe.upper"),
+            alice.clone(),
             mapped("bob", "cli-probe.reverse"),
             ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
-            mapped("alice", "cli-probe.upper"),
+            alice,
             mapped("carol", "cli-probe.count"),
         ],
     )
@@ -335,7 +338,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        prompt.contains("[gateway: authenticated participant: alice]\nfirst room message"),
+        prompt.contains("[gateway: authenticated participant: alice, GitHub login: alice-dev]\nfirst room message"),
         "{prompt}"
     );
     assert!(
