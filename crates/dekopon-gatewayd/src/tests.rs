@@ -18626,38 +18626,74 @@ fn model_files(models: &ModelScript, index: usize) -> Vec<(String, String, Vec<u
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_whatsapp_pdf_reaches_the_model_as_a_file_part_with_its_bytes_name_and_mime() {
+async fn whatsapp_documents_reach_the_model_on_demand_with_a_caption_or_follow_up() {
+    use crate::transport::whatsapp::tests_media::PDF;
+    for (name, mime, bytes) in [
+        ("invoice.pdf", "application/pdf", PDF),
+        (
+            "invoice.doc",
+            "application/msword",
+            include_bytes!("../tests/fixtures/media/invoice.doc"),
+        ),
+        (
+            "invoice.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            include_bytes!("../tests/fixtures/media/invoice.docx"),
+        ),
+        (
+            "invoice.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            include_bytes!("../tests/fixtures/media/invoice.xlsx"),
+        ),
+        (
+            "invoice.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            include_bytes!("../tests/fixtures/media/invoice.pptx"),
+        ),
+        (
+            "invoice.rtf",
+            "application/rtf",
+            br"{\rtf1 Invoice total: 4217.50}",
+        ),
+        (
+            "invoice.csv",
+            "text/csv",
+            b"item,total\r\ninvoice,4217.50\r\n",
+        ),
+        ("invoice.txt", "text/plain", b"Invoice total: 4217.50\n"),
+    ] {
+        check_whatsapp_document(name, mime, bytes).await;
+    }
+}
+
+async fn check_whatsapp_document(name: &str, mime: &'static str, bytes: &'static [u8]) {
     use crate::transport::whatsapp::tests_media::{
-        MediaPeer, PDF, admitted, bytes_reply, document_webhook, metadata,
+        MediaPeer, admitted, bytes_reply, document_webhook, message_webhook, metadata,
     };
+    const QUESTION: &str = "What is the total?";
     for captioned in [true, false] {
-        let peer = MediaPeer::new(|origin, index| match index {
-            0 => metadata(origin, "application/pdf", PDF),
-            1 => bytes_reply(PDF),
+        let peer = MediaPeer::new(move |origin, index| match index {
+            0 => metadata(origin, mime, bytes),
+            1 => bytes_reply(bytes),
             _ => panic!("one metadata and one download request"),
         })
         .await;
-        let mut document =
-            json!({"id":"789", "mime_type":"application/pdf", "filename":"invoice.pdf"});
+        let mut document = json!({"id":"789", "mime_type":mime, "filename":name});
         if captioned {
-            document["caption"] = json!("What is the total?");
+            document["caption"] = json!(QUESTION);
         }
         let (transport, upload) = admitted(&peer.origin, &document_webhook(document)).await;
+        assert_eq!(upload.input_refusal, None, "{name}");
+        assert_eq!(upload.text, if captioned { QUESTION } else { "" });
+        assert!(peer.requests.lock().is_empty());
         let directory = temporary();
-        let capabilities = || {
-            ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-            )
-        };
         let (broker, _observed) =
-            stub_broker(directory.path(), vec![capabilities(), capabilities()]).await;
+            stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
         let models = ModelScript::new(if captioned {
             vec![fetch_asset_call(1), answer("The total is 4,217.50.")]
         } else {
             vec![
-                answer("Received invoice.pdf."),
+                answer("Received."),
                 fetch_asset_call(1),
                 answer("The total is 4,217.50."),
             ]
@@ -18670,33 +18706,48 @@ async fn a_whatsapp_pdf_reaches_the_model_as_a_file_part_with_its_bytes_name_and
         let mut route = persistent_route(model_config(), window());
         route.transport = "wa".to_owned();
         let driver = Arc::new(RecordingDriver::default());
-        let mut turns = vec![upload.clone()];
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            upload,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
         if !captioned {
-            let mut question = upload.clone();
-            question.assets.clear();
-            question.text = "What is the total?".to_owned();
-            question.message_id = MessageId::Native("wamid.question".to_owned());
-            turns.push(question);
-        }
-        for message in turns {
+            assert!(
+                peer.requests.lock().is_empty(),
+                "fetch waits for the question"
+            );
+            let (_, question) = admitted(
+                &peer.origin,
+                &message_webhook("text", json!({"body":QUESTION})),
+            )
+            .await;
             run_session(
                 Arc::clone(&runner),
-                route.clone(),
-                message,
+                route,
+                question,
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             )
             .await;
         }
         let read = models.requests() - 1;
-        assert_eq!(
-            model_files(&models, read),
-            [(
-                "invoice.pdf".to_owned(),
-                "application/pdf".to_owned(),
-                PDF.to_vec()
-            )]
+        assert!(
+            models.prompt(read - 1).iter().any(|(role, text)| {
+                role == "user" && text.contains(QUESTION) && text.contains(name)
+            }),
+            "{name} captioned={captioned}"
         );
-        assert!(tool_message(&models, read).contains("follows in the next message"));
+        if mime.starts_with("text/") {
+            assert_eq!(tool_message(&models, read).as_bytes(), bytes, "{name}");
+            assert!(model_files(&models, read).is_empty());
+        } else {
+            assert_eq!(
+                model_files(&models, read),
+                [(name.to_owned(), mime.to_owned(), bytes.to_vec())]
+            );
+            assert!(tool_message(&models, read).contains("follows in the next message"));
+        }
         assert_eq!(
             driver.replies().last().map(String::as_str),
             Some("The total is 4,217.50.")
@@ -18707,52 +18758,57 @@ async fn a_whatsapp_pdf_reaches_the_model_as_a_file_part_with_its_bytes_name_and
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_whatsapp_pdf_fetch_refusal_tells_the_model_its_cause_and_sends_no_file() {
+async fn a_whatsapp_document_fetch_refusal_tells_the_model_its_cause_and_sends_no_file() {
     use crate::transport::whatsapp::tests_media::{
         MediaPeer, PDF, admitted, bytes_reply, document_webhook, json_reply, metadata,
     };
     use axum::{http::StatusCode, response::IntoResponse as _};
     const LIMIT: usize = dekopon_model::asset::MAX_ATTACHMENT_BYTES;
-    for (case, requests, expected) in [
+    for (case, mime, requests, expected) in [
         (
             "advertised",
+            "application/msword",
             1,
             "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "streamed",
+            "text/csv",
             2,
             "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "signature",
+            "application/pdf",
             2,
             "chat-asset:1 cannot be opened: the downloaded file is not the type it was sent as.",
         ),
         (
             "not-found",
+            "application/pdf",
             1,
             "chat-asset:1 is unavailable: platform-gone: the platform no longer allows this attachment to be downloaded.",
         ),
         (
             "download-refused",
+            "application/pdf",
             2,
             "chat-asset:1 could not be downloaded: WhatsApp answered HTTP 403.",
         ),
     ] {
         let peer = MediaPeer::new(move |origin, index| match (case, index) {
-            ("advertised", 0) => json_reply(json!({"id":"789", "mime_type":"application/pdf",
+            ("advertised", 0) => json_reply(json!({"id":"789", "mime_type":mime,
                 "file_size": LIMIT + 1,
                 "url": format!("{origin}/whatsapp_business/attachments/?signed=URL_SENTINEL")})),
             ("not-found", 0) => (StatusCode::NOT_FOUND, "raw body").into_response(),
-            (_, 0) => metadata(origin, "application/pdf", PDF),
+            (_, 0) => metadata(origin, mime, PDF),
             ("streamed", 1) => bytes_reply(&vec![b'%'; LIMIT + 1]),
             ("signature", 1) => bytes_reply(&vec![b'X'; PDF.len()]),
             ("download-refused", 1) => (StatusCode::FORBIDDEN, "raw body").into_response(),
             _ => panic!("no request after a refusal"),
         })
         .await;
-        let document = json!({"id":"789", "mime_type":"application/pdf", "caption":"Total?"});
+        let document = json!({"id":"789", "mime_type":mime, "caption":"Total?"});
         let (transport, upload) = admitted(&peer.origin, &document_webhook(document)).await;
         let directory = temporary();
         let (broker, _observed) =
@@ -18779,7 +18835,7 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
     let cases = [
         (
             "document",
-            json!({"id":"789", "mime_type":"application/msword", "caption":"read"}),
+            json!({"id":"789", "mime_type":"text/html", "filename":"invoice.doc", "caption":"read"}),
         ),
         (
             "sticker",
@@ -18835,7 +18891,7 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
                 driver.replies(),
                 if routed {
                     vec![
-                        "I can accept text, PDFs, and PNG, JPEG, HEIC, or HEIF images. Please resend in one of those formats."
+                        "Please resend as text, a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file, or a PNG, JPEG, HEIC or HEIF image."
                             .to_owned(),
                     ]
                 } else {
