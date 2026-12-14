@@ -22,10 +22,10 @@ use crate::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
         MessageRef, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, SteerAck,
-        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
-        floor_boundary, jitter_below, receive_span, record_conversation, reserve_for_chunk,
-        retry_after_from_body, split_message,
+        StopPlace, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary, jitter_below, receive_span, record_conversation,
+        reserve_for_chunk, retry_after_from_body, split_message,
     },
 };
 
@@ -918,7 +918,7 @@ impl DiscordTransport {
         };
         let request = CancelRequest {
             transport: self.name.clone(),
-            conversation_id: conversation_id.to_owned(),
+            place: StopPlace::Key(conversation_id.to_owned()),
             subject: subject.canonical(),
             via: CancelVia::Button,
         };
@@ -3335,7 +3335,7 @@ mod unit_tests {
             .expect("a well-formed envelope")
             .expect("this gateway's own button");
         assert_eq!(request.transport, "elote");
-        assert_eq!(request.conversation_id, "100");
+        assert_eq!(request.place.key(), "100");
         assert_eq!(request.subject, "drn:discord:user::42");
         assert_eq!(request.via, CancelVia::Button);
         assert_eq!(pressed.subject, request.subject);
@@ -3440,8 +3440,11 @@ mod unit_tests {
             .expect("a well-formed envelope")
             .expect("this gateway's own button");
 
-        assert_eq!(request.conversation_id, routed.conversation.key());
-        assert_eq!(request.conversation_id, "50:100");
+        assert_eq!(
+            request.place,
+            crate::transport::StopPlace::Key(routed.conversation.key())
+        );
+        assert_eq!(request.place.key(), "50:100");
         assert_eq!(request.via, CancelVia::Button);
     }
 

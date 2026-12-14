@@ -6706,7 +6706,7 @@ async fn unauthorized_work_never_publishes_liveness() {
 fn cancel(subject: &str, via: CancelVia) -> crate::transport::CancelRequest {
     crate::transport::CancelRequest {
         transport: "dev".to_owned(),
-        conversation_id: "dev".to_owned(),
+        place: crate::transport::StopPlace::Key("dev".to_owned()),
         subject: subject.to_owned(),
         via,
     }
@@ -8020,7 +8020,7 @@ fn a_room_has_one_holder_across_agent_changes_and_stop_keeps_its_native_scope() 
     let target = group_turn("u1", "a");
     let stop = crate::transport::CancelRequest {
         transport: target.transport.clone(),
-        conversation_id: target.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(target.conversation.clone()),
         subject: target.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     };
@@ -8067,7 +8067,7 @@ fn a_slack_group_admits_each_native_message_as_its_own_ordered_turn() {
     let stopped = group_turn("u1", "cancelled");
     let request = crate::transport::CancelRequest {
         transport: stopped.transport.clone(),
-        conversation_id: stopped.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(stopped.conversation.clone()),
         subject: stopped.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     };
@@ -10341,7 +10341,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     ));
     let own_stop = crate::transport::CancelRequest {
         transport: "discord".into(),
-        conversation_id: incoming.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(incoming.conversation.clone()),
         subject: incoming.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     };
@@ -13622,7 +13622,7 @@ async fn slack_agent_stop_events_are_acknowledged_and_decoded_as_control_not_pro
             stopped,
             crate::transport::CancelRequest {
                 transport: "scientist-slack".to_owned(),
-                conversation_id: format!("d0123abc:{thread}"),
+                place: crate::transport::StopPlace::Key(format!("d0123abc:{thread}")),
                 subject: "drn:slack:user:t0123abc:u9xyz".to_owned(),
                 via: CancelVia::NativeStop,
             },

@@ -35,8 +35,9 @@ use crate::{
         AckToken, CancelButton, CancelPress, CancelRequest, ChatDriver, ChatTransport,
         InboundMessage, InboundReaction, LivenessTarget, MAX_OUTBOUND_TEXT_BYTES, MessageId,
         MessageRef, NativeStatus, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget,
-        Status, SteerAck, StreamLimits, StreamedText, TextStream, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, bound_inbound, receive_span, record_conversation,
+        Status, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, bound_inbound, receive_span,
+        record_conversation,
     },
 };
 
@@ -243,7 +244,7 @@ impl LocalTransport {
                     }
                     let cancelled = TransportEvent::CancelRequested(CancelRequest {
                         transport: name.clone(),
-                        conversation_id: request.conversation.key(),
+                        place: StopPlace::Conversation(request.conversation),
                         subject,
                         via: CancelVia::StopReply,
                     });
@@ -1168,7 +1169,7 @@ mod unit_tests {
             panic!("a stop line is a cancel request, not a message");
         };
         assert_eq!(request.transport, "dev");
-        assert_eq!(request.conversation_id, "session-7");
+        assert_eq!(request.place.key(), "session-7");
         assert_eq!(request.subject, SUBJECT);
         assert_eq!(
             request.via,

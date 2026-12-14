@@ -220,8 +220,7 @@ impl SlackReplier {
                 State::Posting(task) | State::Open { task, .. } => task,
                 State::Closed => continue,
             };
-            if task.subject.canonical() != request.subject
-                || task.conversation.key() != request.conversation_id
+            if !request.is_from(&task.subject, &task.conversation)
                 || !scope.includes(task.received, false)
             {
                 continue;

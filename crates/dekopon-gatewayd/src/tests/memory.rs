@@ -3385,7 +3385,7 @@ fn threaded(kind: ConversationKind, id: &str, text: &str) -> InboundMessage {
 fn native_stop(inbound: &InboundMessage) -> crate::transport::CancelRequest {
     crate::transport::CancelRequest {
         transport: inbound.transport.clone(),
-        conversation_id: inbound.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(inbound.conversation.clone()),
         subject: inbound.subject.name().canonical().to_owned(),
         via: CancelVia::NativeStop,
     }

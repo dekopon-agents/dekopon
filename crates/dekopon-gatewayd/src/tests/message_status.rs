@@ -41,7 +41,7 @@ async fn growing(suffix: u32, stage: &str) {
 fn stop_request(message: &InboundMessage) -> crate::transport::CancelRequest {
     crate::transport::CancelRequest {
         transport: message.transport.clone(),
-        conversation_id: message.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(message.conversation.clone()),
         subject: message.subject.name().canonical(),
         via: CancelVia::StopReply,
     }

@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use dekopon_agent::attachment::{AttachmentLimit, GeneratedImage, Holding};
 use dekopon_agent::wake::WakeId;
-use dekopon_broker_protocol::{ChatTransportKind, Conversation, Trigger};
-use dekopon_core::{AttestedSubject, Backoff};
+use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind, Trigger};
+use dekopon_core::{AttestedSubject, Backoff, Subject};
 use dekopon_model::ModelText;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use serde::{Deserialize, Serialize};
@@ -288,9 +288,61 @@ impl OwnerStop {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CancelRequest {
     pub transport: String,
-    pub conversation_id: String,
+    pub place: StopPlace,
     pub subject: String,
     pub via: dekopon_agent::CancelVia,
+}
+
+impl CancelRequest {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
+        Self {
+            transport: message.transport.clone(),
+            place: StopPlace::Conversation(message.conversation.clone()),
+            subject: message.subject.name().canonical(),
+            via: dekopon_agent::CancelVia::StopReply,
+        }
+    }
+
+    pub(crate) fn is_from(&self, subject: &Subject, conversation: &Conversation) -> bool {
+        self.subject == subject.canonical() && self.place.is(conversation)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StopPlace {
+    Conversation(Conversation),
+    // A chat service's own control names only the key, which that service never gives twice.
+    Key(String),
+}
+
+impl StopPlace {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Conversation(conversation) => conversation.key(),
+            Self::Key(key) => key.clone(),
+        }
+    }
+
+    pub(crate) fn is(&self, conversation: &Conversation) -> bool {
+        match self {
+            Self::Conversation(place) => same_conversation(place, conversation),
+            Self::Key(key) => *key == conversation.key(),
+        }
+    }
+}
+
+// The message that opens a thread names it but is still in the channel, so its kind differs from
+// its replies'.
+pub(crate) fn same_conversation(left: &Conversation, right: &Conversation) -> bool {
+    let threaded = |kind| match kind {
+        ConversationKind::Channel | ConversationKind::Thread => true,
+        ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => false,
+    };
+    left.container == right.container
+        && left.id == right.id
+        && left.thread == right.thread
+        && (left.kind == right.kind
+            || (left.thread.is_some() && threaded(left.kind) && threaded(right.kind)))
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]

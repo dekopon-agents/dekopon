@@ -28,6 +28,7 @@ const SOON: Duration = Duration::from_secs(20);
 #[derive(Default)]
 struct Farm {
     running: Mutex<BTreeSet<String>>,
+    starts: AtomicUsize,
     waits: Mutex<Vec<String>>,
     cancels: Mutex<Vec<String>>,
     broken: AtomicBool,
@@ -45,6 +46,7 @@ impl Farm {
 
     async fn start(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
         farm.running.lock().insert(job);
+        farm.starts.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn wait(State(farm): State<Arc<Self>>, Segment(job): Segment<String>) {
@@ -242,7 +244,12 @@ struct Room {
 }
 
 impl Room {
+    // Only Ann may cancel, and only through this agent, so a cancel that lands ran as both.
     async fn open(granted: &[&str]) -> Self {
+        Self::open_for(granted, &["ann"]).await
+    }
+
+    async fn open_for(granted: &[&str], cancellers: &[&str]) -> Self {
         dekopon_broker_host::enable_test_component_memoization();
         let capture = CaptureLayer::workspace();
         let (provider, spans) = exporting_provider();
@@ -296,21 +303,27 @@ impl Room {
                 .map(|(id, set)| (id.clone(), set.provider.clone())),
         )
         .unwrap();
-        // Only Ann may cancel, and only through this agent, so a cancel that lands ran as both.
         let policy: String = ["agent.prompt", "gateway-actions.start-job"]
             .iter()
             .chain(granted)
-            .map(|action| {
-                let (who, when) = match *action {
-                    "farm.cancel" => (
-                        "principal == Dekopon::Principal::\"ann\"",
-                        "when { context.agent == \"reviewer\" }",
-                    ),
-                    _ => ("principal", ""),
+            .flat_map(|action| {
+                let who = match *action {
+                    "farm.cancel" => cancellers
+                        .iter()
+                        .map(|person| {
+                            (
+                                format!("principal == Dekopon::Principal::\"{person}\""),
+                                "when { context.agent == \"reviewer\" }",
+                            )
+                        })
+                        .collect(),
+                    _ => vec![("principal".to_owned(), "")],
                 };
-                format!(
-                    "@id(\"{action}\") permit({who}, action == Dekopon::Action::\"{action}\", resource) {when};\n"
-                )
+                who.into_iter().enumerate().map(move |(index, (who, when))| {
+                    format!(
+                        "@id(\"{action}-{index}\") permit({who}, action == Dekopon::Action::\"{action}\", resource) {when};\n"
+                    )
+                })
             })
             .collect();
         let broker = Broker::new(
@@ -452,6 +465,12 @@ impl Room {
             .expect("the cancels answer");
     }
 
+    fn assert_no_cancel_sent(&self) {
+        assert_eq!(self.farm.cancels(), [""; 0]);
+        let refused = self.events("gateway_left_work_cancel_failed");
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
     async fn close(self) {
         self.stop.send(()).expect("the broker runs");
         self.server
@@ -493,31 +512,45 @@ async fn stop_ends_the_job_a_plugin_left_running_but_not_another_persons() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_ends_a_job_the_turn_waited_on_only_when_the_same_conversation_started_it() {
-    let room = Room::open(ALL).await;
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
     let runner = room.runner([
         script_call("farm start a1"),
         answer("a1 runs"),
         script_call("farm wait a1"),
         script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
+        script_call("farm wait a1"),
         script_call("farm wait zz"),
         script_call("farm wait a1"),
     ]);
-    Room::finish_turn(&runner, from("a", "start")).await;
+    let there = |container: &str| {
+        let mut message = from("a", "wait");
+        message.conversation.container = Some(container.to_owned());
+        message
+    };
+    Room::finish_turn(&runner, there("east")).await;
     let waits = |count: usize| move |farm: &Farm| farm.waits.lock().len() == count;
 
-    let driver = room.stop_turn(&runner, from("b", "wait"), waits(1)).await;
-    assert!(stopped(&driver));
-    let mut elsewhere = from("a", "wait");
-    elsewhere.conversation.id = "elsewhere".to_owned();
-    let driver = room.stop_turn(&runner, elsewhere, waits(2)).await;
-    assert!(stopped(&driver));
-    let driver = room.stop_turn(&runner, from("a", "wait"), waits(3)).await;
+    let mut person = there("east");
+    person.subject = from("b", "wait").subject;
+    let mut id = there("east");
+    id.conversation.id = "elsewhere".to_owned();
+    let mut kind = there("east");
+    kind.conversation.kind = ConversationKind::Channel;
+    let others = [person, id, kind, there("west"), from("a", "wait")];
+    for (index, other) in others.into_iter().enumerate() {
+        let driver = room.stop_turn(&runner, other, waits(index + 1)).await;
+        assert!(stopped(&driver), "{index}");
+    }
+    // The starter's own conversation, waiting on a job nobody started.
+    let driver = room.stop_turn(&runner, there("east"), waits(6)).await;
     assert!(stopped(&driver));
     room.settle(&runner).await;
     assert!(room.farm.runs("a1"));
-    assert_eq!(room.farm.cancels(), [""; 0]);
+    room.assert_no_cancel_sent();
 
-    let driver = room.stop_turn(&runner, from("a", "wait"), waits(4)).await;
+    let driver = room.stop_turn(&runner, there("east"), waits(7)).await;
     assert!(stopped(&driver));
     room.settle(&runner).await;
     assert!(!room.farm.runs("a1"));
@@ -634,4 +667,185 @@ async fn stop_ends_what_a_background_job_left_running() {
     assert_eq!(room.farm.cancels(), ["a1"]);
     runner.jobs.seal();
     room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_reaches_only_the_turns_of_its_own_conversation() {
+    let room = Room::open(ALL).await;
+    let runner = room.runner([script_call("farm start a1; sleep 3600")]);
+    let place = |container: Option<&str>, kind: ConversationKind| {
+        let mut message = from("a", "stop");
+        message.conversation.container = container.map(str::to_owned);
+        message.conversation.kind = kind;
+        message
+    };
+    let here = place(Some("east"), ConversationKind::DirectMessage);
+    let driver = Arc::new(RecordingDriver::default());
+    let turn = tokio::spawn(
+        run_session(
+            Arc::clone(&runner),
+            job_route(LONG, LONG),
+            here.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .with_current_subscriber(),
+    );
+    until(SOON, || room.farm.runs("a1")).await;
+    for other in [
+        place(Some("west"), ConversationKind::DirectMessage),
+        place(None, ConversationKind::DirectMessage),
+        place(Some("east"), ConversationKind::Channel),
+    ] {
+        let stop = crate::transport::CancelRequest::of(&other);
+        assert_eq!(
+            runner.gate.cancel(&stop).running,
+            crate::session::CancelOutcome::NoSession
+        );
+    }
+    let stop = crate::transport::CancelRequest::of(&here);
+    assert_eq!(
+        runner.gate.cancel(&stop).running,
+        crate::session::CancelOutcome::Cancelled
+    );
+    tokio::time::timeout(SOON, turn).await.unwrap().unwrap();
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["a1"]);
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_started_again_by_someone_else_still_belongs_to_who_started_it() {
+    let room = Room::open_for(ALL, &["ann", "ben"]).await;
+    let runner = room.runner([
+        script_call("farm start b1"),
+        answer("b1 runs"),
+        script_call("farm start b1; sleep 3600"),
+        script_call("farm wait b1"),
+        script_call("farm wait b1"),
+        script_call("farm start b1; sleep 3600"),
+        script_call("farm wait b1"),
+    ]);
+    let starts = |count: usize| move |farm: &Farm| farm.starts.load(Ordering::SeqCst) == count;
+    let waits = |count: usize| move |farm: &Farm| farm.waits.lock().len() == count;
+    Room::finish_turn(&runner, from("b", "start")).await;
+
+    room.stop_turn(&runner, from("a", "start"), starts(2)).await;
+    room.stop_turn(&runner, from("a", "wait"), waits(1)).await;
+    room.settle(&runner).await;
+    assert!(room.farm.runs("b1"));
+    room.assert_no_cancel_sent();
+
+    room.farm.broken.store(true, Ordering::SeqCst);
+    room.stop_turn(&runner, from("b", "wait"), waits(2)).await;
+    room.settle(&runner).await;
+    assert_eq!(room.farm.cancels(), ["b1"]);
+    room.farm.broken.store(false, Ordering::SeqCst);
+    room.stop_turn(&runner, from("a", "start"), starts(3)).await;
+    room.settle(&runner).await;
+    assert!(
+        room.farm.runs("b1"),
+        "a failed cancel does not free the job"
+    );
+    assert_eq!(room.farm.cancels(), ["b1"]);
+
+    room.stop_turn(&runner, from("b", "wait"), waits(3)).await;
+    room.settle(&runner).await;
+    assert!(!room.farm.runs("b1"));
+    assert_eq!(room.farm.cancels(), ["b1", "b1"]);
+    room.close().await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Followed {
+    Turn,
+    Job,
+    JobAlreadyEndedByTheSignal,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_an_invitation_ends_left_work_only_for_the_person_and_conversation_that_ended_it() {
+    for followed in [
+        Followed::Turn,
+        Followed::Job,
+        Followed::JobAlreadyEndedByTheSignal,
+    ] {
+        let mut elsewhere = from("a", "stop");
+        elsewhere.conversation.id = "elsewhere".to_owned();
+        for (stop, ends) in [
+            (from("b", "stop"), false),
+            (elsewhere, false),
+            (from("a", "stop"), true),
+        ] {
+            let room = Room::open(ALL).await;
+            let script = match followed {
+                Followed::Turn => "farm start a1; sleep 3600",
+                Followed::Job | Followed::JobAlreadyEndedByTheSignal => {
+                    "{ farm start a1; sleep 3600; } &"
+                }
+            };
+            let mut runner =
+                Arc::into_inner(room.runner([script_call(script), answer("started")])).unwrap();
+            let table = Arc::new(crate::follow::FollowTable::restored(
+                None,
+                Vec::new(),
+                std::time::SystemTime::now(),
+            ));
+            runner.follow = Some(Arc::clone(&table));
+            let runner = Arc::new(runner);
+            let mut route = job_route(LONG, LONG);
+            route.follow = true;
+            let mut message = from("a", "start");
+            let key = route.follow_key(&message.conversation);
+            let now = std::time::SystemTime::now();
+            table
+                .stay_and_write(&key, crate::follow::FollowHome::Memory, now)
+                .unwrap();
+            let invitation = table.ticket(&key, now).invitation().unwrap();
+            message.message_id = MessageId::Follow("1".to_owned(), invitation);
+            let owner = crate::jobs::JobOwner::of(&message);
+            let turn = tokio::spawn(
+                run_session(
+                    Arc::clone(&runner),
+                    route,
+                    message,
+                    Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+                )
+                .with_current_subscriber(),
+            );
+            until(SOON, || room.farm.runs("a1")).await;
+            let over = || {
+                runner
+                    .jobs
+                    .list(&owner)
+                    .iter()
+                    .all(|job| matches!(job.state, dekopon_process::JobState::Finished { .. }))
+            };
+            match followed {
+                Followed::Turn => {}
+                Followed::Job => assert!(!over()),
+                Followed::JobAlreadyEndedByTheSignal => {
+                    assert!(table.suspend_invitation(&key, invitation));
+                    until(SOON, over).await;
+                    room.settle(&runner).await;
+                    room.assert_no_cancel_sent();
+                }
+            }
+            let stop = crate::transport::CancelRequest::of(&stop);
+            runner.gate.cancel_invitation(&key, invitation, &stop);
+            runner.jobs.cancel_invitation(&key, invitation, &stop);
+            tokio::time::timeout(SOON, turn).await.unwrap().unwrap();
+            until(SOON, over).await;
+            if ends {
+                until(SOON, || !room.farm.runs("a1")).await;
+            }
+            room.settle(&runner).await;
+            if ends {
+                assert_eq!(room.farm.cancels(), ["a1"], "{followed:?}");
+            } else {
+                assert!(room.farm.runs("a1"), "{followed:?}");
+                room.assert_no_cancel_sent();
+            }
+            room.close().await;
+        }
+    }
 }

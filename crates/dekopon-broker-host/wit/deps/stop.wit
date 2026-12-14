@@ -19,7 +19,12 @@ interface work {
     /// pair is about the same work. Stop makes that call as the same person and agent, so it needs
     /// the grant it always needs, and it may arrive after the work has ended by itself.
     ///
-    /// Returns once the declaration is on its way to the gateway. Stop can end an invocation at any point, so
-    /// declare work before starting it when its name is known by then.
+    /// Work belongs to whoever started it first until it is declared ended, and only their Stop
+    /// ends it. Give each piece of work a name of its own and never use one again: the gateway
+    /// cannot tell a second use from the first.
+    ///
+    /// Returns once the declaration is on its way to the gateway. Stop can end an invocation at any
+    /// point, so declare work before starting it when its name is known by then. While a child
+    /// script of this invocation runs, this waits for it to exit.
     declare: func(phase: phase, capability: string, input-json: string);
 }

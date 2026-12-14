@@ -347,7 +347,7 @@ async fn a_late_forward_queued_when_its_sender_stops_the_turn_is_dropped_as_stop
     let late = late_for(&first);
     let request = CancelRequest {
         transport: first.transport.clone(),
-        conversation_id: first.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
         subject: first.subject.name().canonical().to_owned(),
         via: CancelVia::StopReply,
     };
@@ -476,7 +476,7 @@ async fn a_late_forward_is_refused_by_a_full_mailbox_which_keeps_its_requests() 
     ));
     runner.gate.cancel(&CancelRequest {
         transport: first.transport.clone(),
-        conversation_id: first.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
         subject: other_sender("", "").subject.name().canonical().to_owned(),
         via: CancelVia::StopReply,
     });

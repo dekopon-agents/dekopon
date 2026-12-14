@@ -5,7 +5,7 @@ use std::{
 };
 
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
-use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
+use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::AgentId;
 use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
@@ -66,22 +66,32 @@ enum RowState {
 struct Row {
     id: JobId,
     owner: JobOwner,
+    conversation: Conversation,
     text: Arc<str>,
     state: RowState,
     started: Instant,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: bool,
+    unstopped_work: Option<Arc<WorkScope>>,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
+    stopped_by_owner: bool,
     waiters: usize,
     waited: bool,
 }
 
 impl Row {
-    fn stop_running(&mut self, stop: Stop) -> bool {
+    fn is_stopped_by(&self, request: &CancelRequest) -> bool {
+        self.owner.transport == request.transport
+            && self.owner.subject == request.subject
+            && request.place.is(&self.conversation)
+    }
+
+    fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
         match self.state {
             RowState::Running => {
+                self.stopped_by_owner |= by_owner;
                 self.stop.get_or_insert(stop);
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
@@ -276,14 +286,17 @@ impl Jobs {
         table.rows.push_back(Row {
             id,
             owner,
+            conversation: anchor.conversation().clone(),
             text,
             state: RowState::Running,
             started: Instant::now(),
             turn_received_at,
             invitation: invitation.cloned(),
             ended_by_invitation: false,
+            unstopped_work: None,
             cancel: Some(handle),
             stop: None,
+            stopped_by_owner: false,
             waiters: 0,
             waited: false,
         });
@@ -316,6 +329,8 @@ impl Jobs {
             {
                 row.stop = Some(Stop::Cancelled);
                 row.ended_by_invitation = true;
+                // Who ended the invitation, and where, arrives with `cancel_invitation`.
+                row.unstopped_work.clone_from(&run.left_work);
             }
             let outcome = match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
@@ -338,7 +353,7 @@ impl Jobs {
             row.cancel = None;
             row.waited |= row.waiters > 0;
             (
-                row.stop,
+                (row.stop == Some(Stop::Shutdown), row.stopped_by_owner),
                 outcome,
                 row.waited,
                 Arc::clone(&row.text),
@@ -347,11 +362,11 @@ impl Jobs {
         });
         drop(permit);
         drop(table);
-        let stop = finished.as_ref().and_then(|(stop, ..)| *stop);
-        if let (Some(Stop::Cancelled), Some(scope)) = (stop, &run.left_work) {
+        let (shutdown, by_owner) = finished.as_ref().map_or((false, false), |(stop, ..)| *stop);
+        if by_owner && let Some(scope) = &run.left_work {
             scope.stop();
         }
-        if stop != Some(Stop::Shutdown) {
+        if !shutdown {
             self.record(&run.anchor, || crate::store::Change::JobEnded(id));
         }
         self.ended.notify_all();
@@ -485,22 +500,26 @@ impl Jobs {
         self.cancel_owner_work(request, OwnerStop::All)
     }
 
-    pub(crate) fn cancel_invitation(
-        &self,
-        key: &str,
-        invitation: u64,
-        stopper: &dekopon_core::Subject,
-    ) {
+    pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
         let mut table = self.table.lock();
         for row in &mut table.rows {
-            if row
+            if !row
                 .invitation
                 .as_ref()
                 .is_some_and(|current| current.key == key && current.id == invitation)
-                && (row.stop_running(Stop::Cancelled)
-                    || std::mem::take(&mut row.ended_by_invitation))
             {
-                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stopper, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                continue;
+            }
+            let by_owner = row.is_stopped_by(stop);
+            if let Some(scope) = row.unstopped_work.take()
+                && by_owner
+            {
+                scope.stop();
+            }
+            if row.stop_running(Stop::Cancelled, by_owner)
+                || std::mem::take(&mut row.ended_by_invitation)
+            {
+                tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
             }
         }
     }
@@ -510,11 +529,9 @@ impl Jobs {
         let mut stopped = false;
         for row in &mut table.rows {
             if scope.includes(row.turn_received_at, row.invitation.is_some())
-                && row.owner.transport == request.transport
-                && row.owner.conversation == request.conversation_id
-                && row.owner.subject == request.subject
+                && row.is_stopped_by(request)
             {
-                stopped |= row.stop_running(Stop::Cancelled);
+                stopped |= row.stop_running(Stop::Cancelled, true);
             }
         }
         stopped
@@ -524,7 +541,7 @@ impl Jobs {
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown);
+            row.stop_running(Stop::Shutdown, false);
         }
     }
 

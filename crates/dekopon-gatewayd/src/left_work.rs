@@ -1,28 +1,37 @@
 use std::{collections::VecDeque, future::poll_fn, sync::Arc};
 
-use dekopon_agent::{CancelSource, IdSequence};
+use dekopon_agent::IdSequence;
 use dekopon_broker_protocol::{
-    Attestation, ClientError, InvocationOutcome, InvocationRequest, InvokeAssets,
+    Attestation, ClientError, Conversation, InvocationOutcome, InvocationRequest, InvokeAssets,
     LeftWork as Declared, Streams, UpcallExit, WorkPhase, WorkSink,
 };
-use dekopon_core::{AgentId, CapabilityId, Subject, TransportId};
+use dekopon_core::{AgentId, CapabilityId, InvocationId, Subject, TransportId};
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
-use crate::{config::ResolvedBroker, session::SessionCancellation};
+use crate::{config::ResolvedBroker, session::SessionCancellation, transport::same_conversation};
 
 const MAX_HELD: usize = 1024;
 const MAX_CANCELS_AT_ONCE: usize = 4;
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 struct Owner {
     transport: TransportId,
-    conversation: String,
+    conversation: Conversation,
     subject: Subject,
     agent: AgentId,
+}
+
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        self.transport == other.transport
+            && self.subject == other.subject
+            && self.agent == other.agent
+            && same_conversation(&self.conversation, &other.conversation)
+    }
 }
 
 impl Owner {
@@ -30,7 +39,7 @@ impl Owner {
         let scope = claim.scope.as_ref()?;
         Some(Self {
             transport: scope.transport.clone(),
-            conversation: scope.conversation.key(),
+            conversation: scope.conversation.clone(),
             subject: claim.subjects.name().clone(),
             agent: claim.agent.clone(),
         })
@@ -39,44 +48,89 @@ impl Owner {
 
 #[derive(Clone, PartialEq)]
 struct Work {
-    owner: Owner,
     capability: CapabilityId,
     input: Value,
 }
 
-// Outlives the turns: a later turn waiting on work may end it only if this says who started it.
+struct Held {
+    work: Work,
+    owner: Owner,
+    ending: Option<InvocationId>,
+}
+
+// Outlives the turns. Work has the one owner who started it until it is over, even while a cancel
+// is running, so nobody else's Stop can reach it by naming it again.
 #[derive(Default)]
 pub(crate) struct LeftWork {
-    held: Mutex<VecDeque<Work>>,
+    held: Mutex<VecDeque<Held>>,
     cancels: Mutex<JoinSet<()>>,
 }
 
 impl LeftWork {
-    fn hold(&self, work: &Work) {
+    fn start(&self, work: &Work, owner: &Owner) -> bool {
         let mut held = self.held.lock();
-        if held.contains(work) {
-            return;
+        if let Some(known) = held.iter_mut().find(|known| known.work == *work) {
+            let own = known.owner == *owner;
+            if own {
+                known.ending = None;
+            }
+            return own;
         }
         if held.len() >= MAX_HELD
             && let Some(oldest) = held.pop_front()
         {
             tracing::warn!(
                 event = "gateway_left_work_forgotten",
-                capability = %oldest.capability,
+                capability = %oldest.work.capability,
                 "gateway.left_work.forgotten"
             );
         }
-        held.push_back(work.clone());
+        held.push_back(Held {
+            work: work.clone(),
+            owner: owner.clone(),
+            ending: None,
+        });
+        true
     }
 
-    fn holds(&self, work: &Work) -> bool {
-        self.held.lock().contains(work)
+    fn is_held_by(&self, work: &Work, owner: &Owner) -> bool {
+        self.held
+            .lock()
+            .iter()
+            .any(|known| known.work == *work && known.owner == *owner)
     }
 
-    fn release(&self, work: &Work) -> bool {
+    fn over(&self, work: &Work) {
+        self.held
+            .lock()
+            .retain(|known| known.work != *work || known.ending.is_some());
+    }
+
+    fn begin_cancel(&self, work: &Work, owner: &Owner, by: &InvocationId) -> bool {
         let mut held = self.held.lock();
-        let found = held.iter().position(|known| known == work);
-        found.and_then(|index| held.remove(index)).is_some()
+        let Some(known) = held
+            .iter_mut()
+            .find(|known| known.work == *work && known.owner == *owner && known.ending.is_none())
+        else {
+            return false;
+        };
+        known.ending = Some(by.clone());
+        true
+    }
+
+    // A cancel answers only for the start it was sent to end; a newer start cleared its mark.
+    fn cancelled(&self, by: &InvocationId) {
+        self.held
+            .lock()
+            .retain(|known| known.ending.as_ref() != Some(by));
+    }
+
+    fn cancel_failed(&self, by: &InvocationId) {
+        for known in self.held.lock().iter_mut() {
+            if known.ending.as_ref() == Some(by) {
+                known.ending = None;
+            }
+        }
     }
 
     pub(crate) async fn drain(&self) {
@@ -101,6 +155,7 @@ fn observe(result: Result<(), tokio::task::JoinError>) {
 struct Ending {
     claim: Attestation,
     work: Work,
+    owner: Owner,
 }
 
 enum State {
@@ -152,19 +207,12 @@ impl WorkScope {
             capability,
             input,
         } = declared;
-        let work = Work {
-            owner,
-            capability,
-            input,
-        };
+        let work = Work { capability, input };
         let held = match phase {
-            WorkPhase::Started => {
-                self.left.hold(&work);
-                true
-            }
-            WorkPhase::Waiting => self.left.holds(&work),
+            WorkPhase::Started => self.left.start(&work, &owner),
+            WorkPhase::Waiting => self.left.is_held_by(&work, &owner),
             WorkPhase::Ended => {
-                self.left.release(&work);
+                self.left.over(&work);
                 false
             }
         };
@@ -180,6 +228,7 @@ impl WorkScope {
             self.attach(Ending {
                 claim: claim.clone(),
                 work,
+                owner,
             });
         }
     }
@@ -209,8 +258,16 @@ impl WorkScope {
         }
     }
 
-    fn cancel(&self, mut endings: Vec<Ending>) {
-        endings.retain(|ending| self.left.release(&ending.work));
+    fn cancel(&self, endings: Vec<Ending>) {
+        let endings: Vec<_> = endings
+            .into_iter()
+            .filter_map(|ending| {
+                let id = self.identifiers.next_invocation();
+                self.left
+                    .begin_cancel(&ending.work, &ending.owner, &id)
+                    .then_some((id, ending))
+            })
+            .collect();
         if endings.is_empty() {
             return;
         }
@@ -219,8 +276,8 @@ impl WorkScope {
         let identifiers = self.identifiers.clone();
         let cancels = async move {
             futures_util::stream::iter(endings)
-                .for_each_concurrent(MAX_CANCELS_AT_ONCE, |ending| {
-                    cancel(&left, &broker, &identifiers, ending)
+                .for_each_concurrent(MAX_CANCELS_AT_ONCE, |(id, ending)| {
+                    cancel(&left, &broker, &identifiers, id, ending)
                 })
                 .await;
         };
@@ -236,9 +293,9 @@ async fn cancel(
     left: &LeftWork,
     broker: &ResolvedBroker,
     identifiers: &IdSequence,
-    Ending { claim, work }: Ending,
+    id: InvocationId,
+    Ending { claim, work, .. }: Ending,
 ) {
-    let id = identifiers.next_invocation();
     let span = tracing::info_span!(
         parent: None,
         "gateway.left_work.cancel",
@@ -271,7 +328,7 @@ async fn cancel(
             .into_std()
             .map_err(|source| ClientError::Connect { source })?;
         let request = InvocationRequest {
-            id,
+            id: id.clone(),
             capability: work.capability.clone(),
             trace_parent: identifiers.trace_parent(),
             secret_use: None,
@@ -290,7 +347,14 @@ async fn cancel(
             stderr: "A stop cannot run scripts.".to_owned(),
         });
         let mut discard = tokio::io::sink();
-        let (reply, _discarded) = tokio::join!(reply, tokio::io::copy(&mut output, &mut discard));
+        let (reply, read) = tokio::join!(reply, tokio::io::copy(&mut output, &mut discard));
+        if let Err(error) = read {
+            tracing::debug!(
+                event = "gateway_left_work_output_unread",
+                error = %error,
+                "gateway.left_work.output.unread"
+            );
+        }
         Ok::<_, ClientError>(reply?.result)
     };
     let result = timeout(broker.frame.io_timeout, invoke)
@@ -306,6 +370,7 @@ async fn cancel(
                         "gateway.left_work.cancelled"
                     );
                 });
+                left.cancelled(&id);
                 return;
             }
             InvocationOutcome::Denied => ("denied", result.error),
@@ -334,7 +399,7 @@ async fn cancel(
         );
     });
     // It may still run, so a later turn that waits on it can still end it.
-    left.hold(&work);
+    left.cancel_failed(&id);
 }
 
 // Dropped at the end of the turn, which also covers a Stop that lands while the reply is delivered.
@@ -356,9 +421,8 @@ impl TurnWork {
     }
 
     pub(crate) fn settle(&self) {
-        match self.cancellation.source() {
-            Some(CancelSource::User { .. }) => self.scope.stop(),
-            Some(CancelSource::Operator | CancelSource::Budget { .. }) | None => {}
+        if self.cancellation.cancelled_by_owner() {
+            self.scope.stop();
         }
     }
 }
@@ -453,6 +517,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_keeps_its_first_owner_while_a_cancel_runs_and_after_it_fails() {
+        let left: Arc<LeftWork> = Arc::default();
+        let (ann, ben) = (claim("16030000001"), claim("16030000002"));
+        let (anns, bens) = (Owner::of(&ann).unwrap(), Owner::of(&ben).unwrap());
+        let Declared {
+            capability, input, ..
+        } = started(1);
+        let work = Work { capability, input };
+        let ids = IdSequence::for_session();
+        let (first, second) = (ids.next_invocation(), ids.next_invocation());
+        let refused = |owner: &Owner| {
+            !left.start(&work, owner)
+                && !left.is_held_by(&work, owner)
+                && !left.begin_cancel(&work, owner, &ids.next_invocation())
+        };
+
+        assert!(left.start(&work, &bens));
+        assert!(refused(&anns));
+        assert!(left.begin_cancel(&work, &bens, &first));
+        assert!(refused(&anns));
+        left.over(&work);
+        assert!(refused(&anns), "the cancel has not answered");
+        assert!(!left.begin_cancel(&work, &bens, &second), "one is enough");
+        left.cancel_failed(&first);
+        assert!(refused(&anns));
+
+        assert!(left.begin_cancel(&work, &bens, &second));
+        assert!(left.start(&work, &bens), "started again by its owner");
+        left.cancelled(&second);
+        assert!(refused(&anns), "the cancel answered for the earlier start");
+
+        let last = ids.next_invocation();
+        assert!(left.begin_cancel(&work, &bens, &last));
+        left.cancelled(&last);
+        assert!(!left.is_held_by(&work, &bens));
+        assert!(left.start(&work, &anns));
+        left.over(&work);
+        assert!(left.start(&work, &bens));
+    }
+
+    #[test]
+    fn the_owners_stop_counts_on_a_turn_someone_else_is_already_stopping() {
+        let via = dekopon_agent::CancelVia::Button;
+        let turn = SessionCancellation::new();
+        assert!(!turn.cancelled_by_owner());
+        assert!(turn.cancel(dekopon_agent::CancelSource::User { via }));
+        assert!(!turn.cancelled_by_owner());
+        assert!(!turn.cancel_for_owner(via), "it was stopping already");
+        assert!(turn.cancelled_by_owner());
+    }
+
+    #[test]
+    fn a_thread_reply_is_in_the_conversation_the_first_message_opened() {
+        let owner = |kind, thread: Option<&str>| {
+            let mut claim = claim("16030000001");
+            let scope = claim.scope.as_mut().unwrap();
+            scope.conversation.kind = kind;
+            scope.conversation.thread = thread.map(str::to_owned);
+            Owner::of(&claim).unwrap()
+        };
+        let reply = owner(ConversationKind::Thread, Some("1"));
+        assert!(owner(ConversationKind::Channel, Some("1")) == reply);
+        assert!(owner(ConversationKind::Channel, Some("2")) != reply);
+        assert!(owner(ConversationKind::DirectMessage, Some("1")) != reply);
+        assert!(owner(ConversationKind::Channel, None) != owner(ConversationKind::Thread, None));
+    }
+
+    #[tokio::test]
     async fn the_ledger_keeps_the_newest_work() {
         let left = Arc::default();
         let owner = claim("16030000001");
@@ -464,7 +596,7 @@ mod tests {
         assert_eq!(attached(&turn), MAX_HELD);
         let held = left.held.lock();
         assert_eq!(held.len(), MAX_HELD);
-        assert_eq!(held[0].input, json!({"job": 1}));
-        assert_eq!(held[MAX_HELD - 1].input, json!({"job": MAX_HELD}));
+        assert_eq!(held[0].work.input, json!({"job": 1}));
+        assert_eq!(held[MAX_HELD - 1].work.input, json!({"job": MAX_HELD}));
     }
 }

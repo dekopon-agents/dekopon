@@ -885,7 +885,7 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
         if owner_stops_first {
             assert!(jobs.cancel_owner(&crate::transport::CancelRequest {
                 transport: message.transport.clone(),
-                conversation_id: message.conversation.key(),
+                place: crate::transport::StopPlace::Conversation(message.conversation.clone()),
                 subject: message.subject.name().canonical(),
                 via: dekopon_agent::CancelVia::StopReply,
             }));

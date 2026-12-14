@@ -80,7 +80,7 @@ async fn invitation_stop_cancels_follow_turn_but_not_an_explicit_turn() {
     let directory = temporary();
     let (_, routes) = room_config(directory.path(), false).await;
     let route = &routes.routes()[0];
-    let stopper = Subject::slack_user(TEAM, ALICE).unwrap();
+    let stop = crate::transport::CancelRequest::of(&native_message(ALICE, STOP, STOP, "stop"));
     for explicit in [false, true] {
         let gate = crate::session::SessionGate::new(1);
         let message = native_message(BOB, FIRST, FIRST, "A request.");
@@ -97,9 +97,9 @@ async fn invitation_stop_cancels_follow_turn_but_not_an_explicit_turn() {
         ) else {
             panic!("turn should be admitted");
         };
-        gate.cancel_invitation(&key, 18, &stopper);
+        gate.cancel_invitation(&key, 18, &stop);
         assert!(!admission.cancellation().signal().is_cancelled());
-        gate.cancel_invitation(&key, 17, &stopper);
+        gate.cancel_invitation(&key, 17, &stop);
         assert_eq!(admission.cancellation().signal().is_cancelled(), !explicit);
     }
 }
@@ -144,7 +144,8 @@ async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
         )
         .unwrap();
     assert!(table.suspend_invitation(&key, old));
-    jobs.cancel_invitation(&key, old, &Subject::slack_user(TEAM, ALICE).unwrap());
+    let stop = crate::transport::CancelRequest::of(&native_message(ALICE, STOP, STOP, "stop"));
+    jobs.cancel_invitation(&key, old, &stop);
     assert!(child.signal.is_cancelled());
     assert!(!explicit.signal.is_cancelled());
     assert!(matches!(

@@ -182,7 +182,7 @@ fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
     gate.enrich(Box::new(late.clone())).unwrap();
     let stop = gate.cancel(&crate::transport::CancelRequest {
         transport: first.transport,
-        conversation_id: first.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(first.conversation.clone()),
         subject: first.subject.name().canonical(),
         via: dekopon_agent::CancelVia::StopReply,
     });
@@ -779,7 +779,7 @@ async fn a_stopped_room_turn_preserves_its_completed_exchange_across_restart() {
     let msg = room_message("u1", "1.000001", "1.000001", "first question");
     let stop = crate::transport::CancelRequest {
         transport: msg.transport.clone(),
-        conversation_id: msg.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(msg.conversation.clone()),
         subject: msg.subject.name().canonical().to_owned(),
         via: CancelVia::NativeStop,
     };
@@ -1702,7 +1702,7 @@ async fn a_room_turn_stopped_before_capture_keeps_its_notice_once() {
         }
         let stop = crate::transport::CancelRequest {
             transport: msg.transport.clone(),
-            conversation_id: msg.conversation.key(),
+            place: crate::transport::StopPlace::Conversation(msg.conversation.clone()),
             subject: msg.subject.name().canonical().to_owned(),
             via: CancelVia::NativeStop,
         };
@@ -5240,7 +5240,7 @@ async fn check_interrupted_answer(
     let mut msg = inbound("u1", root, "write a lot");
     let stop = crate::transport::CancelRequest {
         transport: msg.transport.clone(),
-        conversation_id: msg.conversation.key(),
+        place: crate::transport::StopPlace::Conversation(msg.conversation.clone()),
         subject: msg.subject.name().canonical(),
         via,
     };
@@ -5249,7 +5249,7 @@ async fn check_interrupted_answer(
         thread_ts: root.into(),
         message_ts: root.into(),
         initiator_user_id: "U1".into(),
-        conversation_id: stop.conversation_id.clone(),
+        conversation_id: stop.place.key(),
     });
     let (capture, _subscriber) = capture_spans();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -5386,7 +5386,7 @@ fn check_interrupted_posts(
         assert_eq!(path, "/api/chat.postMessage");
         let button = &control["blocks"][1]["elements"][0];
         assert_eq!(button["text"]["text"], "Stop");
-        assert_eq!(button["value"], stop.conversation_id);
+        assert_eq!(button["value"], stop.place.key());
     }
     let parts = match interruption {
         Interruption::Stop | Interruption::SingleRateLimit => 1,
