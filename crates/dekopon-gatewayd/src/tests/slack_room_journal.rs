@@ -445,6 +445,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     for inbound in [&first, &second, &stranger, &first, &third] {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = observed.try_recv().unwrap().request
         else {
             panic!("expected fresh broker authorization for the current sender");
@@ -1165,6 +1166,7 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         match observed.request {
             BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } => claims.push(claim.subjects),
             BrokerRequest::Run {
                 attestation: Some(claim),
@@ -1173,7 +1175,9 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
                 runs += 1;
                 assert_eq!(claim.subjects, first.subject);
             }
-            BrokerRequest::Capabilities { attestation: None }
+            BrokerRequest::Capabilities {
+                attestation: None, ..
+            }
             | BrokerRequest::Run {
                 attestation: None, ..
             }
@@ -2598,6 +2602,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
         for message in [&first, &next] {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } = observed.try_recv().unwrap().request
             else {
                 panic!("expected a fresh grant")

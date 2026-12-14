@@ -816,10 +816,16 @@ pub struct RequestEnvelope {
 
 impl RequestEnvelope {
     #[must_use]
-    pub const fn capabilities(attestation: Option<Attestation>) -> Self {
+    pub const fn capabilities(
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Self {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
-            request: BrokerRequest::Capabilities { attestation },
+            request: BrokerRequest::Capabilities {
+                attestation,
+                trace_parent,
+            },
         }
     }
 
@@ -880,6 +886,12 @@ pub enum BrokerRequest {
     Capabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attestation: Option<Attestation>,
+        #[serde(
+            default,
+            rename = "traceParent",
+            skip_serializing_if = "Option::is_none"
+        )]
+        trace_parent: Option<TraceParent>,
     },
     Run {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2020,8 +2032,16 @@ impl BrokerClient {
         &self,
         attestation: Option<Attestation>,
     ) -> Result<SessionSurface, ClientError> {
+        self.session_surface_with_trace(attestation, None).await
+    }
+
+    pub async fn session_surface_with_trace(
+        &self,
+        attestation: Option<Attestation>,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<SessionSurface, ClientError> {
         match self
-            .exchange(RequestEnvelope::capabilities(attestation))
+            .exchange(RequestEnvelope::capabilities(attestation, trace_parent))
             .await?
         {
             BrokerResponse::Capabilities {

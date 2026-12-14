@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dekopon_agent::CancelVia;
+use dekopon_agent::{CancelVia, CommandWord, ToolOutcome};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
@@ -21,7 +21,7 @@ use tracing::{Instrument as _, Span};
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     config::{DISCORD_ENDPOINT, LivenessMode, LivenessSettings},
-    progress::ProgressText,
+    progress::{ProgressDetail, ProgressText},
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
@@ -48,10 +48,11 @@ const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(8);
 const MAX_LIVENESS_COOLDOWN: Duration = Duration::from_secs(300);
 const MIN_EDIT_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_STREAM_CHARS: usize = 1_900;
-const TRUNCATION_MARKER: char = '…';
+const MAX_DESCRIPTION: usize = 4_096;
+const ANSWER_COLOR: u32 = 0xf28c28;
+const LIVE_LINES: usize = 5;
+const LIVE_CHARS: usize = 320;
 const LIVENESS_REACTION: &str = "🍊";
-const STOPPING_ACK_TEXT: &str = "Stopping…";
 const CANCEL_CUSTOM_ID_PREFIX: &str = "stop:";
 const MAX_INTERACTION_TOKEN_BYTES: usize = 256;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
@@ -1100,15 +1101,9 @@ impl ChatDriver for DiscordDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        let OutboundReply {
-            text,
-            images,
-            footer,
-            ..
-        } = reply;
-        let suffix = footer.as_ref().map(crate::progress::Footer::discord_suffix);
-        super::hydration::validate_file_types(&images)?;
-        let mut images = super::hydration::ImageQueue::new(images);
+        super::hydration::validate_file_types(&reply.images)?;
+        let bodies = answer_bodies(&reply);
+        let mut images = super::hydration::ImageQueue::new(reply.images);
         let ReplyTarget::Discord {
             channel_id,
             reply_to,
@@ -1120,19 +1115,7 @@ impl ChatDriver for DiscordDriver {
             return Err(TransportError::Response);
         }
         let mut accepted = false;
-        for (index, chunk) in crate::progress::Footer::chunks(
-            &text,
-            suffix.as_deref(),
-            MAX_MESSAGE_CHARS,
-            TextUnit::Utf16,
-        )
-        .into_iter()
-        .enumerate()
-        {
-            let mut body = json!({
-                "content": chunk,
-                "allowed_mentions": allowed_mentions_none(),
-            });
+        for (index, mut body) in bodies.into_iter().enumerate() {
             if index == 0
                 && let Some(message_id) = reply_to
             {
@@ -1251,7 +1234,7 @@ impl ProgressMessage for DiscordDriver {
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.post_liveness_message(target, &content, cancel, LinkPreviews::Disabled)
+        self.post_liveness_message(target, text_body(&content), cancel, LinkPreviews::Disabled)
             .await
     }
 
@@ -1262,7 +1245,7 @@ impl ProgressMessage for DiscordDriver {
         cancel: bool,
     ) -> Result<(), TransportError> {
         let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.edit_liveness_message(message, &content, cancel, LinkPreviews::Disabled)
+        self.edit_liveness_message(message, text_body(&content), cancel, LinkPreviews::Disabled)
             .await
     }
 
@@ -1293,8 +1276,15 @@ impl TextStream for DiscordDriver {
     fn limits(&self) -> StreamLimits {
         StreamLimits {
             min_interval: MIN_EDIT_INTERVAL,
-            max_chars: MAX_STREAM_CHARS,
+            max_chars: usize::MAX,
         }
+    }
+
+    fn live_card(&self, detail: ProgressDetail) -> Option<LiveCard> {
+        Some(LiveCard {
+            detail,
+            ..LiveCard::default()
+        })
     }
 
     async fn show(
@@ -1304,15 +1294,15 @@ impl TextStream for DiscordDriver {
         text: &StreamedText,
         cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let content = one_message(&shown_text(text)).ok_or(TransportError::Response)?;
+        let body = live_body(text);
         match message {
             Some(message) => {
-                self.edit_liveness_message(message, &content, cancel, LinkPreviews::Default)
+                self.edit_liveness_message(message, body, cancel, LinkPreviews::Default)
                     .await?;
                 Ok(message.clone())
             }
             None => {
-                self.post_liveness_message(target, &content, cancel, LinkPreviews::Default)
+                self.post_liveness_message(target, body, cancel, LinkPreviews::Default)
                     .await
             }
         }
@@ -1349,16 +1339,7 @@ impl CancelButton for DiscordDriver {
         if !is_snowflake(interaction_id) || !is_interaction_token(interaction_token) {
             return Err(TransportError::Response);
         }
-        // Type 7, UPDATE_MESSAGE, answers the interaction and rewrites the message in one call, so
-        // a deferred update cannot leave a window for a second press.
-        let body = json!({
-            "type": 7,
-            "data": {
-                "content": STOPPING_ACK_TEXT,
-                "components": [],
-                "allowed_mentions": allowed_mentions_none(),
-            }
-        });
+        let body = json!({"type": 6});
         let response = self
             .http
             .post(format!(
@@ -1435,12 +1416,12 @@ impl DiscordDriver {
     async fn post_liveness_message(
         &self,
         target: &LivenessTarget,
-        content: &str,
+        mut body: Value,
         cancel: bool,
         previews: LinkPreviews,
     ) -> Result<MessageRef, TransportError> {
         let (channel_id, inbound_message_id, conversation_id) = discord_coordinates(target)?;
-        let mut body = liveness_body(content, cancel, conversation_id);
+        body["components"] = cancel_components(cancel, conversation_id);
         if let LinkPreviews::Disabled = previews {
             body["flags"] = json!(4);
         }
@@ -1477,7 +1458,7 @@ impl DiscordDriver {
     async fn edit_liveness_message(
         &self,
         message: &MessageRef,
-        content: &str,
+        mut body: Value,
         cancel: bool,
         previews: LinkPreviews,
     ) -> Result<(), TransportError> {
@@ -1485,7 +1466,7 @@ impl DiscordDriver {
         if !is_snowflake(&message.id) {
             return Err(TransportError::Response);
         }
-        let mut body = liveness_body(content, cancel, conversation_id);
+        body["components"] = cancel_components(cancel, conversation_id);
         match previews {
             LinkPreviews::Default => {}
             LinkPreviews::Disabled => body["flags"] = json!(4),
@@ -1514,22 +1495,17 @@ impl DiscordDriver {
                 code: "answer-has-attachments".to_owned(),
             });
         }
-        let suffix = reply
-            .footer
-            .as_ref()
-            .map(crate::progress::Footer::discord_suffix);
-        let chunks = crate::progress::Footer::chunks(
-            &reply.text,
-            suffix.as_deref(),
-            MAX_MESSAGE_CHARS,
-            TextUnit::Utf16,
-        );
-        let [content] = chunks.as_slice() else {
+        let mut bodies = answer_bodies(reply).into_iter();
+        let mut body = bodies.next().ok_or(TransportError::Response)?;
+        if bodies.next().is_some() {
             return Err(TransportError::Service {
                 code: "answer-too-long".to_owned(),
             });
-        };
-        self.edit_liveness_message(message, content, false, previews)
+        }
+        if body.get("embeds").is_none() {
+            body["embeds"] = json!([]);
+        }
+        self.edit_liveness_message(message, body, false, previews)
             .await
     }
 
@@ -1896,14 +1872,150 @@ fn key_channel(conversation_id: &str) -> &str {
         .map_or(conversation_id, |(_, thread)| thread)
 }
 
-fn liveness_body(content: &str, cancel: bool, conversation_id: &str) -> Value {
+fn text_body(content: &str) -> Value {
     json!({
         "content": content,
-        // Discord re-notifies a channel when an edit introduces a mention, so mentions are
-        // suppressed on every edit, not only the first post.
         "allowed_mentions": allowed_mentions_none(),
-        "components": cancel_components(cancel, conversation_id),
     })
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveCard {
+    detail: ProgressDetail,
+    tail: Option<String>,
+    earlier: usize,
+    recent: VecDeque<(CommandWord, Option<ToolOutcome>)>,
+}
+
+impl LiveCard {
+    pub(crate) fn start(&mut self, word: &CommandWord) -> bool {
+        if self.detail == ProgressDetail::Off {
+            return false;
+        }
+        if self.recent.len() == 3 {
+            self.recent.pop_front();
+            self.earlier += 1;
+        }
+        self.recent.push_back((word.clone(), None));
+        true
+    }
+
+    pub(crate) fn finish(&mut self, word: &CommandWord, outcome: ToolOutcome) -> bool {
+        if let Some((_, result)) = self
+            .recent
+            .iter_mut()
+            .find(|(name, result)| name == word && result.is_none())
+        {
+            *result = Some(outcome);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn summary(&self) -> Option<String> {
+        if self.recent.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.earlier > 0 {
+            parts.push(format!("{} earlier", self.earlier));
+        }
+        for (word, outcome) in &self.recent {
+            parts.push(format!(
+                "{} {}",
+                word.as_str(),
+                outcome.map_or("running", ToolOutcome::label)
+            ));
+        }
+        Some(parts.join(" · "))
+    }
+
+    pub(crate) fn final_summary(&self) -> Option<String> {
+        (self.detail != ProgressDetail::Off).then(|| {
+            self.summary()
+                .unwrap_or_else(|| "Answered directly".to_owned())
+        })
+    }
+
+    pub(crate) fn overflow(&mut self, text: &dekopon_model::ModelText) {
+        self.tail = Some(live_tail(text.as_str()).to_owned());
+    }
+
+    pub(crate) fn clear_tail(&mut self) {
+        self.tail = None;
+    }
+}
+
+fn live_tail(full: &str) -> &str {
+    let start = full
+        .char_indices()
+        .rev()
+        .nth(LIVE_CHARS)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    &full[start..]
+}
+
+fn live_body(text: &StreamedText) -> Value {
+    let full = text.text.as_str().trim_end();
+    let overflow = text.card.as_ref().and_then(|card| card.tail.as_deref());
+    let tail = overflow.map_or_else(|| live_tail(full), str::trim_end);
+    let visible = tail
+        .rmatch_indices('\n')
+        .nth(LIVE_LINES - 1)
+        .map_or(tail, |(i, _)| &tail[i + 1..]);
+    let description = if visible.is_empty() {
+        "Working…".to_owned()
+    } else if visible.len() < full.len() || overflow.is_some() {
+        format!("…{visible}")
+    } else {
+        visible.to_owned()
+    };
+    let mut status = format!("{} s", text.elapsed.as_secs());
+    if let Some(steps) = text.card.as_ref().and_then(LiveCard::summary) {
+        status.push_str(" · ");
+        status.push_str(&steps);
+    }
+    json!({
+        "embeds": [{"description": description, "footer": {"text": status}}],
+        "allowed_mentions": allowed_mentions_none(),
+    })
+}
+
+fn answer_bodies(reply: &OutboundReply) -> Vec<Value> {
+    let footer = reply.footer.as_ref();
+    if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
+        let suffix = footer.map(crate::progress::Footer::discord_suffix);
+        let chunks = crate::progress::Footer::chunks(
+            &reply.text,
+            suffix.as_deref(),
+            MAX_MESSAGE_CHARS,
+            TextUnit::Utf16,
+        );
+        if let [content] = chunks.as_slice() {
+            return vec![text_body(content)];
+        }
+    }
+    let mut bodies = split_message(&reply.text, MAX_DESCRIPTION, TextUnit::Utf16)
+        .into_iter()
+        .map(|chunk| {
+            json!({
+                "content": "",
+                "embeds": [{"color": ANSWER_COLOR, "description": chunk}],
+                "allowed_mentions": allowed_mentions_none(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(last) = bodies.last_mut() {
+        let embed = &mut last["embeds"][0];
+        if let Some(steps) = &reply.steps {
+            embed["fields"] = json!([{"name": "Steps", "value": steps}]);
+        }
+        if let Some(footer) = footer {
+            embed["footer"] = json!({"text": footer.line()});
+        }
+    }
+    bodies
 }
 
 fn allowed_mentions_none() -> Value {
@@ -1928,14 +2040,6 @@ fn cancel_components(cancel: bool, conversation_id: &str) -> Value {
             "custom_id": format!("{CANCEL_CUSTOM_ID_PREFIX}{conversation_id}"),
         }],
     }])
-}
-
-fn shown_text(text: &StreamedText) -> String {
-    let mut shown = text.text.as_str().to_owned();
-    if text.truncated {
-        shown.push(TRUNCATION_MARKER);
-    }
-    shown
 }
 
 fn one_message(text: &str) -> Option<String> {
@@ -2083,9 +2187,9 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
 
 #[cfg(test)]
 mod unit_tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use dekopon_agent::{CancelVia, attachment::GeneratedImage};
+    use dekopon_agent::{CancelVia, ProgressEvent, ProgressSink, attachment::GeneratedImage};
     use dekopon_broker_protocol::ChatTransportKind;
     use dekopon_core::Redacted;
     use dekopon_test_support::{CaptureLayer, Record};
@@ -2105,11 +2209,15 @@ mod unit_tests {
         split_message,
     };
     use crate::{
-        config::{LivenessMode, LivenessSettings},
-        progress::ProgressText,
+        config::{IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness},
+        progress::{
+            Footer, KeepAlive, ProgressDetail, ProgressInputs, ProgressPolicy, ProgressText,
+            Templates, Terminal, Visibility,
+        },
+        session::{Admit, CancelOutcome, SessionCancellation, SessionGate},
         transport::{
             AckToken, CancelPress, ChatDriver as _, LivenessTarget, MessageRef, OutboundReply,
-            StreamedText, TransportError, TransportIdentity, receive_span,
+            ReplyTarget, TransportError, TransportIdentity, receive_span,
         },
     };
 
@@ -2239,18 +2347,6 @@ mod unit_tests {
 
     fn progress_text(text: &str) -> ProgressText {
         ProgressText::for_test(text)
-    }
-
-    fn streamed() -> StreamedText {
-        let events = dekopon_model::events_from_transcript(
-            dekopon_test_support::OPENAI_CHAT_COMPLETIONS_TWO_DELTAS,
-            dekopon_model::TranscriptDialect::ChatCompletions,
-        )
-        .expect("the recorded transcript parses");
-        StreamedText {
-            text: dekopon_test_support::scripted_text(&events),
-            ..StreamedText::default()
-        }
     }
 
     #[test]
@@ -2467,72 +2563,213 @@ mod unit_tests {
         assert_eq!(*states.lock(), [4, 4, 0]);
     }
 
-    #[tokio::test]
-    async fn a_streamed_answer_grows_in_one_message() {
-        let (endpoint, server) = loopback(vec![
-            (200, json!({ "id": "555", "channel_id": "100" }).to_string()),
-            (200, "{}".to_owned()),
-            (200, "{}".to_owned()),
-        ]);
-        let driver = driver(&endpoint);
-        let stream = driver
-            .stream()
-            .expect("Discord streams by cumulative edits");
-        let text = streamed();
+    fn start_stream(
+        driver: Arc<DiscordDriver>,
+        cancellation: SessionCancellation,
+    ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
+        let settings = LivenessSettings {
+            mode: LivenessMode::Native,
+            typing: IndicatorSurface::Off,
+            stream: true,
+            cancel_button: true,
+            ..LivenessSettings::default()
+        };
+        let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            driver,
+            target: Some(target()),
+            reply: ReplyTarget::Discord {
+                channel_id: "100".into(),
+                reply_to: Some("200".into()),
+            },
+            transport: "dev".into(),
+            detail: ProgressDetail::Plain,
+            liveness: Arc::new(ResolvedLiveness {
+                settings,
+                keep_alive: KeepAlive::default(),
+                templates: Templates::resolve(&crate::config::TemplateOverrides::default()).0,
+                strangers: crate::config::StrangerReply::default(),
+            }),
+            settings,
+            keep_alive: KeepAlive::default(),
+            cancellation,
+            max_duration: None,
+            visibility: Visibility::Normal,
+        });
+        sink.emit(ProgressEvent::Started {
+            agent: "example".into(),
+            max_steps: 8,
+        });
+        (policy, sink)
+    }
 
-        let message = stream
-            .show(&target(), None, &text, true)
-            .await
-            .expect("the first delta posts one message");
-        let again = stream
-            .show(&target(), Some(&message), &text, true)
-            .await
-            .expect("a later delta edits the same message");
-        assert_eq!(again, message, "the answer stays in one message");
-        stream
-            .finalize(&message, &OutboundReply::text("the answer"), 0)
-            .await
-            .unwrap();
+    fn model_text(fragment: &str) -> dekopon_model::ModelText {
+        let chunk = json!({"choices": [{"delta": {"content": fragment}}]});
+        let events = dekopon_model::events_from_transcript(
+            &format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            dekopon_model::TranscriptDialect::ChatCompletions,
+        )
+        .unwrap();
+        dekopon_test_support::scripted_text(&events)
+    }
 
-        let recorded = server.await.expect("the stand-in joins");
-        assert_eq!(recorded[0].method, "POST");
-        assert_eq!(recorded[1].method, "PATCH");
-        assert_eq!(recorded[1].path, "/api/v10/channels/100/messages/555");
-        for request in &recorded[..2] {
-            assert_eq!(request.body["content"], text.text.as_str());
-        }
-        assert_eq!(recorded[2].body["content"], "the answer");
-        for request in &recorded {
-            assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
-            assert!(request.body.get("flags").is_none());
+    fn delta(fragment: &str, cumulative_chars: usize) -> ProgressEvent {
+        ProgressEvent::TextDelta {
+            turn: 2,
+            text: model_text(fragment),
+            cumulative_chars,
         }
     }
 
     #[tokio::test]
-    async fn a_cut_stream_carries_the_truncation_marker() {
-        let (endpoint, server) = loopback(vec![(
-            200,
-            json!({ "id": "555", "channel_id": "100" }).to_string(),
-        )]);
-        let driver = driver(&endpoint);
-        let text = StreamedText {
-            truncated: true,
-            ..streamed()
+    async fn the_live_tail_expands_in_place() {
+        let events = crate::progress::producer_events("checking", None, Some("probe")).await;
+        let [_, started, finished] = events.as_slice() else {
+            panic!("expected a tool call")
         };
-
-        driver
-            .stream()
-            .expect("Discord streams by cumulative edits")
-            .show(&target(), None, &text, false)
-            .await
-            .expect("the first delta posts one message");
-
-        let recorded = server.await.expect("the stand-in joins");
-        assert_eq!(
-            recorded[0].body["content"],
-            format!("{}…", text.text.as_str()),
-            "the marker is what says the text was cut"
+        let ProgressEvent::ToolFinished { outcome, .. } = finished else {
+            panic!("expected an outcome")
+        };
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&changed);
+        let (endpoint, server) = loopback_observed(
+            vec![
+                (200, json!({"id":"555","channel_id":"100"}).to_string()),
+                (200, "{}".into()),
+                (200, "{}".into()),
+            ],
+            move |_| notify.notify_one(),
         );
+        let (mut policy, sink) =
+            start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
+        let first = format!("{}🦀", "a".repeat(2199));
+        let last = format!("{}\n1\n2\n3\n4\n5\n6", "b".repeat(1288));
+        let answer = format!("{first}{last}");
+        assert_eq!(answer.chars().count(), 3500);
+        sink.emit(started.clone());
+        sink.emit(delta(&first, 2200));
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .unwrap();
+        sink.emit(finished.clone());
+        for _ in 0..3 {
+            sink.emit(started.clone());
+            sink.emit(finished.clone());
+        }
+        sink.emit(delta(&last, 3500));
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .unwrap();
+        let line = "queue 3 s · 42 tokens";
+        let reply = OutboundReply::text(&answer).with_footer(Some(Footer::Custom(line.into())));
+        assert!(policy.terminal(Terminal::Answered(reply)).await.accepted());
+        assert_eq!(policy.accepted_text().as_ref(), Some(&answer));
+        let requests = server.await.unwrap();
+        assert_eq!(requests[0].method, "POST");
+        for edit in &requests[1..] {
+            assert_eq!(edit.method, "PATCH");
+            assert_eq!(edit.path, "/api/v10/channels/100/messages/555");
+        }
+        for request in &requests {
+            assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
+        }
+        for request in &requests[..2] {
+            assert_eq!(
+                request.body["components"][0]["components"][0]["custom_id"],
+                "stop:100"
+            );
+        }
+        let first = &requests[0].body["embeds"][0];
+        assert_eq!(first["description"], format!("…{}🦀", "a".repeat(319)));
+        assert!(
+            first["footer"]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(" s · probe running")
+        );
+        let second = &requests[1].body["embeds"][0];
+        assert_eq!(second["description"], "…2\n3\n4\n5\n6");
+        let summary = format!(
+            "1 earlier · probe {0} · probe {0} · probe {0}",
+            outcome.label()
+        );
+        let (seconds, steps) = second["footer"]["text"]
+            .as_str()
+            .unwrap()
+            .split_once(" s · ")
+            .unwrap();
+        assert!(seconds.parse::<u64>().unwrap() >= 2);
+        assert_eq!(steps, summary);
+        let final_body = &requests[2].body;
+        assert_eq!(final_body["components"], json!([]));
+        let embed = &final_body["embeds"][0];
+        assert_eq!(embed["description"], answer);
+        assert_eq!(embed["fields"], json!([{"name":"Steps", "value":summary}]));
+        assert_eq!(embed["footer"]["text"], line);
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_answer_keeps_scrolling_past_the_delta_budget() {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&changed);
+        let (endpoint, server) = loopback_observed(
+            vec![
+                (200, json!({"id":"555","channel_id":"100"}).to_string()),
+                (200, "{}".into()),
+            ],
+            move |_| notify.notify_one(),
+        );
+        let (mut policy, sink) =
+            start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
+        let answer = format!("{}end", "語".repeat(3997));
+        sink.emit(delta("old turn", 8));
+        sink.text_overflow(3, &model_text(&answer));
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .unwrap();
+        policy
+            .terminal(Terminal::Answered(OutboundReply::text(&answer)))
+            .await;
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests[0].body["embeds"][0]["description"],
+            format!("…{}end", "語".repeat(317))
+        );
+        assert_eq!(requests[1].body["embeds"][0]["description"], answer);
+    }
+
+    #[tokio::test]
+    async fn long_replies_keep_order_and_end_with_one_summary_and_footer() {
+        let (endpoint, server) = loopback(vec![
+            (200, json!({"id":"555","channel_id":"100"}).to_string()),
+            (200, json!({"id":"556","channel_id":"100"}).to_string()),
+        ]);
+        let first = "🦀".repeat(2048);
+        let mut reply = OutboundReply::text(format!("{first}last"))
+            .with_footer(Some(Footer::Custom("42 tokens".into())));
+        reply.steps = Some("probe succeeded".into());
+        driver(&endpoint)
+            .reply(
+                &ReplyTarget::Discord {
+                    channel_id: "100".into(),
+                    reply_to: Some("200".into()),
+                },
+                reply,
+            )
+            .await
+            .unwrap();
+        let posts = server.await.unwrap();
+        let head = &posts[0].body["embeds"][0];
+        assert_eq!(head["description"], first);
+        assert!(head.get("fields").is_none() && head.get("footer").is_none());
+        assert_eq!(posts[0].body["message_reference"]["message_id"], "200");
+        assert!(posts[1].body.get("message_reference").is_none());
+        let last = &posts[1].body["embeds"][0];
+        assert_eq!(last["description"], "last");
+        assert_eq!(
+            last["fields"],
+            json!([{"name":"Steps","value":"probe succeeded"}])
+        );
+        assert_eq!(last["footer"]["text"], "42 tokens");
     }
 
     #[tokio::test]
@@ -2549,7 +2786,7 @@ mod unit_tests {
         let too_long = progress
             .finalize(
                 &progress_message(),
-                &OutboundReply::text("x".repeat(MAX_MESSAGE_CHARS + 1)),
+                &OutboundReply::text("x".repeat(super::MAX_DESCRIPTION + 1)),
             )
             .await
             .expect_err("an answer past the ceiling is more than one message");
@@ -2587,40 +2824,85 @@ mod unit_tests {
     }
 
     #[tokio::test]
-    async fn a_press_is_acknowledged_by_rewriting_the_message_it_was_on() {
-        let (endpoint, server) = loopback(vec![(204, String::new())]);
-        let driver = driver(&endpoint);
-
-        driver
-            .cancel_button()
-            .expect("Discord has a stop button")
-            .ack(&CancelPress {
-                target: target(),
-                subject: "drn:discord:user::42".to_owned(),
-                ack: AckToken::Discord {
-                    interaction_id: "300".to_owned(),
-                    interaction_token: "interaction-token-1".to_owned(),
-                },
-            })
+    async fn only_the_requesters_stop_changes_the_partial_answer_and_controls() {
+        let mut transport = transport("dev");
+        let incoming = transport
+            .routable(
+                &message(json!({})),
+                &receive_span(ChatTransportKind::Discord),
+            )
             .await
-            .expect("acknowledged inside the deadline");
-
-        let recorded = server.await.expect("the stand-in joins");
-        assert_eq!(recorded[0].method, "POST");
+            .unwrap()
+            .unwrap();
+        let gate = SessionGate::new(1);
+        let Admit::Admitted(admission, _, _) = gate.admit(
+            &crate::tests::journal_route(),
+            incoming,
+            crate::collection::Dispositions::new(Vec::new()),
+        ) else {
+            panic!("admitted the question")
+        };
+        let (posted, mut posts) = tokio::sync::mpsc::channel(4);
+        let (endpoint, server) = loopback_observed(
+            vec![
+                (200, json!({"id": "555", "channel_id": "100"}).to_string()),
+                (204, String::new()),
+                (204, String::new()),
+                (200, "{}".into()),
+            ],
+            move |request| posted.try_send(request.body.clone()).unwrap(),
+        );
+        let driver = Arc::new(driver(&endpoint));
+        let (mut policy, sink) = start_stream(Arc::clone(&driver), admission.cancellation());
+        sink.emit(delta("partial", 7));
+        let live = tokio::time::timeout(Duration::from_secs(5), posts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live["embeds"][0]["description"], "partial");
+        let button = &live["components"][0]["components"][0];
+        assert_eq!(button["label"], "Stop");
+        for (id, user, expected) in [
+            ("300", "43", CancelOutcome::OtherSubject),
+            ("301", "42", CancelOutcome::Cancelled),
+        ] {
+            let (press, request) = transport
+                .cancel_press(
+                    &json!({
+                        "id": id, "token":"interaction-token-1", "type":3, "channel_id":"100",
+                        "data": {"component_type":2, "custom_id":button["custom_id"]},
+                        "message":{"id":"555"}, "member":{"user":{"id":user}}
+                    }),
+                    &receive_span(ChatTransportKind::Discord),
+                )
+                .unwrap()
+                .unwrap();
+            driver.cancel_button().unwrap().ack(&press).await.unwrap();
+            assert_eq!(posts.recv().await.unwrap(), json!({"type":6}));
+            assert_eq!(gate.cancel(&request).running, expected);
+            assert_eq!(admission.cancellation().source().is_some(), user == "42");
+        }
+        let requests = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        policy.terminal(Terminal::Silent).await;
+        for ack in &requests[1..3] {
+            assert_eq!(ack.method, "POST");
+            assert!(!ack.head.to_ascii_lowercase().contains("authorization"));
+        }
         assert_eq!(
-            recorded[0].path,
+            requests[1].path,
             "/api/v10/interactions/300/interaction-token-1/callback"
         );
-        assert_eq!(recorded[0].body["type"], 7);
-        assert_eq!(recorded[0].body["data"]["content"], "Stopping…");
-        assert_eq!(recorded[0].body["data"]["components"], json!([]));
-        assert!(
-            !recorded[0]
-                .head
-                .to_ascii_lowercase()
-                .contains("authorization"),
-            "the interaction token is the credential this call needs"
+        assert_eq!(requests[3].method, "PATCH");
+        assert_eq!(requests[3].path, "/api/v10/channels/100/messages/555");
+        assert_eq!(
+            requests[3].body["content"],
+            format!("partial\n\n{}", crate::session::STOPPED_REPLY)
         );
+        assert_eq!(requests[3].body["embeds"], json!([]));
+        assert_eq!(requests[3].body["components"], json!([]));
     }
 
     #[tokio::test]

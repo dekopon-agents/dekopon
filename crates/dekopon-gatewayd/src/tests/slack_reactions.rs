@@ -165,7 +165,8 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     );
     assert!(
         matches!(requests.try_recv().unwrap().request, BrokerRequest::Capabilities {
-        attestation: Some(Attestation { subjects, scope: Some(scope), .. })
+        attestation: Some(Attestation { subjects, scope: Some(scope), .. }),
+        ..
     } if subjects.name() == &subject && scope.trigger == dekopon_broker_protocol::Trigger::Message
         && scope.conversation.kind == ConversationKind::Thread
         && scope.conversation.thread.as_deref() == Some(ROOT))

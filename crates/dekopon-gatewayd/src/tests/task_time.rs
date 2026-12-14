@@ -191,7 +191,7 @@ impl ModelFactory for WireModels {
             Arc::clone(&self.0),
             runtime,
             cancel,
-            Duration::from_millis(model.timeout_ms().unwrap()),
+            Duration::from_millis(model.timeout_ms()),
         )))
     }
 }

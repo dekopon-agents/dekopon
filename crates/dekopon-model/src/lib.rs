@@ -8,6 +8,7 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
+pub mod anthropic;
 pub mod asset;
 
 pub mod bedrock;

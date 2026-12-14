@@ -420,9 +420,25 @@ pub(crate) struct MessageRef {
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamedText {
+    pub elapsed: Duration,
+    pub card: Option<discord::LiveCard>,
     pub generation: u64,
     pub text: ModelText,
     pub truncated: bool,
+}
+
+impl StreamedText {
+    pub(crate) fn restart(&mut self) {
+        self.text = ModelText::default();
+        self.generation += 1;
+        if let Some(card) = &mut self.card {
+            card.clear_tail();
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.card.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -611,6 +627,7 @@ pub(crate) trait ThreadOwnership: Send + Sync {
 
 #[derive(Debug)]
 pub(crate) struct OutboundReply {
+    pub steps: Option<String>,
     pub slack_turn: Option<Arc<slack::AnswerTurn>>,
     pub footer: Option<crate::progress::Footer>,
     pub text: String,
@@ -630,6 +647,7 @@ impl OutboundReply {
     pub(crate) fn with_images(text: impl Into<String>, images: Vec<GeneratedImage>) -> Self {
         Self {
             slack_turn: None,
+            steps: None,
             footer: None,
             text: text.into(),
             images,
@@ -692,6 +710,9 @@ pub(crate) trait ProgressMessage: Send + Sync {
 #[async_trait]
 pub(crate) trait TextStream: Send + Sync {
     fn limits(&self) -> StreamLimits;
+    fn live_card(&self, _detail: crate::progress::ProgressDetail) -> Option<discord::LiveCard> {
+        None
+    }
     async fn discard(&self, _message: &MessageRef) -> Result<(), TransportError> {
         Ok(())
     }

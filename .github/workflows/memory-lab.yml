@@ -109,6 +109,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$LAB_HARNESS_SHA"
           git fetch --no-tags origin "$CANDIDATE"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          if git grep -q 'allowed_subjects:' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
+            sed -i 's/"kind": "local",/& "allowedSubjects": [SUBJECT],/' lab/memory/lab.py
+          fi
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir -p lab/memory/runs "$RUNNER_TEMP/memory-lab-results"
           echo "BASH_ENV=$RUNNER_TEMP/memory-lab.bash" >> "$GITHUB_ENV"

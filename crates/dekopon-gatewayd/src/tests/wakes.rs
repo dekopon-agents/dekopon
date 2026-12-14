@@ -177,6 +177,7 @@ fn triggers(observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>) -> Vec<Trig
     while let Ok(request) = observed.try_recv() {
         if let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = request.request
         {
             triggers.push(claim.scope.expect("a chat scope").trigger);
@@ -1132,6 +1133,7 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
             reads += 1;
         } else if let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = request.request
         {
             starts.push(claim.scope.unwrap().trigger);

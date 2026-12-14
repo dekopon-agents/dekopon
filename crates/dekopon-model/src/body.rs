@@ -296,6 +296,17 @@ impl JsonBody {
         Ok(())
     }
 
+    pub(crate) fn base64(&mut self, bytes: &[u8]) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        self.raw(b"\"");
+        self.flush();
+        for chunk in bytes.chunks(BUFFER_BYTES / 4 * 3) {
+            self.chunks
+                .push(Chunk::Literal(Bytes::from(STANDARD.encode(chunk))));
+        }
+        self.raw(b"\"");
+    }
+
     pub(crate) fn source(&mut self, source: &OpaqueSource) {
         self.flush();
         self.chunks.push(Chunk::Opaque(source.clone()));

@@ -647,7 +647,10 @@ async fn unix_client_authenticates_private_socket_and_response_variant() {
             .expect("server decodes request");
         assert!(matches!(
             request.request,
-            BrokerRequest::Capabilities { attestation: None }
+            BrokerRequest::Capabilities {
+                attestation: None,
+                ..
+            }
         ));
         write_frame(
             &mut stream,
@@ -846,7 +849,7 @@ fn protocol_version_constant_wire_form_and_display_agree() {
         ProtocolVersion::V1Alpha2
     );
     assert_eq!(
-        serde_json::to_value(RequestEnvelope::capabilities(None))
+        serde_json::to_value(RequestEnvelope::capabilities(None, None))
             .expect("envelope serializes")
             .get("apiVersion"),
         Some(&json!(PROTOCOL_VERSION))
@@ -2005,14 +2008,14 @@ fn every_verb_is_one_operation_whatever_attestation_accompanies_it() {
         scope(),
     );
     for (expected, envelope) in [
-        ("capabilities", RequestEnvelope::capabilities(None)),
+        ("capabilities", RequestEnvelope::capabilities(None, None)),
         (
             "capabilities",
-            RequestEnvelope::capabilities(Some(unattested.clone())),
+            RequestEnvelope::capabilities(Some(unattested.clone()), None),
         ),
         (
             "capabilities",
-            RequestEnvelope::capabilities(Some(chat.clone())),
+            RequestEnvelope::capabilities(Some(chat.clone()), None),
         ),
         (
             "invoke",
@@ -2331,10 +2334,12 @@ async fn a_refused_attested_surface_is_a_stable_failure_rather_than_an_empty_ans
             .expect("server decodes request");
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            trace_parent,
         } = request.request
         else {
             panic!("an attested surface must reach the one capabilities operation");
         };
+        assert_eq!(trace_parent, Some(sample_trace_parent()));
         assert!(claim.scope.is_some());
         assert!(claim.invocation.is_none());
         write_frame(
@@ -2348,11 +2353,14 @@ async fn a_refused_attested_surface_is_a_stable_failure_rather_than_an_empty_ans
 
     let client = BrokerClient::new(&socket, uid, limits).expect("valid client limits");
     let refused = client
-        .session_surface(Some(Attestation::for_chat(
-            dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
-            agent(),
-            scope(),
-        )))
+        .session_surface_with_trace(
+            Some(Attestation::for_chat(
+                dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
+                agent(),
+                scope(),
+            )),
+            Some(sample_trace_parent()),
+        )
         .await
         .expect_err("a refused attestation is not an answer");
     server.await.expect("server fixture exits");
@@ -2418,7 +2426,10 @@ async fn shared_socket_requires_protected_matching_parent_and_preserves_server_p
             .unwrap();
         assert!(matches!(
             request.request,
-            BrokerRequest::Capabilities { attestation: None }
+            BrokerRequest::Capabilities {
+                attestation: None,
+                ..
+            }
         ));
         write_frame(
             &mut stream,

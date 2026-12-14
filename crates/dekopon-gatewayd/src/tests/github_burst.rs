@@ -784,8 +784,11 @@ async fn wake_reason_returns_the_batch_the_claim_carries() {
         .filter_map(|request| match request.request {
             BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } => claim.scope.and_then(|scope| scope.github),
-            BrokerRequest::Capabilities { attestation: None }
+            BrokerRequest::Capabilities {
+                attestation: None, ..
+            }
             | BrokerRequest::Run { .. }
             | BrokerRequest::Invoke { .. }
             | BrokerRequest::RecordDeliveredTurn { .. }

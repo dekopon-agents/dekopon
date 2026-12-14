@@ -70,7 +70,7 @@ when {{ context has via && context.via == "dekopon-gatewayd"
      && context has agent && context.agent == "{AGENT}" }};
 """
 
-def gatewayd_yaml(directory, uid, models=OPENROUTER):
+def gatewayd_yaml(directory, uid, models=OPENROUTER, allowed_subjects=(SUBJECT,)):
     return f"""\
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
@@ -80,6 +80,7 @@ broker:
 transports:
   - name: local
     kind: local
+    allowedSubjects: {json.dumps(allowed_subjects)}
     socketPath: {q(directory / "local.sock")}
 models:
 {models}routes:

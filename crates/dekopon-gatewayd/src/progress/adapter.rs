@@ -77,6 +77,25 @@ impl ProgressAdapter {
 }
 
 impl ProgressAdapter {
+    fn update_card(&self, event: &ProgressEvent) {
+        if let ProgressEvent::Started { .. } = event {
+            self.text.send_if_modified(|stream| stream.card.is_some());
+        }
+        if let ProgressEvent::ToolStarted { word, .. } = event {
+            self.text.send_if_modified(|stream| {
+                stream.card.as_mut().is_some_and(|card| card.start(word))
+            });
+        }
+        if let ProgressEvent::ToolFinished { word, outcome, .. } = event {
+            self.text.send_if_modified(|stream| {
+                stream
+                    .card
+                    .as_mut()
+                    .is_some_and(|card| card.finish(word, *outcome))
+            });
+        }
+    }
+
     pub(crate) fn custom_footer(&self, fields: FooterFields, timing: TurnTiming) {
         self.models.lock().custom = Some(CustomFooter::new(fields, timing));
     }
@@ -105,6 +124,20 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
+    fn text_overflow(&self, turn: u32, text: &ModelText) {
+        self.text.send_if_modified(|stream| {
+            let Some(card) = &mut stream.card else {
+                return false;
+            };
+            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+                stream.generation += 1;
+                stream.text = ModelText::default();
+            }
+            card.overflow(text);
+            true
+        });
+    }
+
     fn work_started(&self) {
         self.counters.accepted.notify_one();
     }
@@ -187,13 +220,13 @@ impl ProgressSink for ProgressAdapter {
             self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.update_card(&event);
         if let ProgressEvent::TextDelta { turn, text, .. } = &event {
             self.counters.deltas.fetch_add(1, Ordering::Relaxed);
             let restart = self.turn.swap(*turn, Ordering::Relaxed) != *turn;
             self.text.send_modify(|cumulative| {
                 if restart {
-                    cumulative.text = ModelText::default();
-                    cumulative.generation += 1;
+                    cumulative.restart();
                 }
                 cumulative.text.push(text);
             });
@@ -212,10 +245,7 @@ impl ProgressSink for ProgressAdapter {
         };
         if matches!(event, ProgressEvent::Steered { .. }) {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
-            self.text.send_modify(|cumulative| {
-                cumulative.text = ModelText::default();
-                cumulative.generation += 1;
-            });
+            self.text.send_modify(StreamedText::restart);
             self.turn.store(NO_TURN, Ordering::Relaxed);
         }
         record(&event);

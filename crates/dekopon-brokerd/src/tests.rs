@@ -4944,9 +4944,13 @@ async fn a_changed_lock_closes_admission_at_once_and_a_connected_call_still_fini
     );
 
     let limits = FrameLimits::default();
-    write_frame(&mut connected, &RequestEnvelope::capabilities(None), limits)
-        .await
-        .expect("send on the connection opened before the change");
+    write_frame(
+        &mut connected,
+        &RequestEnvelope::capabilities(None, None),
+        limits,
+    )
+    .await
+    .expect("send on the connection opened before the change");
     let response = read_frame::<_, ResponseEnvelope>(&mut connected, limits)
         .await
         .expect("the draining broker answers");

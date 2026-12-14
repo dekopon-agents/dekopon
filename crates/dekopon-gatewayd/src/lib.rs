@@ -1641,7 +1641,6 @@ fn build_transport(
             bot_token_env,
             liveness,
             endpoint,
-            ..
         } => Box::new(TelegramTransport::new(
             name.clone(),
             endpoint
@@ -1653,10 +1652,12 @@ fn build_transport(
         TransportConfig::Local {
             name,
             socket_path,
+            allowed_subjects,
             liveness,
         } => Box::new(LocalTransport::new(
             name.clone(),
             socket_path.clone(),
+            allowed_subjects.clone(),
             surface(liveness),
         )),
     })

@@ -335,8 +335,6 @@ pub enum PolicyProblem {
     Parts,
     #[error("summaries.model names an unknown model")]
     UnknownModel,
-    #[error("summaries.model {0} is proxy-only")]
-    ProxyOnlyModel(String),
     #[error("image attachment summaries need an image-capable summaries model: {model}")]
     ImageSummariesNeedImageModel { model: String },
     #[error("attachment summaries need a summary queue of at least two, got {queue}")]
@@ -399,7 +397,6 @@ pub struct KnobInputs<'a> {
     pub agent: Option<&'a AgentMemory>,
     pub max_turns: usize,
     pub models: &'a BTreeSet<String>,
-    pub proxy_only: &'a BTreeSet<String>,
 }
 
 pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProblem> {
@@ -436,9 +433,6 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
                 None => SummaryModel::Route,
                 Some(name) if !inputs.models.contains(&name) => {
                     return Err(PolicyProblem::UnknownModel);
-                }
-                Some(name) if inputs.proxy_only.contains(&name) => {
-                    return Err(PolicyProblem::ProxyOnlyModel(name));
                 }
                 Some(name) => SummaryModel::Named(name),
             };
@@ -540,7 +534,6 @@ mod tests {
                 agent: Some(&agent),
                 max_turns: 4,
                 models: &BTreeSet::new(),
-                proxy_only: &BTreeSet::new(),
             })
             .unwrap();
             assert_eq!(
