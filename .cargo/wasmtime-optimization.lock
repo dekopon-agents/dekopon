@@ -1362,6 +1362,7 @@ dependencies = [
  "dekopon-capability",
  "dekopon-core",
  "dekopon-provider-sdk",
+ "reqwest",
  "ring",
  "rustix",
  "schemars 1.2.3",

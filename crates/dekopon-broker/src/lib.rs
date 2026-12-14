@@ -50,7 +50,7 @@ use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HttpCallEvidence,
     ProviderCapability, StorageRejection,
 };
-use dekopon_broker_protocol::gateway_control::{Scope, Signer};
+use dekopon_broker_protocol::gateway_control::{ConfirmedKey, Scope};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatMemorySurface, ChatScopeClaim, ChatTransportKind,
     Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
@@ -984,7 +984,13 @@ pub struct SecretMaterial {
     bytes: SecretBytes,
     chatgpt_account: Option<Redacted<String>>,
     jwt: Option<IssuedJwt>,
-    http_assertion: Option<(Arc<Signer>, Arc<str>)>,
+    control: Option<ControlSigning>,
+}
+
+#[derive(Clone)]
+struct ControlSigning {
+    key: ConfirmedKey,
+    operations: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 #[derive(Clone)]
@@ -1001,7 +1007,7 @@ impl SecretMaterial {
             bytes: SecretBytes::new(bytes),
             chatgpt_account: None,
             jwt: None,
-            http_assertion: None,
+            control: None,
         }
     }
 
@@ -1010,7 +1016,7 @@ impl SecretMaterial {
         Self {
             bytes: token,
             chatgpt_account: None,
-            http_assertion: None,
+            control: None,
             jwt: Some(IssuedJwt {
                 jti,
                 exp,
@@ -1020,9 +1026,9 @@ impl SecretMaterial {
     }
 
     #[must_use]
-    pub fn http_assertion(signer: Arc<Signer>, operation: Arc<str>) -> Self {
+    pub fn control(key: ConfirmedKey, operations: Arc<BTreeMap<String, Arc<str>>>) -> Self {
         Self {
-            http_assertion: Some((signer, operation)),
+            control: Some(ControlSigning { key, operations }),
             ..Self::new(Vec::new())
         }
     }
@@ -3889,9 +3895,13 @@ impl Broker {
             bytes,
             chatgpt_account,
             jwt,
-            http_assertion,
+            control,
         } = self.secrets.resolver.resolve(proposal.secret()).await?;
-        if let Some((signer, operation)) = http_assertion {
+        if let Some(ControlSigning { key, operations }) = control {
+            let operation = operations
+                .get(&grant.binding_id)
+                .cloned()
+                .ok_or(CredentialFailure::Binding)?;
             let chat = context.chat_scope().ok_or(CredentialFailure::Binding)?;
             if chat.transport.as_str() == CONSOLE_SMOKE_TRANSPORT {
                 return Err(CredentialFailure::Binding);
@@ -3907,19 +3917,20 @@ impl Broker {
                     .clone(),
                 agent: agent.clone(),
                 transport: chat.transport.clone(),
-                transport_kind: Some(chat.kind),
+                transport_kind: chat.kind,
                 conversation: chat.conversation.clone(),
                 invocation: invocation.clone(),
             };
-            let audience = signer.audience().to_owned();
-            let issue = Arc::new(move |now, deadline, body_sha256| {
-                signer
-                    .sign_http(&operation, scope.clone(), now, deadline, body_sha256)
-                    .ok()
+            let issue = Arc::new(move |origin: &str, window, body_sha256| {
+                match key.sign_http(origin, &operation, &scope, window, body_sha256) {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        tracing::warn!(event = "gateway_control_signing_failed", error = %error);
+                        None
+                    }
+                }
             });
-            return Ok(Some(BoundCredential::attested_bearer(
-                grant, audience, issue,
-            )?));
+            return Ok(Some(BoundCredential::attested_bearer(grant, issue)?));
         }
         let credential = match proposal.sink() {
             SecretSinkKind::HttpBearer => BoundCredential::secret_bearer(bytes, grant)?,

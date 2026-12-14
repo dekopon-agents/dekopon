@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::tests::{ISSUER, RSA_FIXTURE, key_list, verifier};
 use crate::{
     calls::LiveCalls,
     children::{
@@ -9,18 +10,16 @@ use crate::{
     session::run_session_serving,
 };
 use axum::{body::Body, http::Request, middleware};
-use dekopon_broker_protocol::gateway_control::{SPAWN_OPERATION, SUBAGENTS_PATH, Verifier};
+use dekopon_broker_protocol::gateway_control::{
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, SPAWN_OPERATION, SUBAGENTS_PATH,
+};
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_model_token_governor::{ModelUsage, Tokens};
 use dekopon_test_support::{provider_fixture, shutdown_on};
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
-};
 
+const INSPECT: &str = "gateway-control.agent.inspect";
 const ACTION: &str = "gateway-control.agent.spawn";
 const SECRET: &str = "drn:secret:control/assertion";
-const ISSUER: &str = "https://broker.example";
 
 struct Models {
     writer: Arc<ModelScript>,
@@ -52,6 +51,60 @@ fn charged(mut turn: AssistantTurn, input: u64, output: u64) -> AssistantTurn {
     turn
 }
 
+fn control_policy() -> String {
+    format!(
+        r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("inspect") permit(principal, action == Dekopon::Action::"{INSPECT}", resource);
+        @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
+            when {{ context.agent == "writer" }};
+        @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource);
+        @id("review-model") forbid(principal, action == Dekopon::Action::"{ACTION}", resource)
+            when {{ context has request }}
+            unless {{ context.request.url.path == "{SUBAGENTS_PATH}/local-qwen" }};
+    "#
+    )
+}
+
+#[tokio::test]
+async fn a_missing_key_list_leaves_the_next_tool_and_chat_reply_available() {
+    let directory = temporary();
+    let root = directory.path().canonicalize().unwrap();
+    let tls = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = write(&root, "cert.pem", tls.cert.pem().as_bytes());
+    let config = broker_config(&root, "localhost:8443", &cert, &root.join("absent.json"));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (broker, task) = start_chat_broker(&root, &control_policy(), config, stopped).await;
+    let writer = ModelScript::new([
+        script_call("dekopon agent inspect"),
+        script_call("printf available"),
+        answer("Still here."),
+    ]);
+    let runner = runner(broker, Arc::clone(&writer), 1);
+    let routes = routes().await;
+    let driver = Arc::new(RecordingDriver::default());
+    let mut inbound = message("Check availability");
+    inbound.subject = dekopon_core::AttestedSubject::one(SUBJECT.parse().unwrap()).unwrap();
+    inbound.conversation = direct("second");
+    run_session(
+        Arc::clone(&runner),
+        route(&routes, "writer"),
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    runner.thread_owner.drain().await;
+
+    assert_eq!(
+        tool_message(&writer, 1),
+        format!("{INSPECT}: failed: secret-resolution\n[exit code: 1]")
+    );
+    assert_eq!(tool_message(&writer, 2), "available\n[exit code: 0]");
+    assert_eq!(driver.replies(), ["Still here."]);
+}
+
 #[tokio::test]
 async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let directory = temporary();
@@ -67,25 +120,9 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     .unwrap();
     let authority = format!("localhost:{}", listener.local_addr().unwrap().port());
     let audience = format!("https://{authority}");
-    let signing = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(signing.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let config = broker_config(&root, &authority, &cert, signing.as_ref());
-    let policy = format!(
-        r#"
-        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
-        @id("spawn") permit(principal, action == Dekopon::Action::"{ACTION}", resource)
-            when {{ context.agent == "writer" }};
-        @id("assertion") permit(principal, action == Dekopon::Action::"secret.use", resource);
-        @id("review-model") forbid(principal, action == Dekopon::Action::"{ACTION}", resource)
-            when {{ context has request }}
-            unless {{ context.request.url.path == "{SUBAGENTS_PATH}/local-qwen" }};
-    "#
-    );
+    let jwks = key_list(&root);
+    let config = broker_config(&root, &authority, &cert, &jwks);
+    let policy = control_policy();
     let (capture, _subscriber) = capture_spans();
     let (stop_broker, stopped) = tokio::sync::oneshot::channel();
     let (broker, broker_task) = start_chat_broker(&root, &policy, config, stopped).await;
@@ -104,6 +141,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
             10,
             2,
         ),
+        charged(script_call("dekopon agent inspect"), 10, 2),
         charged(answer("Review passed."), 10, 2),
     ]);
     let reviewer = ModelScript::new([charged(answer("No issues found."), 1000, 234)]);
@@ -127,17 +165,25 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
     let count = Arc::clone(&received);
     let app = crate::control::router(
         generation.clone(),
-        Verifier::new(ISSUER.to_owned(), audience, public),
+        verifier(&jwks, &audience),
         None,
         (Arc::clone(&calls), children),
     )
     .layer(middleware::from_fn(
         move |request: Request<Body>, next: middleware::Next| {
-            count.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(request.method(), "POST");
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    assert_eq!(request.method(), "POST");
+                    assert_eq!(request.uri(), "/v1/subagents/local-qwen");
+                    assert_eq!(request.headers()["content-type"], "application/json");
+                }
+                1 => {
+                    assert_eq!(request.method(), "GET");
+                    assert_eq!(request.uri(), INSPECT_PATH);
+                }
+                _ => panic!("unexpected control request"),
+            }
             assert_eq!(request.headers()["host"], authority);
-            assert_eq!(request.uri(), "/v1/subagents/local-qwen");
-            assert_eq!(request.headers()["content-type"], "application/json");
             assert_eq!(request.headers().get_all("authorization").iter().count(), 1);
             next.run(request)
         },
@@ -174,11 +220,16 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         tool_message(&writer, 2),
         format!("{ACTION}: failed: denied\n[exit code: 1]")
     );
-    assert_eq!(received.load(Ordering::Relaxed), 1);
+    let inspection = tool_message(&writer, 3);
+    let view: AgentInspection =
+        serde_json::from_str(inspection.strip_suffix("\n[exit code: 0]").unwrap()).unwrap();
+    assert_eq!(view.agent.as_str(), "writer");
+    assert_eq!(view.configured_model, "second-model");
+    assert_eq!(received.load(Ordering::Relaxed), 2);
     assert_eq!(reviewer.requests(), 1);
     assert!(reviewer.prompt(0).iter().any(|(role, text)| role == "user"
         && text.contains("review this\n\n[gateway: input]\nchanged line")));
-    assert_eq!(used(), Tokens(3 * 12 + 1234));
+    assert_eq!(used(), Tokens(4 * 12 + 1234));
     let denials = capture.events_where(
         "dekopon_broker::audit",
         &[
@@ -221,7 +272,7 @@ fn write(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn broker_config(root: &Path, authority: &str, cert: &Path, signing_key: &[u8]) -> Value {
+fn broker_config(root: &Path, authority: &str, cert: &Path, jwks: &Path) -> Value {
     let audience = format!("https://{authority}");
     let secrets = json!({
         "apiVersion": dekopon_brokerd::SECRET_MAP_API_VERSION,
@@ -229,14 +280,18 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, signing_key: &[u8]) 
         "secrets": [{
             "drn": SECRET,
             "source": {
-                "kind": "httpAssertion", "privateKey": write(root, "signing.der", signing_key),
-                "issuer": ISSUER, "audience": audience, "operation": SPAWN_OPERATION,
+                "kind": "signedJwt", "privateKey": write(root, "signing.pem", RSA_FIXTURE),
+                "iss": ISSUER, "jwksUri": jwks,
             },
             "destinations": [authority],
             "bindings": [{
-                "id": "spawn", "capabilities": [ACTION], "sink": "httpBearer",
+                "id": "spawn", "operation": SPAWN_OPERATION, "capabilities": [ACTION], "sink": "httpBearer",
                 "allowedHosts": [authority], "allowedMethods": ["POST"],
                 "allowedPaths": [{"match": "segmentPrefix", "path": SUBAGENTS_PATH}],
+            }, {
+                "id": "inspect", "operation": INSPECT_OPERATION, "capabilities": [INSPECT], "sink": "httpBearer",
+                "allowedHosts": [authority], "allowedMethods": ["GET"],
+                "allowedPaths": [{"match": "exact", "path": INSPECT_PATH}],
             }],
         }],
     });
@@ -249,10 +304,10 @@ fn broker_config(root: &Path, authority: &str, cert: &Path, signing_key: &[u8]) 
         "capabilities": {"gateway-control": {
             "defaultSecretUse": {"drn": SECRET, "sink": "httpBearer"},
             "constraints": {"timeoutMs": 30000, "http": {
-                "allowedHosts": [authority], "allowedMethods": ["POST"], "maxRequests": 1,
+                "allowedHosts": [authority], "allowedMethods": ["POST","GET"], "maxRequests": 1,
                 "maxRequestBytes": 4096, "maxResponseBytes": 4096, "propagateTrace": true,
             }},
-            "capabilities": {(ACTION): {}},
+            "capabilities": {(ACTION): {}, (INSPECT): {}},
         }},
     })
 }

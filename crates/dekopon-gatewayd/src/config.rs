@@ -2912,8 +2912,8 @@ fn resolve_with_service(
         .transpose()
     {
         Ok(resolved) => resolved,
-        Err(error) => {
-            problems.push(ConfigProblem::ControlApi(error));
+        Err(errors) => {
+            problems.extend(errors.into_iter().map(ConfigProblem::ControlApi));
             None
         }
     };

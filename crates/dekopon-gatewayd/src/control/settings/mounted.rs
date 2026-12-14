@@ -17,7 +17,7 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{
     ChatScopeClaim, CommandRunOutcome, Trigger,
-    gateway_control::{SETTINGS_PATH, Signer, Verifier},
+    gateway_control::{ConfirmedKey, SETTINGS_PATH},
 };
 use dekopon_capability::{
     EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
@@ -26,16 +26,12 @@ use dekopon_capability::{
 use dekopon_core::{Actor, AttestedSubject, CapabilityId, RiskLevel, SecretDrn, SecretSinkKind};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
-};
 use serde_json::{Value, json};
 
 use crate::{
     control::{
         router,
-        tests::{ISSUER, routes_with_authored_prompt, scope},
+        tests::{routes_with_authored_prompt, scope, signing_fixture},
     },
     store::{DurableSettings, LegacyInputs, SyncMode},
 };
@@ -47,7 +43,7 @@ const PATCH: &str = "gateway-control.settings.patch";
 const READ_SECRET: &str = "drn:secret:settings/read";
 const PATCH_SECRET: &str = "drn:secret:settings/patch";
 
-struct SettingsSigner(Arc<Signer>);
+struct SettingsSigner(ConfirmedKey);
 
 impl std::fmt::Debug for SettingsSigner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -58,18 +54,18 @@ impl std::fmt::Debug for SettingsSigner {
 #[async_trait]
 impl SecretResolver for SettingsSigner {
     async fn resolve(&self, secret: &SecretDrn) -> Result<SecretMaterial, SecretResolutionError> {
-        let operation = match secret.as_str() {
-            READ_SECRET => SETTINGS_READ_OPERATION,
-            PATCH_SECRET => SETTINGS_PATCH_OPERATION,
+        let (id, operation) = match secret.as_str() {
+            READ_SECRET => ("get", SETTINGS_READ_OPERATION),
+            PATCH_SECRET => ("patch", SETTINGS_PATCH_OPERATION),
             _ => {
                 return Err(SecretResolutionError {
                     category: "unknown-settings-fixture",
                 });
             }
         };
-        Ok(SecretMaterial::http_assertion(
-            Arc::clone(&self.0),
-            operation.into(),
+        Ok(SecretMaterial::control(
+            self.0.clone(),
+            Arc::new(BTreeMap::from([(id.into(), operation.into())])),
         ))
     }
 }
@@ -101,14 +97,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let address = listener.local_addr().unwrap();
     let authority = format!("settings.test:{}", address.port());
     let origin = format!("https://{authority}");
-    let private = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(private.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let signer = Signer::from_pkcs8(private.as_ref(), ISSUER.to_owned(), origin.clone()).unwrap();
+    let (signer, verifier) = signing_fixture(directory.path(), &origin);
     let count = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&count);
     let last_status = Arc::new(AtomicU16::new(0));
@@ -117,7 +106,7 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     let long_authored = format!("{}end.", OPERATOR_TEXT.repeat(400));
     let app = router(
         routes_with_authored_prompt(&long_authored, true).await,
-        Verifier::new(ISSUER.to_owned(), origin.clone(), public),
+        verifier,
         Some(Arc::clone(&store)),
         crate::children::tests::idle(),
     )
@@ -393,7 +382,7 @@ async fn broker(
     authority: String,
     origin: String,
     pin: LoopbackHttpsPin,
-    signer: Signer,
+    signer: ConfirmedKey,
 ) -> Broker {
     let provider = "gateway-control"
         .parse::<dekopon_core::ProviderId>()
@@ -507,8 +496,6 @@ async fn broker(
         BrokerLimits::default(),
     )
     .unwrap()
-    .with_secret_catalog(
-        SecretCatalog::new(bindings, Arc::new(SettingsSigner(Arc::new(signer)))).unwrap(),
-    )
+    .with_secret_catalog(SecretCatalog::new(bindings, Arc::new(SettingsSigner(signer))).unwrap())
     .unwrap()
 }

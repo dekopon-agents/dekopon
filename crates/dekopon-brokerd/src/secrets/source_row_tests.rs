@@ -4,10 +4,12 @@ use std::{
     path::Path,
     sync::Arc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use crate::secrets::signed_jwt_tests::{KEY, published};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
     gateway_control::{RequestBody, Scope, Verifier},
@@ -17,10 +19,6 @@ use dekopon_core::SecretSinkKind;
 use dekopon_http_host::{
     AssertionIssuer, BoundCredential, BufferedHttpClient, Header, HttpHostCeilings,
     LoopbackHttpsPin, Request,
-};
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
 };
 use sha2::{Digest as _, Sha256};
 
@@ -42,7 +40,6 @@ const TIMEOUT: &str = "timeout must be between 1 and 120000 milliseconds";
 
 const SECURE_FILE: &str = "{ kind: secureFile, path: /run/value }";
 const CHATGPT: &str = "{ kind: chatgptSubscription, authFile: /run/auth }";
-const HTTP_ASSERTION: &str = r#"{ kind: httpAssertion, privateKey: /run/key, issuer: "https://broker.example", audience: "https://gateway.example", operation: agent.inspect }"#;
 const GITHUB_APP: &str = "{ kind: githubApp, appId: 1, installationId: 2, privateKey: /run/key }";
 const OAUTH2: &str = r#"{ kind: oauth2Refresh, recordPath: /run/record, tokenEndpoint: "https://auth.example/token", clientId: client }"#;
 const PROJECTION: &str =
@@ -57,10 +54,9 @@ const AZURE: &str = r#"{ kind: azureKeyVault, vaultUrl: "https://vault.azure.net
 const TOKEN_REQUEST: &str = r#"{ kind: kubernetesTokenRequest, endpoint: "https://kubernetes.default.svc", bootstrapRoot: /run/kube, tokenKey: token, caKey: ca.crt, namespace: dekopon, serviceAccount: gylmar-vm, audience: vm-runner, expirationSeconds: 600 }"#;
 const KUBERNETES_API: &str = r#"{ kind: kubernetesApi, endpoint: "https://kubernetes.default.svc", tokenFile: /run/kube, namespace: default, objectKind: secret, name: app, key: value }"#;
 
-const BASES: [&str; 16] = [
+const BASES: [&str; 15] = [
     SECURE_FILE,
     CHATGPT,
-    HTTP_ASSERTION,
     GITHUB_APP,
     OAUTH2,
     PROJECTION,
@@ -86,32 +82,6 @@ fn changed(base: &str, change: &str) -> SecretSource {
 const FAULTS: &[(&str, &str, &str)] = &[
     (SECURE_FILE, "{ path: run/value }", ABSOLUTE),
     (CHATGPT, "{ authFile: /run/../auth }", ABSOLUTE),
-    (HTTP_ASSERTION, "{ privateKey: key }", ABSOLUTE),
-    (
-        HTTP_ASSERTION,
-        r#"{ issuer: "https://broker.example/" }"#,
-        "HTTP assertion issuer and audience must be exact HTTPS origins",
-    ),
-    (
-        HTTP_ASSERTION,
-        r#"{ audience: "http://gateway.example" }"#,
-        "HTTP assertion issuer and audience must be exact HTTPS origins",
-    ),
-    (
-        HTTP_ASSERTION,
-        r#"{ operation: "agent inspect" }"#,
-        "invalid HTTP assertion operation",
-    ),
-    (
-        HTTP_ASSERTION,
-        r#"{ issuer: "https://broker.example/", operation: "" }"#,
-        "HTTP assertion issuer and audience must be exact HTTPS origins",
-    ),
-    (
-        HTTP_ASSERTION,
-        r#"{ privateKey: key, issuer: "https://broker.example/" }"#,
-        ABSOLUTE,
-    ),
     (GITHUB_APP, "{ privateKey: key }", ABSOLUTE),
     (
         GITHUB_APP,
@@ -464,7 +434,7 @@ async fn default_endpoints_dial_the_vendor_hosts() {
 }
 
 const ASSERTION_DRN: &str = "drn:secret:gateway/assertion";
-const ASSERTION_ISSUER: &str = "https://broker.example";
+const ASSERTION_ISSUER: &str = "https://broker.example/identity";
 const SPAWN_OPERATION: &str = "agent.spawn";
 const SUBAGENTS_PREFIX: &str = "[{ match: segmentPrefix, path: /v1/subagents }]";
 
@@ -475,20 +445,21 @@ mapRevision: subagents
 secrets:
   - drn: {ASSERTION_DRN}
     source:
-      kind: httpAssertion
+      kind: signedJwt
       privateKey: {}
-      issuer: {ASSERTION_ISSUER}
-      audience: https://{authority}
-      operation: {SPAWN_OPERATION}
+      iss: {ASSERTION_ISSUER}
+      jwksUri: {}.json
     destinations: [{authority}]
     bindings:
       - id: spawn
+        operation: {SPAWN_OPERATION}
         capabilities: [gateway-control.agent.spawn]
         sink: httpBearer
         allowedHosts: [{authority}]
         allowedMethods: {methods}
         allowedPaths: {paths}
 "#,
+        key.display(),
         key.display()
     )
 }
@@ -499,7 +470,7 @@ fn spawn_scope() -> Scope {
         subject: "drn:slack:user:t0123abc:u9xyz".parse().unwrap(),
         agent: "reviewer".parse().unwrap(),
         transport: "dev".parse().unwrap(),
-        transport_kind: Some(ChatTransportKind::Slack),
+        transport_kind: ChatTransportKind::Slack,
         conversation: Conversation {
             kind: ConversationKind::DirectMessage,
             container: Some("t0123abc".to_owned()),
@@ -523,16 +494,11 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
     let authority = format!("localhost:{}", address.port());
     let audience = format!("https://{authority}");
     let directory = tempfile::tempdir().unwrap();
-    let key = directory.path().join("signing-key.der");
+    let key = directory.path().join("signing-key.pem");
     let map = directory.path().join("map.yaml");
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    write(&key, pkcs8.as_ref()).await;
+    let jwks = key.with_extension("pem.json");
+    write(&key, KEY).await;
+    write(&jwks, published().1.to_string().as_bytes()).await;
     write(
         &map,
         assertion_map(&key, &authority, "[POST]", SUBAGENTS_PREFIX).as_bytes(),
@@ -541,18 +507,22 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
 
     let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
     let resolver = loaded.scheduled.resolver.unwrap();
-    let Some(Minted::HttpAssertion { signer, operation }) = resolver.entries
-        [&ASSERTION_DRN.parse().unwrap()]
+    let Some(Minted::SignedJwt(source)) = resolver.entries[&ASSERTION_DRN.parse().unwrap()]
         .minted
         .as_deref()
     else {
-        panic!("an httpAssertion entry mints its signer at load");
+        panic!("expected signedJwt");
     };
-    let (signer, operation) = (Arc::clone(signer), Arc::clone(operation));
-    let issue: AssertionIssuer = Arc::new(move |now, deadline, body_sha256| {
-        signer
-            .sign_http(&operation, spawn_scope(), now, deadline, body_sha256)
-            .ok()
+    let crate::token_issuer::Issuer::Control(issuer) = source else {
+        panic!("expected control issuer")
+    };
+    let signer = issuer.confirmed().await.unwrap();
+    let issue: AssertionIssuer = Arc::new(move |origin, window, body_sha256| {
+        Some(
+            signer
+                .sign_http(origin, SPAWN_OPERATION, &spawn_scope(), window, body_sha256)
+                .unwrap(),
+        )
     });
     let grant = SecretUseGrant {
         secret: ASSERTION_DRN.parse().unwrap(),
@@ -568,7 +538,7 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
         binding_id: "spawn".to_owned(),
         map_revision: None,
     };
-    let credential = BoundCredential::attested_bearer(&grant, audience.clone(), issue).unwrap();
+    let credential = BoundCredential::attested_bearer(&grant, issue).unwrap();
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
@@ -620,13 +590,14 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .and_then(|(_, value)| value.strip_prefix("Bearer "))
         .unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let proof = Verifier::new(ASSERTION_ISSUER.to_owned(), audience, public)
-        .verify_http(token, SPAWN_OPERATION, now, RequestBody::Sha256)
-        .unwrap();
+    let proof = Verifier::new(
+        ASSERTION_ISSUER.to_owned(),
+        audience,
+        PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
+    )
+    .verify_http(token, SPAWN_OPERATION, RequestBody::Sha256)
+    .await
+    .unwrap();
     assert_eq!(proof.scope, spawn_scope());
     assert_eq!(
         proof.body_sha256,
@@ -637,10 +608,9 @@ async fn a_segment_prefix_post_assertion_loads_and_its_bearer_verifies_against_t
 #[tokio::test]
 async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_refused() {
     let directory = tempfile::tempdir().unwrap();
-    let key = directory.path().join("signing-key.der");
+    let key = directory.path().join("signing-key.pem");
     let map = directory.path().join("map.yaml");
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    write(&key, pkcs8.as_ref()).await;
+    write(&key, KEY).await;
     for (methods, paths) in [
         ("[POST]", "[{ match: exact, path: /v1/subagents }]"),
         ("[DELETE]", "[{ match: exact, path: /v1/subagents }]"),
@@ -660,10 +630,148 @@ async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_re
         assert_eq!(
             problems,
             [format!(
-                "{ASSERTION_DRN} HTTP assertion requires one exact GET or PATCH, or one \
-                 segment-prefix POST, per bearer binding and raw key material"
+                "{ASSERTION_DRN} binding #1 requires a signedJwt control operation matching one exact GET or PATCH, or one \
+                 segment-prefix POST, with one httpBearer injection and no query"
             )],
             "{methods} on {paths}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_must_still_be_fresh_at_signing_and_refusals_name_the_cause() {
+    use dekopon_broker::SecretResolver as _;
+    use dekopon_broker_protocol::gateway_control::AssertionError;
+    use dekopon_test_support::CaptureLayer;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("signing-key.pem");
+    let jwks = key.with_extension("pem.json");
+    let map = directory.path().join("map.yaml");
+    write(&key, KEY).await;
+    write(
+        &map,
+        assertion_map(&key, "localhost:8443", "[POST]", SUBAGENTS_PREFIX).as_bytes(),
+    )
+    .await;
+    let loaded = load_with_bytes(&map, crate::current_uid()).await.unwrap();
+    let resolver = loaded.scheduled.resolver.unwrap();
+    let drn = ASSERTION_DRN.parse().unwrap();
+    let Some(Minted::SignedJwt(source)) = resolver.entries[&drn].minted.as_deref() else {
+        panic!("expected signedJwt")
+    };
+    let crate::token_issuer::Issuer::Control(issuer) = source else {
+        panic!("expected control issuer")
+    };
+    let (kid, keys) = published();
+    write(&jwks, keys.to_string().as_bytes()).await;
+    let signer = issuer.confirmed().await.unwrap();
+    let sign = || {
+        signer.sign_http(
+            "https://localhost:8443",
+            SPAWN_OPERATION,
+            &spawn_scope(),
+            100..110,
+            Some([5; 32]),
+        )
+    };
+    let decode = || {
+        let token = sign().unwrap();
+        let mut parts = token.expose().split('.');
+        let mut next = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(parts.next().unwrap())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            next(),
+            serde_json::json!({"alg":"RS256","typ":"dekopon-control+jwt","kid":kid})
+        );
+        next()
+    };
+    let first = decode();
+    assert_eq!(first["sub"], "drn:principal:alice");
+    assert_eq!(
+        first["act"],
+        serde_json::json!({"sub":"drn:agent:reviewer"})
+    );
+    assert_eq!(first["scope"]["transportKind"], "slack");
+    assert_eq!(first["scope"]["conversation"]["id"], "first");
+    assert_eq!(first["bodySha256"], serde_json::json!(vec![5; 32]));
+    assert_eq!(first["exp"], 110);
+    assert_eq!(first["scope"].as_object().unwrap().len(), 5);
+    assert_ne!(first["jti"], decode()["jti"]);
+    write(&jwks, br#"{"keys":[]}"#).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
+    resolver.resolve(&drn).await.unwrap();
+    assert!(sign().is_ok());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(sign(), Err(AssertionError::Stale)));
+    let capture = CaptureLayer::new();
+    for category in ["jwks-kid-not-served", "jwks-unreachable"] {
+        if category == "jwks-unreachable" {
+            std::fs::rename(&jwks, directory.path().join("offline")).unwrap();
+        }
+        let error = resolver
+            .resolve(&drn)
+            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.category, category);
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_brokerd::secrets",
+                    &[
+                        ("event", "secret_source_resolution_failed"),
+                        ("category", category)
+                    ]
+                )
+                .len(),
+            1
+        );
+    }
+    write(&jwks, keys.to_string().as_bytes()).await;
+    resolver.resolve(&drn).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_bindings_require_an_operation_and_take_no_owner_claims() {
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("signing-key.pem");
+    let map = directory.path().join("map.yaml");
+    write(&key, KEY).await;
+    let config = assertion_map(&key, "localhost:8443", "[POST]", SUBAGENTS_PREFIX);
+    for operation in ["", "operation: settings.read", "operation: other"] {
+        write(
+            &map,
+            config
+                .replace("operation: agent.spawn", operation)
+                .as_bytes(),
+        )
+        .await;
+        assert!(matches!(
+            load(&map, crate::current_uid()).await,
+            Err(SecretMapError::Validation { .. })
+        ));
+    }
+    write(
+        &map,
+        config
+            .replace(
+                "operation: agent.spawn",
+                "operation: agent.spawn\n        claims: {sub: other}",
+            )
+            .as_bytes(),
+    )
+    .await;
+    assert!(matches!(
+        load(&map, crate::current_uid()).await,
+        Err(SecretMapError::Decode { .. })
+    ));
 }

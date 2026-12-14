@@ -610,7 +610,7 @@ pub(crate) mod tests {
             subject: claim.subjects.name().clone(),
             agent: claim.agent.clone(),
             transport: chat.transport.clone(),
-            transport_kind: Some(chat.kind),
+            transport_kind: chat.kind,
             conversation: chat.conversation.clone(),
             invocation: invocation.clone(),
         }
