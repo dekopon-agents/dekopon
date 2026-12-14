@@ -434,13 +434,13 @@ pub struct BoundCredential {
     echo_values: Vec<SecretBytes>,
 }
 
-pub type AssertionIssuer =
-    Arc<dyn Fn(u64, u64, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync>;
+pub type AssertionIssuer = Arc<
+    dyn Fn(&str, std::ops::Range<u64>, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync,
+>;
 
 #[derive(Clone)]
 struct HttpAssertion {
     method: Method,
-    audience: String,
     path: HttpPathRule,
     issue: AssertionIssuer,
 }
@@ -550,7 +550,6 @@ impl BoundCredential {
 
     pub fn attested_bearer(
         grant: &SecretUseGrant,
-        audience: String,
         issue: AssertionIssuer,
     ) -> Result<Self, ConfigurationError> {
         let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
@@ -571,7 +570,6 @@ impl BoundCredential {
             header_value: Redacted::new(String::new()),
             assertion: Some(HttpAssertion {
                 method,
-                audience,
                 path: path.clone(),
                 issue,
             }),
@@ -596,7 +594,7 @@ impl BoundCredential {
             return Ok(());
         };
         if request.method != assertion.method
-            || request.url.origin().ascii_serialization() != assertion.audience
+            || request.url.scheme() != "https"
             || !assertion.path.matches(request.url.path())
             || request.url.query().is_some()
             || streamed
@@ -614,8 +612,8 @@ impl BoundCredential {
             .carries_body()
             .then(|| Sha256::digest(&request.body).into());
         let token = (assertion.issue)(
-            now.as_secs(),
-            now.saturating_add(remaining).as_secs(),
+            &request.url.origin().ascii_serialization(),
+            now.as_secs()..now.saturating_add(remaining).as_secs(),
             body_sha256,
         )
         .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
@@ -4262,7 +4260,6 @@ mod tests {
             let minted = Arc::clone(&signed);
             let credential = BoundCredential::attested_bearer(
                 &secret,
-                format!("https://{authority}"),
                 Arc::new(move |_, _, _| {
                     minted.fetch_add(1, Ordering::Relaxed);
                     None
@@ -4331,9 +4328,7 @@ mod tests {
         secret.allowed_paths = vec![HttpPathRule::SegmentPrefix {
             path: "/v1/subagents".to_owned(),
         }];
-        let credential =
-            BoundCredential::attested_bearer(&secret, format!("https://{authority}"), issue)
-                .unwrap();
+        let credential = BoundCredential::attested_bearer(&secret, issue).unwrap();
         BufferedHttpClient::authorized_with_secret_credential(
             grant(authority.to_owned(), "POST"),
             secret,

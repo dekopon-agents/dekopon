@@ -3,10 +3,12 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use crate::secrets::signed_jwt_tests::{KEY, published};
 use dekopon_broker::{Broker, InvocationRequest};
+use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, Conversation, ConversationKind,
     GenerationOutcome, Trigger,
@@ -18,10 +20,6 @@ use dekopon_broker_protocol::{
 use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, InvocationId};
 use dekopon_http_host::LoopbackHttpsPin;
-use ring::{
-    rand::SystemRandom,
-    signature::{Ed25519KeyPair, KeyPair as _},
-};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
@@ -58,7 +56,7 @@ const PATCH: Operation = Operation {
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
-const ISSUER: &str = "https://broker.example";
+const ISSUER: &str = "https://broker.example/identity";
 const POLICIES: &str = r#"
 @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
 @id("inspect") permit(principal, action == Dekopon::Action::"CAPABILITY", resource);
@@ -104,21 +102,9 @@ async fn assert_policy_reload(operation: Operation) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let public = Ed25519KeyPair::from_pkcs8(key.as_ref())
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let path = configure_broker(
-        &root,
-        &authority,
-        &audience,
-        key.as_ref(),
-        operation,
-        &policy,
-    );
+    let jwks = root.join("jwks.json");
+    write_owner_only(&jwks, published().1.to_string().as_bytes());
+    let path = configure_broker(&root, &authority, &audience, &jwks, operation, &policy);
     let uid = current_uid();
     let (loaded, report) = CONTROL_RELOAD_HTTPS_PIN
         .scope(pin, candidate_or_refusal(&path, Mode::Boot))
@@ -149,19 +135,22 @@ async fn assert_policy_reload(operation: Operation) {
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .and_then(|(_, value)| value.strip_prefix("Bearer "))
         .unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     let request_body = if operation.body.is_some() {
         RequestBody::Sha256
     } else {
         RequestBody::Empty
     };
-    let proof = Verifier::new(ISSUER.to_owned(), audience, public)
-        .verify_http(token, operation.claim, now, request_body)
-        .unwrap();
+    let proof = Verifier::new(
+        ISSUER.to_owned(),
+        audience,
+        PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
+    )
+    .verify_http(token, operation.claim, request_body)
+    .await
+    .unwrap();
     assert_eq!(proof.scope.invocation.as_str(), "old");
+    assert_eq!(proof.scope.principal.as_str(), "alice");
+    assert_eq!(proof.scope.agent.as_str(), "reviewer");
     assert_eq!(
         proof.body_sha256,
         operation
@@ -199,7 +188,7 @@ fn configure_broker(
     root: &Path,
     authority: &str,
     audience: &str,
-    private: &[u8],
+    jwks: &Path,
     operation: Operation,
     policy: &str,
 ) -> PathBuf {
@@ -218,8 +207,8 @@ fn configure_broker(
     );
     write_owner_only(&root.join("policies.cedar"), policy.as_bytes());
     let secret = "drn:secret:control/assertion";
-    let key = root.join("signing-key.der");
-    write_owner_only(&key, private);
+    let key = root.join("signing-key.pem");
+    write_owner_only(&key, KEY);
     write_owner_only(
         &root.join("secrets.yaml"),
         format!(
@@ -228,21 +217,22 @@ mapRevision: reload-test
 secrets:
   - drn: {secret}
     source:
-      kind: httpAssertion
+      kind: signedJwt
       privateKey: {}
-      issuer: {ISSUER}
-      audience: {audience}
-      operation: {claim}
+      iss: {ISSUER}
+      jwksUri: {}
     destinations: [{authority}]
     bindings:
       - id: inspect
+        operation: {claim}
         capabilities: [{capability}]
         sink: httpBearer
         allowedHosts: [{authority}]
         allowedMethods: [{method}]
         allowedPaths: [{{ match: exact, path: {endpoint} }}]
 "#,
-            key.display()
+            key.display(),
+            jwks.display()
         )
         .as_bytes(),
     );

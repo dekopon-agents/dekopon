@@ -25,7 +25,7 @@ axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 clap.workspace = true
 dekopon-agent.workspace = true
-dekopon-broker-protocol.workspace = true
+dekopon-broker-protocol = { workspace = true, features = ["jwks"] }
 dekopon-config.workspace = true
 dekopon-core = { workspace = true, features = ["cli", "offload-tracing"] }
 dekopon-model.workspace = true
