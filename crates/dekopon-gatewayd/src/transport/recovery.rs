@@ -220,6 +220,9 @@ mod tests {
         fn driver(&self) -> Arc<dyn ChatDriver> {
             Arc::clone(&self.driver)
         }
+        fn sibling_driver(&self) -> Option<(String, Arc<dyn ChatDriver>)> {
+            Some(("sibling".to_owned(), self.driver()))
+        }
     }
 
     fn scripted(
@@ -343,7 +346,7 @@ mod tests {
         assert!(Arc::ptr_eq(&transport.driver(), &transport.inner.driver()));
     }
     #[tokio::test(start_paused = true)]
-    async fn exhaustion_wakes_supervision_while_a_healthy_reader_is_still_alive() {
+    async fn a_service_that_never_starts_stops_the_gateway_beside_a_healthy_one() {
         let (sender, mut events) = tokio::sync::mpsc::channel(4);
         let mut readers = tokio::task::JoinSet::new();
         readers.spawn(crate::read_transport(
@@ -360,7 +363,7 @@ mod tests {
         );
         let error = crate::supervise_transports(&mut readers, std::future::pending())
             .await
-            .expect_err("one exhausted reader is enough to stop the gateway");
+            .expect_err("a service that never starts stops the gateway");
         let crate::GatewaydError::TransportConnect { problems } = error else {
             panic!("expected transport failure");
         };
@@ -376,6 +379,60 @@ mod tests {
         readers.abort_all();
         while let Some(result) = readers.join_next().await {
             assert!(result.expect_err("aborted healthy reader").is_cancelled());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn services_that_give_up_repeat_why_every_five_minutes_and_keep_the_gateway_up() {
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (sender, _events) = tokio::sync::mpsc::channel(4);
+        let mut readers = tokio::task::JoinSet::new();
+        readers.spawn(crate::read_transport(
+            Box::new(scripted(
+                vec![(Duration::ZERO, true); 10],
+                vec![Duration::from_secs(1); 10],
+            )),
+            sender,
+        ));
+        let mut supervision = std::pin::pin!(crate::supervise_transports(
+            &mut readers,
+            std::future::pending()
+        ));
+        let down = |transport| {
+            capture
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[
+                        ("event", "gateway_transport_down"),
+                        ("transport", transport),
+                        ("category", "closed"),
+                        (
+                            "error",
+                            "chat transport recovery exhausted after 10 failures: chat socket closed",
+                        ),
+                    ],
+                )
+                .iter()
+                .map(|line| line.field("since").expect("a start time").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut waited = 0;
+        while down("scripted").is_empty() {
+            assert!(waited < 600, "the service gives up: {}", capture.text());
+            waited += 1;
+            timeout(Duration::from_secs(1), &mut supervision)
+                .await
+                .expect_err("the gateway stays up while the service retries");
+        }
+        let since = down("scripted").remove(0);
+        humantime::parse_rfc3339(&since).expect("the start time is a timestamp");
+        for (wait, lines) in [(0, 1), (298, 1), (2, 2), (298, 2), (2, 3)] {
+            timeout(Duration::from_secs(wait), &mut supervision)
+                .await
+                .expect_err("the gateway stays up with every service down");
+            for transport in ["scripted", "sibling"] {
+                assert_eq!(down(transport), vec![since.clone(); lines], "{transport}");
+            }
         }
     }
 
