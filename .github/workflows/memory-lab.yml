@@ -112,6 +112,13 @@ jobs:
           if git grep -q 'allowed_subjects:' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
             sed -i 's/"kind": "local",/& "allowedSubjects": [SUBJECT],/' lab/memory/lab.py
           fi
+          if git grep -Fq 'sessions.memory.path' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
+            sed -i \
+              -e 's/"sessions": {"journal":/"sessions": {"memory":/' \
+              -e 's/"recall": "journal", //g' \
+              -e 's/"mode": "persistent", "recall": "none"/"mode": "oneShot"/' \
+              lab/memory/lab.py
+          fi
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir -p lab/memory/runs "$RUNNER_TEMP/memory-lab-results"
           echo "BASH_ENV=$RUNNER_TEMP/memory-lab.bash" >> "$GITHUB_ENV"

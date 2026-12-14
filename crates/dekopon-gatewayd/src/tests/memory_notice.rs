@@ -64,7 +64,7 @@ impl Fixture {
         let (broker, _observed) = stub_broker(directory.path(), responses).await;
         let models = ModelScript::new([answer("reply"), answer("next reply")]);
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-        let mut window = recall_window(RecallSource::Journal);
+        let mut window = window();
         window.limits = HistoryLimits {
             max_turns: 12,
             max_bytes: 65536,
@@ -87,6 +87,11 @@ impl Fixture {
             inbound,
             stem,
         }
+    }
+
+    fn without_storage(&mut self) {
+        Arc::get_mut(&mut self.runner).unwrap().journal = None;
+        self.route.memory_knobs = None;
     }
 
     fn append(&self, grants: &[&str], text: &str) {
@@ -300,7 +305,7 @@ async fn an_inventory_on_revival_keeps_the_gap_for_the_next_turn() {
 
 #[tokio::test]
 async fn remembering_the_thread_root_suppresses_the_hint_until_it_leaves_the_window() {
-    for recall in [RecallSource::Journal, RecallSource::None] {
+    for stored in [true, false] {
         let mut fixture =
             Fixture::with_listings(vec![chat_listing("chat.slack.history.read", "alice"); 4]).await;
         fixture
@@ -310,9 +315,12 @@ async fn remembering_the_thread_root_suppresses_the_hint_until_it_leaves_the_win
             .extend([Ok(answer("third")), Ok(answer("fourth"))]);
         fixture.inbound.transport_kind = ChatTransportKind::Slack;
         fixture.inbound.conversation.thread = Some("100".into());
-        let mut window = recall_window(recall);
+        let mut window = window();
         window.limits.max_turns = 1;
         fixture.route.memory = MemoryPolicy::Persistent(window);
+        if !stored {
+            fixture.without_storage();
+        }
         for index in 0..4 {
             fixture.inbound.text = format!("question {index}");
             fixture.inbound.message_id = MessageId::Native((100 + index).to_string());
@@ -396,7 +404,7 @@ async fn records_dropped_to_fit_the_byte_window_are_named_in_the_request() {
             max_turns: 12,
             max_bytes: 400,
         },
-        ..recall_window(RecallSource::Journal)
+        ..window()
     });
     fixture.append(&["cli-probe.upper"], &"older".repeat(50));
     fixture.append(&["cli-probe.upper"], &"newer".repeat(50));
@@ -412,7 +420,7 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
         Ok(answer("after bash")),
         Ok(answer("next reply")),
     ]);
-    fixture.route.memory = MemoryPolicy::Persistent(recall_window(RecallSource::None));
+    fixture.without_storage();
     fixture.run().await;
     assert!(
         fixture
@@ -430,45 +438,4 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
             .iter()
             .any(|(_, text)| text.contains("resident-bash-sentinel"))
     );
-}
-
-#[tokio::test]
-async fn platform_recall_reports_conversation_only_fidelity() {
-    let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
-    fixture.route.memory = MemoryPolicy::Persistent(recall_window(RecallSource::Platform));
-    let driver = HistoryDriver::new(Ok(vec![
-        past("0000000001", "U1", SUBJECT, "older question"),
-        bot_past("0000000002", "older reply"),
-    ]));
-    run_session(
-        Arc::clone(&fixture.runner),
-        fixture.route.clone(),
-        fixture.inbound.clone(),
-        driver as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(fixture.head(0), FIDELITY_NOTICE);
-}
-
-#[tokio::test]
-async fn platform_recall_suppresses_the_reader_only_when_it_includes_the_root() {
-    for id in ["100", "101"] {
-        let mut fixture =
-            Fixture::with_listings(vec![chat_listing("chat.discord.history.read", "alice")]).await;
-        fixture.inbound.transport_kind = ChatTransportKind::Discord;
-        fixture.inbound.conversation.thread = Some("100".into());
-        fixture.inbound.message_id = MessageId::Native("103".into());
-        fixture.route.memory = MemoryPolicy::Persistent(recall_window(RecallSource::Platform));
-        let driver = HistoryDriver::new(Ok(vec![
-            past(id, "U1", SUBJECT, "earlier question"),
-            bot_past("102", "earlier answer"),
-        ]));
-        run_session(fixture.runner, fixture.route, fixture.inbound, driver).await;
-        let prompt = fixture.models.prompt(0);
-        assert!(prompt.iter().any(|(_, text)| text == "earlier answer"));
-        let hinted = prompt
-            .iter()
-            .any(|(role, text)| role == "system" && text.contains("chat discord get last 20"));
-        assert_eq!(hinted, id != "100", "{prompt:?}");
-    }
 }

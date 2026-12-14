@@ -45,16 +45,16 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument as _;
 
 use crate::{
-    asset::{self, AssetAccess, AssetRef, AssetStore, SessionAssets},
+    asset::{self, AssetAccess, AssetStore, SessionAssets},
     calls::TurnCalls,
     collection::Dispositions,
     config::{
-        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, RecallSource, ResolvedBroker,
-        SeenReaction, Steering, StrangerReply, memory::JournalProjection,
+        MemoryLevel, MemoryPolicy, MemoryWindow, ModelConfig, ResolvedBroker, SeenReaction,
+        Steering, StrangerReply, memory::JournalProjection,
     },
     conversation::{
-        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency,
-        SealedConversation, Seed, TakenIn, Watermark, Window,
+        Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason,
+        SealedConversation, Seed, Window,
     },
     jobs::JobContext,
     journal::{self, Journal},
@@ -70,7 +70,7 @@ use crate::{
     settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
-        PastMessage, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
+        ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
         credential_from,
     },
     wake::{Anchor, SessionWakes},
@@ -104,10 +104,7 @@ pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this sessi
 pub(crate) const SEALED_THREAD_REPLY: &str = "This thread ran out of time earlier and is closed now. Start a new one, and keep the ask smaller.";
 pub(crate) const EMPTY_REPLY: &str = "(Nothing to add in words.)";
 
-const PLATFORM_RECALL_MAX_MESSAGES: usize = 100;
-const PRINCIPAL_LOOKUPS_IN_FLIGHT: usize = 4;
-// A history read that outlasts this is abandoned; the message is answered from an empty window.
-const PLATFORM_RECALL_TIMEOUT: Duration = Duration::from_secs(5);
+const CHAT_HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 type AdmissionKey = (String, String);
 
@@ -1784,45 +1781,11 @@ pub(crate) struct SessionRunner {
     pub thread_owner: Arc<crate::threads::Owner>,
 }
 
-enum RecallSeed {
-    Journal(journal::Recalled),
-    Platform(History),
-}
-
-struct RecalledWindow {
-    seed: RecallSeed,
-    assets: Vec<AssetRef>,
-    next_asset_id: u64,
-    newest: Option<String>,
-}
-
-struct Delta {
-    messages: Vec<PastMessage>,
-    names: Names,
-}
-
-struct Names {
-    participants: HashMap<Subject, SessionParticipant>,
-    shared: bool,
-}
-
-impl Names {
-    // Authors come from the chat service, not the broker, so the label does not claim authentication.
-    fn label(&self, message: &PastMessage) -> String {
-        match (self.participants.get(&message.subject), self.shared) {
-            (Some(speaker), _) => participant_label("chat history, from", speaker),
-            (None, true) => "[gateway: chat history, from unmapped participant]".to_owned(),
-            (None, false) => format!("[gateway: chat history, from {}]", message.author),
-        }
-    }
-}
-
 struct Recall<'a> {
     runner: &'a SessionRunner,
     route: &'a BoundRoute,
     message: &'a InboundMessage,
     driver: &'a dyn ChatDriver,
-    sender: Option<&'a SessionParticipant>,
     sealed_at: Option<SystemTime>,
 }
 
@@ -1834,221 +1797,55 @@ impl Recall<'_> {
         window: MemoryWindow,
         facts: &mut Vec<MemoryFact>,
         corrupt: &mut Option<CorruptStem>,
-    ) -> Option<RecalledWindow> {
+    ) -> Option<journal::Recalled> {
         let span = tracing::Span::current();
-        match window.recall {
-            RecallSource::None => None,
-            RecallSource::Journal => {
-                let journal = Arc::clone(self.runner.journal.as_ref()?);
-                let stem = key.journal_stem();
-                let audience = audience.clone();
-                let recalled =
-                    offload(move || journal.recall(&stem, &audience, window, SystemTime::now()))
-                        .await;
-                match recalled {
-                    Ok(Ok(recalled)) => {
-                        span.record("conversation.recall_source", "journal");
-                        if recalled.grant_boundary {
-                            facts.push(MemoryFact::GrantBoundary);
-                        }
-                        tracing::info!(
-                            event = "gateway_recalled",
-                            source = "journal",
-                            messages = recalled
-                                .snapshot
-                                .as_ref()
-                                .map_or(0, |snapshot| snapshot.records.len()),
-                            delta = 0,
-                            "gateway.recalled"
-                        );
-                        Some(RecalledWindow {
-                            assets: recalled.assets.clone(),
-                            next_asset_id: recalled.next_asset_id,
-                            seed: RecallSeed::Journal(recalled),
-                            newest: None,
-                        })
-                    }
-                    Ok(Err(error)) => {
-                        let reason = error.label();
-                        facts.push(MemoryFact::RecallFailed { reason });
-                        tracing::warn!(
-                            event = "gateway_recall_failed",
-                            source = "journal",
-                            reason,
-                            "gateway.recall.failed"
-                        );
-                        if let RecallFailure::Corrupt(stem) = error {
-                            *corrupt = Some(stem);
-                        }
-                        None
-                    }
-                    Err(_) => {
-                        facts.push(MemoryFact::RecallFailed { reason: "task" });
-                        tracing::warn!(
-                            event = "gateway_recall_failed",
-                            source = "journal",
-                            reason = "task",
-                            "gateway.recall.failed"
-                        );
-                        None
-                    }
+        let journal = Arc::clone(self.runner.journal.as_ref()?);
+        let stem = key.journal_stem();
+        let audience = audience.clone();
+        let recalled =
+            offload(move || journal.recall(&stem, &audience, window, SystemTime::now())).await;
+        match recalled {
+            Ok(Ok(recalled)) => {
+                span.record("conversation.recall_source", "journal");
+                if recalled.grant_boundary {
+                    facts.push(MemoryFact::GrantBoundary);
                 }
-            }
-            RecallSource::Platform => {
-                let horizon = self
-                    .sealed_at
-                    .map_or(horizon(window), |at| horizon(window).max(at));
-                // Without Discord's Message Content intent other people's messages arrive with no content.
-                let (messages, names) = self
-                    .platform(window, None, |message| {
-                        message.at >= horizon
-                            && (!message.text.trim().is_empty() || !message.assets.is_empty())
-                    })
-                    .await?;
-                span.record("conversation.recall_source", "platform");
                 tracing::info!(
                     event = "gateway_recalled",
-                    source = "platform",
-                    messages = messages.len(),
-                    delta = 0,
+                    source = "journal",
+                    messages = recalled
+                        .snapshot
+                        .as_ref()
+                        .map_or(0, |snapshot| snapshot.records.len()),
                     "gateway.recalled"
                 );
-                Some(platform_window(
-                    messages,
-                    &names,
-                    window,
-                    self.message.transport_kind,
-                    self.message.conversation.thread.as_deref(),
-                ))
+                Some(recalled)
             }
-        }
-    }
-
-    async fn delta(&self, window: MemoryWindow, watermark: &Watermark) -> Option<Delta> {
-        if window.recall != RecallSource::Platform {
-            return None;
-        }
-        let (MessageId::Native(_) | MessageId::QuestionAnswer(_)) = &self.message.message_id else {
-            return None;
-        };
-        let horizon = self
-            .sealed_at
-            .map_or(horizon(window), |at| horizon(window).max(at));
-        let (mut messages, names) = self
-            .platform(window, Some(&watermark.after), |message| {
-                message.at >= horizon && !message.from_bot && !watermark.taken.contains(&message.id)
-            })
-            .await?;
-        let mut spent = 0_usize;
-        let keep = messages
-            .iter()
-            .rev()
-            .take_while(|message| {
-                spent += names.label(message).len() + message.text.len() + 1;
-                spent <= window.limits.max_bytes
-            })
-            .count();
-        messages.drain(..messages.len() - keep);
-        if messages.is_empty() {
-            return None;
-        }
-        tracing::Span::current().record("conversation.recall_source", "platform");
-        tracing::info!(
-            event = "gateway_recalled",
-            source = "platform",
-            messages = messages.len(),
-            delta = messages.len(),
-            "gateway.recalled"
-        );
-        Some(Delta { messages, names })
-    }
-
-    async fn platform(
-        &self,
-        window: MemoryWindow,
-        after: Option<&str>,
-        seeds: impl Fn(&PastMessage) -> bool,
-    ) -> Option<(Vec<PastMessage>, Names)> {
-        let history = self.driver.history()?;
-        let deadline = tokio::time::Instant::now() + PLATFORM_RECALL_TIMEOUT;
-        let limit = window
-            .limits
-            .max_turns
-            .saturating_mul(2)
-            .min(PLATFORM_RECALL_MAX_MESSAGES);
-        let before = self.message.message_id.native_id();
-        let read = tokio::time::timeout_at(
-            deadline,
-            history.recent(&self.message.conversation, after, before, limit),
-        )
-        .await;
-        let reason = match read {
-            Ok(Ok(mut messages)) => {
-                messages.retain(seeds);
-                let names = self.names(&messages, deadline).await;
-                return Some((messages, names));
+            Ok(Err(error)) => {
+                let reason = error.label();
+                facts.push(MemoryFact::RecallFailed { reason });
+                tracing::warn!(
+                    event = "gateway_recall_failed",
+                    source = "journal",
+                    reason,
+                    "gateway.recall.failed"
+                );
+                if let RecallFailure::Corrupt(stem) = error {
+                    *corrupt = Some(stem);
+                }
+                None
             }
-            Ok(Err(error)) => error.category(),
-            Err(_) => "timeout",
-        };
-        tracing::warn!(
-            event = "gateway_recall_failed",
-            source = "platform",
-            reason,
-            "gateway.recall.failed"
-        );
-        None
-    }
-
-    async fn names(&self, messages: &[PastMessage], deadline: tokio::time::Instant) -> Names {
-        let mut participants = HashMap::new();
-        if let Some(sender) = self.sender {
-            participants.insert(self.message.subject.name().clone(), sender.clone());
-        }
-        let claims = messages
-            .iter()
-            .filter(|message| !message.from_bot && &message.subject != self.message.subject.name())
-            .map(|message| &message.subject)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|subject| {
-                let past = AttestedSubject::one(subject.clone()).ok()?;
-                chat_claim_for(self.route, self.message, past).ok()
-            })
-            .collect::<Vec<_>>();
-        if !claims.is_empty()
-            && let Ok(client) = self.runner.broker.leg_client()
-        {
-            let client = &client;
-            let lookups = futures_util::stream::iter(claims)
-                .map(|claim| async move {
-                    let subject = claim.subjects.name().clone();
-                    let participant = match client.session_surface(Some(claim)).await {
-                        Ok(surface) => surface.participant,
-                        Err(ClientError::SessionRefused(SessionRefusal::AgentDenied {
-                            principal,
-                        })) => Some(SessionParticipant {
-                            principal,
-                            github_login: None,
-                        }),
-                        Err(_) => return None,
-                    };
-                    Some((subject, participant))
-                })
-                .buffer_unordered(PRINCIPAL_LOOKUPS_IN_FLIGHT)
-                .for_each(|named| {
-                    if let Some((subject, Some(participant))) = named {
-                        participants.insert(subject, participant);
-                    }
-                    std::future::ready(())
-                });
-            tokio::time::timeout_at(deadline, lookups)
-                .await
-                .unwrap_or_default();
-        }
-        Names {
-            participants,
-            shared: self.message.conversation.kind != ConversationKind::DirectMessage,
+            Err(error) => {
+                facts.push(MemoryFact::RecallFailed { reason: "task" });
+                tracing::warn!(
+                    event = "gateway_recall_failed",
+                    source = "journal",
+                    reason = "task",
+                    failure = dekopon_core::TaskOutcome::from(error).category(),
+                    "gateway.recall.failed"
+                );
+                None
+            }
         }
     }
 }
@@ -2057,105 +1854,6 @@ fn horizon(window: MemoryWindow) -> SystemTime {
     SystemTime::now()
         .checked_sub(window.forget_after)
         .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-fn platform_window(
-    messages: Vec<PastMessage>,
-    names: &Names,
-    window: MemoryWindow,
-    transport_kind: ChatTransportKind,
-    thread: Option<&str>,
-) -> RecalledWindow {
-    let newest = messages.last().map(|message| message.id.clone());
-    let mut turns = Vec::new();
-    let mut assets = Vec::new();
-    let mut pending_user = String::new();
-    let mut root_turn = None;
-    let mut next_asset_id = 1;
-    for message in messages {
-        let label = names.label(&message);
-        let mut text = if message.from_bot {
-            match transport_kind {
-                ChatTransportKind::Discord => {
-                    crate::progress::Footer::without_discord_footer(&message.text).to_owned()
-                }
-                ChatTransportKind::Fauxlack
-                | ChatTransportKind::Slack
-                | ChatTransportKind::Telegram
-                | ChatTransportKind::Whatsapp
-                | ChatTransportKind::Github
-                | ChatTransportKind::Local => message.text,
-            }
-        } else {
-            message.text
-        };
-        for asset in message.assets {
-            text.push_str(&asset::attached_marker(next_asset_id, &asset.name));
-            assets.push(asset.registered(next_asset_id, message.at));
-            next_asset_id += 1;
-        }
-        if message.from_bot && text.is_empty() {
-            continue;
-        }
-        if thread == Some(&message.id) {
-            root_turn = Some(turns.len());
-        }
-        if message.from_bot {
-            let user = if pending_user.is_empty() {
-                "[gateway: earlier in this conversation]".to_owned()
-            } else {
-                std::mem::take(&mut pending_user)
-            };
-            turns.push(ConversationTurn::completed(user, text));
-        } else {
-            if !pending_user.is_empty() {
-                pending_user.push('\n');
-            }
-            pending_user.push_str(&format!("{label}\n{text}"));
-        }
-    }
-    if !pending_user.is_empty() {
-        turns.push(ConversationTurn::unanswered(pending_user));
-    }
-    let turns = turns.into_iter().enumerate().map(|(index, turn)| {
-        if Some(index) == root_turn {
-            turn.with_thread_root(ThreadRoot::Included)
-        } else {
-            turn
-        }
-    });
-    RecalledWindow {
-        seed: RecallSeed::Platform(History::from_turns(window.limits, turns)),
-        assets,
-        next_asset_id,
-        newest,
-    }
-}
-
-impl Delta {
-    fn block(self, store: &AssetStore, access: &AssetAccess) -> Option<String> {
-        if self.messages.is_empty() {
-            return None;
-        }
-        let arriving = self
-            .messages
-            .iter()
-            .flat_map(|message| message.assets.iter().cloned())
-            .collect();
-        let registered = store.assets_for_access(access, arriving, Instant::now());
-        let mut ids = registered.arrived.into_iter();
-        let mut block = String::new();
-        for message in &self.messages {
-            if !block.is_empty() {
-                block.push('\n');
-            }
-            block.push_str(&format!("{}\n{}", self.names.label(message), message.text));
-            for (asset, id) in message.assets.iter().zip(ids.by_ref()) {
-                block.push_str(&asset::attached_marker(id, &asset.name));
-            }
-        }
-        Some(block)
-    }
 }
 
 pub(crate) const RESTRICTED_REPLY_ASSETS_NOTE: &str = "[gateway: this chat shows only image/png and \
@@ -2686,11 +2384,6 @@ struct TakenSteer {
     arrived: Vec<u64>,
 }
 
-struct TakenMessages {
-    ids: Vec<String>,
-    previews: slack_history::Previews,
-}
-
 struct SessionSteers {
     tracking: Tracking,
     opening: Option<String>,
@@ -2708,7 +2401,7 @@ struct SessionSteers {
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
     raw_texts: Mutex<Vec<TakenSteer>>,
-    taken: Mutex<TakenMessages>,
+    previews: Mutex<slack_history::Previews>,
 }
 
 impl SteerSource for SessionSteers {
@@ -2721,7 +2414,7 @@ impl SteerSource for SessionSteers {
             None => self.stage(self.gate.take_turn_steers(&self.key, &self.cancellation)),
         };
         // A cancellation can follow seal_or_take before the next model request calls take.
-        self.taken.lock().previews.sent();
+        self.previews.lock().sent();
         steers
     }
 
@@ -2776,7 +2469,7 @@ impl SessionSteers {
 
     fn stage_preview(&self, late: InboundMessage) -> Steer {
         if let Some(id) = late.message_id.native_id() {
-            self.taken.lock().previews.stage(id);
+            self.previews.lock().stage(id);
         }
         let target = if self.opening.as_deref() == late.message_id.native_id() {
             format!("the opening post ({})", late.message_id)
@@ -2818,7 +2511,7 @@ impl SessionSteers {
 
     fn stage_request(
         &self,
-        mut steer: InboundMessage,
+        steer: InboundMessage,
         participant: Option<&SessionParticipant>,
         join: Option<&str>,
         handle: Option<participants::Handle>,
@@ -2826,7 +2519,6 @@ impl SessionSteers {
         let post = match &steer.message_id {
             MessageId::Job { .. } => return Steer::Notice(steer.text),
             MessageId::Native(id) | MessageId::Follow(id, _) => {
-                self.taken.lock().ids.push(id.clone());
                 if steer.transport_kind == ChatTransportKind::Slack {
                     format!("Slack post {id} ")
                 } else {
@@ -2838,7 +2530,6 @@ impl SessionSteers {
             }
         };
         self.tracking.absorb(steer.tracking);
-        self.taken.lock().ids.append(&mut steer.folded);
         let seconds = steer
             .received_at
             .saturating_duration_since(self.received_at)
@@ -2873,7 +2564,7 @@ impl SessionSteers {
             .zip(steer.slack_room_text.as_ref())
             .map(|(id, room)| {
                 if room.preview_visible(&prompt) {
-                    self.taken.lock().previews.stage(id);
+                    self.previews.lock().stage(id);
                 }
                 (
                     id.to_owned(),
@@ -3401,69 +3092,36 @@ async fn session_turn(
         route,
         message,
         driver: driver.as_ref(),
-        sender: participant.as_ref(),
         sealed_at: sealed.map(|seal| seal.at),
     };
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
         slack_history::carry_moves(&recall, window, &identifiers).await;
     }
-    let mut newest_seen = message.message_id.native_id().map(str::to_owned);
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
-    let (mut seeded, cache_key, conversation_lease, asset_access, delta) = match window {
+    let (seeded, cache_key, conversation_lease, asset_access) = match window {
         Some(window) => {
-            let residency = runner
-                .conversations
-                .resident(&key, &granted, window, Instant::now());
-            let journal_recall = window.recall == RecallSource::Journal;
-            let (recalled, delta) = match residency {
-                Residency::Cold => (
-                    recall
-                        .window(
-                            journal_key,
-                            &audience,
-                            window,
-                            &mut memory_facts,
-                            &mut deferred.corrupt,
-                        )
-                        .await,
-                    None,
-                ),
-                Residency::Since(_) | Residency::Resident if journal_recall => (
-                    recall
-                        .window(
-                            journal_key,
-                            &audience,
-                            window,
-                            &mut memory_facts,
-                            &mut deferred.corrupt,
-                        )
-                        .await,
-                    None,
-                ),
-                Residency::Since(watermark) => (None, recall.delta(window, &watermark).await),
-                Residency::Resident => (None, None),
-            };
-            let (seed, recalled_assets, next_asset_id) = match recalled {
+            let recalled = recall
+                .window(
+                    journal_key,
+                    &audience,
+                    window,
+                    &mut memory_facts,
+                    &mut deferred.corrupt,
+                )
+                .await;
+            let (recalled_assets, next_asset_id) = match recalled {
                 Some(recalled) => {
-                    newest_seen = newest_seen.or(recalled.newest);
-                    let seed = match recalled.seed {
-                        RecallSeed::Journal(journal) => {
-                            if let Some((incoming, _)) = &room_message
-                                && journal.contains_message(incoming)
-                            {
-                                tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
-                                return MessageOutcome::Declined.into();
-                            }
-                            recalled_journal = journal.snapshot;
-                            Seed::Journal
-                        }
-                        RecallSeed::Platform(history) => Seed::Owned(Some(history)),
-                    };
-                    (seed, recalled.assets, recalled.next_asset_id)
+                    if let Some((incoming, _)) = &room_message
+                        && recalled.contains_message(incoming)
+                    {
+                        tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
+                        return MessageOutcome::Declined.into();
+                    }
+                    recalled_journal = recalled.snapshot;
+                    (recalled.assets, recalled.next_asset_id)
                 }
-                None if journal_recall => (Seed::Journal, Vec::new(), 1),
-                None => (Seed::Owned(None), Vec::new(), 1),
+                None => (Vec::new(), 1),
             };
             let ConversationSeed {
                 window: history,
@@ -3476,7 +3134,11 @@ async fn session_turn(
                 room.as_ref(),
                 &granted,
                 window,
-                seed,
+                if runner.journal.is_some() {
+                    Seed::Journal
+                } else {
+                    Seed::Owned
+                },
                 Instant::now(),
             );
             if created {
@@ -3509,14 +3171,13 @@ async fn session_turn(
             } else if room.is_some() {
                 assets.advance_asset_id(next_asset_id);
             }
-            (history, cache_key, Some(lease), assets, delta)
+            (history, cache_key, Some(lease), assets)
         }
         None => (
             Window::Owned(History::default()),
             runner.conversations.route_cache_key(route),
             None,
             AssetAccess::one_shot(key.clone(), crate::memory::journal::grant_digest(&granted)),
-            None,
         ),
     };
     let span = tracing::Span::current();
@@ -3584,14 +3245,8 @@ async fn session_turn(
     let access = asset_access.clone();
     let arriving = message.assets.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
-    let (delta, registered) = match offload(move || {
-        trace.in_scope(|| {
-            let delta = delta
-                .and_then(|delta| delta.block(&store, &access))
-                .map(ConversationTurn::unanswered);
-            let registered = store.assets_for_access(&access, arriving, Instant::now());
-            (delta, registered)
-        })
+    let registered = match offload(move || {
+        trace.in_scope(|| store.assets_for_access(&access, arriving, Instant::now()))
     })
     .await
     {
@@ -3606,9 +3261,6 @@ async fn session_turn(
             return MessageOutcome::Failed.into();
         }
     };
-    if let (Some(delta), Window::Owned(history)) = (&delta, &mut seeded) {
-        history.record(delta.clone());
-    }
     let thread_reader = match message.transport_kind {
         ChatTransportKind::Slack => Some((ThreadReader::Slack, "chat.slack.history.read")),
         ChatTransportKind::Discord => Some((ThreadReader::Discord, "chat.discord.history.read")),
@@ -3670,12 +3322,11 @@ async fn session_turn(
         });
     }
     let as_sent = registered.inventory.is_empty()
-        && match window.map(|window| window.recall) {
-            Some(RecallSource::Journal) => room_message
-                .as_ref()
-                .is_none_or(|(_, authored)| message.text == *authored),
-            Some(RecallSource::None | RecallSource::Platform) | None => false,
-        };
+        && window.is_some()
+        && runner.journal.is_some()
+        && room_message
+            .as_ref()
+            .is_none_or(|(_, authored)| message.text == *authored);
     let (participant_drain, participant_requests) = participants::channel(
         mapped_participants && message.trigger_instructions.is_none(),
         &cancellation,
@@ -3721,10 +3372,7 @@ async fn session_turn(
         received_at: message.received_at,
         raw_texts: Mutex::new(Vec::new()),
         opening: message.message_id.native_id().map(str::to_owned),
-        taken: Mutex::new(TakenMessages {
-            ids: message.folded.clone(),
-            previews: slack_history::Previews::for_post(message, &text),
-        }),
+        previews: Mutex::new(slack_history::Previews::for_post(message, &text)),
     });
     let session_steers = Arc::clone(&steers);
     let shell = ShellLimits {
@@ -4008,7 +3656,7 @@ async fn session_turn(
     .then(|| ShellRuntime {
         invoker: Arc::clone(&leg),
         limits: ShellLimits {
-            timeout: shell.timeout.min(PLATFORM_RECALL_TIMEOUT).min(
+            timeout: shell.timeout.min(CHAT_HISTORY_TIMEOUT).min(
                 route
                     .max_duration
                     .map_or(Duration::MAX, |duration| duration / 4),
@@ -4300,12 +3948,7 @@ async fn session_turn(
                     MemoryFact::ThreadWithPartialMemory(thread_reader)
                 });
             }
-            let journal_memory = knobs.is_some()
-                && window.is_some_and(|window| match window.recall {
-                    RecallSource::Journal => true,
-                    RecallSource::None | RecallSource::Platform => false,
-                });
-            if !prior.is_empty() || journal_memory {
+            if !prior.is_empty() || memory_journal.is_some() {
                 memory_facts.push(MemoryFact::Fidelity {
                     source: if shared_room {
                         ReplaySource::RoomJournal
@@ -4406,7 +4049,10 @@ async fn session_turn(
             }
             if let Some(recorded) = recorded.as_deref() {
                 let gap = turn_notice.as_ref().filter(|_| {
-                    journal_memory && !shared_room && reply_to.is_some() && prior.is_empty()
+                    memory_journal.is_some()
+                        && !shared_room
+                        && reply_to.is_some()
+                        && prior.is_empty()
                 });
                 inputs = inputs.with_recorded_prompt(recorded, gap);
             }
@@ -4556,7 +4202,7 @@ async fn session_turn(
             };
         }
     };
-    let previews = std::mem::take(&mut steers.taken.lock().previews);
+    let previews = std::mem::take(&mut *steers.previews.lock());
     deferred.pins = pins;
     deferred.choice = choice;
 
@@ -4609,20 +4255,17 @@ async fn session_turn(
             && let Some(captured) = captured
             && let Some(lease) = conversation_lease
         {
-            let taken = TakenIn {
-                newest: newest_seen,
-                steers: std::mem::take(&mut steers.taken.lock().ids),
-            };
-            let commit = commit.unwrap_or_else(|| match window.recall {
-                RecallSource::Journal => Commit::Journal { prior: Vec::new() },
-                RecallSource::None | RecallSource::Platform => Commit::Owned {
-                    recalled: delta,
-                    turn: ConversationTurn::from_captured(&captured, answer)
-                        .with_thread_root(thread_root),
-                },
+            let commit = commit.unwrap_or_else(|| {
+                if runner.journal.is_some() {
+                    Commit::Journal { prior: Vec::new() }
+                } else {
+                    Commit::Owned(
+                        ConversationTurn::from_captured(&captured, answer)
+                            .with_thread_root(thread_root),
+                    )
+                }
             });
-            if lease.commit(window, commit, taken, &cache_key, Instant::now())
-                && runner.journal.is_some()
+            if lease.commit(window, commit, &cache_key, Instant::now()) && runner.journal.is_some()
             {
                 let mut captured = captured;
                 let source = room_record.map(|(source, text)| {
@@ -4644,7 +4287,6 @@ async fn session_turn(
                     );
                     source
                 });
-                let keep = crate::memory::generation::keep(window.recall, source);
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
                     granted,
@@ -4665,7 +4307,7 @@ async fn session_turn(
                         .as_ref()
                         .and_then(|knobs| knobs.summaries.as_ref())
                         .map_or_default(|summaries| summaries.attachments),
-                    keep,
+                    room_message: source,
                     plan: crate::memory::generation::plan(route),
                     recalled,
                 });
@@ -5367,14 +5009,14 @@ pub(crate) fn durable_home(
     route: &BoundRoute,
     message: &InboundMessage,
 ) -> Option<crate::store::ConversationKey> {
-    match crate::store::Durability::of(route.memory) {
-        crate::store::Durability::Durable => {
-            message.transport.parse().ok().map(|transport| {
-                crate::store::ConversationKey::of(&transport, &message.conversation)
-            })
-        }
-        crate::store::Durability::Memory => None,
+    if !route.stores_memory() {
+        return None;
     }
+    let transport = message.transport.parse().ok()?;
+    Some(crate::store::ConversationKey::of(
+        &transport,
+        &message.conversation,
+    ))
 }
 
 async fn personal_settings(

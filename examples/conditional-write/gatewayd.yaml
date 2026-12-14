@@ -54,9 +54,6 @@ routes:
     # a separately broker-authorized asset.send invocation.
     # To size route and model limits, see https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
     memory:
-      # Remembered, so "and the second one?" is a question this bot can answer. Omit this block
-      # entirely for `mode: oneShot`, where every message starts from an empty prompt. The window
-      # is what bounds the bill: it applies however long a conversation has been alive.
       mode: persistent
       idleTimeoutMs: 900000
       maxTurns: 12

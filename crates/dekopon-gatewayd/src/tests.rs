@@ -134,12 +134,10 @@ use crate::{
     config::{
         self, ConfigError, ConfigProblem, DEFAULT_FORGET_AFTER, DEFAULT_SCRIPT_TIMEOUT_MS,
         IndicatorSurface, LivenessConfig, LivenessMode, LivenessSettings, MemoryPolicy,
-        MemoryWindow, ModelConfig, ProgressSurface, RecallSource, ResolvedBroker, ResolvedLiveness,
-        SeenReaction, SlackExperience, WorkingReaction,
+        MemoryWindow, ModelConfig, ProgressSurface, ResolvedBroker, ResolvedLiveness, SeenReaction,
+        SlackExperience, WorkingReaction,
     },
-    conversation::{
-        ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Residency, TakenIn,
-    },
+    conversation::{ConversationKey, ConversationSeed, ConversationStore, EvictionReason},
     progress::{KeepAlive, ProgressDetail, ProgressText},
     routes::{RouteError, RouteProblem, RoutingTable},
     session::{
@@ -1013,7 +1011,6 @@ async fn persistent_memory_defaults_survive_route_binding() {
                 max_turns: 12,
                 max_bytes: 64 * 1024,
             },
-            recall: RecallSource::None,
             forget_after: DEFAULT_FORGET_AFTER,
         });
         assert_eq!(resolved.routes[0].memory, expected);
@@ -1067,7 +1064,7 @@ async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
 async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
     let directory = temporary();
     let mut input = document(directory.path());
-    input["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}, "memory": {
+    input["sessions"] = json!({"assets": {"path": "assets"}, "memory": {"path":"journal",
         "agents": {"reviewer": {"hotTurns": 3, "summaries": {"parts": [100, 400]},
             "capture": {"maxItemBytes": 4096}}}
     }});
@@ -1118,17 +1115,11 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
             .as_ref()
             .is_some_and(|knobs| knobs.summaries.is_none())
     );
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "none"});
+    input["routes"][0]["memory"] = json!({"mode": "oneShot"});
     let config = load(directory.path(), &input)
         .await
-        .expect("a route without journal recall");
-    assert!(
-        config.routes[0]
-            .memory_knobs
-            .as_ref()
-            .is_some_and(|knobs| knobs.summaries.is_none()),
-        "records that never replay are never summarized"
-    );
+        .expect("one-shot route");
+    assert!(config.routes[0].memory_knobs.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1143,8 +1134,8 @@ async fn attachment_summaries_with_a_queue_below_two_refuse_at_load() {
         json!({"images":"summarize"}),
         json!({"documents":"summarize"}),
     ] {
-        input["sessions"] = json!({"journal":{"path":"journal"},"assets":{"path":"assets"},
-            "memory":{"summaries":{"queue":1},"agents":{"reviewer":{"summaries":{"attachments":attachments}}}}});
+        input["sessions"] = json!({"assets":{"path":"assets"},
+            "memory":{"path":"journal","summaries":{"queue":1},"agents":{"reviewer":{"summaries":{"attachments":attachments}}}}});
         let error = load(directory.path(), &input)
             .await
             .expect_err("attachment queue has no share");
@@ -1167,8 +1158,8 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
     use crate::config::memory::{AttachmentSummaries, PolicyProblem, Toggle};
     let directory = temporary();
     let mut input = document(directory.path());
-    input["sessions"] = json!({"journal":{"path":"journal"},"assets":{"path":"assets"},
-        "memory":{"summaries":{"queue":1}}});
+    input["sessions"] = json!({"assets":{"path":"assets"},
+        "memory":{"path":"journal","summaries":{"queue":1}}});
     input["routes"][0]["model"] = json!("local-qwen");
     input["routes"][0]["memory"] = json!({"mode":"persistent",
         "summaries":{"attachments":{"images":"summarize"}}});
@@ -1227,7 +1218,7 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
 async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
     let directory = temporary();
     let mut input = document(directory.path());
-    input["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
+    input["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
     input["routes"][0]["memory"] =
         json!({"mode": "persistent", "summaries": {"model": "missing", "parts": [100, 200]}});
     let error = load(directory.path(), &input)
@@ -1320,7 +1311,7 @@ async fn deleted_and_invalid_memory_keys_refuse_at_config_load() {
             Err(ConfigError::Decode { .. })
         ));
     }
-    input["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
+    input["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
     input["routes"][0]["memory"] = json!({"mode": "persistent", "policy": {}});
     assert!(matches!(
         load(directory.path(), &input).await,
@@ -2534,17 +2525,17 @@ async fn a_discord_transport_defaults_to_reply_only_at_its_pinned_endpoint() {
 }
 
 #[tokio::test]
-async fn a_configured_journal_makes_journal_recall_the_default_and_resolves_its_path() {
+async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
+    document["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
     document["routes"][0]["memory"] = json!({"mode": "persistent", "forgetAfterMs": 86_400_000});
     let resolved = load(directory.path(), &document)
         .await
         .expect("a journaled persistent route resolves");
 
     let window = resolved.routes[0].memory.window().expect("persistent");
-    assert_eq!(window.recall, RecallSource::Journal);
+    assert_eq!(window.forget_after, Duration::from_secs(86_400));
     let journal = resolved.journal.expect("journal");
     assert_eq!(journal.retention, Duration::from_secs(7 * 86_400));
     assert_eq!(journal.seal_retention, Duration::from_secs(86_400));
@@ -2599,7 +2590,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         // channel field beside directMessage would decode cleanly while being ignored.
         json!({"/routes/0/conversation": {"kind": ["directMessage"], "channel": "c0123abc"}}),
         json!({"/routes/0/conversation": {"kind": "channel"}}),
-        json!({"/routes/0/memory": {"mode": "persistent", "recall": "telepathy"}}),
         json!({"/transports/0/liveness": {"conversations": {"channelish": {"stream": true}}}}),
         json!({"/routes/0/memory": {"mode": "amnesiac"}}),
         json!({"/routes/0/memory": {"mode": "oneShot", "maxTurns": 12}}),
@@ -2665,19 +2655,11 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::IdFormRouteSubject { .. }),
         ),
         (
-            json!({"/routes/0/memory": {"mode": "persistent", "recall": "platform"}}),
-            |problem| matches!(problem, ConfigProblem::PlatformRecallUnsupported { .. }),
-        ),
-        (
-            json!({"/routes/0/memory": {"mode": "persistent", "recall": "journal"}}),
-            |problem| matches!(problem, ConfigProblem::JournalRecallWithoutJournal { .. }),
-        ),
-        (
             json!({"/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 60_000}}),
-            |problem| matches!(problem, ConfigProblem::ForgetAfterWithoutRecall { .. }),
+            |problem| matches!(problem, ConfigProblem::ForgetAfterWithoutStorage { .. }),
         ),
         (
-            json!({"/sessions": {"journal": {"path": "journal"}, "assets": {"path": "assets"}},
+            json!({"/sessions": {"memory": {"path": "journal"}, "assets": {"path": "assets"}},
             "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
             |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
@@ -4769,18 +4751,7 @@ fn slack_follow_conversation() -> crate::store::ConversationKey {
 }
 
 pub(crate) fn journal_route() -> crate::routes::BoundRoute {
-    let mut route = route(model_config());
-    route.memory = MemoryPolicy::Persistent(MemoryWindow {
-        level: config::MemoryLevel::Thread,
-        idle_timeout: Duration::from_secs(900),
-        limits: HistoryLimits {
-            max_turns: 12,
-            max_bytes: 64 * 1024,
-        },
-        recall: RecallSource::Journal,
-        forget_after: crate::config::DEFAULT_FORGET_AFTER,
-    });
-    route
+    persistent_route(model_config(), window())
 }
 
 pub(crate) fn journal_route_for(agent: &dekopon_core::AgentId) -> crate::routes::BoundRoute {
@@ -4935,7 +4906,7 @@ fn append_captured_at(
                 at,
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
-                keep: crate::journal::Keep::Journal(room_message),
+                room_message,
                 plan: None,
                 attachments: Default::default(),
                 arrivals: &[],
@@ -4973,7 +4944,6 @@ fn window() -> MemoryWindow {
             max_turns: 12,
             max_bytes: 64 * 1024,
         },
-        recall: RecallSource::None,
         forget_after: DEFAULT_FORGET_AFTER,
     }
 }
@@ -8548,20 +8518,10 @@ fn commit(
 ) {
     let ConversationSeed {
         cache_key, lease, ..
-    } = store.begin(
-        key,
-        granted,
-        window,
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
+    } = store.begin(key, granted, window, crate::conversation::Seed::Owned, now);
     lease.commit(
         window,
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn,
-        },
-        TakenIn::default(),
+        crate::conversation::Commit::Owned(turn),
         &cache_key,
         now,
     );
@@ -8577,7 +8537,7 @@ fn begin_owned<'a>(
         key,
         allowed,
         window(),
-        crate::conversation::Seed::Owned(None),
+        crate::conversation::Seed::Owned,
         now,
     )
 }
@@ -8590,11 +8550,7 @@ fn commit_owned(
 ) -> bool {
     lease.commit(
         window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn,
-        },
-        TakenIn::default(),
+        crate::conversation::Commit::Owned(turn),
         cache_key,
         now,
     )
@@ -8762,7 +8718,8 @@ async fn a_one_shot_route_starts_from_an_empty_prompt_every_message() {
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("Two things broke."), answer("Which one?")]);
     let driver = Arc::new(RecordingDriver::default());
-    let runner = runner(broker, Arc::clone(&models), 4);
+    let journal = temporary();
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
 
     for text in ["what broke?", "and the second one?"] {
         run_session(
@@ -8790,6 +8747,7 @@ async fn a_one_shot_route_starts_from_an_empty_prompt_every_message() {
         0,
         "a oneShot route stores nothing at all"
     );
+    assert!(fs::read_dir(journal.path()).unwrap().next().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10314,7 +10272,7 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     document["routes"][0]["transport"] = json!("discord");
     document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    document["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
+    document["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let route = &config.routes[0];
@@ -10408,7 +10366,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     config["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     config["routes"][0]["transport"] = json!("discord");
     config["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    config["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
+    config["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &config).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let store = durable_store(directory.path());
@@ -20070,10 +20028,6 @@ mod wake_reason;
 #[path = "tests/wakes.rs"]
 mod wakes;
 
-fn recall_window(recall: RecallSource) -> MemoryWindow {
-    MemoryWindow { recall, ..window() }
-}
-
 fn read_record(id: &str, record: u64) -> AssistantTurn {
     AssistantTurn::new(
         None,
@@ -20927,7 +20881,7 @@ async fn a_journaled_window_survives_a_restart_of_the_gateway() {
         answer("The second one was the database."),
     ]);
     let driver = Arc::new(RecordingDriver::default());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
 
     for text in ["what broke?", "and the second one?"] {
         let restarted = journaled_runner(
@@ -20976,7 +20930,7 @@ async fn photos_from_an_idle_expired_window_are_still_named_on_the_next_message(
         model_config(),
         MemoryWindow {
             idle_timeout: Duration::from_millis(1),
-            ..recall_window(RecallSource::Journal)
+            ..window()
         },
     );
     let mut photos = message("four photos");
@@ -21011,100 +20965,6 @@ async fn photos_from_an_idle_expired_window_are_still_named_on_the_next_message(
     assert_eq!(prompt[2], ("user".to_owned(), prompt[2].1.clone()));
     assert!(prompt[2].1.starts_with("[gateway: unmapped participant]"));
     assert!(prompt[2].1.contains("four photos"));
-}
-
-type Asked = (Option<String>, Option<String>, usize);
-
-struct HistoryDriver {
-    inner: RecordingDriver,
-    past: Mutex<Result<Vec<crate::transport::PastMessage>, ()>>,
-    asked: Mutex<Vec<Asked>>,
-}
-
-impl HistoryDriver {
-    fn new(past: Result<Vec<crate::transport::PastMessage>, ()>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: RecordingDriver::default(),
-            past: Mutex::new(past),
-            asked: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn post(&self, message: crate::transport::PastMessage) {
-        if let Ok(past) = self.past.lock().as_mut() {
-            past.push(message);
-        }
-    }
-}
-
-#[async_trait]
-impl ChatDriver for HistoryDriver {
-    fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        dekopon_agent::attachment::AttachmentLimit::new(
-            10,
-            dekopon_agent::attachment::Holding::OneAtATime,
-        )
-    }
-
-    async fn reply(
-        &self,
-        target: &ReplyTarget,
-        reply: OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.inner.reply(target, reply).await
-    }
-
-    fn history(&self) -> Option<&dyn crate::transport::ChatHistory> {
-        Some(self)
-    }
-}
-
-#[async_trait]
-impl crate::transport::ChatHistory for HistoryDriver {
-    async fn recent(
-        &self,
-        _conversation: &Conversation,
-        after: Option<&str>,
-        before: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<crate::transport::PastMessage>, TransportError> {
-        self.asked
-            .lock()
-            .push((after.map(str::to_owned), before.map(str::to_owned), limit));
-        let past = self
-            .past
-            .lock()
-            .clone()
-            .map_err(|()| TransportError::Response)?;
-        let mut inside = past
-            .into_iter()
-            .filter(|message| {
-                after.is_none_or(|after| message.id.as_str() > after)
-                    && before.is_none_or(|before| message.id.as_str() < before)
-            })
-            .collect::<Vec<_>>();
-        inside.drain(..inside.len().saturating_sub(limit));
-        Ok(inside)
-    }
-}
-
-fn past(id: &str, author: &str, subject: &str, text: &str) -> crate::transport::PastMessage {
-    crate::transport::PastMessage {
-        id: id.to_owned(),
-        from_bot: false,
-        author: author.to_owned(),
-        subject: subject.parse().expect("canonical subject fixture"),
-        text: text.to_owned(),
-        assets: Vec::new(),
-        at: std::time::SystemTime::now(),
-    }
-}
-
-fn bot_past(id: &str, text: &str) -> crate::transport::PastMessage {
-    crate::transport::PastMessage {
-        from_bot: true,
-        ..past(id, "B1", "drn:tel:number::16035550000", text)
-    }
 }
 
 #[allow(
@@ -21171,233 +21031,7 @@ async fn naming_broker(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fresh_thread_session_sees_the_thread_it_was_asked_in() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("It is about the outage.")]);
-    let mut screenshot = past(
-        "0000000003",
-        "U2",
-        "drn:tel:number::16035550102",
-        "look at this",
-    );
-    screenshot.assets = vec![pending("graph.png", "image/png", 12)];
-    let driver = HistoryDriver::new(Ok(vec![
-        past(
-            "0000000001",
-            "U1",
-            "drn:tel:number::16035550101",
-            "the site is down",
-        ),
-        bot_past("0000000002", "Checking."),
-        screenshot,
-    ]));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let inbound = message("read this thread");
-    let trigger = inbound.message_id.to_string();
-
-    run_session(
-        runner,
-        route,
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.asked.lock().as_slice(), [(None, Some(trigger), 24)]);
-    let prompt = models.prompt(0);
-    assert_eq!(
-        prompt[2..4],
-        [
-            (
-                "user".to_owned(),
-                "[gateway: chat history, from U1]\nthe site is down".to_owned()
-            ),
-            ("assistant".to_owned(), "Checking.".to_owned()),
-        ]
-    );
-    assert_eq!(
-        prompt[4].1,
-        "[gateway: chat history, from U2]\nlook at this\n[gateway: attached chat-asset:1 — graph.png]"
-    );
-    assert!(
-        prompt[5].1.contains("graph.png (image/png"),
-        "{}",
-        prompt[5].1
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_history_read_still_answers_from_an_empty_window() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Which thread?")]);
-    let driver = HistoryDriver::new(Err(()));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-
-    run_session(
-        runner,
-        route,
-        message("read this thread"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    assert_eq!(driver.inner.replies(), vec!["Which thread?".to_owned()]);
-    assert_eq!(
-        models.prompt(0),
-        transcript(&[
-            ("system", &expected_instructions()),
-            ("user", "[gateway: unmapped participant]\nread this thread")
-        ]),
-    );
-}
-
-fn mention(id: &str, text: &str) -> InboundMessage {
-    InboundMessage {
-        message_id: MessageId::Native(id.to_owned()),
-        addressed: Some(true),
-        ..message(text)
-    }
-}
-
-fn recalled_events(
-    capture: &dekopon_test_support::CaptureLayer,
-) -> Vec<dekopon_test_support::Record> {
-    capture.events_where("dekopon_gatewayd", &[("event", "gateway_recalled")])
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unaddressed_message_between_mentions_reaches_the_next_turn_once() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([
-        answer("first answer"),
-        answer("a cat"),
-        answer("nothing new"),
-    ]);
-    let driver = HistoryDriver::new(Ok(Vec::new()));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let (capture, _subscriber) = capture_spans();
-    let run = |inbound| {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-    };
-
-    run(mention("t1", "first question")).await;
-    driver.post(bot_past("t2", "first answer"));
-    let mut photo = past("t3", "U2", "drn:tel:number::16035550102", "a photo");
-    photo.assets = vec![pending("cat.png", "image/png", 12)];
-    driver.post(photo);
-    run(mention("t4", "what did they post?")).await;
-    driver.post(bot_past("t5", "a cat"));
-    run(mention("t6", "anything new?")).await;
-
-    let some = |id: &str| Some(id.to_owned());
-    assert_eq!(
-        driver.asked.lock().as_slice(),
-        [
-            (None, some("t1"), 24),
-            (some("t1"), some("t4"), 24),
-            (some("t4"), some("t6"), 24),
-        ]
-    );
-    let block =
-        "[gateway: chat history, from U2]\na photo\n[gateway: attached chat-asset:1 — cat.png]";
-    let delivered = models.prompt(1);
-    let caught_up = &delivered[delivered.len() - 2..];
-    assert_eq!(caught_up[0], ("user".to_owned(), block.to_owned()));
-    assert!(
-        caught_up[1]
-            .1
-            .starts_with("[gateway: authenticated participant: xavier]\nwhat did they post?"),
-        "{caught_up:?}"
-    );
-    let following = models.prompt(2);
-    let (_, latest) = following.last().expect("the next mention");
-    assert!(
-        latest.starts_with("[gateway: authenticated participant: xavier]\nanything new?"),
-        "{latest}"
-    );
-    let replayed = following
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .collect::<String>();
-    assert_eq!(replayed.matches("a photo").count(), 1, "{following:?}");
-    assert_eq!(replayed.matches("first answer").count(), 1, "{following:?}");
-    let events = recalled_events(&capture);
-    assert_eq!(
-        events
-            .iter()
-            .map(|record| [record.field("messages"), record.field("delta")])
-            .collect::<Vec<_>>(),
-        [[Some("0"), Some("0")], [Some("1"), Some("1")]],
-        "one event per seeded window: {events:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_message_steered_into_a_turn_is_not_replayed_by_the_next_mention() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("ok")]);
-    let driver = HistoryDriver::new(Ok(vec![
-        past("t2", "U1", SUBJECT, "steered in"),
-        past("t3", "U2", "drn:tel:number::16035550102", "unaddressed"),
-    ]));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let window = recall_window(RecallSource::Platform);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let now = Instant::now();
-    let seed = runner.conversations.begin(
-        &key,
-        &granted(&["cli-probe.upper"]),
-        window,
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
-    seed.lease.commit(
-        window,
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("asked", "answered"),
-        },
-        TakenIn {
-            newest: Some("t1".to_owned()),
-            steers: vec!["t2".to_owned()],
-        },
-        &seed.cache_key,
-        now,
-    );
-
-    run_session(
-        Arc::clone(&runner),
-        persistent_route(model_config(), window),
-        mention("t4", "next"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let prompt = models.prompt(0);
-    assert_eq!(
-        prompt[prompt.len() - 2..],
-        transcript(&[
-            ("user", "[gateway: chat history, from U2]\nunaddressed"),
-            ("user", "[gateway: authenticated participant: xavier]\nnext"),
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn direct_messages_and_platform_history_keep_each_authors_github_login() {
+async fn direct_messages_keep_the_senders_github_login() {
     use dekopon_core::github::GithubLogin;
     let directory = temporary();
     let (broker, _) = stub_broker(
@@ -21405,421 +21039,21 @@ async fn direct_messages_and_platform_history_keep_each_authors_github_login() {
         vec![
             principal_listing("alice")
                 .with_github_login(Some(GithubLogin::new("alice-dev").unwrap())),
-            principal_listing("bob").with_github_login(Some(GithubLogin::new("bob-dev").unwrap())),
         ],
     )
     .await;
     let models = ModelScript::new([answer("ok")]);
-    let driver = HistoryDriver::new(Ok(vec![
-        past("t1", "U7", "drn:tel:number::16035550100", "hi"),
-        past("t2", "U1", SUBJECT, "mine"),
-    ]));
-    let mut asking = mention("t3", "my PRs?");
-    asking.conversation.kind = ConversationKind::DirectMessage;
     run_session(
         runner(broker, Arc::clone(&models), 4),
-        persistent_route(model_config(), recall_window(RecallSource::Platform)),
-        asking,
-        driver,
+        journal_route(),
+        message("my PRs?"),
+        Arc::new(RecordingDriver::default()),
     )
     .await;
     let prompt = models.prompt(0);
-    assert_eq!(
-        prompt[2].1,
-        "[gateway: chat history, from bob, GitHub login: bob-dev]\nhi\n\
-        [gateway: chat history, from alice, GitHub login: alice-dev]\nmine"
-    );
     assert_eq!(
         prompt.last().unwrap().1,
         "[gateway: authenticated participant: alice, GitHub login: alice-dev]\nmy PRs?"
-    );
-}
-
-async fn recalled_labels(kind: ConversationKind) -> (String, Vec<String>) {
-    let directory = temporary();
-    let (broker, asked) = naming_broker(
-        directory.path(),
-        &[
-            (SUBJECT, "xavier"),
-            ("drn:tel:number::16035550100", "simon"),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([answer("ok")]);
-    let driver = HistoryDriver::new(Ok(vec![
-        past("t1", "U7", "drn:tel:number::16035550100", "hi"),
-        past("t2", "U9", "drn:tel:number::16035550199", "yo"),
-        past("t3", "U7", "drn:tel:number::16035550100", "again"),
-        past("t4", "U1", SUBJECT, "mine"),
-    ]));
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let mut asking = mention("t5", "who said what?");
-    asking.conversation.kind = kind;
-
-    run_session(
-        runner(broker, Arc::clone(&models), 4),
-        route,
-        asking,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let mut asked = asked.lock().clone();
-    asked.sort();
-    (models.prompt(0)[2].1.clone(), asked)
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn recalled_history_names_mapped_authors_and_keeps_unmapped_ids_in_a_direct_message() {
-    let (recalled, asked) = recalled_labels(ConversationKind::DirectMessage).await;
-
-    assert_eq!(
-        recalled,
-        "[gateway: chat history, from simon]\nhi\n[gateway: chat history, from U9]\nyo\n\
-         [gateway: chat history, from simon]\nagain\n[gateway: chat history, from xavier]\nmine"
-    );
-    assert_eq!(
-        asked,
-        [
-            SUBJECT,
-            "drn:tel:number::16035550100",
-            "drn:tel:number::16035550199"
-        ],
-        "one exchange for the sender and one per distinct other author"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn recalled_history_in_a_channel_names_no_unmapped_author_by_id() {
-    let (recalled, _) = recalled_labels(ConversationKind::Channel).await;
-
-    assert_eq!(
-        recalled,
-        "[gateway: chat history, from simon]\nhi\n[gateway: chat history, from unmapped participant]\nyo\n\
-         [gateway: chat history, from simon]\nagain\n[gateway: chat history, from xavier]\nmine"
-    );
-}
-
-#[test]
-fn a_recalled_window_is_adopted_only_by_the_generation_it_creates() {
-    let store = ConversationStore::new(4);
-    let allowed = granted(&["cli-probe.upper"]);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let now = Instant::now();
-    let recalled = |text: &str| {
-        Some(dekopon_agent::prompt::History::from_turns(
-            window().limits,
-            [ConversationTurn::completed(text, "ok")],
-        ))
-    };
-
-    assert_eq!(
-        store.resident(&key, &allowed, window(), now),
-        Residency::Cold
-    );
-    let first = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(recalled("from disk")),
-        now,
-    );
-    assert!(first.created);
-    assert_eq!(first.history().turns()[0].user(), "from disk");
-    assert_eq!(
-        store.resident(&key, &allowed, window(), now),
-        Residency::Resident
-    );
-    let second = store.begin(
-        &key,
-        &allowed,
-        window(),
-        crate::conversation::Seed::Owned(recalled("ignored")),
-        now,
-    );
-    assert!(!second.created);
-    assert_eq!(second.history().turns()[0].user(), "from disk");
-    assert_eq!(
-        store.resident(&key, &allowed, window(), now + window().idle_timeout),
-        Residency::Cold
-    );
-}
-
-#[test]
-fn a_committed_turn_sets_the_watermark_and_a_steer_is_taken_in_without_moving_it() {
-    let store = ConversationStore::new(4);
-    let allowed = granted(&["cli-probe.upper"]);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let now = Instant::now();
-    let turn = |text: &str| ConversationTurn::completed(text, "ok");
-
-    let first = begin_owned(&store, &key, &allowed, now);
-    first.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: turn("asked"),
-        },
-        TakenIn {
-            newest: Some("t1".to_owned()),
-            steers: vec!["t2".to_owned()],
-        },
-        &first.cache_key,
-        now,
-    );
-    let woken = begin_owned(&store, &key, &allowed, now);
-    woken.lease.commit(
-        window(),
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: turn("a wake"),
-        },
-        TakenIn {
-            newest: None,
-            steers: vec!["t3".to_owned()],
-        },
-        &woken.cache_key,
-        now,
-    );
-
-    assert_eq!(
-        store.resident(&key, &allowed, window(), now),
-        Residency::Since(crate::conversation::Watermark {
-            after: "t1".to_owned(),
-            taken: vec!["t2".to_owned(), "t3".to_owned()],
-        })
-    );
-}
-
-#[test]
-fn a_follow_up_commit_keeps_earlier_steers_and_never_moves_the_watermark_back() {
-    let store = ConversationStore::new(4);
-    let allowed = granted(&["cli-probe.upper"]);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let now = Instant::now();
-    let commit = |newest: &str, steers: &[&str]| {
-        let seed = begin_owned(&store, &key, &allowed, now);
-        seed.lease.commit(
-            window(),
-            crate::conversation::Commit::Owned {
-                recalled: None,
-                turn: ConversationTurn::completed(newest, "ok"),
-            },
-            TakenIn {
-                newest: Some(newest.to_owned()),
-                steers: steers.iter().map(|id| (*id).to_owned()).collect(),
-            },
-            &seed.cache_key,
-            now,
-        );
-        store.resident(&key, &allowed, window(), now)
-    };
-    let since = |after: &str, taken: &[&str]| {
-        Residency::Since(crate::conversation::Watermark {
-            after: after.to_owned(),
-            taken: taken.iter().map(|id| (*id).to_owned()).collect(),
-        })
-    };
-
-    assert_eq!(commit("t1", &["t3"]), since("t1", &["t3"]));
-    assert_eq!(commit("t2", &[]), since("t2", &["t3"]));
-    assert_eq!(commit("t1", &[]), since("t2", &["t3"]));
-    assert_eq!(commit("t4", &[]), since("t4", &[]));
-}
-
-fn resident_since(runner: &SessionRunner, after: &str) {
-    let window = recall_window(RecallSource::Platform);
-    let key = private_conversation_key("dev", "dev", SUBJECT);
-    let now = Instant::now();
-    let seed = runner.conversations.begin(
-        &key,
-        &granted(&["cli-probe.upper"]),
-        window,
-        crate::conversation::Seed::Owned(None),
-        now,
-    );
-    seed.lease.commit(
-        window,
-        crate::conversation::Commit::Owned {
-            recalled: None,
-            turn: ConversationTurn::completed("asked", "answered"),
-        },
-        TakenIn {
-            newest: Some(after.to_owned()),
-            ..TakenIn::default()
-        },
-        &seed.cache_key,
-        now,
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unaddressed_continuation_catches_up_on_what_others_posted() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("first answer"), answer("seen it")]);
-    let driver = HistoryDriver::new(Ok(Vec::new()));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let run = |inbound| {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-    };
-
-    run(mention("t1", "first question")).await;
-    driver.post(past(
-        "t2",
-        "U2",
-        "drn:tel:number::16035550102",
-        "posted meanwhile",
-    ));
-    run(InboundMessage {
-        addressed: Some(false),
-        ..mention("t3", "and another thing")
-    })
-    .await;
-
-    let continued = models.prompt(1);
-    assert_eq!(
-        continued[continued.len() - 2..],
-        transcript(&[
-            ("user", "[gateway: chat history, from U2]\nposted meanwhile"),
-            (
-                "user",
-                "[gateway: authenticated participant: xavier]\nand another thing"
-            ),
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_folded_steer_is_not_replayed_by_the_next_mention() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("ok"), answer("ok")]);
-    let driver = HistoryDriver::new(Ok(vec![
-        past("t2", "U1", SUBJECT, "lead"),
-        past("t3", "U1", SUBJECT, "folded in"),
-        past("t4", "U2", "drn:tel:number::16035550102", "unaddressed"),
-    ]));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    resident_since(&runner, "t1");
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let run = |inbound| {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            inbound,
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-    };
-
-    run(InboundMessage {
-        folded: vec!["t3".to_owned()],
-        ..mention("t2", "lead\n\nfolded in")
-    })
-    .await;
-    run(mention("t5", "next")).await;
-
-    let prompt = models.prompt(1);
-    assert_eq!(
-        prompt[prompt.len() - 2..],
-        transcript(&[
-            ("user", "[gateway: chat history, from U2]\nunaddressed"),
-            ("user", "[gateway: authenticated participant: xavier]\nnext"),
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_late_mention_in_a_channel_keeps_others_history_out_of_the_senders_turn() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(
-        directory.path(),
-        &[
-            (SUBJECT, "xavier"),
-            ("drn:tel:number::16035550102", "simon"),
-        ],
-    )
-    .await;
-    let models = ModelScript::new([
-        answer("first answer"),
-        answer("simon said hi"),
-        answer("ok"),
-    ]);
-    let driver = HistoryDriver::new(Ok(Vec::new()));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    let run = |inbound| {
-        run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            in_channel(inbound),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-    };
-
-    run(mention("t1", "first question")).await;
-    driver.post(past("t2", "U2", "drn:tel:number::16035550102", "hi all"));
-    run(mention("t3", "what did simon say?")).await;
-    run(mention("t4", "thanks")).await;
-
-    let block = "[gateway: chat history, from simon]\nhi all";
-    let asked = "[gateway: authenticated participant: xavier]\nwhat did simon say?";
-    let delivered = models.prompt(1);
-    assert_eq!(
-        delivered[delivered.len() - 2..],
-        transcript(&[("user", block), ("user", asked)])
-    );
-    let replayed = models.prompt(2);
-    assert_eq!(
-        replayed[replayed.len() - 4..replayed.len() - 1],
-        transcript(&[
-            ("user", block),
-            ("user", asked),
-            ("assistant", "simon said hi"),
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_late_mention_reads_nothing_older_than_forget_after() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([answer("ok")]);
-    let mut stale = past("t2", "U2", "drn:tel:number::16035550102", "long ago");
-    stale.at = std::time::SystemTime::now()
-        .checked_sub(DEFAULT_FORGET_AFTER + Duration::from_secs(60))
-        .expect("a time before the horizon");
-    let driver = HistoryDriver::new(Ok(vec![
-        stale,
-        past("t3", "U2", "drn:tel:number::16035550102", "just now"),
-    ]));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    resident_since(&runner, "t1");
-
-    run_session(
-        Arc::clone(&runner),
-        persistent_route(model_config(), recall_window(RecallSource::Platform)),
-        mention("t4", "catch me up"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let prompt = models.prompt(0);
-    assert_eq!(
-        prompt[prompt.len() - 2..],
-        transcript(&[
-            ("user", "[gateway: chat history, from U2]\njust now"),
-            (
-                "user",
-                "[gateway: authenticated participant: xavier]\ncatch me up"
-            ),
-        ])
     );
 }
 
@@ -24681,7 +23915,7 @@ async fn a_failed_seal_leaves_the_stop_notice_for_the_next_turn() {
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.max_duration = Some(Duration::from_secs(30));
     let mut inbound = message("long question");
     inbound.conversation.kind = ConversationKind::Thread;
@@ -24726,7 +23960,7 @@ async fn a_sealed_conversation_stays_sealed_after_a_restart() {
             stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
         let first = ModelScript::new([answer("old answer")]);
         let mut runner = journaled_runner(broker.clone(), Arc::new(first), journal.path());
-        let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+        let mut route = persistent_route(model_config(), window());
         route.max_duration = Some(Duration::from_secs(30));
         let mut inbound = message("old question");
         inbound.conversation.kind = kind;
@@ -24791,7 +24025,7 @@ async fn a_journal_less_session_offers_no_memory_tools() {
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = ModelScript::new([answer("still works")]);
     let runner = runner(broker, Arc::clone(&model), 4);
-    let route = persistent_route(model_config(), recall_window(RecallSource::None));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         runner,
@@ -24833,7 +24067,7 @@ async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
         .attach_journal(runner.journal.as_ref().unwrap())
         .unwrap();
     Arc::get_mut(&mut runner).unwrap().assets = Arc::clone(&store);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let mut inbound = message("cancel this upload");
     inbound.assets = vec![pending("cancelled.png", "image/png", 14)];
     let key = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT);
@@ -24899,7 +24133,7 @@ async fn stopping_a_first_journaled_turn_keeps_its_downloaded_upload() {
                 &crate::memory::journal::records::Audience::Grant(
                     crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 ),
-                recall_window(RecallSource::Journal),
+                window(),
                 SystemTime::now()
             )
             .unwrap()
@@ -24917,7 +24151,7 @@ async fn append_failure_preserves_the_delivered_reply_without_a_journal_record()
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = ModelScript::new([answer("delivered")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal_dir.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let inbound = message("question");
     let stem = ConversationKey::of(
         &route.agent,
@@ -24968,7 +24202,7 @@ async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
     ));
     fs::create_dir_all(malformed.parent().unwrap()).unwrap();
     fs::write(malformed, b"{broken\n").unwrap();
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let inbound = message("question");
     let stem = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT).journal_stem();
     let driver = Arc::new(RecordingDriver::default());
@@ -24997,172 +24231,6 @@ async fn post_commit_maintenance_failure_does_not_report_an_append_failure() {
             )
             .is_empty()
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_journal_backed_platform_route_captures_exchanges_without_journaling_chat() {
-    let (capture, _guard) = capture_spans();
-    let directory = temporary();
-    let journal_dir = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let models = ModelScript::new([
-        script_call("printf result-sentinel"),
-        answer("done"),
-        answer("done again"),
-    ]);
-    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    crate::memory::generation::report_policy(&route);
-    let inbound = message("do the work");
-    let key = ConversationKey::of(
-        &route.agent,
-        &route.transport,
-        &inbound.conversation,
-        Some(inbound.subject.name()),
-    );
-    let driver = HistoryDriver::new(Ok(Vec::new()));
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        inbound,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let remembered = runner.conversations.begin(
-        &key,
-        &granted(&["cli-probe.upper"]),
-        route.memory.window().expect("persistent window"),
-        crate::conversation::Seed::Owned(None),
-        Instant::now(),
-    );
-    let crate::conversation::Window::Owned(history) = &remembered.window else {
-        panic!("a platform route keeps an owned window");
-    };
-    let turn = history.turns().first().expect("committed turn");
-    assert_eq!(
-        turn.user(),
-        "[gateway: authenticated participant: xavier]\ndo the work"
-    );
-    assert_eq!(turn.answer(), Some("done"));
-    let path = journal_dir
-        .path()
-        .join(key.journal_stem())
-        .with_extension("jsonl");
-    let bytes = fs::read_to_string(&path).expect("platform exchanges persist");
-    let records = journal_records(&path);
-    let (header, body) = &records[0];
-    assert_eq!(body.as_array().map(Vec::len), Some(1));
-    assert!(
-        body[0]["exchange"]["call"]["arguments"]["text"]
-            .as_str()
-            .is_some_and(|arguments| arguments.contains("printf result-sentinel"))
-    );
-    assert!(header["plan"].is_null());
-    assert_eq!(header["summaries"], json!([]));
-    let tools = crate::memory::journal::JournalMemoryTools::new(
-        runner.journal.as_ref().unwrap(),
-        key.journal_stem(),
-        crate::memory::journal::tools::Admission {
-            audience: crate::memory::journal::records::Audience::Grant(
-                crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
-            ),
-            horizon_ms: 0,
-            sealed_at_ms: None,
-        },
-    );
-    let record = header["id"].as_u64().unwrap();
-    let read = dekopon_agent::memory_tools::MemoryTools::read(
-        &tools,
-        dekopon_agent::memory_tools::Target::Record(record),
-        "native",
-        None,
-    )
-    .expect("the record is readable");
-    assert!(read.contains("[request] "), "{read}");
-    assert!(read.contains("printf result-sentinel"), "{read}");
-    assert!(read.contains("[result]"), "{read}");
-    assert!(read.contains("[tool: bash, outcome: exit 0]"), "{read}");
-    assert!(!read.contains("do the work"));
-    assert!(!read.contains("done"));
-    let refused = dekopon_agent::memory_tools::MemoryTools::read(
-        &tools,
-        dekopon_agent::memory_tools::Target::Record(record),
-        "missing",
-        None,
-    );
-    assert!(matches!(
-        refused,
-        Err(dekopon_agent::memory_tools::MemoryRefusal::UnknownRepresentation { ref available })
-            if available == &[
-                dekopon_agent::memory_tools::Rung::Native,
-                dekopon_agent::memory_tools::Rung::Metadata
-            ]
-    ));
-    assert!(!bytes.contains("do the work"));
-    assert!(!bytes.contains("done"));
-    run_session(
-        Arc::clone(&runner),
-        route,
-        message("follow-up"),
-        driver as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let policy = capture.events_where(
-        "dekopon_gatewayd",
-        &[("event", "gateway_memory_policy"), ("recall", "platform")],
-    );
-    assert_eq!(policy.len(), 1);
-    assert_eq!(policy[0].field("memory.selection"), Some("ladder"));
-    assert!(!format!("{policy:?}").contains("do the work"));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_cold_platform_recall_skips_messages_before_the_seal() {
-    let directory = temporary();
-    let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
-    let mut runner = runner(broker, ModelScript::forbidden(), 4);
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Platform));
-    route.max_duration = Some(Duration::from_secs(30));
-    let driver = HistoryDriver::new(Ok(vec![past("1", "U1", SUBJECT, "before the seal")]));
-    let mut inbound = message("long question");
-    inbound.message_id = MessageId::Native("3".to_owned());
-    let (model, session) = begin_parked_turn(
-        &mut runner,
-        route.clone(),
-        inbound.clone(),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    finish_wall_clock_turn(&model, session).await;
-    let sealed_at = runner
-        .sealed_conversations
-        .lock()
-        .values()
-        .next()
-        .unwrap()
-        .at;
-    let mut boundary = past("4", "U1", SUBJECT, "at the seal");
-    boundary.at = sealed_at;
-    driver.post(boundary);
-    let mut after = past("5", "U1", SUBJECT, "after the seal");
-    after.at = sealed_at + Duration::from_secs(1);
-    driver.post(after);
-    let next = ModelScript::new([answer("fresh answer")]);
-    Arc::get_mut(&mut runner).unwrap().models =
-        Arc::new(ModelCache::new(Arc::new(Arc::clone(&next))));
-    inbound.message_id = MessageId::Native("6".to_owned());
-    inbound.text = "new question".to_owned();
-    run_session(runner, route, inbound, driver as Arc<dyn ChatDriver>).await;
-    let prompt = next.prompt(0);
-    let recalled = prompt
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(!recalled.contains("before the seal"));
-    assert!(recalled.contains("at the seal"));
-    assert!(recalled.contains("after the seal"));
 }
 
 #[tokio::test]
@@ -25598,35 +24666,6 @@ async fn an_unloadable_baseline_catalog_probes_even_when_candidate_routes_fail()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recalled_conversation_numbers_every_attachment() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("I can see the inventory.")]);
-    let mut earlier = past("0000000001", "U1", SUBJECT, "forty files");
-    earlier.assets = (1..=40)
-        .map(|id| pending(&format!("history-{id}.png"), "image/png", 12))
-        .collect();
-    let driver = HistoryDriver::new(Ok(vec![earlier]));
-    let runner = runner(broker, Arc::clone(&models), 4);
-    run_session(
-        runner,
-        persistent_route(model_config(), recall_window(RecallSource::Platform)),
-        message("list the files"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    let prompt = models.prompt(0);
-    let newest = &prompt.last().unwrap().1;
-    for id in 1..=40 {
-        assert!(
-            newest.contains(&format!("chat-asset:{id} — history-{id}.png")),
-            "{newest}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
     for space in [true, false] {
         let directory = temporary();
@@ -25698,7 +24737,7 @@ async fn a_direct_message_keeps_its_senders_journal_stem() {
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("ok")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
     let mut inbound = owned_slack_message("question", false);
     inbound.conversation.kind = ConversationKind::DirectMessage;
@@ -25736,7 +24775,7 @@ async fn two_senders_in_a_thread_share_one_journal_and_replay_only_under_matchin
         .await;
         let models = ModelScript::new([answer("first answer"), answer("second answer")]);
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-        let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+        let mut route = persistent_route(model_config(), window());
         route.transport = "scientist-slack".to_owned();
         let first = owned_slack_message("first question", false);
         let mut second = owned_slack_message("second question", false);
@@ -25900,7 +24939,7 @@ impl SlackFollowFixture {
         }
         doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
+        doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
         let config = resolved(directory.path(), &doc).await;
         let routes =
             Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());

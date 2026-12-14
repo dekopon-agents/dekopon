@@ -741,7 +741,7 @@ async fn slack_confirms_each_batch_before_the_next_starts_and_stop_keeps_the_fir
         let model = InterruptibleModel::at_request(turns, 2);
         let journal = temporary();
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-        let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+        let mut route = persistent_route(model_config(), window());
         route.limits.max_capability_calls = 24;
         let service = SlackStandIn::start(None);
         let driver = slack(&service.mock.base).driver();

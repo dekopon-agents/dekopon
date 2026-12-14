@@ -1653,7 +1653,6 @@ fn a_merged_room_keeps_completion_times_and_ages_out_only_expired_records() {
             max_turns: 8,
             max_bytes: 64 * 1024,
         },
-        recall: crate::config::RecallSource::Journal,
         forget_after: Duration::from_secs(3600),
     };
     let recalled = |journal: &Journal| {

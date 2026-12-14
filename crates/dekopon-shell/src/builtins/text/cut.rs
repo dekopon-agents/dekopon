@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::builtins::CommandFailure;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,29 +55,28 @@ impl Selection {
         Ok(Self { ranges: merged })
     }
 
-    pub(crate) fn cursor(&self) -> SelectionCursor<'_> {
-        SelectionCursor {
-            ranges: &self.ranges,
-            next: 0,
-        }
-    }
-}
-
-pub(crate) struct SelectionCursor<'a> {
-    ranges: &'a [(usize, Option<usize>)],
-    next: usize,
-}
-
-impl SelectionCursor<'_> {
-    pub(crate) fn includes(&mut self, one_based: usize) -> bool {
-        while let Some((_, Some(end))) = self.ranges.get(self.next)
-            && one_based > *end
-        {
-            self.next += 1;
-        }
-        self.ranges.get(self.next).is_some_and(|(start, end)| {
-            one_based >= *start && end.is_none_or(|end| one_based <= end)
-        })
+    pub(super) fn spans(
+        &self,
+        boundaries: impl Iterator<Item = Range<usize>>,
+        line_len: usize,
+    ) -> impl Iterator<Item = Range<usize>> {
+        let mut boundaries = boundaries.enumerate();
+        self.ranges
+            .iter()
+            .enumerate()
+            .map_while(move |(run, &(first, last))| {
+                let (_, boundary) = boundaries.find(|(index, _)| index + 1 == first)?;
+                let start = if run == 0 {
+                    boundary.end
+                } else {
+                    boundary.start
+                };
+                // Merged ranges leave a gap, so consuming the next start cannot skip a selection.
+                let end = last
+                    .and_then(|last| boundaries.find(|(index, _)| *index == last))
+                    .map_or(line_len, |(_, boundary)| boundary.start);
+                Some(start..end)
+            })
     }
 }
 
@@ -102,19 +103,18 @@ mod tests {
     use super::Selection;
 
     #[test]
-    fn unordered_overlapping_ranges_merge_and_a_cursor_advances_once() {
+    fn unordered_overlapping_ranges_merge_and_spans_advance_once() {
         let selection = Selection::parse("cut", "9-,3-5,1-2,4-8").expect("valid ranges");
         assert_eq!(selection.ranges, vec![(1, None)]);
-        let mut cursor = selection.cursor();
-        for position in 1..1000 {
-            assert!(cursor.includes(position));
-        }
+        assert_eq!(
+            selection.spans((0..999).map(|i| i..i), 999).next(),
+            Some(0..999)
+        );
         let selection = Selection::parse("cut", "8,2,5-6").expect("valid gaps");
-        let mut cursor = selection.cursor();
-        let selected = (1..=9)
-            .filter(|position| cursor.includes(*position))
-            .collect::<Vec<_>>();
-        assert_eq!(selected, vec![2, 5, 6, 8]);
+        assert_eq!(
+            selection.spans((0..9).map(|i| i..i), 9).collect::<Vec<_>>(),
+            [1..2, 4..6, 7..8]
+        );
     }
 
     #[test]

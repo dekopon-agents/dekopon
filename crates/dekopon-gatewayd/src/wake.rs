@@ -220,7 +220,11 @@ impl Anchor {
             reply: message.reply.clone(),
             agent: route.agent.clone(),
             scheduled_in: current_trace_parent(),
-            durability: Durability::of(route.memory),
+            durability: if route.stores_memory() {
+                Durability::Durable
+            } else {
+                Durability::Memory
+            },
             level: route.claim_level(),
         })
     }

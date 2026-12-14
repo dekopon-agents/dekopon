@@ -7,7 +7,7 @@ block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 
 ## The journal and its summaries
 
-On a route that recalls from `sessions.journal`, the gateway appends one record per turn after the
+With storage configured, the gateway appends one record per persistent turn after the
 reply: the message as the model received it, with its gateway notices, time sample, memory notes and
 reply-mode instruction, then the answer, reasoning, and every tool call with its result. A message
 that lists the conversation's files keeps the person's text and arrival markers instead. A Slack
@@ -98,7 +98,7 @@ with matching grants. With [relaxed continuity](#durable-memory), journal replay
 reads cross grant changes within the conversation. A participant can recall results from
 tools they cannot run.
 
-On journal routes, registered participants in a Slack group DM or invited or followed private
+With storage, registered participants in a Slack group DM or invited or followed private
 thread share retained turns, including tool results and record reads, across grant changes.
 Tool-step reasoning replays only with matching grants. Private threads stay separate. Group DMs
 share by thread unless `memory.level: channel` pools them. Only the current file list identifies

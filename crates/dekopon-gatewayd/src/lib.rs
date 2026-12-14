@@ -61,11 +61,11 @@ use tokio::{sync::mpsc, task::JoinSet};
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, JournalConfig, KeepAliveConfig, LivenessConfig,
-    LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy,
-    MemoryWindow, ProgressSurface, ReactionConfig, RecallSource, ResolvedConfig, ResolvedJournal,
-    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
-    TemplateOverrides, TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, LivenessConfig, LivenessMode,
+    LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel, MemoryPolicy, MemoryWindow,
+    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
+    ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig, TemplateOverrides,
+    TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -608,10 +608,7 @@ async fn acquire_store(
                 &anchor.conversation,
                 &anchor.subject,
             )
-            .is_some_and(|(_, route)| {
-                route.agent == anchor.agent
-                    && store::Durability::of(route.memory) == store::Durability::Durable
-            })
+            .is_some_and(|(_, route)| route.agent == anchor.agent && route.stores_memory())
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
@@ -639,7 +636,7 @@ async fn acquire_store(
             routes.routes().iter().any(|route| {
                 route.follow
                     && route.transport == transport.as_str()
-                    && store::Durability::of(route.memory) == store::Durability::Durable
+                    && route.stores_memory()
                     && follow::follow_key(
                         &route.transport,
                         route.agent.as_str(),
@@ -663,9 +660,7 @@ async fn acquire_store(
             .is_some_and(|(transport, subject)| {
                 routes
                     .find(transport.as_str(), &claim.conversation(), &subject)
-                    .is_some_and(|(_, route)| {
-                        store::Durability::of(route.memory) == store::Durability::Durable
-                    })
+                    .is_some_and(|(_, route)| route.stores_memory())
             });
         if durable {
             restored.ownership.push((key, claim));
@@ -817,7 +812,9 @@ pub enum CheckWarning {
     TransportCredential { transport: String, variable: String },
     #[error("model {model} reads {variable} from the environment at boot")]
     ModelCredential { model: String, variable: String },
-    #[error("persistent memory has no journal: window-only, memory tools unavailable")]
+    #[error(
+        "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
+    )]
     MemoryWithoutJournal,
     #[error(
         "proxy guest {subject:?} lists models, which is deprecated: drop the key to run it on its agent's model"
