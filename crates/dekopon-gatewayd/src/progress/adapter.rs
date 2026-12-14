@@ -31,6 +31,17 @@ pub(crate) struct QueuedEvent {
     pub note_generation: u64,
 }
 
+#[derive(Default)]
+struct Models {
+    switched: Option<Switch>,
+    children: Vec<String>,
+}
+
+struct Switch {
+    from: String,
+    to: String,
+}
+
 pub(crate) struct ProgressAdapter {
     transport: String,
     events: mpsc::Sender<QueuedEvent>,
@@ -39,7 +50,7 @@ pub(crate) struct ProgressAdapter {
     notes: AtomicU32,
     counters: Arc<ProgressCounters>,
     footer: Mutex<Option<Footer>>,
-    children: Mutex<Vec<String>>,
+    models: Mutex<Models>,
 }
 
 impl ProgressAdapter {
@@ -57,12 +68,19 @@ impl ProgressAdapter {
             notes: AtomicU32::new(0),
             counters,
             footer: Mutex::new(None),
-            children: Mutex::new(Vec::new()),
+            models: Mutex::default(),
         }
     }
 }
 
 impl ProgressAdapter {
+    pub(crate) fn switched(&self, from: &str, to: &str) {
+        self.models.lock().switched = Some(Switch {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+    }
+
     pub(crate) fn take_footer(&self) -> Option<Footer> {
         self.footer.lock().take()
     }
@@ -70,7 +88,7 @@ impl ProgressAdapter {
 
 impl ProgressSink for ProgressAdapter {
     fn child_answered(&self, upstream: &str) {
-        self.children.lock().push(upstream.to_owned());
+        self.models.lock().children.push(upstream.to_owned());
     }
 
     fn emit(&self, mut event: ProgressEvent) {
@@ -82,13 +100,30 @@ impl ProgressSink for ProgressAdapter {
             ..
         } = &mut event
         {
-            for child in self.children.lock().drain(..) {
+            let Models { switched, children } = std::mem::take(&mut *self.models.lock());
+            let mut labels = switched.as_ref().map(|change| {
+                if !models.contains(&change.to) {
+                    models.push(change.to.clone());
+                }
+                vec![super::switch(&change.to, &change.from)]
+            });
+            for child in children {
+                if let (Some(labels), Some(change)) = (&mut labels, &switched)
+                    && child != change.to
+                    && !labels.contains(&child)
+                {
+                    labels.push(child.clone());
+                }
                 if !models.contains(&child) {
                     models.push(child);
                 }
             }
             *self.footer.lock() = match outcome {
-                SessionOutcome::Answered => Some(Footer::new(models, *turns, *elapsed)),
+                SessionOutcome::Answered => Some(Footer::new(
+                    labels.as_deref().unwrap_or(models),
+                    *turns,
+                    *elapsed,
+                )),
                 SessionOutcome::Declined => None,
             };
         }

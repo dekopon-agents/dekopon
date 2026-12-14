@@ -34,7 +34,7 @@ pub(crate) struct BoundRoute {
     pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
-    pub failover: Option<Arc<[Arc<ModelConfig>]>>,
+    pub failover: Option<Arc<crate::session::Failover>>,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
     pub script_timeout: Duration,
@@ -49,10 +49,10 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
-    fn models(&self) -> &[Arc<ModelConfig>] {
+    pub(crate) fn models(&self) -> &[Arc<ModelConfig>] {
         self.failover
-            .as_deref()
-            .unwrap_or(std::slice::from_ref(&self.model))
+            .as_ref()
+            .map_or(std::slice::from_ref(&self.model), |chain| &chain.steps)
     }
 
     fn binds(&self, model: &str) -> bool {
@@ -181,15 +181,14 @@ impl RoutingTable {
                 Some(failover) => match failover
                     .steps
                     .iter()
-                    .map(|step| {
-                        models
-                            .iter()
-                            .find(|model| model.name() == step.model)
-                            .cloned()
-                    })
-                    .collect::<Option<Arc<[_]>>>()
+                    .map(|step| models.iter().find(|model| model.name() == step).cloned())
+                    .collect::<Option<Vec<_>>>()
                 {
-                    Some(steps) => Some(steps),
+                    Some(steps) => Some(Arc::new(crate::session::Failover::new(
+                        steps,
+                        failover.sticky,
+                        config.sessions.max_conversations,
+                    ))),
                     None => {
                         problems.push(RouteProblem::UnknownModel { route: route_index });
                         continue;

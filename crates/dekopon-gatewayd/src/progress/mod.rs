@@ -17,9 +17,14 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
 pub(crate) use policy::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded};
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
+
+pub(crate) fn switch(to: &str, from: &str) -> String {
+    format!("{to} (switched from {from})")
+}
 
 pub(crate) const DEFAULT_KEEP_ALIVE_AT: [u64; 2] = [15, 45];
 pub(crate) const DEFAULT_KEEP_ALIVE_EVERY: u64 = 60;

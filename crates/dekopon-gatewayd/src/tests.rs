@@ -26162,3 +26162,6 @@ mod digests;
 
 #[path = "tests/footer.rs"]
 mod footer;
+
+#[path = "tests/failover.rs"]
+mod failover;
