@@ -3045,11 +3045,12 @@ async fn session_turn(
         .as_ref()
         .map(|_| key.slack_room(slack_history::room_thread(route, message)));
     let journal_key = room.as_ref().unwrap_or(&key);
+    let grant = GrantDigest::of(&granted);
     let audience = match &room {
-        Some(_) => Audience::SlackRoom,
+        Some(_) => Audience::SlackRoom(grant),
         None => match leg.continuity_policy() {
-            ContinuityPolicy::Relaxed => Audience::Relaxed(GrantDigest::of(&granted)),
-            ContinuityPolicy::Paranoid => Audience::Grant(GrantDigest::of(&granted)),
+            ContinuityPolicy::Relaxed => Audience::Relaxed(grant),
+            ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
     };
     let wake_reason = match &message.message_id {
@@ -4183,13 +4184,20 @@ async fn session_turn(
                 let mut captured = captured;
                 let source = room_record.map(|(source, text)| {
                     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
-                    let mut raw = steers.raw_texts.lock();
                     previews.retain_authored(
                         &mut captured,
                         &source.message_id,
                         text,
                         cap,
-                        &mut raw,
+                        &mut steers.raw_texts.lock(),
+                    );
+                    retain_completed_work(
+                        &mut captured,
+                        if as_sent && !previews.any_sent() {
+                            ToolReasoning::Keep
+                        } else {
+                            ToolReasoning::Drop
+                        },
                     );
                     source
                 });
@@ -4741,29 +4749,50 @@ fn stopped_record(
     cap: usize,
 ) -> dekopon_agent::prompt::CapturedTurn {
     use dekopon_agent::memory::{Item, Kept};
-    retain_completed_work(&mut captured);
+    retain_completed_work(&mut captured, ToolReasoning::Drop);
     captured
         .original
         .extend(reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     captured
 }
 
-fn retain_completed_work(captured: &mut dekopon_agent::prompt::CapturedTurn) {
-    use dekopon_agent::memory::Item;
+enum ToolReasoning {
+    Keep,
+    Drop,
+}
+
+fn retain_completed_work(
+    captured: &mut dekopon_agent::prompt::CapturedTurn,
+    reasoning: ToolReasoning,
+) {
+    use dekopon_agent::memory::{Item, Reasoning};
     let mut original = Vec::with_capacity(captured.original.len());
+    let keep = match reasoning {
+        ToolReasoning::Keep => true,
+        ToolReasoning::Drop => false,
+    };
+    let mut pending = Vec::new();
     let mut boundary = false;
     for item in captured.original.drain(..) {
         match item {
+            Item::Reasoning(Reasoning::Opaque { .. }) if keep => {
+                pending.push(item);
+                continue;
+            }
             Item::Assistant(_) | Item::Reasoning(_) | Item::Step => {
+                pending.clear();
                 boundary = matches!(original.last(), Some(Item::Exchange(_)));
                 continue;
             }
-            Item::Exchange(_) if boundary => original.push(Item::Step),
-            Item::Instruction(_)
-            | Item::User(_)
-            | Item::Steer(_)
-            | Item::Exchange(_)
-            | Item::Asset(_) => {}
+            Item::Exchange(_) => {
+                if boundary && pending.is_empty() {
+                    original.push(Item::Step);
+                }
+                original.append(&mut pending);
+            }
+            Item::Instruction(_) | Item::User(_) | Item::Steer(_) | Item::Asset(_) => {
+                pending.clear()
+            }
         }
         original.push(item);
         boundary = false;

@@ -100,6 +100,10 @@ impl Previews {
         self.sent.extend(self.staged.drain(..));
     }
 
+    pub(super) fn any_sent(&self) -> bool {
+        !self.sent.is_empty()
+    }
+
     fn keep(&self, id: &str, mut text: String, cap: usize) -> Kept {
         if self.sent.contains(id) {
             text.insert_str(0, "[gateway: Slack supplied a link preview]\n");
@@ -141,7 +145,6 @@ impl Previews {
             }
             true
         });
-        retain_completed_work(captured);
     }
 }
 
@@ -233,8 +236,9 @@ async fn record_message(
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     let result = offload(move || {
         let at = SystemTime::now();
+        let audience = Audience::SlackRoom(GrantDigest::of(&[]));
         let prior = journal
-            .recall(&stem, &Audience::SlackRoom, window, at)
+            .recall(&stem, &audience, window, at)
             .map_err(|err| err.label())?;
         if prior.contains_message(&source) {
             return Ok(());

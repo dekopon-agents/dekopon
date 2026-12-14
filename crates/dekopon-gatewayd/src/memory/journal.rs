@@ -625,6 +625,9 @@ impl Journal {
             (assets, newest.header.next_asset_id())
         });
         snapshot.records.retain(|head| current(&head.header));
+        for head in &mut snapshot.records {
+            audience.filter_reasoning(&mut head.header);
+        }
         Ok(Recalled {
             snapshot: Some(snapshot),
             assets,

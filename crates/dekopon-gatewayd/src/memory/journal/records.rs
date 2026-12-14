@@ -1204,7 +1204,7 @@ pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError
 pub(crate) enum Audience {
     Grant(GrantDigest),
     Relaxed(GrantDigest),
-    SlackRoom,
+    SlackRoom(GrantDigest),
 }
 
 impl Audience {
@@ -1212,7 +1212,20 @@ impl Audience {
         match self {
             Self::Grant(grant) => header.room_message.is_none() && header.grant == *grant,
             Self::Relaxed(_) => header.room_message.is_none(),
-            Self::SlackRoom => header.room_message.is_some(),
+            Self::SlackRoom(_) => header.room_message.is_some(),
+        }
+    }
+
+    pub(super) fn filter_reasoning(&self, header: &mut Header) {
+        if let Self::SlackRoom(grant) = self
+            && header.grant != *grant
+        {
+            for span in &mut header.spans {
+                if let Field::Opaque { .. } = span.field {
+                    span.field = Field::Step;
+                    span.len = 0;
+                }
+            }
         }
     }
 
