@@ -5,6 +5,7 @@ use dekopon_model::{ModelText, error::InferenceError};
 use crate::prompt::PromptError;
 
 pub(crate) const STREAMED_TEXT_BOUND_BYTES: usize = 8 * 1024;
+pub const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 
 const MAX_COMMAND_WORD_CHARS: usize = 32;
 const MAX_NOTE_CHARS: usize = 100;

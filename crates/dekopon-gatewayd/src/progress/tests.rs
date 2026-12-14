@@ -81,6 +81,7 @@ const STALL: Duration = Duration::from_secs(60);
 struct Recorder {
     calls: Mutex<Vec<Call>>,
     refuse_progress: AtomicU32,
+    refuse_status: AtomicU32,
     refuse_status_text: AtomicU32,
     refuse_finalize: AtomicU32,
     stall_progress: AtomicU32,
@@ -209,6 +210,9 @@ impl NativeStatus for Surfaces {
             .stalled_for(&self.recorder.stall_status, Duration::from_millis(500))
             .await;
         self.recorder.push(Call::Status(status));
+        if self.recorder.counted(&self.recorder.refuse_status) {
+            return Err(TransportError::Response);
+        }
         Ok(())
     }
 }
@@ -3224,8 +3228,89 @@ async fn accepted_follows_renew_working_past_an_hour_until_answer_or_stop() {
 }
 
 #[tokio::test]
-async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() {
+async fn native_working_retires_retry_messages_and_steered_notes() {
     let note = note_event("checking dates", None).await;
+    tokio::time::pause();
+    let mut harness = start(
+        Offers {
+            status_text: true,
+            typing: false,
+            ..Offers::default()
+        },
+        ProgressDetail::Plain,
+        ticking(),
+    );
+    harness.sink.emit(started());
+    harness.sink.emit(ProgressEvent::Retrying {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+    });
+    settle().await;
+    harness.sink.emit(ProgressEvent::RetryAnswered);
+    settle().await;
+    let mut expected = vec![
+        Call::Status(Status::Working),
+        Call::Post(
+            "The model provider is having trouble. Retrying, hang tight. Giving up in 60 seconds."
+                .into(),
+        ),
+        Call::Delete,
+    ];
+    assert_eq!(harness.recorder.calls(), expected);
+    harness.sink.emit(note);
+    settle().await;
+    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+    settle().await;
+    expected.extend([Call::Post("checking dates…".into()), Call::Delete]);
+    assert_eq!(harness.recorder.calls(), expected);
+    advance(Duration::from_secs(600)).await;
+    assert_eq!(harness.recorder.calls(), expected);
+    harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")))
+        .await;
+    expected.extend([Call::Reply("done".into()), Call::Status(Status::Idle)]);
+    assert_eq!(harness.recorder.calls(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_working_write_retries_during_work_and_delivery() {
+    for deliver_now in [false, true] {
+        let mut harness = start(
+            Offers {
+                status_text: true,
+                typing: false,
+                reaction: false,
+                ..Offers::default()
+            },
+            ProgressDetail::Plain,
+            liveness(false),
+        );
+        harness.recorder.refuse_status.store(1, Ordering::Relaxed);
+        harness.sink.emit(started());
+        settle().await;
+        let working = || Call::Status(Status::Working);
+        assert_eq!(harness.recorder.calls(), [working()]);
+        let mut expected = vec![working(), working()];
+        if !deliver_now {
+            advance(Duration::from_secs(15)).await;
+            assert_eq!(harness.recorder.calls(), expected);
+            advance(Duration::from_secs(1_770)).await;
+            harness.recorder.refuse_status.store(1, Ordering::Relaxed);
+            harness.recorder.stall_reply.store(1, Ordering::Relaxed);
+            expected.extend([working(), working()]);
+        }
+        harness
+            .policy
+            .terminal(Terminal::Answered(OutboundReply::text("done")))
+            .await;
+        expected.extend([Call::Reply("done".into()), Call::Status(Status::Idle)]);
+        assert_eq!(harness.recorder.calls(), expected);
+    }
+}
+
+#[tokio::test]
+async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() {
+    let note = note_event("checking dates", Some(Duration::from_secs(120))).await;
     tokio::time::pause();
     let mut harness = start(
         Offers {
@@ -3250,11 +3335,11 @@ async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() 
     advance(Duration::from_secs(4)).await;
     advance(Duration::from_secs(130)).await;
     let calls = harness.recorder.calls();
-    assert_eq!(calls[1], Call::Post("checking dates…".into()));
+    assert_eq!(calls[1], Call::Post("checking dates (~120 s)…".into()));
     assert!(
         calls[2..]
             .iter()
-            .all(|call| *call == Call::Edit("checking dates…".into()))
+            .all(|call| *call == Call::Edit("checking dates (~120 s)…".into()))
     );
     harness
         .policy

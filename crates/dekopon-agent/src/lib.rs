@@ -1078,15 +1078,33 @@ impl BrokerLeg {
         let call_watch = self.watch_call(&invocation, tree);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
+                let reply = self.client.run_reply(
+                    self.attestation.clone(),
+                    RunRequest {
+                        invocation,
+                        trace_parent: self.identifiers.trace_parent(),
+                        word: call.word,
+                        argv,
+                    },
+                    assets,
+                    hold,
+                    async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
+                );
+                // Run distinguishes help from an invocation only on reply, so bound the quiet wait.
+                let pending = async {
+                    tokio::pin!(reply);
+                    tokio::select! {
+                        biased;
+                        result = &mut reply => result,
+                        () = tokio::time::sleep(progress::FOLLOW_ACTIVITY_DELAY), if self.progress.is_some() => {
+                            self.work_started();
+                            reply.await
+                        }
+                    }
+                };
                 tokio::select! {
                     biased;
-                    outcome = self.client.run_reply(
-                        self.attestation.clone(),
-                        RunRequest { invocation, trace_parent: self.identifiers.trace_parent(), word: call.word, argv },
-                        assets,
-                        hold,
-                        async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
-                    ) => Some(outcome),
+                    outcome = pending => Some(outcome),
                     () = cancel.cancelled() => None,
                     () = tokio::time::sleep(tree.remaining()) => None,
                 }

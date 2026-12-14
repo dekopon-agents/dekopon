@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent};
+use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent, progress::FOLLOW_ACTIVITY_DELAY};
 use dekopon_model::ModelText;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
@@ -34,7 +34,7 @@ use crate::{
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
 const RETRY_REFRESH: Duration = Duration::from_secs(15);
-const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
+const STATUS_RETRY: Duration = Duration::from_secs(15);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
 
@@ -350,10 +350,6 @@ impl Activity {
 struct Deadline(Option<Instant>);
 
 impl Deadline {
-    fn new(now: Instant, budget: Option<Duration>) -> Self {
-        Self(budget.map(|budget| now + budget))
-    }
-
     async fn fired(&mut self) {
         match self.0 {
             Some(at) => {
@@ -886,7 +882,11 @@ impl Live {
             && self.state.note.is_none()
             && self.retry_until.is_none()
         {
+            self.edit.clear();
             self.clear_status_text().await;
+            if !self.streaming {
+                self.discard().await;
+            }
             return;
         }
         let driver = Arc::clone(&self.driver);
@@ -1016,7 +1016,10 @@ impl Live {
             self.status_active = outcome.is_ok();
             self.indicator_active |= self.status_active;
             self.observe(outcome, "status");
-            self.status_renewal = Deadline::new(Instant::now(), self.counters.session_renewal);
+            self.status_renewal.0 = self
+                .counters
+                .session_renewal
+                .map(|every| next_status(every, outcome));
         }
     }
 
@@ -1123,44 +1126,44 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.coordination.seal();
-        let delivered = self.deliver_with_status(terminal).await;
+        let delivered = self.deliver_terminal(terminal).await;
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
         self.coordination.finish();
         delivered
     }
 
-    async fn deliver_with_status(&mut self, terminal: Terminal) -> Delivery {
-        let Some(every) = self.counters.session_renewal else {
-            return self.deliver_terminal(terminal).await;
+    async fn deliver_with_status<T>(&mut self, send: impl AsyncFnOnce(&mut Self) -> T) -> T {
+        let (Some(mut next), Some(every), Some(target)) = (
+            self.status_renewal.0,
+            self.counters.session_renewal,
+            &self.target,
+        ) else {
+            return send(self).await;
         };
-        let Some(target) = self.target.clone() else {
-            return self.deliver_terminal(terminal).await;
-        };
-        let mut next = self
-            .status_renewal
-            .0
-            .unwrap_or_else(|| Instant::now() + every);
+        let target = target.clone();
         let driver = Arc::clone(&self.driver);
         let transport = self.transport.clone();
-        let mut sending = std::pin::pin!(self.deliver_terminal(terminal));
+        let sending = send(self);
+        tokio::pin!(sending);
         loop {
             tokio::select! {
                 biased;
                 delivered = &mut sending => return delivered,
                 () = tokio::time::sleep_until(next) => {
                     let Some(status) = driver.status() else { return sending.await };
-                    if let Err(category) = bounded(status.set(&target, Status::Working)).await {
+                    let outcome = bounded(status.set(&target, Status::Working)).await;
+                    if let Err(category) = outcome {
                         tracing::debug!(event = "gateway_progress_rendered", %transport, primitive = "status", outcome = "error", category, "gateway.progress.rendered");
                     }
-                    next = Instant::now() + every;
+                    next = next_status(every, outcome);
                 }
             }
         }
     }
 
     async fn prepare_answer(&mut self) {
-        if self.counters.session_renewal.is_some() && !self.status_attempted {
+        if self.counters.session_renewal.is_some() && !self.status_active {
             self.show_working().await;
         }
         self.clear_status_text().await;
@@ -1181,7 +1184,11 @@ impl Live {
             if parts.needs_split() {
                 self.ensure_stop_button().await;
             }
-            let result = parts.send(&self.reply, &self.cancellation.signal()).await;
+            let result = self
+                .deliver_with_status(async |live| {
+                    parts.send(&live.reply, &live.cancellation.signal()).await
+                })
+                .await;
             self.cancellation.finish_delivery();
             let delivery = Delivery::of(result);
             self.coordination
@@ -1195,7 +1202,11 @@ impl Live {
                     self.clear_status_text().await
                 }
             }
-            let delivery = self.send_terminal(terminal, generation, streamed).await;
+            let delivery = self
+                .deliver_with_status(async |live| {
+                    live.send_terminal(terminal, generation, streamed).await
+                })
+                .await;
             self.coordination.accept(&delivery, self.sent.take());
             delivery
         }
@@ -1523,6 +1534,10 @@ impl Live {
             Err(category) => breaker.failed(&self.transport, primitive, category),
         }
     }
+}
+
+fn next_status(every: Duration, outcome: Result<(), &'static str>) -> Instant {
+    Instant::now() + if outcome.is_ok() { every } else { STATUS_RETRY }
 }
 
 pub(crate) fn session_status_renewal(

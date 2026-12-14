@@ -12901,6 +12901,100 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
     assert!(status_calls[1].get("initiator_user_id").is_none());
 }
 
+fn start_native_follow(
+    kind: ConversationKind,
+    broker: ResolvedBroker,
+    model: Arc<InterruptibleModel>,
+    http: &HttpMock,
+) -> tokio::task::JoinHandle<()> {
+    let mut runner = runner_with(broker, Arc::new(model), 4);
+    let mut route = route(model_config());
+    route.follow = true;
+    route.indicators.insert(
+        kind,
+        Arc::new(ResolvedLiveness {
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                progress: ProgressSurface::Message,
+                ..LivenessSettings::default()
+            },
+            ..ResolvedLiveness::default()
+        }),
+    );
+    let root = "1700000000.000001";
+    let mut inbound = group_turn("u1", root);
+    inbound.assets.clear();
+    inbound.conversation.kind = kind;
+    inbound.conversation.thread = Some(root.into());
+    inbound.slack_private_follow = kind == ConversationKind::Thread;
+    inbound.addressed = Some(false);
+    inbound.reply = ReplyTarget::Slack {
+        channel: "DEV".into(),
+        thread_ts: Some(root.into()),
+    };
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: "DEV".into(),
+        thread_ts: root.into(),
+        message_ts: root.into(),
+        initiator_user_id: "U1".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    let table = Arc::new(crate::follow::FollowTable::restored(
+        None,
+        vec![],
+        SystemTime::now(),
+    ));
+    let key = route.follow_key(&inbound.conversation);
+    table
+        .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+        .unwrap();
+    inbound.message_id = MessageId::Follow(
+        root.into(),
+        table.ticket(&key, SystemTime::now()).invitation().unwrap(),
+    );
+    Arc::get_mut(&mut runner).unwrap().follow = Some(table);
+
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    tokio::spawn(run_session(runner, route, inbound, transport.driver()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_broker_help_followed_by_decline_keeps_native_slack_quiet() {
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            probe_listing(),
+            ResponseEnvelope::command_run(dekopon_broker_protocol::CommandRunOutcome::Rendered {
+                stdout: "Usage: probe upper --text TEXT".into(),
+                stderr: String::new(),
+                status: 0,
+            }),
+        ],
+    )
+    .await;
+    let model =
+        InterruptibleModel::at_request([script_call("probe upper --help"), decline_reply()], 2);
+    let http = spawn_http_mock(|_, _| json!({"ok":true}));
+    let session = start_native_follow(ConversationKind::Thread, broker, Arc::clone(&model), &http);
+    model.wait_until_entered().await;
+    model.release();
+    session.await.unwrap();
+    assert!(matches!(
+        observed.try_recv().unwrap().request,
+        BrokerRequest::Capabilities { .. }
+    ));
+    assert!(matches!(
+        observed.try_recv().unwrap().request,
+        BrokerRequest::Run { .. }
+    ));
+    assert!(http.calls().is_empty(), "{:?}", http.calls());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
     for kind in [
@@ -12908,66 +13002,17 @@ async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progr
         ConversationKind::Thread,
     ] {
         let directory = temporary();
-        let (broker, _) = stub_broker(
+        let (broker, reached, release) = parked_broker(
             directory.path(),
-            vec![
-                probe_listing(),
-                upper_proposal("hi"),
-                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-            ],
+            vec![probe_listing(), upper_proposal("hi")],
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
         )
         .await;
         let model = InterruptibleModel::at_request(
             [script_call("probe upper --text hi"), answer("done")],
             2,
         );
-        let mut runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
-        let mut route = route(model_config());
-        route.follow = true;
-        route.indicators.insert(
-            kind,
-            Arc::new(ResolvedLiveness {
-                settings: LivenessSettings {
-                    mode: LivenessMode::Native,
-                    progress: ProgressSurface::Message,
-                    ..LivenessSettings::default()
-                },
-                ..ResolvedLiveness::default()
-            }),
-        );
         let root = "1700000000.000001";
-        let mut inbound = group_turn("u1", root);
-        inbound.assets.clear();
-        inbound.conversation.kind = kind;
-        inbound.conversation.thread = Some(root.into());
-        inbound.slack_private_follow = kind == ConversationKind::Thread;
-        inbound.addressed = Some(false);
-        inbound.reply = ReplyTarget::Slack {
-            channel: "DEV".into(),
-            thread_ts: Some(root.into()),
-        };
-        inbound.liveness = Some(LivenessTarget::Slack {
-            channel_id: "DEV".into(),
-            thread_ts: root.into(),
-            message_ts: root.into(),
-            initiator_user_id: "U1".into(),
-            conversation_id: inbound.conversation.key(),
-        });
-        let table = Arc::new(crate::follow::FollowTable::restored(
-            None,
-            vec![],
-            SystemTime::now(),
-        ));
-        let key = route.follow_key(&inbound.conversation);
-        table
-            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
-            .unwrap();
-        inbound.message_id = MessageId::Follow(
-            root.into(),
-            table.ticket(&key, SystemTime::now()).invitation().unwrap(),
-        );
-        Arc::get_mut(&mut runner).unwrap().follow = Some(table);
-
         let working = Arc::new(tokio::sync::Notify::new());
         let signal = Arc::clone(&working);
         let http = spawn_http_mock(move |path, _| {
@@ -12976,20 +13021,20 @@ async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progr
             }
             json!({"ok":true, "channel":"DEV", "ts":"1700000000.000002"})
         });
-        let transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        );
-        let session = tokio::spawn(run_session(runner, route, inbound, transport.driver()));
-        model.wait_until_entered().await;
-        tokio::time::timeout(Duration::from_secs(3), working.notified())
+        let session = start_native_follow(kind, broker, Arc::clone(&model), &http);
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
             .await
-            .expect("working before the next model answer");
+            .expect("the first command reached the broker");
+        let opened = tokio::time::timeout(Duration::from_secs(4), working.notified()).await;
+        let before_reply = http.calls();
+        release.notify_one();
+        model.wait_until_entered().await;
         model.release();
         session.await.unwrap();
+        opened.expect("Working while the first command is still running");
         let calls = http.calls();
         assert_eq!(calls.len(), 3, "{kind:?}: {calls:?}");
+        assert_eq!(before_reply, calls[..1]);
         assert_eq!(calls[0].0, "/api/agents.sessions.setStatus");
         assert_eq!(
             serde_json::from_str::<Value>(&calls[0].1).unwrap(),
