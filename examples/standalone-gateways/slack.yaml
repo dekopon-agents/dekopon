@@ -22,7 +22,7 @@ routes:
   - transport: slack
     conversation: {kind: [directMessage]}
     agent: starter
-    steering: queue
+    # steering: queue
     memory: {mode: persistent, recall: journal}
 sessions:
   maxConcurrent: 1

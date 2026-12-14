@@ -20,10 +20,10 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{
-    Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ConversationKind, DeliveredAnswer,
-    DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT,
-    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationResult, SessionRefusal,
+    Attestation, ChatScopeClaim, ChatTransportKind, ClientError, Conversation, ConversationKind,
+    DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY,
+    ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
+    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionRefusal,
 };
 use dekopon_core::OffloadTrace;
 use dekopon_core::{AttestedSubject, PrincipalId, Subject, offload};
@@ -504,7 +504,7 @@ struct Running {
     agent: dekopon_core::AgentId,
     participation: TurnParticipation,
     route_index: usize,
-    native_conversation: dekopon_broker_protocol::Conversation,
+    native_conversation: Conversation,
     subject: dekopon_core::Subject,
     follow_invitation: Option<(String, u64)>,
     cancellation: SessionCancellation,
@@ -559,6 +559,10 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
         ids.pop_front();
     }
     ids
+}
+
+fn same_native_conversation(left: &Conversation, right: &Conversation) -> bool {
+    left.container == right.container && left.id == right.id && left.thread == right.thread
 }
 
 fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(String, u64)> {
@@ -800,14 +804,14 @@ impl SessionGate {
                 );
                 return Admit::Full(message, receipts);
             }
-            let active = running.cancellation.running();
+            let active = running.cancellation.running()
+                && same_native_conversation(&running.native_conversation, &message.conversation);
             let same_sender = message.subject.name() == &running.subject;
             let chat = active
                 && running.steering != Steering::Queue
                 && route.steering != Steering::Queue
                 && running.route_index == route.route_index
                 && running.agent == route.agent
-                && running.native_conversation == message.conversation
                 && running.participation == TurnParticipation::of(&message)
                 && participants::steerable_chat(&message)
                 && running.follow_invitation == turn_invitation(route, &message);
@@ -825,7 +829,6 @@ impl SessionGate {
                         && receipts.deliveries.is_empty()
                         && agent == &running.agent
                         && !message.slack_private_follow
-                        && running.native_conversation == message.conversation
                 }
                 MessageId::Native(_)
                 | MessageId::Follow(..)
@@ -926,7 +929,7 @@ impl SessionGate {
         let matches_late = |message: &InboundMessage| {
             message.message_id.native_id() == Some(id.as_str())
                 && message.subject == late.subject
-                && message.conversation == late.conversation
+                && same_native_conversation(&message.conversation, &late.conversation)
         };
         if let Some(followup) = running
             .follow_ups
@@ -945,7 +948,7 @@ impl SessionGate {
         }
         let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
         if !running.cancellation.running()
-            || running.native_conversation != late.conversation
+            || !same_native_conversation(&running.native_conversation, &late.conversation)
             || depth >= MAILBOX_CAPACITY
             || !running
                 .turn

@@ -395,6 +395,54 @@ fn folded_leftover_steers_carry_every_grouped_message_id() {
 }
 
 #[test]
+fn thread_replies_and_their_late_forwards_steer_a_channel_opener() {
+    let route = route(model_config());
+    for user in ["u9xyz", "u2"] {
+        let gate = SessionGate::new(1);
+        let mut opener = owned_slack_message("first", false);
+        opener.conversation.kind = ConversationKind::Channel;
+        opener.message_id = MessageId::Native(opener.conversation.thread.clone().unwrap());
+        let key = (opener.transport.clone(), opener.conversation.key());
+        let Admit::Admitted(holder, _, _) = admit(&gate, &route, opener) else {
+            panic!("channel opener admitted")
+        };
+        gate.resolve_mapping(&key, &holder.cancellation(), true);
+        let mut reply = owned_slack_message("correction", false);
+        reply.subject =
+            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+        assert!(matches!(
+            admit(&gate, &route, reply.clone()),
+            Admit::Steered(_)
+        ));
+        assert_eq!(gate.take_steers(&key)[0].message_id, reply.message_id);
+        reply.text = "forward".into();
+        assert!(gate.enrich(Box::new(reply)).is_ok());
+        assert_eq!(gate.take_steers(&key)[0].text, "forward");
+        assert!(holder.next_or_release().is_none());
+    }
+}
+
+#[test]
+fn a_job_from_a_channel_opener_steers_its_thread() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let reply = owned_slack_message("reply", false);
+    let key = (reply.transport.clone(), reply.conversation.key());
+    let Admit::Admitted(holder, _, _) = admit(&gate, &route, reply) else {
+        panic!("thread reply admitted")
+    };
+    let mut job = owned_slack_message("finished", false);
+    job.conversation.kind = ConversationKind::Channel;
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
+    assert_eq!(gate.take_steers(&key)[0].text, "finished");
+    assert!(holder.next_or_release().is_none());
+}
+
+#[test]
 fn queue_keeps_each_request_separate_even_when_participants_are_mapped() {
     let gate = SessionGate::new(1);
     let mut route = route(model_config());
@@ -435,7 +483,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
     first.slack_private_follow = true;
     first.message_id = MessageId::Follow("first".into(), 7);
     let key = (first.transport.clone(), first.conversation.key());
-    let Admit::Admitted(mut holder, _, _) = admit(&gate, &route, first.clone()) else {
+    let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
         panic!("first admitted")
     };
     let mut correction = first.clone();
@@ -445,6 +493,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
         Admit::Steered(_)
     ));
     assert_eq!(gate.take_steers(&key)[0].message_id, correction.message_id);
+    assert!(holder.next_or_release().is_none());
 
     let mut other = first.clone();
     other.subject =
@@ -462,22 +511,22 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
         (&route, renewed),
         (&route, explicit),
         (&changed, first.clone()),
-        (&replacement, first),
+        (&replacement, first.clone()),
     ];
-    for (route, msg) in &waiting {
-        assert!(matches!(admit(&gate, route, msg.clone()), Admit::Queued));
-    }
-    gate.resolve_mapping(&key, &holder.cancellation(), true);
-    assert!(gate.take_steers(&key).is_empty());
-    for (route, msg) in waiting {
+    for (incoming, msg) in waiting {
+        let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
+            panic!("first admitted")
+        };
+        assert!(matches!(admit(&gate, incoming, msg.clone()), Admit::Queued));
+        gate.resolve_mapping(&key, &holder.cancellation(), true);
+        assert!(gate.take_steers(&key).is_empty());
         let (next, queued) = holder.next_or_release().unwrap();
         assert_eq!(queued.message.subject, msg.subject);
         assert_eq!(queued.message.message_id, msg.message_id);
-        assert_eq!(queued.route.route_index, route.route_index);
-        assert_eq!(queued.route.agent, route.agent);
-        holder = next;
+        assert_eq!(queued.route.route_index, incoming.route_index);
+        assert_eq!(queued.route.agent, incoming.agent);
+        assert!(next.next_or_release().is_none());
     }
-    assert!(holder.next_or_release().is_none());
 }
 
 #[tokio::test]
