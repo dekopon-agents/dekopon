@@ -23758,6 +23758,9 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
             );
             first.write_all(failure.as_bytes()).await.unwrap();
             let (mut retry, _) = listener.accept().await.unwrap();
+            if !answer {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
             assert_eq!(read_http_request_parts(&mut retry).await.unwrap().0, path);
             if answer {
                 let prefix =
@@ -23775,20 +23778,15 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
                 );
                 advance(Duration::from_secs(81)).await;
                 retry.write_all(end.as_bytes()).await.unwrap();
-            } else {
-                advance(Duration::from_secs(76)).await;
             }
             retry
         };
         let mut exchange = std::pin::pin!(async { tokio::join!(session, provider) });
-        let start = Instant::now();
+        let mut polls = 0;
         let mut posted = None;
         while futures_util::poll!(&mut exchange).is_pending() {
-            assert!(
-                start.elapsed() < Duration::from_secs(160),
-                "{:?}",
-                driver.rendered()
-            );
+            polls += 1;
+            assert!(polls < 160_000, "{:?}", driver.rendered());
             if posted.is_none() && !driver.calls().is_empty() {
                 assert_eq!(
                     driver.rendered(),
@@ -23800,7 +23798,13 @@ async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
                 posted = Some(Instant::now());
                 advance(Duration::from_secs(wait.max(2))).await;
             }
-            advance(Duration::from_millis(1)).await;
+            match posted {
+                Some(notice) if !answer && notice.elapsed() >= Duration::from_secs(80) => {
+                    tokio::task::yield_now().await;
+                }
+                Some(_) if !answer => advance(Duration::from_millis(10)).await,
+                _ => advance(Duration::from_millis(1)).await,
+            }
         }
         let elapsed = posted.expect("retry notice").elapsed();
         let calls = driver.rendered();
