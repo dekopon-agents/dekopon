@@ -2600,7 +2600,7 @@ fn thread_pause_note(
     snapshot: &journal::records::Snapshot,
 ) -> Option<String> {
     const HOUR_MS: i64 = 60 * 60 * 1_000;
-    let elapsed = now.0.saturating_sub_unsigned(snapshot.last_answer_ms()?);
+    let elapsed = now.0.saturating_sub_unsigned(snapshot.last_activity_ms()?);
     if elapsed < HOUR_MS {
         return None;
     }

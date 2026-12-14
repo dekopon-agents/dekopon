@@ -1243,6 +1243,62 @@ fn level_route(level: MemoryLevel) -> crate::routes::BoundRoute {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_silent() {
+    for (quiet_minutes, expected) in [(35, None), (60, Some("1 hour"))] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                mapped("bob", "cli-probe.reverse"),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([decline_reply(), answer("ok")]);
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let (route, first) = followed_room(&mut runner, "any news?");
+        let stem = room_stem(&route, &first, None);
+        let last = SystemTime::now() - Duration::from_secs(15 * 60);
+        for (minutes_before, id, text, reply) in [
+            (35, "1699999999.000001", "status?", Some("pending")),
+            (0, "1699999999.000002", "checking", None),
+            (30, "1699999999.000003", "still waiting", None),
+        ] {
+            append_captured_at(
+                runner.journal.as_ref().unwrap(),
+                &stem,
+                &[],
+                &captured(text, reply),
+                last - Duration::from_secs(minutes_before * 60),
+                Some(crate::memory::record::RoomMessage {
+                    author: Subject::slack_user(TEAM, "u2").unwrap(),
+                    message_id: id.into(),
+                    native_root: id.into(),
+                }),
+            );
+        }
+        let now = i64::try_from(crate::journal::millis(last)).unwrap() + quiet_minutes * 60_000;
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(now));
+        let runner = task_time::clocked(runner, &clock);
+        let driver = Arc::new(RoomDriver::default());
+        run_settled(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        task_time::assert_pause(&models.prompts.lock()[0], expected);
+        assert!(driver.0.lock().is_empty());
+        clock.store(now + 1000, Ordering::SeqCst);
+        let next = said("u2", "1700000000.000002", "1700000000.000001", "and now?");
+        run_settled(runner, route, next, driver).await;
+        task_time::assert_pause(&models.prompts.lock()[1], None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_thread_pause_survives_restart_and_a_change_of_room_speaker() {
     let directory = temporary();
     let journal = temporary();

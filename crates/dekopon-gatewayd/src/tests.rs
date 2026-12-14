@@ -4871,7 +4871,7 @@ pub(crate) fn append_captured(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
 ) -> crate::memory::record::RecordId {
-    append_captured_at(journal, stem, grants, captured, SystemTime::now())
+    append_captured_at(journal, stem, grants, captured, SystemTime::now(), None)
 }
 
 fn append_captured_at(
@@ -4880,6 +4880,7 @@ fn append_captured_at(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
     at: SystemTime,
+    room_message: Option<crate::memory::record::RoomMessage>,
 ) -> crate::memory::record::RecordId {
     journal
         .append(
@@ -4888,7 +4889,7 @@ fn append_captured_at(
                 at,
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Journal(room_message),
                 plan: None,
                 attachments: Default::default(),
                 arrivals: &[],
