@@ -33,6 +33,7 @@ use crate::{
 
 const MAX_CONSECUTIVE_FAILURES: u8 = 2;
 const MAX_EDITS: u32 = 60;
+const RETRY_REFRESH: Duration = Duration::from_secs(15);
 const FOLLOW_ACTIVITY_DELAY: Duration = Duration::from_secs(3);
 pub(super) const CALL_DEADLINE: Duration = Duration::from_secs(2);
 const DEADLINE_MISSED: &str = "deadline";
@@ -525,6 +526,8 @@ struct Live {
     state: RenderState,
     started: Instant,
     deadline: Deadline,
+    retry_until: Option<Instant>,
+    retry_refresh: Deadline,
     message: Option<MessageRef>,
     steers_at_post: u32,
     streaming: bool,
@@ -570,6 +573,8 @@ impl Live {
             state: RenderState::default(),
             started: now,
             deadline: Deadline::new(now, inputs.max_duration),
+            retry_until: None,
+            retry_refresh: Deadline(None),
             message: None,
             steers_at_post: 0,
             streaming: false,
@@ -616,6 +621,7 @@ impl Live {
                         ProgressSurface::Message => true,
                         ProgressSurface::Auto => {
                             !self.indicator_active
+                                || (self.retry_until.is_some() && !self.settings.status_text)
                                 || self.message.is_some()
                                 || self.cancel_control()
                         }
@@ -637,6 +643,11 @@ impl Live {
         }
     }
 
+    fn clear_retry(&mut self) -> bool {
+        self.retry_refresh.0 = None;
+        self.retry_until.take().is_some()
+    }
+
     async fn on_event(&mut self, queued: QueuedEvent) {
         let QueuedEvent {
             event,
@@ -646,13 +657,20 @@ impl Live {
             ProgressEvent::Started { max_steps, .. } => {
                 self.state.of = max_steps;
             }
+            ProgressEvent::Retrying { deadline } => {
+                self.retry_until =
+                    Some(self.deadline.0.map_or(deadline, |turn| turn.min(deadline)));
+                self.render(Line::Status, true).await;
+            }
             ProgressEvent::ModelTurn { turn, of } => {
+                self.clear_retry();
                 self.state.note = None;
                 self.state.turn = turn;
                 self.state.of = of;
                 self.render(Line::Status, false).await;
             }
             ProgressEvent::Answered { tool_calls, .. } => {
+                self.clear_retry();
                 self.state.word = None;
                 self.render(Line::Status, tool_calls > 0).await;
             }
@@ -688,6 +706,7 @@ impl Live {
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::Steered { .. } => {
+                self.clear_retry();
                 self.state.note = None;
                 self.render(Line::Status, false).await;
             }
@@ -746,6 +765,9 @@ impl Live {
     }
 
     async fn on_text(&mut self) {
+        if self.clear_retry() {
+            self.render(Line::Status, false).await;
+        }
         if self.visibility.defers_activity() {
             return;
         }
@@ -854,7 +876,9 @@ impl Live {
             && self.detail != ProgressDetail::Off
             && self.settings.status_text
             && !self.writes_progress()
-            && (self.state.note.is_some() || self.status_text != StatusTextState::Waiting)
+            && (self.state.note.is_some()
+                || self.retry_until.is_some()
+                || self.status_text != StatusTextState::Waiting)
         {
             driver.status_text()
         } else {
@@ -936,6 +960,10 @@ impl Live {
             }
         };
         self.edit.cooldown(min_interval);
+        if let Some(deadline) = self.retry_until {
+            let next = Instant::now() + RETRY_REFRESH.max(min_interval);
+            self.retry_refresh.0 = (next < deadline).then_some(next);
+        }
         self.edits = self.edits.saturating_add(1);
         let (breaker, primitive) = if status_text.is_some() {
             (&mut self.breakers.status_text, "status_text")
@@ -1000,6 +1028,9 @@ impl Live {
     }
 
     fn line(&self, line: Line) -> ProgressText {
+        if let Some(deadline) = self.retry_until {
+            return ProgressText::retrying(deadline.saturating_duration_since(Instant::now()));
+        }
         let templates = &self.liveness.templates;
         if let Some(note) = &self.state.note {
             return if note.eta.is_some() {
@@ -1466,6 +1497,7 @@ async fn run(
                         break live;
                     }
                     ProgressEvent::ModelTurn { .. }
+                    | ProgressEvent::Retrying { .. }
                     | ProgressEvent::Answered { .. }
                     | ProgressEvent::ToolStarted { .. }
                     | ProgressEvent::ToolFinished { .. }
@@ -1521,6 +1553,7 @@ async fn run(
             },
             () = surface.typing.due() => surface.renew_typing().await,
             () = surface.keep_alive_schedule.due() => surface.keep_alive_due().await,
+            () = surface.retry_refresh.fired() => surface.render(Line::Status, false).await,
             () = surface.edit.due() => {
                 if let Some(line) = surface.edit.pending.take() {
                     surface.render(line, false).await;

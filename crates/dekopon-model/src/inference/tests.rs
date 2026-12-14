@@ -120,7 +120,9 @@ async fn a_mismatch_after_verification_never_appends_a_second_attempt() {
             options: &options,
         },
         &mut |event| {
-            let TurnEvent::TextDelta(text) = event;
+            let TurnEvent::TextDelta(text) = event else {
+                panic!("unexpected retry")
+            };
             seen.push_str(text.as_str());
             ControlFlow::Continue(())
         },
@@ -351,6 +353,83 @@ async fn a_long_retry_after_returns_the_failure_without_waiting() {
         assert_eq!(error.kind(), kind);
         if let InferenceError::Protocol(ProtocolFailure::RetryAfter { source, .. }) = error {
             assert!(matches!(*source, ProtocolFailure::MissingTerminal));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_retry_returns_the_latest_cause_at_the_original_limit_plus_provider_waits() {
+    let (answer, accepted, release) = MockResponse::sse(ANSWER).held_before_headers();
+    let server = MockServer::start(vec![
+        failure(503).header("retry-after", "60"),
+        failure(429)
+            .header("retry-after", "10")
+            .header("x-request-id", "last"),
+        answer,
+    ]);
+    let started = Instant::now();
+    let client = compatible(&server);
+    let control = control(600);
+    let mut call = ModelCall::default();
+    let deadline = started + Duration::from_secs(150);
+    let (result, ()) = tokio::join!(call.run(&client, &control, &[60, 10]), async {
+        accepted.await.unwrap();
+        time::advance(deadline - Instant::now()).await;
+    });
+    drop(release);
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(call.retries, [started + Duration::from_secs(140), deadline]);
+    assert!(
+        matches!(result, Err(InferenceError::RateLimited(RateLimitError(context)))
+        if context.request_id.as_deref() == Some("last"))
+    );
+    assert_eq!(server.connections(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_starts_answering_can_finish_past_the_retry_limit() {
+    let (answer, _ready, release) =
+        MockResponse::sse(&format!("{PARTIAL}{ANSWER}")).stalled_after(PARTIAL.len());
+    let server = MockServer::start(vec![failure(503), answer]);
+    let client = compatible(&server);
+    let control = control(600);
+    let mut call = ModelCall::default();
+    let trace = call.trace.clone();
+    let (result, ()) = tokio::join!(call.run(&client, &control, &[2]), async {
+        while trace.field("stream.first_delta_ms").is_none() {
+            tokio::task::yield_now().await;
+        }
+        time::advance(Duration::from_secs(81)).await;
+        release.send(()).unwrap();
+    });
+    assert_eq!(result.unwrap().content.as_deref(), Some("partialdone"));
+    assert_eq!(call.text, ["partial", "done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_and_turn_deadline_preempt_a_stalled_retry() {
+    for stop in [true, false] {
+        let (answer, accepted, release) = MockResponse::sse(ANSWER).held_before_headers();
+        let server = MockServer::start(vec![failure(503), answer]);
+        let client = compatible(&server);
+        let (sender, cancel) = watch::channel(false);
+        let started = Instant::now();
+        let control = TurnControl::new(cancel, Duration::from_secs(30)).unwrap();
+        let mut call = ModelCall::default();
+        let (result, ()) = tokio::join!(call.run(&client, &control, &[2]), async {
+            accepted.await.unwrap();
+            if stop {
+                sender.send(true).unwrap();
+            } else {
+                time::advance(Duration::from_secs(30) - started.elapsed()).await;
+            }
+        });
+        drop(release);
+        assert_eq!(call.retries, [started + Duration::from_secs(30)]);
+        if stop {
+            assert!(matches!(result, Err(InferenceError::Cancelled)));
+        } else {
+            assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
         }
     }
 }

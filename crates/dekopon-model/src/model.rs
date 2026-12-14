@@ -681,8 +681,10 @@ pub trait ChatModel: Send + Sync {
             request.tools,
             request.options,
             &mut |event| {
-                let TurnEvent::TextDelta(text) = &event;
-                admission.observe_text(text.len());
+                match &event {
+                    TurnEvent::TextDelta(text) => admission.observe_text(text.len()),
+                    TurnEvent::Retrying { .. } => {}
+                }
                 on_event(event)
             },
         );

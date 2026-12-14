@@ -1382,6 +1382,7 @@ async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
         .iter()
         .map(|event| match event {
             TurnEvent::TextDelta(text) => text.as_str(),
+            TurnEvent::Retrying { .. } => panic!("unexpected retry"),
         })
         .collect();
     assert_eq!(text, "done");
@@ -1414,7 +1415,9 @@ async fn replayed_reasoning_flushes_pre_model_text_and_streams_before_the_termin
                     options: &CompletionOptions::default(),
                 },
                 &mut |event| {
-                    let TurnEvent::TextDelta(text) = event;
+                    let TurnEvent::TextDelta(text) = event else {
+                        panic!("unexpected retry")
+                    };
                     events.push(text.as_str().to_owned());
                     if text.as_str() == "live"
                         && let Some(seen) = seen.take()

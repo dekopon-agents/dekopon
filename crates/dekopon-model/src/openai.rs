@@ -2050,6 +2050,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 TurnEvent::TextDelta(text) => format!("text:{}", text.as_str()),
+                TurnEvent::Retrying { .. } => panic!("unexpected retry"),
             })
             .collect()
     }

@@ -396,6 +396,7 @@ fn read_request(stream: &mut impl Read) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ModelCall {
     pub(crate) text: Vec<String>,
+    pub(crate) retries: Vec<tokio::time::Instant>,
     pub(crate) trace: crate::trace_capture::TraceCapture,
 }
 
@@ -419,8 +420,11 @@ impl ModelCall {
                     tools: &[],
                     options: &CompletionOptions::default().with_prompt_cache_key("conversation"),
                 },
-                &mut |TurnEvent::TextDelta(delta)| {
-                    self.text.push(delta.as_str().to_owned());
+                &mut |event| {
+                    match event {
+                        TurnEvent::TextDelta(delta) => self.text.push(delta.as_str().to_owned()),
+                        TurnEvent::Retrying { deadline } => self.retries.push(deadline),
+                    }
                     std::ops::ControlFlow::Continue(())
                 },
                 control,

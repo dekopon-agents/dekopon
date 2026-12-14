@@ -11,6 +11,7 @@ use crate::{
 };
 use dekopon_model_token_governor::{Admission, Call, Estimate, Metering, ModelUsage, Outcome};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep_until};
 
 pub struct GenerateRequest<'a> {
     pub messages: &'a [ModelMessage],
@@ -100,6 +101,12 @@ pub(crate) struct Attempt {
     pub(crate) usage: Option<ModelUsage>,
 }
 
+struct Retry {
+    deadline: Instant,
+    cause: InferenceError,
+}
+
+const RETRY_BUDGET: Duration = Duration::from_secs(80);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 
 impl InferenceError {
@@ -221,31 +228,50 @@ impl ModelClient {
         budget: Option<CallBudget<'_>>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
+        let mut retry: Option<Retry> = None;
         loop {
+            let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget.as_ref().map(CallBudget::admit).transpose()?;
-            let mut observed = false;
             let mut forward = |event: TurnEvent| {
-                observed = true;
-                if let Some(admission) = &admission {
-                    let TurnEvent::TextDelta(text) = &event;
-                    admission.observe_text(text.len());
+                match &event {
+                    TurnEvent::TextDelta(text) => {
+                        attempt_control.observe_output();
+                        if let Some(admission) = &admission {
+                            admission.observe_text(text.len());
+                        }
+                    }
+                    TurnEvent::Retrying { .. } => {}
                 }
                 observe(event)
             };
             let request = GenerateRequest { ..request };
             let attempt = match self {
-                Self::Codex(client) => client.attempt(request, &mut forward, control).await,
-                Self::OpenAiCompatible(client) => {
-                    client.attempt(request, &mut forward, control).await
+                Self::Codex(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
                 }
-                Self::OpenRouter(client) => client.attempt(request, &mut forward, control).await,
+                Self::OpenAiCompatible(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
+                Self::OpenRouter(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
             };
             if let Some(admission) = admission {
                 settle(admission, &attempt.result, attempt.usage);
             }
             let error = match attempt.result {
                 Ok(turn) => return Ok(turn),
-                Err(error) if observed => return Err(error),
+                Err(error) if attempt_control.observed() => return Err(error),
+                Err(InferenceError::DeadlineExceeded) => {
+                    control.check()?;
+                    return Err(retry.map_or(InferenceError::DeadlineExceeded, |retry| retry.cause));
+                }
                 Err(error) => error,
             };
             let Some(delay) = retry_delay(&error, attempt.stream) else {
@@ -264,7 +290,24 @@ impl ModelClient {
             let Some(backoff) = backoffs.next() else {
                 return Err(error);
             };
-            control.wait_to_retry(backoff.max(delay), error).await?;
+            let now = Instant::now();
+            let wake = now + backoff.max(delay);
+            if wake >= control.deadline() {
+                return Err(error);
+            }
+            let deadline = (retry.map_or(now + RETRY_BUDGET, |retry| retry.deadline) + delay)
+                .min(control.deadline());
+            if observe(TurnEvent::Retrying { deadline }).is_break() {
+                return Err(InferenceError::Cancelled);
+            }
+            control.run(sleep_until(wake.min(deadline))).await?;
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+            retry = Some(Retry {
+                deadline,
+                cause: error,
+            });
         }
     }
 }
@@ -290,15 +333,11 @@ impl ReplayStream {
                 self.verified = true;
                 self.flush(observe)
             }
-            ReplayEvent::Text(event) => {
-                if self.verified {
-                    observe(event)
-                } else {
-                    let TurnEvent::TextDelta(text) = event;
-                    self.held.push_str(text.as_str());
-                    ControlFlow::Continue(())
-                }
+            ReplayEvent::Text(TurnEvent::TextDelta(text)) if !self.verified => {
+                self.held.push_str(text.as_str());
+                ControlFlow::Continue(())
             }
+            ReplayEvent::Text(event) => observe(event),
         }
     }
 

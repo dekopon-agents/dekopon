@@ -24,6 +24,9 @@ pub enum ProgressEvent {
         turn: u32,
         of: u32,
     },
+    Retrying {
+        deadline: tokio::time::Instant,
+    },
     Steered {
         turn: u32,
     },

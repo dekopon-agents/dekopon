@@ -40,6 +40,7 @@ impl ModelText {
 
 #[derive(Clone, Debug)]
 pub enum TurnEvent {
+    Retrying { deadline: tokio::time::Instant },
     TextDelta(ModelText),
 }
 
@@ -96,6 +97,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 TurnEvent::TextDelta(text) => format!("text:{}", text.as_str()),
+                TurnEvent::Retrying { .. } => panic!("unexpected retry"),
             })
             .collect()
     }

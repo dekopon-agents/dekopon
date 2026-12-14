@@ -23207,6 +23207,97 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_503_opens_live_progress_until_the_answer_or_retry_limit() {
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::time::{Instant, advance};
+
+    for (wait, answer) in [(0, true), (60, true), (0, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("http://{}/v1", listener.local_addr().unwrap()),
+            "stream": false, "timeoutMs": 300_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver =
+            Arc::new(RecordingDriver::default().with_progress(4000, Duration::from_secs(3)));
+        let mut inbound = message("question");
+        inbound.liveness = Some(LivenessTarget::Local { connection: 1 });
+        let session = run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            route(model),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        );
+        let provider = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (path, _, _) = read_http_request_parts(&mut first).await.unwrap();
+            assert_eq!(path, "/v1/chat/completions");
+            let header = if wait == 0 {
+                String::new()
+            } else {
+                format!("Retry-After: {wait}\r\n")
+            };
+            let failure = format!(
+                "HTTP/1.1 503 Service Unavailable\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            first.write_all(failure.as_bytes()).await.unwrap();
+            let (mut retry, _) = listener.accept().await.unwrap();
+            assert_eq!(read_http_request_parts(&mut retry).await.unwrap().0, path);
+            if answer {
+                let body = r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                retry.write_all(response.as_bytes()).await.unwrap();
+            } else {
+                advance(Duration::from_secs(76)).await;
+            }
+            retry
+        };
+        let mut exchange = std::pin::pin!(async { tokio::join!(session, provider) });
+        let start = Instant::now();
+        let mut posted = None;
+        while futures_util::poll!(&mut exchange).is_pending() {
+            assert!(
+                start.elapsed() < Duration::from_secs(160),
+                "{:?}",
+                driver.rendered()
+            );
+            if posted.is_none() && !driver.calls().is_empty() {
+                assert_eq!(
+                    driver.rendered(),
+                    [format!(
+                        "progress.post:The model provider is having trouble. Retrying, hang tight. Giving up in {} seconds.",
+                        80 + wait
+                    )]
+                );
+                posted = Some(Instant::now());
+                advance(Duration::from_secs(wait.max(2))).await;
+            }
+            advance(Duration::from_millis(1)).await;
+        }
+        let elapsed = posted.expect("retry notice").elapsed();
+        let calls = driver.rendered();
+        if answer {
+            assert_eq!(calls.last().unwrap(), "progress.finalize:done");
+            assert!(driver.replies().is_empty());
+        } else {
+            assert_eq!(elapsed.as_secs(), 80);
+            assert_eq!(calls[calls.len() - 2], "progress.delete");
+            assert_eq!(driver.replies(), [crate::session::MODEL_PROVIDER_REPLY]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn exhausted_provider_and_connection_retries_explain_the_stop_in_chat() {
     const UNAVAILABLE: &str =
         "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

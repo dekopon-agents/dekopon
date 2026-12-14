@@ -2315,7 +2315,10 @@ mod tests {
         let answer = task.await.unwrap().unwrap();
         let TurnEvent::TextDelta(text) = event
             .expect("delta before releasing terminal event")
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("unexpected retry")
+        };
         assert_eq!(text.as_str(), "live canary");
         assert_eq!(answer.content.as_deref(), Some("live canary"));
         let requests = server.requests();
@@ -2361,7 +2364,9 @@ mod tests {
                     options: &CompletionOptions::default(),
                 },
                 &mut |event| {
-                    let TurnEvent::TextDelta(text) = event;
+                    let TurnEvent::TextDelta(text) = event else {
+                        panic!("unexpected retry")
+                    };
                     seen.push_str(text.as_str());
                     ControlFlow::Continue(())
                 },
@@ -2460,6 +2465,7 @@ mod tests {
             .iter()
             .map(|event| match event {
                 TurnEvent::TextDelta(text) => text.as_str(),
+                TurnEvent::Retrying { .. } => panic!("unexpected retry"),
             })
             .collect();
         assert_eq!(text, answer.content.as_deref().unwrap());

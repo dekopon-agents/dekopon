@@ -24,6 +24,13 @@ impl ProgressText {
         Self(text)
     }
 
+    pub(super) fn retrying(remaining: Duration) -> Self {
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        Self::new(format!(
+            "The model provider is having trouble. Retrying, hang tight. Giving up in {seconds} seconds."
+        ))
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
