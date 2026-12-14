@@ -77,6 +77,7 @@ use crate::{
 
 mod failover;
 pub(crate) use failover::Failover;
+mod learned;
 mod participants;
 mod slack_history;
 pub(crate) mod thread_assets;
@@ -3607,6 +3608,24 @@ async fn session_turn(
         leg
     };
     let leg = Arc::new(leg);
+    let notes = (message.conversation.kind == ConversationKind::DirectMessage
+        && message.message_id.native_id().is_some()
+        && leg.principal().is_some()
+        && leg.has_command_word("turso"))
+    .then(|| ShellRuntime {
+        invoker: Arc::clone(&leg),
+        limits: ShellLimits {
+            timeout: shell.timeout.min(PLATFORM_RECALL_TIMEOUT).min(
+                route
+                    .max_duration
+                    .map_or(Duration::MAX, |duration| duration / 4),
+            ),
+            max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+            ..shell
+        },
+        calls: calls.clone(),
+        threads: runner.shell_threads.clone(),
+    });
     let participant_table = mapped_participants.then(|| {
         Arc::new(Mutex::new(participants::Table::new(
             message.subject.name().clone(),
@@ -3914,6 +3933,10 @@ async fn session_turn(
                         "gateway.memory.notice"
                     );
                 });
+            }
+            let mut text = text;
+            if let Some(notes) = notes {
+                learned::append(&mut text, &skills, &notes);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_live_note(pause.as_deref())
