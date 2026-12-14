@@ -1067,5 +1067,15 @@ async fn a_check_that_prints_too_much_gets_one_note_and_a_normal_digest_the_next
         root.thread().transcript().authors(),
         ["ualice", "udekopon", "udekopon", "udekopon"]
     );
+    let calls = api.recorded();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        let call = String::from_utf8(call).unwrap();
+        assert!(
+            call.starts_with("GET /api/v3/repos/acme/widget/issues?"),
+            "{call}"
+        );
+        assert!(!call.to_ascii_lowercase().contains("\r\nauthorization:"));
+    }
     api.join();
 }

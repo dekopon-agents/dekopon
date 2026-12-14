@@ -496,6 +496,10 @@ async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_
     drop(digests);
 
     let digests = wakes::restored_wakes(directory.path(), bounds);
+    assert!(
+        digests.next_at().unwrap() <= SystemTime::now(),
+        "a restored note is due at once, and not past its digest's end date"
+    );
     let mut due = digests.take_due(day).unwrap();
     assert!(due.ticks.is_empty(), "the failed check does not run again");
     deliver(&broker, due.fired.pop().expect("the note survived")).await;
@@ -545,6 +549,7 @@ fn a_digest_that_fails_daily_reports_daily_and_ends_or_cancels_with_a_note_still
         let directory = temporary();
         let store = store(directory.path());
         let id = digest(&store, anchor.clone(), now, DAY).unwrap().id;
+        let baseline = wakes::stored_wakes(&store)[0]["kind"]["prev"].clone();
         for (day, disposition) in [
             (1, DeliveryDisposition::Handled),
             (2, DeliveryDisposition::Rejected),
@@ -556,12 +561,175 @@ fn a_digest_that_fails_daily_reports_daily_and_ends_or_cancels_with_a_note_still
             };
             delivery.ticket.settle(disposition).unwrap();
             assert_eq!(store.list_for(&anchor, Some(&anchor), at).len(), 1);
+            assert_eq!(wakes::stored_wakes(&store)[0]["kind"]["prev"], baseline);
         }
         if cancelled {
             store.cancel_for(&anchor, Some(&anchor), id).unwrap();
+            assert!(wakes::stored_wakes(&store).is_empty());
         }
         let due = store.take_due(now + DAY * 3).unwrap();
         assert!(due.ticks.is_empty() && due.fired.is_empty());
         assert!(wakes::stored_wakes(&store).is_empty());
     }
+}
+
+struct QuietGateway {
+    serving: tokio::task::JoinHandle<crate::ServeOutcome>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    _traffic: mpsc::Sender<TransportEvent>,
+}
+
+impl QuietGateway {
+    async fn serve(
+        directory: &Path,
+        broker: ResolvedBroker,
+        models: Arc<ModelScript>,
+        digests: &Arc<WakeStore>,
+        driver: &Arc<RecordingDriver>,
+    ) -> Self {
+        let transport = space_anchor().transport().to_string();
+        let mut input = document(directory);
+        input["transports"][0] = json!({"name": transport, "kind": "slackSocketMode",
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+        input["routes"][0]["transport"] = json!(transport);
+        input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+        input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+        input["sessions"] = json!({"memory": {"path": directory.join("journal")},
+            "assets": {"path": directory.join("assets")},
+            "durable": {"path": directory.join("state").join("state.sqlite")}});
+        let config = resolved(directory, &input).await;
+        let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+        let mut runner = Arc::into_inner(runner(broker, models, 4)).unwrap();
+        runner.wakes = Some(Arc::clone(digests));
+        let (traffic, receiver) = mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(crate::serve(
+            Arc::new(runner),
+            Arc::new(routes),
+            Arc::default(),
+            Arc::new(BTreeMap::from([(
+                transport,
+                Arc::clone(driver) as Arc<dyn ChatDriver>,
+            )])),
+            Arc::default(),
+            receiver,
+            async move { drop(stopped.await) },
+            Duration::from_secs(1),
+            crate::collection::Collector::new(&[], 4),
+        ));
+        Self {
+            serving,
+            stop,
+            _traffic: traffic,
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        assert!(matches!(
+            self.serving.await.unwrap(),
+            crate::ServeOutcome::Shutdown
+        ));
+    }
+}
+
+async fn until(what: &str, reached: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !reached() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_gateway_posts_the_failure_note_once_the_broker_is_back() {
+    let directory = temporary();
+    let socket = directory.path().join("broker.sock");
+    std::fs::write(&socket, "").unwrap();
+    let digests = store(directory.path());
+    let now = SystemTime::now();
+    digest(&digests, space_anchor(), now - DAY, DAY).unwrap();
+    let driver = Arc::new(RecordingDriver::default());
+    let gateway = QuietGateway::serve(
+        directory.path(),
+        ResolvedBroker {
+            socket_path: socket.clone(),
+            server_uid: crate::current_uid(),
+            frame: FrameLimits::default(),
+        },
+        ModelScript::new([answer("The check failed.")]),
+        &digests,
+        &driver,
+    )
+    .await;
+    let scheduled = |from: Duration, to: Duration| {
+        digests
+            .next_at()
+            .is_some_and(|at| at > now + from && at < now + to)
+    };
+    until("the refused note is offered again", || {
+        scheduled(Duration::from_secs(20), DAY / 2)
+    })
+    .await;
+    assert!(driver.replies().is_empty());
+
+    std::fs::remove_file(&socket).unwrap();
+    let (_broker, _observed) = host_stub_broker(
+        directory.path(),
+        vec![ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            Some("channel-space".parse().unwrap()),
+        )],
+    )
+    .await;
+    until("the note arrives with no other traffic", || {
+        !driver.replies().is_empty()
+    })
+    .await;
+    until("tomorrow's check is scheduled", || {
+        scheduled(DAY / 2, DAY * 2)
+    })
+    .await;
+    gateway.stop().await;
+    assert_eq!(driver.replies(), ["The check failed."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_gateway_acts_on_a_digests_next_deadline_after_a_delivery() {
+    let directory = temporary();
+    let listing = || {
+        ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            Some("channel-space".parse().unwrap()),
+        )
+    };
+    let (broker, _observed) = host_stub_broker(directory.path(), vec![listing(), listing()]).await;
+    let digests = store(directory.path());
+    // The check is overdue, and the next deadline is the end date, five seconds away.
+    let created = SystemTime::now() - DAY * 3 + Duration::from_secs(5);
+    digest(&digests, space_anchor(), created, DAY).unwrap();
+    let driver = Arc::new(RecordingDriver::default());
+    let gateway = QuietGateway::serve(
+        directory.path(),
+        broker,
+        ModelScript::new([answer("One issue waits.")]),
+        &digests,
+        &driver,
+    )
+    .await;
+    until("the digest arrives", || !driver.replies().is_empty()).await;
+    until("the digest ends with no other traffic", || {
+        wakes::stored_wakes(&digests).is_empty()
+    })
+    .await;
+    gateway.stop().await;
+    assert_eq!(driver.replies(), ["One issue waits."]);
 }
