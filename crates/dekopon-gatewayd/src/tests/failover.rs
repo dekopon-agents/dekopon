@@ -402,3 +402,137 @@ async fn failover_never_bypasses_the_local_budget() {
         assert!(driver.replies()[0].contains("10-token budget"));
     }
 }
+
+fn private_route(base: &str, transport: &str, choices: &[&str]) -> BoundRoute {
+    let mut config = settings(base);
+    config["transports"][0] = json!({
+        "kind":"slackSocketMode", "name":transport,
+        "appTokenEnv":"SLACK_APP_TOKEN", "botTokenEnv":"SLACK_BOT_TOKEN"
+    });
+    config["routes"][0]["transport"] = json!(transport);
+    config["routes"][0]["conversation"]["kind"] = json!("any");
+    config["privateThreadModels"] = json!({"reviewer":choices});
+    config["models"][1]["name"] = json!("alternate");
+    config["routes"][0]["failover"][1]["model"] = json!("alternate");
+    chain(config)
+}
+
+fn private_thread_events() -> Vec<Value> {
+    let first = "1700000000.000001";
+    let second = "1700000000.000002";
+    let reply = |ts, root| {
+        let mut event = direct_message("u9xyz", ts, "continue");
+        event["thread_ts"] = json!(root);
+        event
+    };
+    let events = [
+        direct_message("u9xyz", first, "pick alternate"),
+        direct_message("u9xyz", second, "new thread"),
+        reply("1700000000.000003", first),
+        reply("1700000000.000004", second),
+        channel_message(
+            "u9xyz",
+            "1700000000.000005",
+            Some(first),
+            "<@u0botbot> shared",
+        ),
+        direct_message("u7abc", "1700000000.000006", "other person"),
+        reply("1700000000.000013", "1699999999.000001"),
+        reply("1700000000.000007", first),
+        reply("1700000000.000008", second),
+        direct_message("u9xyz", "1700000000.000009", "reset"),
+        direct_message("u9xyz", "1700000000.000010", "after reset"),
+        reply("1700000000.000011", second),
+        reply("1700000000.000012", second),
+    ];
+    events
+        .into_iter()
+        .enumerate()
+        .map(|(index, event)| events_envelope(&format!("event-{index}"), event))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_slack_threads_keep_their_starting_model_across_restart_until_withdrawn() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    let base = serve_http(move |path, _, body| {
+        assert_eq!(path, "/v1/chat/completions");
+        observed
+            .lock()
+            .push(serde_json::from_str::<Value>(body).unwrap()["model"].clone());
+        done()
+    });
+    let directory = temporary();
+    let options = crate::store::DurableSettings {
+        path: directory.path().join("settings.sqlite"),
+        sync: crate::store::SyncMode::Normal,
+    };
+    let socket = spawn_socket_mock(private_thread_events());
+    let http = spawn_http_mock(slack_handler(vec![socket.url]));
+    let mut slack = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    slack.connect().await.unwrap();
+    let mut principals = ["alice"; 13];
+    principals[5] = "bob";
+    let (broker, _) = stub_broker(directory.path(), principal_listings(&principals)).await;
+    let driver = Arc::new(RecordingDriver::default());
+    for (start, expected) in [
+        (
+            0,
+            &[
+                "first", "second", "first", "second", "first", "first", "first",
+            ][..],
+        ),
+        (
+            7,
+            &["first", "second", "second", "first", "second", "first"][..],
+        ),
+    ] {
+        let store =
+            crate::store::DurableStore::acquire(&options, &crate::store::LegacyInputs::default())
+                .unwrap()
+                .store;
+        let mut runner = Arc::into_inner(runner_with(
+            broker.clone(),
+            Arc::new(ConfiguredModels::default()),
+            4,
+        ))
+        .unwrap();
+        runner.durable = Some(Arc::clone(&store));
+        let runner = Arc::new(runner);
+        let mut route = private_route(&base, slack.name(), &["alternate"]);
+        for (offset, &model) in expected.iter().enumerate() {
+            let index = start + offset;
+            let message = next_message(&mut slack).await;
+            if index == 12 {
+                route = private_route(&base, slack.name(), &["first"]);
+            }
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+            assert_eq!(*requests.lock(), [model], "turn {index}");
+            requests.lock().clear();
+            let patch = match index {
+                0 => json!({"set":{"threadModel":"alternate"}}),
+                9 => json!({"reset":["threadModel"]}),
+                _ => continue,
+            };
+            store
+                .patch_settings(
+                    &"alice".parse().unwrap(),
+                    &route.agent,
+                    serde_json::from_value(patch).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(driver.replies(), ["done"; 13]);
+}

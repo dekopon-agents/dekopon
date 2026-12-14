@@ -217,7 +217,7 @@ async fn record_message(
         runner.journal.clone(),
         route.memory.window(),
         source(message),
-        route_model_key(route),
+        route_model_key(&route.model),
     ) else {
         return;
     };
