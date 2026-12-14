@@ -95,7 +95,7 @@ impl WorkerChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(target_os = "macos")]
-        let _guard = crate::JQ_SPAWN.lock();
+        let _guard = dekopon_core::SPAWN_LOCK.lock();
         command.spawn().map(Self)
     }
 }

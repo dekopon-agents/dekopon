@@ -107,14 +107,10 @@ pub struct Streams {
     pub stdout: std::os::fd::OwnedFd,
 }
 
-// On macOS UnixStream::pair sets close-on-exec after socketpair, so spawning jq in between can prevent EOF.
-#[cfg(target_os = "macos")]
-static JQ_SPAWN: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 impl Streams {
     pub fn socket_pair() -> std::io::Result<(UnixStream, UnixStream)> {
         #[cfg(target_os = "macos")]
-        let _guard = JQ_SPAWN.lock();
+        let _guard = dekopon_core::SPAWN_LOCK.lock();
         UnixStream::pair()
     }
 
