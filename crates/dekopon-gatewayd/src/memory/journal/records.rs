@@ -698,6 +698,28 @@ pub(crate) struct Adopted {
     pub skipped: usize,
 }
 
+fn order_room_rows(rows: &mut [(&Arc<File>, &Head)]) -> Result<u64, JournalError> {
+    // Attachment side lines name record ids this renumbering moves.
+    if rows
+        .iter()
+        .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
+    {
+        return Err(JournalError::Corrupt);
+    }
+    let next_asset_id = rows
+        .iter()
+        .map(|(_, head)| head.header.next_asset_id)
+        .max()
+        .unwrap_or(1);
+    rows.sort_by_cached_key(|(_, head)| {
+        head.header
+            .room_message
+            .as_ref()
+            .map(|room| room.message_id.clone())
+    });
+    Ok(next_asset_id)
+}
+
 impl Journal {
     pub(crate) fn adopt(
         &self,
@@ -760,19 +782,8 @@ impl Journal {
         if adopted.copied == 0 {
             return Ok(adopted);
         }
-        // Room records carry no assets; their side lines name record ids this renumbering moves.
-        if rows
-            .iter()
-            .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
-        {
-            return Err(JournalError::Corrupt);
-        }
-        rows.sort_by_cached_key(|(_, head)| {
-            head.header
-                .room_message
-                .as_ref()
-                .map(|room| room.message_id.clone())
-        });
+        let next_asset_id = order_room_rows(&mut rows)?;
+        let destination = held.as_ref().and_then(|snapshot| snapshot.records.last());
         let first = held
             .as_ref()
             .and_then(|snapshot| snapshot.records.first())
@@ -803,6 +814,16 @@ impl Journal {
                 header.id = RecordId(id);
                 header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
                 let carried = std::ptr::eq(*file, &source.file);
+                // A copied turn can mention old numbers, but its inventory belongs to another room.
+                if carried {
+                    header.assets.clear();
+                }
+                if index + 1 == rows.len() {
+                    header.next_asset_id = next_asset_id;
+                    if let Some(latest) = destination {
+                        header.assets.clone_from(&latest.header.assets);
+                    }
+                }
                 let renumbered = carried || header.id != head.header.id;
                 if renumbered {
                     header.summaries.iter_mut().for_each(Slot::requeue);

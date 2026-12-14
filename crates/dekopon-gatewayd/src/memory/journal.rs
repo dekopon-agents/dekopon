@@ -27,7 +27,7 @@ use super::record::{
     TurnRecord,
 };
 use crate::{
-    asset::{AssetRef, AssetSourceRef, PendingAsset, RecalledAsset},
+    asset::{AssetRef, AssetSourceRef, StoredKey},
     config::{MemoryWindow, memory::AttachmentSummaries},
     conversation::{ROOM_JOURNAL_PREFIX, SealedConversation},
     memory::engine::Replacement,
@@ -101,7 +101,7 @@ pub(crate) struct FollowMarker {
 
 pub(crate) struct Recalled {
     pub snapshot: Option<Snapshot>,
-    pub assets: Vec<RecalledAsset>,
+    pub assets: Vec<AssetRef>,
     pub next_asset_id: u64,
     pub grant_boundary: bool,
 }
@@ -201,7 +201,9 @@ impl Entry<'_> {
         record.assets = self
             .inventory
             .iter()
-            .filter(|asset| !matches!(&asset.source, Some(AssetSourceRef::Generated { .. })))
+            .filter(|asset| {
+                !exchanges_only || !matches!(asset.source, Some(AssetSourceRef::Generated { .. }))
+            })
             .map(|asset| AssetRow {
                 id: asset.id,
                 at_ms: millis(asset.arrived),
@@ -209,6 +211,8 @@ impl Entry<'_> {
                 mime: asset.mime.clone(),
                 size: asset.size,
                 source: asset.source.clone(),
+                encoding: asset.encoding,
+                sent: asset.sent,
             })
             .collect();
         record.next_asset_id = self.next_asset_id;
@@ -241,6 +245,23 @@ impl Entry<'_> {
             });
         }
         Ok((record, arrived))
+    }
+}
+
+impl records::Header {
+    fn stored_keys<'a>(&'a self, stem: &'a str) -> impl Iterator<Item = StoredKey> + 'a {
+        let grant = match self.room_message {
+            Some(_) => String::new(),
+            None => self.grant.hex(),
+        };
+        self.assets.iter().map(move |asset| {
+            StoredKey::new(
+                stem.to_owned(),
+                asset.id,
+                Duration::from_millis(asset.at_ms),
+                grant.clone(),
+            )
+        })
     }
 }
 
@@ -403,15 +424,7 @@ impl Journal {
                     continue;
                 };
                 for head in snapshot.records {
-                    let grant = head.header.grant.hex();
-                    for asset in head.header.assets {
-                        references.insert(crate::asset::StoredKey::new(
-                            stem.clone(),
-                            asset.id,
-                            Duration::from_millis(asset.at_ms),
-                            grant.clone(),
-                        ));
-                    }
+                    references.extend(head.header.stored_keys(&stem));
                 }
             }
         }
@@ -580,21 +593,19 @@ impl Journal {
                 .assets
                 .iter()
                 .filter(|asset| asset.at_ms >= horizon_ms)
-                .map(|asset| RecalledAsset {
+                .map(|asset| AssetRef {
                     id: asset.id,
                     arrived: UNIX_EPOCH + Duration::from_millis(asset.at_ms),
-                    asset: PendingAsset {
-                        name: asset.name.clone(),
-                        mime: asset.mime.clone(),
-                        size: asset.size,
-                        source: match &asset.source {
-                            Some(AssetSourceRef::WhatsApp { .. })
-                                if asset.at_ms < media_horizon_ms =>
-                            {
-                                None
-                            }
-                            source => source.clone(),
-                        },
+                    name: asset.name.clone(),
+                    mime: asset.mime.clone(),
+                    size: asset.size,
+                    encoding: asset.encoding,
+                    sent: asset.sent,
+                    source: match &asset.source {
+                        Some(AssetSourceRef::WhatsApp { .. }) if asset.at_ms < media_horizon_ms => {
+                            None
+                        }
+                        source => source.clone(),
                     },
                 })
                 .collect();
@@ -685,17 +696,7 @@ impl Journal {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
         {
-            let grant = record.grant.hex();
-            assets
-                .lock()
-                .retain_record(record.assets.iter().map(|asset| {
-                    crate::asset::StoredKey::new(
-                        stem.to_owned(),
-                        asset.id,
-                        Duration::from_millis(asset.at_ms),
-                        grant.clone(),
-                    )
-                }));
+            assets.lock().retain_record(header.stored_keys(stem));
         }
         file.sync_all()?;
         if let Some(parent) = path.parent() {

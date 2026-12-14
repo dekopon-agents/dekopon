@@ -1,5 +1,6 @@
 use crate::asset::AssetSourceRef;
 use dekopon_agent::memory::Item;
+use dekopon_broker_protocol::AssetEncoding;
 use dekopon_core::AssetNumber;
 use dekopon_core::asset::AssetKind;
 use dekopon_model::model::ModelKey;
@@ -72,6 +73,18 @@ pub(crate) struct AssetRow {
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AssetSourceRef>,
+    #[serde(default = "identity_encoding", skip_serializing_if = "is_identity")]
+    pub encoding: AssetEncoding,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
+}
+
+const fn identity_encoding() -> AssetEncoding {
+    AssetEncoding::Identity
+}
+
+fn is_identity(encoding: &AssetEncoding) -> bool {
+    *encoding == identity_encoding()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

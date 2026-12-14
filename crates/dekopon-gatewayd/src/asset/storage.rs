@@ -335,7 +335,10 @@ impl Retention {
             .iter()
             .find(|binding| binding.key == key)
         else {
-            return Attachment::Registered;
+            return match asset.source.as_ref().map(Refill::of) {
+                Some(Refill::None) => Attachment::Evicted,
+                Some(Refill::Platform) | None => Attachment::Registered,
+            };
         };
         match (&binding.digest, binding.failure) {
             (_, Some(reason)) => Attachment::NotStored(reason),
@@ -680,6 +683,12 @@ impl Retention {
         self.persist()
     }
 
+    pub(super) fn remove(&mut self, key: &AssetStateKey, row: Row) {
+        let stored = StoredKey::of(key, &row.asset);
+        self.index.bindings.retain(|binding| binding.key != stored);
+        self.release_all(key, [row]);
+    }
+
     pub(super) fn release_all(&mut self, key: &AssetStateKey, rows: impl IntoIterator<Item = Row>) {
         for row in rows {
             self.tombstone((key.clone(), row.asset.id));
@@ -699,11 +708,6 @@ impl Retention {
                         .iter()
                         .filter(|publication| Arc::strong_count(publication) > 1)
                         .any(|publication| publication.contains(key, stored.id)))
-                || row
-                    .asset
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| Refill::of(source) == Refill::None)
             {
                 self.index.bindings.retain(|binding| binding.key != stored);
             }
@@ -820,8 +824,7 @@ impl Retention {
         self.references.clone_from(references);
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
-            if references.contains(&binding.key) && (!starting || binding.class == Refill::Platform)
-            {
+            if references.contains(&binding.key) {
                 binding.retained = true;
                 true
             } else {

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    asset::{AssetAccess, AssetFence, AssetStore},
+    asset::{AssetAccess, AssetFence, AssetStore, PendingAsset},
     config::{MemoryLevel, RecallSource},
     conversation::ConversationKey,
     memory::{
@@ -760,14 +760,14 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
                 .recall(&stem, &Audience::Grant(grant()), window, at)
                 .unwrap();
             assert_eq!(recalled.next_asset_id, 3);
-            assert_eq!(recalled.assets.len(), 1);
+            assert_eq!(recalled.assets.len(), 2);
             let row = &recalled.assets[0];
             assert_eq!(row.id, 1);
-            assert_eq!(row.asset.name, "photo-0.jpg");
-            assert_eq!(row.asset.mime, "image/jpeg");
-            assert_eq!(row.asset.size, Some(1000));
+            assert_eq!(row.name, "photo-0.jpg");
+            assert_eq!(row.mime, "image/jpeg");
+            assert_eq!(row.size, Some(1000));
             assert_eq!(row.arrived, arrived);
-            assert!(row.asset.source.is_none());
+            assert!(row.source.is_none());
             let store = AssetStore::new(8, RETENTION);
             let access = AssetAccess::persistent(key.clone(), 1, Arc::new(AssetFence::new()));
             store.restore(
