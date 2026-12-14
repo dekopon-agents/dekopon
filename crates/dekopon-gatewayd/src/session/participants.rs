@@ -183,7 +183,7 @@ impl SessionGate {
                     queued.kind = FollowUpKind::Turn;
                     if mapped
                         && running.participation == TurnParticipation::Ordinary
-                        && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
+                        && running.cancellation.running()
                     {
                         running.queue_request(queued.message);
                         queued.receipts.finish(MessageOutcome::Steered);
@@ -383,7 +383,7 @@ impl Worker {
 struct InFlight {
     gate: SessionGate,
     key: AdmissionKey,
-    state: Arc<AtomicU8>,
+    state: Arc<Mutex<SessionState>>,
     count: usize,
 }
 

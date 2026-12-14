@@ -1,10 +1,7 @@
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -109,10 +106,6 @@ const PLATFORM_RECALL_MAX_MESSAGES: usize = 100;
 const PRINCIPAL_LOOKUPS_IN_FLIGHT: usize = 4;
 // A history read that outlasts this is abandoned; the message is answered from an empty window.
 const PLATFORM_RECALL_TIMEOUT: Duration = Duration::from_secs(5);
-
-const SESSION_RUNNING: u8 = 0;
-const SESSION_CANCELLED: u8 = 1;
-const SESSION_COMPLETING: u8 = 2;
 
 type AdmissionKey = (String, String);
 
@@ -807,7 +800,7 @@ impl SessionGate {
                 );
                 return Admit::Full(message, receipts);
             }
-            let active = running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING;
+            let active = running.cancellation.running();
             let same_sender = message.subject.name() == &running.subject;
             let chat = active
                 && running.steering != Steering::Queue
@@ -951,7 +944,7 @@ impl SessionGate {
             return Ok(());
         }
         let depth = running.steers.len() + running.follow_ups.len() + running.authorizing;
-        if running.cancellation.state.load(Ordering::Acquire) != SESSION_RUNNING
+        if !running.cancellation.running()
             || running.native_conversation != late.conversation
             || depth >= MAILBOX_CAPACITY
             || !running
@@ -986,7 +979,7 @@ impl SessionGate {
         let mut entries = self.in_flight.lock();
         if let Some(Holder::Session(running)) = entries.get_mut(key)
             && Arc::ptr_eq(&running.cancellation.state, &cancellation.state)
-            && running.cancellation.state.load(Ordering::Acquire) == SESSION_RUNNING
+            && running.cancellation.running()
             && !running.steers.is_empty()
         {
             running.cancellation.rearm_model();
@@ -1357,10 +1350,17 @@ impl Drop for ProbeAdmission {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SessionState {
+    Running,
+    Completing,
+    Delivering,
+    Cancelled(CancelSource),
+}
+
 #[derive(Clone)]
 pub(crate) struct SessionCancellation {
-    state: Arc<AtomicU8>,
-    source: Arc<Mutex<Option<CancelSource>>>,
+    state: Arc<Mutex<SessionState>>,
     handle: CancelHandle,
     signal: CancelSignal,
     model: tokio::sync::watch::Sender<bool>,
@@ -1370,8 +1370,7 @@ impl SessionCancellation {
     pub(crate) fn new() -> Self {
         let (handle, signal) = CancelSignal::pair();
         Self {
-            state: Arc::new(AtomicU8::new(SESSION_RUNNING)),
-            source: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(SessionState::Running)),
             handle,
             signal,
             model: tokio::sync::watch::channel(false).0,
@@ -1388,51 +1387,65 @@ impl SessionCancellation {
 
     pub(crate) fn rearm_model(&self) {
         // Serialize with session cancellation so draining can never clear a stop.
-        let _source = self.source.lock();
-        if self.state.load(Ordering::Acquire) != SESSION_CANCELLED {
-            self.model.send_replace(false);
+        let state = self.state.lock();
+        match *state {
+            SessionState::Cancelled(_) => {}
+            SessionState::Running | SessionState::Completing | SessionState::Delivering => {
+                self.model.send_replace(false);
+            }
         }
+    }
+
+    fn running(&self) -> bool {
+        *self.state.lock() == SessionState::Running
     }
 
     #[must_use]
     fn complete(&self) -> bool {
-        match self.state.compare_exchange(
-            SESSION_RUNNING,
-            SESSION_COMPLETING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => true,
-            Err(state) => state == SESSION_COMPLETING,
+        let mut state = self.state.lock();
+        match *state {
+            SessionState::Cancelled(_) => false,
+            SessionState::Running | SessionState::Completing | SessionState::Delivering => {
+                *state = SessionState::Completing;
+                true
+            }
+        }
+    }
+
+    pub(crate) fn start_delivery(&self) {
+        let mut state = self.state.lock();
+        if *state == SessionState::Completing {
+            *state = SessionState::Delivering;
+        }
+    }
+
+    pub(crate) fn finish_delivery(&self) {
+        let mut state = self.state.lock();
+        if *state == SessionState::Delivering {
+            *state = SessionState::Completing;
         }
     }
 
     pub(crate) fn cancel(&self, source: CancelSource) -> bool {
-        let cancelled = {
-            let mut recorded = self.source.lock();
-            let won = self
-                .state
-                .compare_exchange(
-                    SESSION_RUNNING,
-                    SESSION_CANCELLED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok();
-            if won {
-                *recorded = Some(source);
-                self.handle.cancel();
+        {
+            let mut state = self.state.lock();
+            match *state {
+                SessionState::Completing | SessionState::Cancelled(_) => return false,
+                SessionState::Running | SessionState::Delivering => {
+                    *state = SessionState::Cancelled(source);
+                    self.handle.cancel();
+                }
             }
-            won
-        };
-        if cancelled {
-            self.model.send_replace(true);
         }
-        cancelled
+        self.model.send_replace(true);
+        true
     }
 
     pub(crate) fn source(&self) -> Option<CancelSource> {
-        *self.source.lock()
+        match *self.state.lock() {
+            SessionState::Cancelled(source) => Some(source),
+            SessionState::Running | SessionState::Completing | SessionState::Delivering => None,
+        }
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -1446,7 +1459,7 @@ impl SessionCancellation {
 
 impl CancellationProbe for SessionCancellation {
     fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) == SESSION_CANCELLED
+        self.signal.is_cancelled()
     }
 
     fn cancel_source(&self) -> Option<CancelSource> {
@@ -4006,7 +4019,7 @@ async fn session_turn(
                     principal: principal.as_ref(),
                 },
                 &mut deferred,
-                progress.accepted_text(),
+                progress.accepted_text().as_deref(),
             )
             .await;
             return Ended {
@@ -4063,78 +4076,75 @@ async fn session_turn(
         captured
     };
 
-    if let Some(window) = window
-        && (!cancelled || shared_room || kept_stop)
-        && let Some(captured) = captured
-        && let Some(lease) = conversation_lease
-    {
-        let taken = TakenIn {
-            newest: newest_seen,
-            steers: std::mem::take(&mut *steers.taken.lock()),
-        };
-        let commit = commit.unwrap_or_else(|| match window.recall {
-            RecallSource::Journal => Commit::Journal { prior: Vec::new() },
-            RecallSource::None | RecallSource::Platform => Commit::Owned {
-                recalled: delta,
-                turn: ConversationTurn::from_captured(
-                    &captured,
-                    match &outcome {
-                        Ok(outcome) if outcome.disposition == ReplyDisposition::Send => {
-                            Some(outcome.answer.as_str())
-                        }
-                        Ok(_) | Err(_) => stop_reply.as_deref(),
-                    },
-                ),
-            },
-        });
-        if lease.commit(window, commit, taken, &cache_key, Instant::now())
-            && runner.journal.is_some()
+    let commit_turn = |deferred: &mut Deferred,
+                       captured: Option<dekopon_agent::prompt::CapturedTurn>,
+                       answer: Option<&str>| {
+        if let Some(window) = window
+            && (!cancelled || shared_room || kept_stop)
+            && let Some(captured) = captured
+            && let Some(lease) = conversation_lease
         {
-            let mut captured = captured;
-            let source = room_record.map(|(source, text)| {
-                let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
-                let mut raw = steers.raw_texts.lock();
-                slack_history::retain_authored(
-                    &mut captured,
-                    text,
-                    raw.iter_mut().map(|steer| {
-                        steer
-                            .room_text
-                            .take()
-                            .map(|text| dekopon_agent::memory::Kept::new(&text, cap))
-                    }),
-                );
-                source
+            let taken = TakenIn {
+                newest: newest_seen,
+                steers: std::mem::take(&mut *steers.taken.lock()),
+            };
+            let commit = commit.unwrap_or_else(|| match window.recall {
+                RecallSource::Journal => Commit::Journal { prior: Vec::new() },
+                RecallSource::None | RecallSource::Platform => Commit::Owned {
+                    recalled: delta,
+                    turn: ConversationTurn::from_captured(&captured, answer),
+                },
             });
-            let keep = crate::memory::generation::keep(window.recall, source);
-            deferred.record = Some(PostReply {
-                key: journal_key.clone(),
-                granted,
-                access: journal_access,
-                publication: publication.take().map(asset::Publication::seal),
-                captured,
-                arrivals: std::iter::once(registered.arrived)
-                    .chain(
-                        steers
-                            .raw_texts
-                            .lock()
-                            .iter_mut()
-                            .map(|steer| std::mem::take(&mut steer.arrived)),
-                    )
-                    .collect(),
-                attachments: route
-                    .memory_knobs
-                    .as_ref()
-                    .and_then(|knobs| knobs.summaries.as_ref())
-                    .map_or_default(|summaries| summaries.attachments),
-                keep,
-                plan: crate::memory::generation::plan(route),
-                recalled,
-            });
+            if lease.commit(window, commit, taken, &cache_key, Instant::now())
+                && runner.journal.is_some()
+            {
+                let mut captured = captured;
+                let source = room_record.map(|(source, text)| {
+                    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+                    let mut raw = steers.raw_texts.lock();
+                    slack_history::retain_authored(
+                        &mut captured,
+                        text,
+                        raw.iter_mut().map(|steer| {
+                            steer
+                                .room_text
+                                .take()
+                                .map(|text| dekopon_agent::memory::Kept::new(&text, cap))
+                        }),
+                    );
+                    source
+                });
+                let keep = crate::memory::generation::keep(window.recall, source);
+                deferred.record = Some(PostReply {
+                    key: journal_key.clone(),
+                    granted,
+                    access: journal_access,
+                    publication: publication.take().map(asset::Publication::seal),
+                    captured,
+                    arrivals: std::iter::once(registered.arrived)
+                        .chain(
+                            steers
+                                .raw_texts
+                                .lock()
+                                .iter_mut()
+                                .map(|steer| std::mem::take(&mut steer.arrived)),
+                        )
+                        .collect(),
+                    attachments: route
+                        .memory_knobs
+                        .as_ref()
+                        .and_then(|knobs| knobs.summaries.as_ref())
+                        .map_or_default(|summaries| summaries.attachments),
+                    keep,
+                    plan: crate::memory::generation::plan(route),
+                    recalled,
+                });
+            }
         }
-    }
+    };
 
     if let Some(by) = stopped_by {
+        commit_turn(&mut deferred, captured, stop_reply.as_deref());
         if memory_surface.is_some()
             && let Some(answer) = stop_reply
             && let Some(claim) = chat_claim
@@ -4174,28 +4184,32 @@ async fn session_turn(
             crate::wake::record_digest(*id, crate::wake::WakeOperation::Declined, Some("model"));
         }
         progress.terminal(Terminal::Silent).await;
+        commit_turn(&mut deferred, captured, None);
         return Ended {
             outcome: MessageOutcome::Declined,
             deferred,
         };
     }
 
-    let (terminal, completed_outcome, delivered_answer) = match &outcome {
+    let text_answer = images.is_empty() && outcome.is_ok();
+    let (terminal, completed_outcome) = match &outcome {
         Ok(outcome) => {
-            let text = bound_outbound(if outcome.answer.is_empty() && images.is_empty() {
-                EMPTY_REPLY
+            let text = if !images.is_empty() {
+                bound_outbound(&outcome.answer)
+            } else if outcome.answer.is_empty() {
+                EMPTY_REPLY.to_owned()
             } else {
-                outcome.answer.as_str()
-            });
+                outcome.answer.clone()
+            };
             let text = if is_digest {
                 crate::wake::digest_reply(&text)
             } else {
                 text
             };
             let reply = if is_digest || images.is_empty() {
-                OutboundReply::text(text.clone())
+                OutboundReply::text(text)
             } else {
-                OutboundReply::with_images(text.clone(), images)
+                OutboundReply::with_images(text, images)
             };
             let footer = match message.reply {
                 ReplyTarget::Slack { .. }
@@ -4208,7 +4222,6 @@ async fn session_turn(
             (
                 Terminal::Answered(reply.with_footer(footer)),
                 MessageOutcome::Answered,
-                Some(text),
             )
         }
         Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) => {
@@ -4220,7 +4233,6 @@ async fn session_turn(
             (
                 Terminal::Failed(bound_outbound(&refusal.to_string())),
                 MessageOutcome::Refused,
-                None,
             )
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
@@ -4236,7 +4248,6 @@ async fn session_turn(
                     Terminal::Failed(UNREPORTED_WORK_REPLY.to_owned())
                 },
                 MessageOutcome::Failed,
-                None,
             )
         }
         Err(error) => {
@@ -4306,7 +4317,7 @@ async fn session_turn(
                     | PromptError::UnreportedCapabilityWork,
                 ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
-            (terminal, MessageOutcome::Failed, None)
+            (terminal, MessageOutcome::Failed)
         }
     };
     let leave_request = *leave_request.lock();
@@ -4347,6 +4358,20 @@ async fn session_turn(
     if delivered {
         reply_delivered(completed_outcome);
     }
+    let accepted = progress.accepted_text();
+    let interrupted = !delivered && text_answer;
+    let captured = if interrupted {
+        let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+        captured.map(|turn| stopped_record(turn, accepted.as_deref(), cap))
+    } else {
+        captured
+    };
+    let answer = match &outcome {
+        Ok(_) if text_answer => accepted.as_deref(),
+        Ok(outcome) => Some(outcome.answer.as_str()),
+        Err(_) => None,
+    };
+    commit_turn(&mut deferred, captured, answer);
     slack_history::keep_reply(
         runner,
         route,
@@ -4356,9 +4381,25 @@ async fn session_turn(
             principal: principal.as_ref(),
         },
         &mut deferred,
-        progress.accepted_text(),
+        accepted.as_deref(),
     )
     .await;
+    if memory_surface.is_some()
+        && outcome.is_ok()
+        && let Some(answer) = accepted
+        && let Some(claim) = chat_claim
+    {
+        record_delivered_turn(
+            runner,
+            message,
+            claim,
+            steers.user_text(&message.text),
+            DeliveredAnswer::accepted_by_transport(answer),
+            &identifiers,
+        )
+        .await;
+    }
+    let stopped = matches!(delivery, Delivery::Stopped { .. });
     attachments.finish(match (&outcome, delivery) {
         (Ok(_), Delivery::Delivered) => AssetDeliveryDisposition::Delivered,
         (Ok(_), Delivery::MissingAttachments(failed))
@@ -4368,7 +4409,10 @@ async fn session_turn(
                 failed_attachments: failed,
             },
         ) => AssetDeliveryDisposition::Partial { failed },
-        (Ok(_), Delivery::NotDelivered) => AssetDeliveryDisposition::Failed,
+        (
+            Ok(_),
+            Delivery::Stopped { .. } | Delivery::PartialText { .. } | Delivery::NotDelivered,
+        ) => AssetDeliveryDisposition::Failed,
         (Err(_), _) => AssetDeliveryDisposition::Abandoned,
     });
     if delivered {
@@ -4459,27 +4503,17 @@ async fn session_turn(
                 ),
             }
         }
-        if memory_surface.is_some()
-            && let Some(answer) = delivered_answer
-            && let Some(claim) = chat_claim
-        {
-            record_delivered_turn(
-                runner,
-                message,
-                claim,
-                steers.user_text(&message.text),
-                DeliveredAnswer::accepted_by_transport(answer),
-                &identifiers,
-            )
-            .await;
-        }
         Ended {
             outcome: completed_outcome,
             deferred,
         }
     } else {
         Ended {
-            outcome: MessageOutcome::ReplyFailed,
+            outcome: if stopped {
+                MessageOutcome::Cancelled
+            } else {
+                MessageOutcome::ReplyFailed
+            },
             deferred,
         }
     }
@@ -4724,7 +4758,7 @@ async fn stopped(
             principal,
         },
         &mut deferred,
-        progress.accepted_text(),
+        progress.accepted_text().as_deref(),
     )
     .await;
     crate::memory::generation::drain(runner, deferred).await;
@@ -5006,22 +5040,28 @@ async fn record_delivered_turn(
         );
         return;
     };
+    let turn = DeliveredTurnRequest::new(
+        identifiers.next_invocation(),
+        identifiers.trace_parent(),
+        delivery,
+        user,
+        assistant,
+    );
+    if !turn.is_bounded() {
+        tracing::warn!(
+            event = "gateway_memory_record_skipped",
+            reason = "turn-too-large",
+            "gateway.memory.record.skipped"
+        );
+        return;
+    }
     let result: Result<(), MemoryRecordFailure> = async {
         let client = runner
             .broker
             .leg_client()
             .map_err(|error| MemoryRecordFailure::Broker(BrokerLegError::from(error)))?;
         let result = client
-            .record_delivered_turn(
-                claim,
-                DeliveredTurnRequest::new(
-                    identifiers.next_invocation(),
-                    identifiers.trace_parent(),
-                    delivery,
-                    user,
-                    assistant,
-                ),
-            )
+            .record_delivered_turn(claim, turn)
             .await
             .map_err(|error| MemoryRecordFailure::Broker(BrokerLegError::from(error)))?;
         memory_record_outcome_category(&result).map_or(Ok(()), |category| {

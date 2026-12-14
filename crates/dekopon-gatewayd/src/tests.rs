@@ -8288,31 +8288,129 @@ async fn an_oversized_failure_template_is_bounded_before_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_answer_longer_than_chat_accepts_is_bounded_on_the_way_out() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let long = format!("BEGIN{}END", "y".repeat(MAX_OUTBOUND_TEXT_BYTES * 2));
-    let models = ModelScript::new([answer(&long)]);
-    let driver = Arc::new(RecordingDriver::default());
+async fn slack_delivers_the_whole_model_answer_with_one_final_footer() {
+    let long = format!("{}UNIQUE-MIDDLE!{}", "a".repeat(11_100), "b".repeat(11_100));
+    assert_eq!(long.len(), 22_214);
+    for (text, count) in [
+        ("😸".repeat(12_000), 1),
+        (long, 2),
+        ("1.\n".repeat(4_000), 2),
+        (
+            format!("{}1.\n{}\nmore", "x".repeat(12_000), "b".repeat(11_996)),
+            4,
+        ),
+        (format!("{}\n", "x".repeat(12_000)), 2),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer(&text)]);
+        let api = spawn_http_mock(slack_handler(Vec::new()));
+        let mut inbound = message("write a lot");
+        inbound.reply = ReplyTarget::Slack {
+            channel: "C1".into(),
+            thread_ts: Some("1700000000.000001".into()),
+        };
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            route(model_config()),
+            inbound,
+            slack(&api.base).driver(),
+        )
+        .await;
 
+        assert_eq!(models.requests(), 1);
+        let calls = api.calls();
+        assert_eq!(calls.len(), count);
+        let mut received = String::new();
+        for (index, (path, body)) in calls.iter().enumerate() {
+            assert_eq!(path, "/api/chat.postMessage");
+            let post: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(post["channel"], "C1");
+            assert_eq!(post["thread_ts"], "1700000000.000001");
+            assert_eq!(post["blocks"][0]["type"], "markdown");
+            let rendered = post["blocks"][0]["text"].as_str().unwrap();
+            assert!(rendered.chars().count() <= 12_000);
+            let part = post["text"].as_str().unwrap();
+            assert!(!part.trim().is_empty());
+            let expected: String = part
+                .split_inclusive('\n')
+                .map(|line| if line == "1.\n" { "1\\.\n" } else { line })
+                .collect();
+            assert_eq!(rendered, expected);
+            received.push_str(part);
+            let blocks = post["blocks"].as_array().unwrap();
+            if index + 1 == count {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[1]["type"], "context");
+            } else {
+                assert_eq!(blocks.len(), 1);
+            }
+        }
+        assert_eq!(received, text);
+    }
+}
+
+#[tokio::test]
+async fn slack_delivers_even_an_answer_too_large_for_a_broker_memory_record() {
+    let directory = temporary();
+    let (broker, mut observed) =
+        stub_broker(directory.path(), vec![memory_surface_response()]).await;
+    let text = "😸".repeat(18_000);
+    let api = spawn_http_mock(slack_handler(Vec::new()));
+    let (capture, _subscriber) = capture_spans();
     run_session(
-        runner(broker, Arc::clone(&models), 4),
+        runner(broker, ModelScript::new([answer(&text)]), 4),
         route(model_config()),
-        message("write a lot"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        owned_slack_message("write a lot", false),
+        slack(&api.base).driver(),
     )
     .await;
+    let mut received = String::new();
+    for (path, body) in api.calls() {
+        assert_eq!(path, "/api/chat.postMessage");
+        let post: Value = serde_json::from_str(&body).unwrap();
+        received.push_str(post["text"].as_str().unwrap());
+    }
+    assert_eq!(received, text);
+    assert_eq!(capability_listings(&mut observed), 1);
+    let trace = capture.text();
+    assert!(trace.contains("gateway_memory_record_skipped"));
+    assert!(trace.contains("reason=\"turn-too-large\""));
+    assert!(trace.contains("outcome=\"answered\""));
+}
 
-    let replies = driver.replies();
-    assert_eq!(replies.len(), 1);
-    assert!(
-        replies[0].len() <= MAX_OUTBOUND_TEXT_BYTES,
-        "{}",
-        replies[0].len()
-    );
-    assert!(replies[0].starts_with("BEGIN"));
-    assert!(replies[0].ends_with("END"));
+#[tokio::test]
+async fn slack_reopens_fenced_code_in_each_message() {
+    let api = spawn_http_mock(slack_handler(Vec::new()));
+    let code = "let value = 1;\n".repeat(1800);
+    slack(&api.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "D1".into(),
+                thread_ts: None,
+            },
+            OutboundReply::text(format!("```rust\n{code}```")),
+        )
+        .await
+        .unwrap();
+    let mut received = String::new();
+    let calls = api.calls();
+    assert!(calls.len() > 1);
+    for (_, body) in calls {
+        let post: Value = serde_json::from_str(&body).unwrap();
+        assert!(post.get("thread_ts").is_none());
+        let text = post["blocks"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 12_000);
+        received.push_str(
+            text.strip_prefix("```rust\n")
+                .unwrap()
+                .strip_suffix("```")
+                .unwrap(),
+        );
+    }
+    assert_eq!(received, code);
 }
 
 fn message_from(subject: &str, text: &str) -> InboundMessage {
@@ -11128,13 +11226,16 @@ fn slack_with(
 
 fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + Sync + 'static {
     let sockets = Mutex::new(VecDeque::from(sockets));
-    move |path, _body| match path {
+    move |path, body| match path {
         "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
         "/api/apps.connections.open" => {
             let url = sockets.lock().pop_front().unwrap_or_default();
             json!({"ok": true, "url": url})
         }
-        "/api/chat.postMessage" => json!({"ok": true, "ts": "1700000000.000100"}),
+        "/api/chat.postMessage" => {
+            let post: Value = serde_json::from_str(body).unwrap();
+            json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"})
+        }
         _ if path.starts_with("/api/conversations.info?channel=") => {
             let channel = path.rsplit('=').next().unwrap_or_default();
             json!({"ok": true, "channel": {
@@ -12820,6 +12921,93 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
     assert_eq!(status_calls[0]["initiator_user_id"], "u9xyz");
     assert_eq!(status_calls[1]["status"], "active");
     assert!(status_calls[1].get("initiator_user_id").is_none());
+}
+
+#[tokio::test]
+async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part() {
+    use crate::progress::{ProgressInputs, ProgressPolicy, Terminal, Visibility};
+    use dekopon_agent::{ProgressEvent, ProgressSink};
+
+    for handover in [false, true] {
+        let shown = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&shown);
+        let http = spawn_http_mock(move |path, _| {
+            if path == "/api/assistant.threads.setStatus" {
+                notify.notify_one();
+            }
+            json!({"ok":true, "channel":"C1", "ts":"1700000000.000002"})
+        });
+        let root = "1700000000.000001";
+        let transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        );
+        let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
+            driver: transport.driver(),
+            target: Some(LivenessTarget::Slack {
+                channel_id: "C1".into(),
+                thread_ts: root.into(),
+                message_ts: root.into(),
+                initiator_user_id: "U1".into(),
+                conversation_id: format!("C1:{root}"),
+            }),
+            reply: ReplyTarget::Slack {
+                channel: "C1".into(),
+                thread_ts: Some(root.into()),
+            },
+            transport: "slack".into(),
+            detail: ProgressDetail::Plain,
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                status_text: true,
+                ..LivenessSettings::default()
+            },
+            keep_alive: KeepAlive::default(),
+            liveness: Arc::new(ResolvedLiveness::default()),
+            cancellation: crate::session::SessionCancellation::new(),
+            max_duration: None,
+            visibility: Visibility::Normal,
+        });
+        if handover {
+            sink.emit(ProgressEvent::Started {
+                agent: "tester".into(),
+                max_steps: 8,
+            });
+            sink.emit(ProgressEvent::Retrying {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            });
+            tokio::time::timeout(Duration::from_secs(5), shown.notified())
+                .await
+                .expect("retry takes over status");
+        }
+        let answer = OutboundReply::text("x".repeat(15_000));
+        assert!(policy.terminal(Terminal::Answered(answer)).await.accepted());
+        let calls = http.calls();
+        let events: Vec<_> = calls
+            .iter()
+            .map(|(path, body)| match path.as_str() {
+                "/api/chat.postMessage" => "post".to_owned(),
+                "/api/agents.sessions.setStatus" => {
+                    serde_json::from_str::<Value>(body).unwrap()["status"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                }
+                "/api/assistant.threads.setStatus" => "status text".to_owned(),
+                other => panic!("unexpected call {other}"),
+            })
+            .collect();
+        assert!(
+            events.ends_with(&[
+                "processing".into(),
+                "post".into(),
+                "post".into(),
+                "active".into()
+            ]),
+            "{events:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

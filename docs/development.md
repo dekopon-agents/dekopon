@@ -43,9 +43,12 @@ cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
   -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 ```
 
-Never copy that lock into a release checkout. Moving the pin means regenerating it there with Cargo;
-[`wasmtime-optimization.yml`](../.github/workflows/wasmtime-optimization.yml) tests both
-architectures, as a non-required check.
+Never copy that lock into a release checkout. When moving the pin, regenerate the lock with Cargo
+in the separate worktree.
+
+To save runner time, the optional [Wasmtime check](../.github/workflows/wasmtime-optimization.yml)
+stops after the ARM64 broker tests on Rust pull requests. Merge groups also build the release CLIs
+on ARM64. Main and manual runs test and build on both ARM64 and x86-64.
 
 ## Releases
 

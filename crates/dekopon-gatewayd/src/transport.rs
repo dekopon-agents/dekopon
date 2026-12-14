@@ -697,6 +697,10 @@ pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
+    fn text_posts<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::TextPosts<'a>> {
+        None
+    }
+
     fn attachments_per_reply(&self) -> AttachmentLimit;
 
     fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
@@ -910,6 +914,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
+    #[error("answer delivery stopped after {confirmed} bytes")]
+    AnswerStopped { confirmed: usize },
+    #[error("chat service accepted only {confirmed} bytes of the answer")]
+    PartialText {
+        confirmed: usize,
+        #[source]
+        source: Box<TransportError>,
+    },
     #[error("chat service accepted only part of the reply")]
     PartialDelivery { failed_attachments: Vec<usize> },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
@@ -953,6 +965,8 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
+            Self::AnswerStopped { .. } => "answer-stopped",
+            Self::PartialText { .. } => "partial-text",
             Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::Closed => "closed",
@@ -1047,28 +1061,39 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
     if text.trim().is_empty() {
         return vec!["[empty response]".to_owned()];
     }
+    let content_end = text.trim_end().len();
+    message_parts(text, max_units, unit, |_| None)
+        .take_while(|part| part.source.start < content_end)
+        .map(|part| part.text)
+        .collect()
+}
+
+struct MessagePart {
+    text: String,
+    source: Range<usize>,
+}
+
+fn message_parts(
+    text: &str,
+    max_units: usize,
+    unit: TextUnit,
+    smaller_budget: impl Fn(&str) -> Option<usize>,
+) -> impl Iterator<Item = MessagePart> {
     let fences = Fence::scan(text, max_units, unit);
-    let mut chunks = Vec::new();
+    let content_end = text.trim_end().len();
     let mut start = 0;
-    let mut reopen: Option<&Fence> = None;
-    while !text[start..].trim().is_empty() {
-        let (end, open) = chunk_end(text, start, reopen, &fences, max_units, unit);
-        let mut chunk = String::new();
-        if let Some(fence) = reopen {
-            chunk.push_str(&text[fence.opener.clone()]);
+    std::iter::from_fn(move || {
+        if start >= text.len() {
+            return None;
         }
-        chunk.push_str(&text[start..end]);
-        if let Some(fence) = open {
-            if !chunk.ends_with('\n') {
-                chunk.push('\n');
-            }
-            chunk.extend(std::iter::repeat_n(fence.marker, fence.width));
+        let build = |budget| message_part(text, start, &fences, budget, unit, content_end);
+        let mut part = build(max_units);
+        if let Some(budget) = smaller_budget(&part.text) {
+            part = build(budget);
         }
-        chunks.push(chunk);
-        reopen = open;
-        start = end;
-    }
-    chunks
+        start = part.source.end;
+        Some(part)
+    })
 }
 
 struct Fence {
@@ -1175,14 +1200,15 @@ fn inside_delimiter(fences: &[Fence], cut: usize) -> bool {
     })
 }
 
-fn chunk_end<'f>(
+fn message_part(
     text: &str,
     start: usize,
-    reopen: Option<&Fence>,
-    fences: &'f [Fence],
+    fences: &[Fence],
     max_units: usize,
     unit: TextUnit,
-) -> (usize, Option<&'f Fence>) {
+    content_end: usize,
+) -> MessagePart {
+    let reopen = open_fence_at(fences, text, start);
     let mut used = reopen.map_or(0, |fence| units(&text[fence.opener.clone()], unit));
     let mut line_cut = None;
     let mut hard_cut = None;
@@ -1197,7 +1223,9 @@ fn chunk_end<'f>(
             let open = open_fence_at(fences, text, cut);
             let after_newline = text[..cut].ends_with('\n');
             let close = open.map_or(0, |fence| fence.width + usize::from(!after_newline));
-            if used + close <= max_units {
+            let leaves_only_whitespace =
+                start < content_end && cut >= content_end && cut < text.len();
+            if used + close <= max_units && (!leaves_only_whitespace || hard_cut.is_none()) {
                 hard_cut = Some((cut, open));
                 let at_line = match open {
                     None => after_newline && content,
@@ -1215,7 +1243,7 @@ fn chunk_end<'f>(
             break;
         }
     }
-    let (end, open) = line_cut
+    let (mut end, mut open) = line_cut
         .or(hard_cut)
         .unwrap_or((ceil_boundary(text, start + 1), None));
     if end < text.len()
@@ -1225,9 +1253,24 @@ fn chunk_end<'f>(
         && !text[start..fence.opener.start].trim().is_empty()
         && units(&text[fence.opener.start..fence.end], unit) <= max_units
     {
-        return (fence.opener.start, None);
+        end = fence.opener.start;
+        open = None;
     }
-    (end, open)
+    let mut chunk = String::new();
+    if let Some(fence) = reopen {
+        chunk.push_str(&text[fence.opener.clone()]);
+    }
+    chunk.push_str(&text[start..end]);
+    if let Some(fence) = open {
+        if !chunk.ends_with('\n') {
+            chunk.push('\n');
+        }
+        chunk.extend(std::iter::repeat_n(fence.marker, fence.width));
+    }
+    MessagePart {
+        text: chunk,
+        source: start..end,
+    }
 }
 
 fn reconnect_backoff() -> Backoff {
