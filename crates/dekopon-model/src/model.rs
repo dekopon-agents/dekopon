@@ -689,7 +689,7 @@ pub trait ChatModel: Send + Sync {
                 on_event(event)
             },
         );
-        settle(admission, &result, None);
+        settle(&budget, admission, None, &result, None);
         result
     }
 

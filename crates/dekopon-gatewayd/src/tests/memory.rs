@@ -1858,6 +1858,7 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
         &runner.metering,
         &route.agent,
         &route.model,
+        None,
     );
     let cancelled = tokio::task::spawn_blocking(move || {
         model.complete(

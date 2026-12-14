@@ -559,6 +559,7 @@ impl Mailbox {
         route: &BoundRoute,
         mut message: InboundMessage,
         mut receipts: Dispositions,
+        admitted_at: tokio::time::Instant,
     ) -> Admit {
         let separate = independent(route, &message);
         let waiting = if separate {
@@ -620,7 +621,7 @@ impl Mailbox {
                 && running.participation == TurnParticipation::Ordinary
                 && running.follow_invitation.is_none();
             if participant && running.mapping == participants::Mapping::Mapped {
-                running.queue_request(self.arrival, message);
+                running.queue_request(self.arrival, message, admitted_at);
                 return Admit::Steered(receipts);
             }
             let notice = match &message.message_id {
@@ -637,7 +638,7 @@ impl Mailbox {
             };
             if same_sender && (chat || notice) && (!message.is_slack_room() || waiting == 0) {
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
-                running.queue_request(self.arrival, message);
+                running.queue_request(self.arrival, message, admitted_at);
                 if running.steering == Steering::Abort && chat && running.aborts < MAX_INTERRUPTS {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
@@ -653,6 +654,7 @@ impl Mailbox {
         }
         self.follow_ups.push_back(FollowUp {
             arrival: self.arrival,
+            admitted_at,
             kind,
             route: route.clone(),
             message,
@@ -693,14 +695,14 @@ struct TurnId {
 }
 
 pub(crate) enum Queued {
-    Request(InboundMessage),
+    Request(InboundMessage, tokio::time::Instant),
     Enrichment(InboundMessage),
 }
 
 impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
-            Self::Request(message) | Self::Enrichment(message) => message,
+            Self::Request(message, _) | Self::Enrichment(message) => message,
         }
     }
 }
@@ -756,7 +758,12 @@ impl Running {
         self.steers.drain(..).map(|(_, queued)| queued).collect()
     }
 
-    fn queue_request(&mut self, arrival: Arrival, message: InboundMessage) {
+    fn queue_request(
+        &mut self,
+        arrival: Arrival,
+        message: InboundMessage,
+        admitted_at: tokio::time::Instant,
+    ) {
         if let Some(id) = message.message_id.native_id() {
             self.turn.push_back(TurnId {
                 id: id.to_owned(),
@@ -766,7 +773,8 @@ impl Running {
                 self.turn.pop_front();
             }
         }
-        self.steers.push_back((arrival, Queued::Request(message)));
+        self.steers
+            .push_back((arrival, Queued::Request(message, admitted_at)));
     }
 
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
@@ -797,6 +805,7 @@ enum FollowUpKind {
 
 pub(crate) struct FollowUp {
     arrival: Arrival,
+    admitted_at: tokio::time::Instant,
     kind: FollowUpKind,
     pub route: BoundRoute,
     pub message: InboundMessage,
@@ -952,6 +961,7 @@ impl SessionGate {
         message: InboundMessage,
         receipts: Dispositions,
     ) -> Admit {
+        let admitted_at = tokio::time::Instant::now();
         let key = admission_key(&message);
         let mut entries = self.in_flight.lock();
         let holder = entries
@@ -962,17 +972,23 @@ impl SessionGate {
             return Admit::Saturated(message, receipts);
         };
         if mailbox.blocks(route, &message) || mailbox.waiting(&message) != 0 {
-            return mailbox.enqueue(route, message, receipts);
+            return mailbox.enqueue(route, message, receipts, admitted_at);
         }
         let Some(permit) = self.permits.try_acquire() else {
             if !mailbox.active.is_empty() {
-                return mailbox.enqueue(route, message, receipts);
+                return mailbox.enqueue(route, message, receipts, admitted_at);
             }
             entries.remove(&key);
             record_admission(&message, MessageOutcome::Busy.label(), 0, Some("saturated"));
             return Admit::Saturated(message, receipts);
         };
-        let admission = self.start(mailbox, key, permit, TurnAdmission::New, (route, &message));
+        let admission = self.start(
+            mailbox,
+            key,
+            permit,
+            (TurnAdmission::New, admitted_at),
+            (route, &message),
+        );
         Admit::Admitted(admission, message, receipts)
     }
 
@@ -981,13 +997,14 @@ impl SessionGate {
         mailbox: &mut Mailbox,
         key: AdmissionKey,
         permit: OwnedSemaphorePermit,
-        kind: TurnAdmission,
+        (kind, admitted_at): (TurnAdmission, tokio::time::Instant),
         (route, message): (&BoundRoute, &InboundMessage),
     ) -> SessionAdmission {
         let running = Running::new(route, message);
         let cancellation = running.cancellation.clone();
         mailbox.active.push(running);
         SessionAdmission {
+            admitted_at,
             kind,
             permit,
             lease: Lease {
@@ -1234,7 +1251,7 @@ impl Mailbox {
                     || queued.message().conversation.key() != request.conversation_id;
                 if !keep {
                     match queued {
-                        Queued::Request(message) => {
+                        Queued::Request(message, _) => {
                             for receipt in &message.constituents {
                                 crate::collection::disposition(receipt, "stopped");
                             }
@@ -1311,6 +1328,7 @@ impl SessionGate {
 }
 
 struct TurnStart {
+    timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     admission: TurnAdmission,
     calls: Option<TurnCalls>,
@@ -1322,6 +1340,7 @@ pub(crate) struct Serving {
 }
 
 pub(crate) struct SessionAdmission {
+    admitted_at: tokio::time::Instant,
     kind: TurnAdmission,
     lease: Lease,
     permit: OwnedSemaphorePermit,
@@ -1440,7 +1459,7 @@ impl SessionAdmission {
                 mailbox,
                 key.clone(),
                 permit,
-                TurnAdmission::FollowUp,
+                (TurnAdmission::FollowUp, next.admitted_at),
                 (&next.route, &next.message),
             );
             ready.push(ResolvedFollowUp {
@@ -1473,7 +1492,9 @@ impl Mailbox {
         let mut requests = VecDeque::with_capacity(running.steers.len());
         for (arrival, queued) in running.steers {
             match queued {
-                Queued::Request(message) => requests.push_back((arrival, message)),
+                Queued::Request(message, admitted_at) => {
+                    requests.push_back(((arrival, admitted_at), message))
+                }
                 Queued::Enrichment(late) => {
                     if let Some((_, post)) = requests.iter_mut().find(|(_, post)| {
                         post.message_id.native_id() == late.message_id.native_id()
@@ -1488,7 +1509,7 @@ impl Mailbox {
             }
         }
         let mut leftovers = Vec::new();
-        while let Some((arrival, mut message)) = requests.pop_front() {
+        while let Some(((arrival, admitted_at), mut message)) = requests.pop_front() {
             if folds_in(&message) {
                 let mut grouped = Vec::new();
                 while let Some((_, next)) = requests
@@ -1500,6 +1521,7 @@ impl Mailbox {
             }
             leftovers.push(FollowUp {
                 arrival,
+                admitted_at,
                 kind: FollowUpKind::Turn,
                 route: route.clone(),
                 receipts: crate::collection::Dispositions::new(message.constituents.clone()),
@@ -2548,6 +2570,7 @@ async fn run_admitted(
         driver,
         TurnStart {
             cancellation,
+            timing: crate::progress::TurnTiming::start(admission.admitted_at),
             admission: admission.kind,
             calls: serving.calls.clone(),
         },
@@ -2694,7 +2717,7 @@ impl SteerSource for SessionSteers {
 impl SessionSteers {
     fn stage(&self, steers: Vec<Queued>) -> Vec<Steer> {
         self.stage_participants(steers.into_iter().map(|queued| match queued {
-            Queued::Request(message) => participants::Authorized::Request {
+            Queued::Request(message, _) => participants::Authorized::Request {
                 message,
                 participant: self.participant.clone(),
                 join: None,
@@ -2918,6 +2941,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        timing,
         cancellation,
         admission,
         calls: turn_calls,
@@ -3753,6 +3777,9 @@ async fn session_turn(
         max_duration: route.max_duration,
         visibility,
     });
+    if let Some(fields) = personalization.footer() {
+        sink.custom_footer(fields, timing);
+    }
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
@@ -4022,7 +4049,15 @@ async fn session_turn(
             let bind = |config: &Arc<ModelConfig>| {
                 models
                     .client_bound(config, model_runtime.clone(), model_cancel.clone())
-                    .map(|model| ChatProviderGovernor::wrap(model, &metering, &agent_id, config))
+                    .map(|model| {
+                        ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent_id,
+                            config,
+                            Some(Arc::clone(&adapter)),
+                        )
+                    })
             };
             let model = match bind(&model_config) {
                 Ok(model) => model,
@@ -5242,12 +5277,10 @@ async fn personal_settings(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) -> Overrides {
-    if message.transport_kind != ChatTransportKind::Slack
-        || message.conversation.kind != ConversationKind::DirectMessage
-        || !matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
+    if !matches!(
+        message.transport_kind,
+        ChatTransportKind::Slack | ChatTransportKind::Discord
+    ) || message.message_id.native_id().is_none()
     {
         return Overrides::default();
     }
@@ -5258,7 +5291,18 @@ async fn personal_settings(
     let principal = principal.clone();
     let agent = route.agent.clone();
     match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(overrides)) => overrides,
+        Ok(Ok(mut overrides)) => {
+            if message.transport_kind != ChatTransportKind::Slack
+                || message.conversation.kind != ConversationKind::DirectMessage
+                || !matches!(
+                    message.message_id,
+                    MessageId::Native(_) | MessageId::QuestionAnswer(_)
+                )
+            {
+                overrides.retain_footer();
+            }
+            overrides
+        }
         Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
         Err(error) => {
             tracing::warn!(

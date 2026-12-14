@@ -194,7 +194,7 @@ impl SessionGate {
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.running()
                     {
-                        running.queue_request(queued.arrival, queued.message);
+                        running.queue_request(queued.arrival, queued.message, queued.admitted_at);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }
@@ -448,7 +448,7 @@ async fn authorize(
     let mut ready = Vec::new();
     for queued in messages {
         let message = match queued {
-            Queued::Request(message) => message,
+            Queued::Request(message, _) => message,
             Queued::Enrichment(late) => {
                 if joined.contains(late.subject.name()) {
                     ready.push(Authorized::Preview(late));
