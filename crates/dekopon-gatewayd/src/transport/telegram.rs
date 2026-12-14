@@ -1111,7 +1111,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, || {
+        self.send_part(chat_id, message_thread_id, Some(&text), || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1131,8 +1131,9 @@ impl TelegramDriver {
         (kind, image): (TelegramMedia, super::hydration::HydratedImage),
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
+        let text = caption.map(|(text, _)| text);
         let result = self
-            .send_part(chat_id, message_thread_id, || {
+            .send_part(chat_id, message_thread_id, text, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1167,6 +1168,7 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
+        text: Option<&str>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
         let mut retry = RateLimitRetry::Once;
@@ -1206,21 +1208,63 @@ impl TelegramDriver {
             return Err(TransportError::ReplyRefused {
                 status: status.as_u16(),
                 service_code: code,
+                reason: body["description"]
+                    .as_str()
+                    .map(|description| refusal_reason(description, &self.token, text)),
             });
         }
     }
+}
+
+fn refusal_reason(
+    description: &str,
+    token: &Redacted<String>,
+    text: Option<&str>,
+) -> super::ReplyReason {
+    let before_payload = |value: &str| {
+        let mut value = super::redact_description(value, token);
+        for boundary in ["{", "--"] {
+            if let Some(start) = value.find(boundary) {
+                value.truncate(start);
+            }
+        }
+        value
+    };
+    let mut reason = before_payload(description);
+    if let Some(text) = text {
+        let echo = before_payload(text);
+        if !echo.is_empty() {
+            reason = reason.replace(&echo, "[REDACTED]");
+        }
+    }
+    let safe = reason
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let bare = word.trim_end().trim_end_matches('.');
+            if bare.contains(['/', '.', '@']) {
+                "[REDACTED] "
+            } else {
+                word
+            }
+        })
+        .flat_map(str::chars)
+        .take(super::ReplyReason::MAX_CHARS)
+        .collect();
+    super::ReplyReason(safe)
 }
 
 fn first_part_failure(error: TransportError) -> TransportError {
     if let TransportError::ReplyRefused {
         status,
         service_code,
+        reason,
     } = &error
     {
         tracing::warn!(
             event = "gateway_reply_refused",
             http.response.status_code = status,
             service_code,
+            reason = reason.as_ref().map(tracing::field::display),
             "gateway.reply.refused"
         );
     }

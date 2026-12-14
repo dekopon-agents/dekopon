@@ -1747,6 +1747,7 @@ impl DiscordDriver {
         Err(TransportError::ReplyRefused {
             status: status.as_u16(),
             service_code: body["code"].as_i64(),
+            reason: None,
         })
     }
 
@@ -1779,9 +1780,7 @@ impl DiscordDriver {
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "rest-cooldown".to_owned(),
-            });
+            return Err(TransportError::RestCooldown);
         }
         request
             .send()
@@ -3041,7 +3040,8 @@ mod unit_tests {
             post,
             Err(TransportError::ReplyRefused {
                 status: 429,
-                service_code: None
+                service_code: None,
+                reason: None,
             })
         ));
         let until = driver
@@ -3051,8 +3051,9 @@ mod unit_tests {
         let refresh = driver.refresh_asset_url("300", "200", "400").await;
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
         assert_eq!(*driver.rest_cooldown_until.lock(), Some(until));
-        let other = driver.create_message("300", &json!({})).await;
-        assert!(matches!(other, Err(TransportError::Service { code }) if code == "rest-cooldown"));
+        let other = driver.create_message("300", &json!({})).await.unwrap_err();
+        assert!(matches!(other, TransportError::RestCooldown));
+        assert_eq!(other.category(), "rest-cooldown");
         let edit = driver
             .progress()
             .unwrap()

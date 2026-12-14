@@ -333,14 +333,15 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
     );
     assert_eq!(gateway.digest_for_test(), old_digest);
     gateway.reconcile().await;
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd",
-                &[("event", "gateway_reload_monitor_failed")]
-            )
-            .len(),
-        1
+    gateway.reconcile().await;
+    let failures = capture.events_where(
+        "dekopon_gatewayd",
+        &[("event", "gateway_reload_monitor_failed")],
+    );
+    assert_eq!(failures.len(), 2);
+    assert_ne!(
+        failures[0].field("cause").unwrap(),
+        failures[1].field("cause").unwrap()
     );
     assert!(
         capture
@@ -569,7 +570,7 @@ async fn a_monitor_outcome_does_not_mask_a_later_refusal_for_the_same_sources() 
     );
     let mut broker = BrokerFixture::answering(
         root.path(),
-        [response.clone(), response, busy.clone(), busy],
+        [busy.clone(), busy, response.clone(), response],
     );
     for _ in 0..4 {
         reconcile_to_prepare(&mut gateway, &mut broker).await;

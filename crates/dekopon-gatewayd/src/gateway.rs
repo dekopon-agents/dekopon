@@ -1835,11 +1835,11 @@ impl ReloadState {
         let raw = report.raw;
         if let Err(unsettled) = self.activate(candidate).await {
             let identity = match &unsettled {
-                Unsettled::Monitor(_) => "monitor",
-                Unsettled::Refused { reason, .. } => reason,
-                Unsettled::Proxy(_) => "proxy-model",
+                Unsettled::Monitor(cause) => raw.refusing("monitor").refusing(&cause.to_string()),
+                Unsettled::Refused { reason, .. } => raw.refusing(reason),
+                Unsettled::Proxy(_) => raw.refusing("proxy-model"),
             };
-            if !self.unreported(raw.refusing(identity)) {
+            if !self.unreported(identity) {
                 return;
             }
             match unsettled {

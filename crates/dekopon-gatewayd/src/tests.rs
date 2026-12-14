@@ -15832,6 +15832,7 @@ async fn partial_reply_event(
     for forbidden in [
         "private-answer",
         "private-body",
+        "chat_id",
         "test-token",
         "discord-test-bot-token",
         "http://",
@@ -15904,11 +15905,12 @@ async fn discord_partial_delivery_logs_a_dropped_request_without_its_url() {
 #[tokio::test]
 async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
     let calls = AtomicUsize::new(0);
-    let http = spawn_http_mock(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
+    let http = spawn_http_mock(move |_, body| match calls.fetch_add(1, Ordering::SeqCst) {
         0 => json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}}),
         1 => json!({"ok":false,"parameters":{"retry_after":0}}),
         _ => {
-            json!({"ok":false,"error_code":429,"description":"private-body https://example.invalid 12345:test-token"})
+            json!({"ok":false,"error_code":429,
+                "description":format!("chat flooded 12345:test-token https://example.invalid/private-body {body}")})
         }
     });
     let event = partial_reply_event(
@@ -15923,6 +15925,82 @@ async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
     assert_eq!(http.calls().len(), 3);
     assert_eq!(event.field("cause"), Some("service"));
     assert_eq!(event.field("service_code"), Some("429"));
+    assert!(
+        event
+            .field("reason")
+            .unwrap()
+            .starts_with("chat flooded [REDACTED]")
+    );
+}
+
+#[tokio::test]
+async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media() {
+    let http = spawn_http_mock(|path, _| {
+        let echo = if path.contains("sendPhoto") {
+            "private-answer"
+        } else {
+            "private-answer{}"
+        };
+        json!({"ok":false,"error_code":400,
+            "description":format!("Bad Request: message thread not found 12345:test-token {echo} {}", "é".repeat(300))})
+    });
+    let driver = telegram(&http.base).driver();
+    let target = ReplyTarget::Telegram {
+        chat_id: -1001,
+        reply_to: None,
+        message_thread_id: None,
+    };
+    for reply in [
+        OutboundReply::text("private-answer{}"),
+        OutboundReply::with_images("private-answer", generated_images(1)),
+    ] {
+        let (capture, _guard) = capture_spans();
+        driver.reply(&target, reply).await.expect_err("refused");
+        let events =
+            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("service_code"), Some("400"));
+        let reason = events[0].field("reason").unwrap();
+        assert!(reason.starts_with("Bad Request: message thread not found"));
+        assert!(reason.chars().count() <= 256);
+        let log = capture.events_text();
+        assert!(!log.contains("test-token"));
+        assert!(!log.contains("private-answer"));
+    }
+    assert_eq!(http.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn telegram_logs_the_refusal_of_a_partial_notice_outside_a_session() {
+    let calls = AtomicUsize::new(0);
+    let http = spawn_http_mock(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}})
+        } else {
+            json!({"ok":false,"error_code":400,"description":"Bad Request: message thread not found"})
+        }
+    });
+    let mut notice = message("hello");
+    notice.reply = ReplyTarget::Telegram {
+        chat_id: -1001,
+        reply_to: None,
+        message_thread_id: None,
+    };
+    let (capture, _guard) = capture_spans();
+    crate::session::answer_outside_session(
+        &telegram(&http.base).driver(),
+        &notice,
+        &"x".repeat(4100),
+    )
+    .await;
+    assert_eq!(http.calls().len(), 2);
+    let events = capture.events_where("dekopon_gatewayd", &[("category", "partial-delivery")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("service_code"), Some("400"));
+    assert_eq!(
+        events[0].field("reason"),
+        Some("Bad Request: message thread not found")
+    );
 }
 
 #[test]
@@ -16309,6 +16387,8 @@ async fn telegram_reports_partial_delivery_when_long_image_text_fails_after_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo() {
+    use crate::progress::Delivery;
+
     let photos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let http = spawn_http_mock(move |path, _body| {
         let photo = photos.fetch_add(
@@ -16324,7 +16404,8 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
             json!({"ok": false, "error_code": 400, "description": "photo rejected"})
         }
     });
-    let error = telegram(&http.base)
+    let (capture, _guard) = capture_spans();
+    let result = telegram(&http.base)
         .driver()
         .reply(
             &ReplyTarget::Telegram {
@@ -16334,13 +16415,17 @@ async fn telegram_names_the_unsent_photos_when_one_fails_after_an_earlier_photo(
             },
             OutboundReply::with_images("three kittens", generated_images(3)),
         )
-        .await
-        .expect_err("the second photo fails after the first was delivered");
-    assert!(
-        matches!(&error, TransportError::PartialDelivery { failed_attachments, source }
-            if failed_attachments == &[1, 2] && matches!(**source, TransportError::ReplyRefused { service_code: Some(400), .. })),
-        "{error:?}"
+        .await;
+    assert_eq!(
+        Delivery::of(result),
+        Delivery::Partial {
+            failed_attachments: vec![1, 2]
+        }
     );
+    let events = capture.events_where("dekopon_gatewayd", &[("category", "partial-delivery")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("service_code"), Some("400"));
+    assert_eq!(events[0].field("reason"), Some("photo rejected"));
     assert_eq!(
         http.calls().len(),
         2,
