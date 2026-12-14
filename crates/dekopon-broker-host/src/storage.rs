@@ -195,6 +195,7 @@ impl StorageState {
             && terminal(error)
             && let Self::Active { violation, .. } = self
         {
+            error.trace_io_failure();
             *violation = Some(StorageRejection::Class(error.class()));
         }
         result
@@ -219,7 +220,7 @@ impl StorageState {
                 reason = "an offload join failure distinguishes only a panic from runtime \
                           cancellation, and the panic hook has already printed the panic"
             )]
-            let finished = offload(move || (*session).finish(publish))
+            let finished = offload_storage(move || (*session).finish(publish))
                 .await
                 .map_err(|_| StorageHostError::Io)??;
             *evidence = Some(finished.clone());
@@ -380,11 +381,18 @@ fn ws_stat(stat: dekopon_storage_host::EntryStat) -> ws::EntryStat {
     }
 }
 
+pub(super) fn offload_storage<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> dekopon_core::Offload<T> {
+    let trace = dekopon_core::OffloadTrace::capture(Some(tracing::Span::current()));
+    offload(move || trace.in_scope(work))
+}
+
 async fn blocking<T: Send + 'static>(
     path: &str,
     work: impl FnOnce() -> Result<T, WorkspaceError> + Send + 'static,
 ) -> Result<T, WorkspaceError> {
-    offload(work)
+    offload_storage(work)
         .await
         .unwrap_or_else(|_| Err(WorkspaceError::at(path, dekopon_storage_host::Failure::Io)))
 }
@@ -463,7 +471,7 @@ impl StoreState {
                 return Ok(Err(error));
             }
         };
-        let joined = offload(move || {
+        let joined = offload_storage(move || {
             let result = work(&mut staged, allowed);
             (staged, result)
         })
@@ -1083,6 +1091,43 @@ mod tests {
             ContinuityPolicy::Relaxed,
             b"probe-authority".to_vec(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_terminal_storage_call_logs_the_disk_error_before_classification() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = StorageHost::open(root.join("root"), StorageLimits::default()).unwrap();
+        let transaction = host
+            .begin(host.grant(request("io-failure")).unwrap())
+            .unwrap();
+        let mut state = StorageState::active(transaction);
+        let capture = dekopon_test_support::CaptureLayer::new();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
+        let path = root.join("private-name");
+        let result = state
+            .call(move |_| {
+                std::fs::File::open(&path)
+                    .map_err(|source| StorageHostError::RootIo { path, source })
+            })
+            .await;
+        assert!(matches!(result, Err(StorageHostError::RootIo { .. })));
+        assert_eq!(
+            state.violation(),
+            Some(crate::StorageRejection::Class(
+                dekopon_storage_host::StorageFailureClass::Io
+            ))
+        );
+        let events = capture.events_where("dekopon_storage_host", &[("error.kind", "NotFound")]);
+        assert_eq!(events.len(), 1);
+        assert!(!capture.text().contains("private-name"));
+        state.finish(false).await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

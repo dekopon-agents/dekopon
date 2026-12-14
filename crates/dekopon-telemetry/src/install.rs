@@ -18,6 +18,7 @@ use opentelemetry_sdk::{logs::SdkLoggerProvider, trace::SdkTracerProvider};
 use thiserror::Error;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry,
+    filter::{FilterExt as _, filter_fn},
     fmt::{self, writer::BoxMakeWriter},
     layer::SubscriberExt as _,
     util::{SubscriberInitExt as _, TryInitError},
@@ -82,7 +83,7 @@ impl ConsoleFilter {
 }
 
 impl ConsoleFormat {
-    fn layer(
+    pub fn layer(
         self,
         filter: &ConsoleFilter,
         writer: BoxMakeWriter,
@@ -100,7 +101,10 @@ impl ConsoleFormat {
                         .with_current_span(true),
                 ))
                 .with_writer(writer)
-                .with_filter(filter)
+                // Provider input belongs on the trace, not on every nested console event.
+                .with_filter(filter.and(filter_fn(|metadata| {
+                    !metadata.is_span() || metadata.name() != "provider.invoke"
+                })))
                 .boxed(),
             Self::Text {
                 ansi,

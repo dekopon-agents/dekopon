@@ -26,6 +26,7 @@ dekopon-core = { workspace = true, features = ["native", "tokio-task"] }
 dekopon-telemetry.workspace = true
 bytes.workspace = true
 http-body.workspace = true
+hyper.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 flate2.workspace = true

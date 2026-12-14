@@ -1115,6 +1115,54 @@ async fn every_listed_reauthorization_code_seals() {
 }
 
 #[tokio::test]
+async fn a_refused_refresh_logs_status_and_only_known_error_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.json");
+    expired(&path);
+    let api = TokenApi::serving(|n| {
+        let (status, code) = match n {
+            1 => ("429 Too Many Requests", "too_many_requests"),
+            2 => ("401 Unauthorized", "invalid_client"),
+            _ => ("400 Bad Request", NEW_ACCESS),
+        };
+        (
+            status,
+            json!({"error":code, "access_token":NEW_ACCESS,
+            "error_description":"private-description", "refresh_token":OLD_REFRESH})
+            .to_string(),
+        )
+    });
+    let resolver = resolver(&path, &api.endpoint, &["one"]);
+    let capture = CaptureLayer::new();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::INFO)
+            .with(capture.clone()),
+    );
+    for (status, code) in [
+        ("429", Some("too_many_requests")),
+        ("401", Some("invalid_client")),
+        ("400", None),
+    ] {
+        assert_eq!(
+            resolver.resolve(&drn("one")).await.unwrap_err().category,
+            "rejected"
+        );
+        let events = capture.events_where("credential", &[("http.response.status_code", status)]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("error.code"), code);
+    }
+    for private in [
+        NEW_ACCESS,
+        OLD_REFRESH,
+        "private-description",
+        api.endpoint.as_str(),
+    ] {
+        assert!(!capture.text().contains(private));
+    }
+}
+
+#[tokio::test]
 async fn transient_oauth_failures_do_not_seal_and_can_retry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.json");

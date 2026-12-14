@@ -2235,7 +2235,7 @@ impl BrokerProviderRegistry {
                     .storage_host()
                     .ok_or(BrokerHostError::StorageDisabled)?;
                 Some(
-                    offload(move || {
+                    storage::offload_storage(move || {
                         if grant.interface() == StorageInterface::Workspace {
                             host.begin_workspace(grant)
                                 .map(|session| storage::Transaction::Workspace(Box::new(session)))

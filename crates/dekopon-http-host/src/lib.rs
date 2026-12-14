@@ -187,6 +187,7 @@ pub struct HttpError {
     pub code: ErrorCode,
     pub message: String,
     pub byte_limit: Option<ByteLimitExceeded>,
+    transport_cause: Option<String>,
 }
 
 impl fmt::Display for HttpError {
@@ -1236,7 +1237,6 @@ impl BufferedHttpClient {
             "secret.jti" = tracing::field::Empty,
             outcome = tracing::field::Empty,
         );
-        span.record("url.full", request.uri.as_str());
 
         let evidence_index = self.evidence.len();
         self.attempted = true;
@@ -1259,9 +1259,10 @@ impl BufferedHttpClient {
         let byte_limit = failure.and_then(|error| error.byte_limit);
         span.in_scope(|| {
             let evidence = self.evidence.get(evidence_index);
+            let address = evidence.filter(|_| result.is_ok()).map(|call| call.authority.as_str());
             if let Some(evidence) = evidence {
                 span.record("http.request.method", evidence.method.as_str());
-                span.record("server.address", evidence.authority.as_str());
+                span.record("server.address", address);
                 span.record(
                     "dekopon.http.request.accounted_bytes",
                     evidence.request_bytes,
@@ -1291,13 +1292,14 @@ impl BufferedHttpClient {
                 {
                     audit.event = "accounting.http.request",
                     "http.request.method" = evidence.map(|evidence| evidence.method.as_str()),
-                    "server.address" = evidence.map(|evidence| evidence.authority.as_str()),
+                    "server.address" = address,
                     "http.response.status_code" = evidence.and_then(|evidence| evidence.status),
                     "dekopon.http.request.accounted_bytes" =
                         evidence.map(|evidence| evidence.request_bytes),
                     "dekopon.http.response.accounted_bytes" =
                         evidence.map(|evidence| evidence.response_bytes),
                     "error.code" = failure.map(|error| tracing::field::debug(error.code)),
+                    "error.cause" = failure.and_then(|error| error.transport_cause.as_deref()),
                     "error.message" = failure.map(|error| error.message.as_str()),
                     "dekopon.http.byte_limit.key" = byte_limit.map(|exceeded| exceeded.key.as_str()),
                     "dekopon.http.byte_limit.bytes" = byte_limit.map(|exceeded| exceeded.limit),
@@ -1348,7 +1350,6 @@ impl BufferedHttpClient {
         if let Some(transport) = &self.test_transport {
             transport.guest(guest);
         }
-        tracing::Span::current().record("url.full", prepared.url.as_str());
         // Credential injection happens strictly after every guest-facing check, and its binding is
         // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
         // rather than sent unauthenticated.
@@ -1475,13 +1476,6 @@ impl BufferedHttpClient {
         let response = self
             .execute(prepared, &grant, evidence_index, metadata)
             .await?;
-        if self
-            .credential
-            .as_ref()
-            .is_some_and(|credential| credential.echoes_credential(&response))
-        {
-            return Err(stream::echoed());
-        }
         match metadata {
             ResponseMetadata::Ordinary => {
                 self.evidence[evidence_index].usage = self.usage_format.and_then(|format| {
@@ -1869,7 +1863,7 @@ impl BufferedHttpClient {
                 )
                 .await
                 .map_err(|_| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-                .map_err(|error| map_reqwest_error(&error))?
+                .map_err(map_reqwest_error)?
             }
         };
 
@@ -1932,11 +1926,22 @@ impl BufferedHttpClient {
             redactor.finish(&mut body, maximum)?;
         }
 
-        Ok(Response {
+        let response = Response {
             status,
             headers,
             body,
-        })
+        };
+        if self
+            .credential
+            .as_ref()
+            .is_some_and(|credential| credential.echoes_credential(&response))
+        {
+            return Err(stream::echoed());
+        }
+        if let ResponseMetadata::Ordinary = metadata {
+            decoded.record_url();
+        }
+        Ok(response)
     }
 
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
@@ -2000,7 +2005,7 @@ impl BufferedHttpClient {
                 builder = builder.add_root_certificate(cert);
             }
         }
-        let client = builder.build().map_err(|error| map_reqwest_error(&error))?;
+        let client = builder.build().map_err(map_reqwest_error)?;
         self.pinned_client = Some(PinnedClient {
             host: host.to_owned(),
             addresses: addresses.to_vec(),
@@ -2395,14 +2400,14 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
 }
 
-fn map_reqwest_error(error: &reqwest::Error) -> HttpError {
+fn map_reqwest_error(error: reqwest::Error) -> HttpError {
     if error.is_builder() {
         return http_error(ErrorCode::Internal, "native HTTP client setup failed");
     }
     let code = if error.is_timeout() {
         ErrorCode::Timeout
     } else if error.is_connect() {
-        if error_chain_contains(error, &["tls", "certificate", "cert "]) {
+        if error_chain_contains(&error, &["tls", "certificate", "cert "]) {
             ErrorCode::Tls
         } else {
             ErrorCode::Connect
@@ -2410,7 +2415,25 @@ fn map_reqwest_error(error: &reqwest::Error) -> HttpError {
     } else {
         ErrorCode::Protocol
     };
-    http_error(code, "HTTP transport failed")
+    let mut failure = http_error(code, "HTTP transport failed");
+    failure.transport_cause = Some(transport_cause(&error.without_url()));
+    failure
+}
+
+fn transport_cause(error: &reqwest::Error) -> String {
+    // Connector and TLS error strings can include the destination even after without_url().
+    let mut source = error.source();
+    let mut protocol = None;
+    while let Some(current) = source {
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            return io.kind().to_string();
+        }
+        if let Some(http) = current.downcast_ref::<hyper::Error>() {
+            protocol = Some(http);
+        }
+        source = current.source();
+    }
+    protocol.map_or_else(|| error.to_string(), ToString::to_string)
 }
 
 fn error_chain_contains(error: &reqwest::Error, fragments: &[&str]) -> bool {
@@ -2430,6 +2453,7 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         code,
         message: bounded_message(message.as_ref()),
         byte_limit: None,
+        transport_cause: None,
     }
 }
 
@@ -2442,6 +2466,7 @@ pub(crate) fn byte_limit_error(
     HttpError {
         code: key.code(),
         message: bounded_message(message),
+        transport_cause: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
@@ -3115,7 +3140,7 @@ mod tests {
             .build()
             .expect_err("the builder rejects a non-absolute URL");
         assert!(error.is_builder());
-        assert_eq!(map_reqwest_error(&error).code, ErrorCode::Internal);
+        assert_eq!(map_reqwest_error(error).code, ErrorCode::Internal);
     }
 
     #[tokio::test(flavor = "multi_thread")]

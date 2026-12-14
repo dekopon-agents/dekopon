@@ -1569,6 +1569,7 @@ dependencies = [
  "h2",
  "http",
  "http-body",
+ "hyper",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",

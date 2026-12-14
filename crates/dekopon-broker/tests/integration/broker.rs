@@ -15,7 +15,7 @@ use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
     Redacted, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
 };
-use dekopon_test_support::{LoopbackServer, provider_fixture};
+use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
 use serde_json::json;
 
 use super::{audit_capture, audit_records};
@@ -1438,6 +1438,47 @@ async fn a_request_template_pins_the_attested_conversation_and_needs_a_chat_scop
     assert!(!records.contains("C0123ABC"), "{records}");
 }
 
+fn capture_http_console(
+    log: &tempfile::NamedTempFile,
+) -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
+    use dekopon_telemetry::{ConsoleFilter, ConsoleFormat};
+    use tracing_subscriber::{fmt::writer::BoxMakeWriter, layer::SubscriberExt as _};
+
+    let console = ConsoleFormat::Json.layer(
+        &ConsoleFilter::Directive("info".to_owned()),
+        BoxMakeWriter::new(log.reopen().unwrap()),
+    );
+    let audit = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(console)
+            .with(audit.clone()),
+    );
+    (audit, guard)
+}
+
+fn assert_private_uri_absent(log: &str) {
+    assert!(!log.contains("query-secret"));
+    assert!(!log.contains("private-path"));
+}
+
+fn assert_failed_http_console(audit: &CaptureLayer, log: &tempfile::NamedTempFile) {
+    assert!(
+        audit
+            .spans_text()
+            .contains("private-path?token=query-secret")
+    );
+    let console = std::fs::read_to_string(log.path()).unwrap();
+    let accounting = console
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["audit.event"] == "accounting.http.request")
+        .expect("HTTP accounting reaches the console");
+    assert_eq!(accounting["level"], "INFO");
+    assert!(accounting["error.cause"].is_string());
+    assert_private_uri_absent(&console);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails() {
     dekopon_broker_host::enable_test_component_memoization();
@@ -1464,7 +1505,8 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
             .as_mut()
             .expect("HTTP constraints")
             .allowed_methods = vec!["DELETE".to_owned()];
-        let (audit, _guard) = audit_capture();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let (audit, _guard) = capture_http_console(&log);
         let broker = TestBroker::new(
             "broker-external-writes",
             registry,
@@ -1582,13 +1624,13 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
             assert_eq!(http_calls[0]["method"], "DELETE");
             assert_eq!(http_calls[0]["authority"], authority);
             assert_eq!(http_calls[0].get("status"), None);
+            assert_failed_http_console(&audit, &log);
         }
         let serialized = format!("{records:?}");
         assert!(serialized.contains(&authority));
         assert!(serialized.contains(&format!("{:?}", EffectKind::ExternalWrite)));
         assert!(serialized.contains("DELETE"));
-        assert!(!serialized.contains("private-path"));
-        assert!(!serialized.contains("query-secret"));
+        assert_private_uri_absent(&serialized);
     }
 }
 

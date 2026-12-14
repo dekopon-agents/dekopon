@@ -1123,7 +1123,21 @@ impl fmt::Display for SiteSuffix<'_> {
     }
 }
 
+fn trace_io_failure(source: &std::io::Error) {
+    tracing::info!(
+        error.kind = ?source.kind(),
+        error.errno = source.raw_os_error(),
+        "storage.io.failed"
+    );
+}
+
 impl StorageHostError {
+    pub fn trace_io_failure(&self) {
+        if let Self::RootIo { source, .. } | Self::Entropy { source } = self {
+            trace_io_failure(source);
+        }
+    }
+
     #[must_use]
     pub const fn corrupt(scope: &'static str) -> Self {
         Self::Corrupt { scope, site: None }

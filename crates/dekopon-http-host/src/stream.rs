@@ -461,7 +461,7 @@ impl BufferedHttpClient {
         self.asset_spool_failed = false;
         let span = tracing::info_span!(
             "http.request",
-            "url.full" = request.uri,
+            "url.full" = tracing::field::Empty,
             "http.request.method" = tracing::field::Empty,
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,
@@ -502,14 +502,17 @@ impl BufferedHttpClient {
 
     fn select(
         &mut self,
-        result: Result<StreamedResponse, HttpError>,
+        result: Result<(StreamedResponse, ResponseBody), HttpError>,
         spool: Option<AssetIoError>,
     ) -> Result<StreamedResponse, HttpError> {
         let spool = spool.map(|failure| self.asset_error(failure));
         match (result, spool) {
             (Err(error), _) if super::PolicyViolation::from_error(&error).is_some() => Err(error),
             (_, Some(spool)) => Err(spool),
-            (result, None) => result,
+            (result, None) => result.map(|(response, body)| {
+                body.record_url();
+                response
+            }),
         }
     }
 
@@ -519,7 +522,7 @@ impl BufferedHttpClient {
         body: StreamBody,
         lengths: RequestLengths,
         directory: &AssetDirectory,
-    ) -> Result<StreamedResponse, HttpError> {
+    ) -> Result<(StreamedResponse, ResponseBody), HttpError> {
         let (prepared, grant, index) = self.authorize_request(head, Some(lengths)).await?;
         let mut spool = directory
             .allocate()
@@ -538,7 +541,7 @@ impl BufferedHttpClient {
         )
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-        .map_err(|error| map_reqwest_error(&error))?;
+        .map_err(map_reqwest_error)?;
         let Head {
             status,
             headers,
@@ -583,16 +586,17 @@ impl BufferedHttpClient {
             }
         }
         self.evidence[index].status = Some(status);
-        let (body, usage) = spool
+        let (file, usage) = spool
             .finish_with_usage(self.usage_format)
             .await
             .map_err(|error| self.asset_error(error))?;
         self.evidence[index].usage = usage;
-        Ok(StreamedResponse {
+        let response = StreamedResponse {
             status,
             headers,
-            body,
-        })
+            body: file,
+        };
+        Ok((response, body))
     }
 }
 
@@ -666,6 +670,10 @@ pub(crate) struct ResponseBody {
 }
 
 impl ResponseBody {
+    pub(super) fn record_url(&self) {
+        tracing::Span::current().record("url.full", self.response.url().as_str());
+    }
+
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, HttpError> {
         let Some(decoder) = &mut self.decoder else {
             return next_chunk(&mut self.response, self.deadline).await;
@@ -720,7 +728,7 @@ async fn next_chunk(
     timeout_at(deadline, response.chunk())
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "response body timed out"))?
-        .map_err(|error| map_reqwest_error(&error))
+        .map_err(map_reqwest_error)
 }
 
 impl BufferedHttpClient {
@@ -1495,6 +1503,59 @@ mod tests {
             assert!(!client.asset_over_budget());
             assert_eq!(client.policy_violation(), None);
         });
+    }
+
+    #[tokio::test]
+    async fn a_late_upload_read_failure_keeps_the_response_url_out_of_the_log() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
+        let server = LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let mut client = client(server.authority(), 1024, None);
+        client.grant.as_mut().unwrap().max_request_bytes = 1024;
+        let root = tempfile::tempdir().unwrap();
+        let directory = AssetDirectory::new(root.path().to_owned(), 1024);
+        let span = tracing::info_span!("http.request", "url.full" = tracing::field::Empty);
+        let (body, lengths) = StreamBody::new(vec![]).unwrap();
+        let upload = Arc::clone(&body.upload);
+        let reading = upload.start().unwrap();
+        let head = Request {
+            method: "POST".to_owned(),
+            uri: format!("{}/private-path?key=private-value", server.url()),
+            headers: vec![],
+            body: vec![],
+        };
+        let response = client
+            .exchange(head, body, lengths, &directory)
+            .instrument(span.clone())
+            .await
+            .expect("the response completes while the upload read is pending");
+        server.join();
+        assert_eq!(client.evidence[0].status, Some(200));
+        let file = tempfile::tempfile().unwrap();
+        let error = reading
+            .finish(read_decoded(&file, Representation::Identity, 0, 1))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AssetIoError::Io {
+                kind: io::ErrorKind::UnexpectedEof
+            }
+        ));
+        let spool = upload.close().await;
+        let result = span.in_scope(|| client.select(Ok(response), spool));
+        client.record_request(&span, 0, &result);
+        assert_eq!(result.err().unwrap().code, ErrorCode::Internal);
+        let log = capture.text();
+        assert!(log.contains("http.spool.failed"));
+        assert!(log.contains("accounting.http.request"));
+        assert!(!log.contains("private-value"));
+        assert!(!log.contains("private-path"));
     }
 
     #[tokio::test]

@@ -62,7 +62,11 @@ impl WorkspaceError {
     }
 
     fn io(path: &WsPath, error: &io::Error) -> Self {
-        Self::new(path, failure_of(error))
+        let failure = failure_of(error);
+        if failure == Failure::Io {
+            crate::trace_io_failure(error);
+        }
+        Self::new(path, failure)
     }
 }
 
@@ -1350,6 +1354,29 @@ mod tests {
             },
         );
         workspace.pool(&identity).unwrap()
+    }
+
+    #[test]
+    fn a_workspace_read_failure_logs_errno_without_the_path() {
+        use tracing_subscriber::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = WorkspaceFile {
+            path: WsPath::parse("/private-name").unwrap(),
+            file: File::create(dir.path().join("write-only")).unwrap(),
+        };
+        let capture = dekopon_test_support::CaptureLayer::new();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
+        assert_eq!(file.read_at(0, 1).unwrap_err().failure, Failure::Io);
+        let events = capture.events_where("dekopon_storage_host", &[]);
+        assert_eq!(events.len(), 1);
+        let errno = rustix::io::Errno::BADF.raw_os_error().to_string();
+        assert_eq!(events[0].field("error.errno"), Some(errno.as_str()));
+        assert!(!capture.text().contains("private-name"));
     }
 
     fn refused(error: WorkspaceError) -> QuotaRefusal {
