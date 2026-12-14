@@ -11,7 +11,7 @@ use dekopon_shell::{
     CapabilityCallResult, CapabilityInvoker, Interpreter, JobControl, JobRefusal, JobSeed,
     ScriptOutcome,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 struct Counting;
 
@@ -124,8 +124,13 @@ impl CapabilityInvoker for Invoker {
     }
 }
 
-fn measured(script: &str, measure: impl FnOnce() -> usize) -> (ScriptOutcome, usize) {
-    let _serial = SERIAL.lock();
+type Alone = MutexGuard<'static, ()>;
+
+fn measured(
+    _alone: &Alone,
+    script: &str,
+    measure: impl FnOnce() -> usize,
+) -> (ScriptOutcome, usize) {
     let threads = shell_threads();
     let interpreter = Interpreter::new(
         Limits {
@@ -142,15 +147,15 @@ fn measured(script: &str, measure: impl FnOnce() -> usize) -> (ScriptOutcome, us
     (outcome, measure())
 }
 
-fn peak_growth(script: &str) -> (ScriptOutcome, usize) {
-    measured(script, || {
+fn peak_growth(alone: &Alone, script: &str) -> (ScriptOutcome, usize) {
+    measured(alone, script, || {
         PEAK.load(Ordering::Relaxed)
             .saturating_sub(MARK.load(Ordering::Relaxed))
     })
 }
 
-fn allocated_since_mark(script: &str) -> (ScriptOutcome, usize) {
-    measured(script, || {
+fn allocated_since_mark(alone: &Alone, script: &str) -> (ScriptOutcome, usize) {
+    measured(alone, script, || {
         ALLOCATED
             .load(Ordering::Relaxed)
             .saturating_sub(ALLOCATED_MARK.load(Ordering::Relaxed))
@@ -159,7 +164,9 @@ fn allocated_since_mark(script: &str) -> (ScriptOutcome, usize) {
 
 #[test]
 fn a_quadratic_pattern_replacement_is_refused_before_its_result_is_built() {
+    let alone = SERIAL.lock();
     let (outcome, growth) = peak_growth(
+        &alone,
         "s=x; i=0; while [ \"$i\" -lt 14 ]; do s=\"$s$s\"; i=$((i+1)); done; t=${s//x/$s}; echo reached",
     );
     assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
@@ -170,10 +177,14 @@ fn a_quadratic_pattern_replacement_is_refused_before_its_result_is_built() {
 
 #[test]
 fn a_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
+    let alone = SERIAL.lock();
     let references = "$s".repeat(64);
-    let (outcome, growth) = peak_growth(&format!(
-        "s=x; i=0; while [ \"$i\" -lt 18 ]; do s=\"$s$s\"; i=$((i+1)); done; echo built; y=\"{references}\"; echo reached"
-    ));
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!(
+            "s=x; i=0; while [ \"$i\" -lt 18 ]; do s=\"$s$s\"; i=$((i+1)); done; echo built; y=\"{references}\"; echo reached"
+        ),
+    );
     assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert!(outcome.output.contains("built"), "{outcome:?}");
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
@@ -187,11 +198,12 @@ fn doubled(times: u32) -> String {
 
 #[test]
 fn a_default_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
+    let alone = SERIAL.lock();
     let references = "$s".repeat(64);
-    let (outcome, growth) = peak_growth(&format!(
-        "{}; y=${{unset:-{references}}}; echo reached",
-        doubled(18)
-    ));
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!("{}; y=${{unset:-{references}}}; echo reached", doubled(18)),
+    );
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
     assert!(!outcome.output.contains("reached"), "{outcome:?}");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
@@ -199,11 +211,15 @@ fn a_default_word_of_repeated_references_is_refused_before_it_outgrows_the_budge
 
 #[test]
 fn a_local_word_of_repeated_references_is_refused_before_it_outgrows_the_budget() {
+    let alone = SERIAL.lock();
     let references = "$s".repeat(64);
-    let (outcome, growth) = peak_growth(&format!(
-        "{}; f() {{ local y={references}; }}; f; echo reached",
-        doubled(18)
-    ));
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!(
+            "{}; f() {{ local y={references}; }}; f; echo reached",
+            doubled(18)
+        ),
+    );
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
     assert!(!outcome.output.contains("reached"), "{outcome:?}");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
@@ -211,8 +227,10 @@ fn a_local_word_of_repeated_references_is_refused_before_it_outgrows_the_budget(
 
 #[test]
 fn nested_alternate_expansions_do_not_hold_a_copy_of_the_source_per_level() {
+    let alone = SERIAL.lock();
     let nested = format!("{}x{}", "${s:+".repeat(20), "}".repeat(20));
-    let (outcome, growth) = peak_growth(&format!("{}; y={nested}; echo \"$y\"", doubled(18)));
+    let (outcome, growth) =
+        peak_growth(&alone, &format!("{}; y={nested}; echo \"$y\"", doubled(18)));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "x");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
@@ -220,25 +238,32 @@ fn nested_alternate_expansions_do_not_hold_a_copy_of_the_source_per_level() {
 
 #[test]
 fn quoting_an_array_renders_into_one_buffer() {
-    let (outcome, growth) = peak_growth(&format!(
-        "{}; a=$(printf '[{}]' {}); mark; y=\"$a\"; echo reached",
-        doubled(15),
-        ["\"%s\""; 8].join(","),
-        "\"$s\" ".repeat(8),
-    ));
+    let alone = SERIAL.lock();
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!(
+            "{}; a=$(printf '[{}]' {}); mark; y=\"$a\"; echo reached",
+            doubled(15),
+            ["\"%s\""; 8].join(","),
+            "\"$s\" ".repeat(8),
+        ),
+    );
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert!(growth < 3 * 256 * 1024, "peak heap growth {growth} bytes");
 }
 
 #[test]
 fn stripped_values_keep_no_capacity_of_their_source() {
+    let alone = SERIAL.lock();
     for operator in ["#", "%"] {
         let assignments = (0..64)
             .map(|index| format!("y{index}=${{s{operator}$s}}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let (outcome, growth) =
-            peak_growth(&format!("{}; {assignments}; echo reached", doubled(18)));
+        let (outcome, growth) = peak_growth(
+            &alone,
+            &format!("{}; {assignments}; echo reached", doubled(18)),
+        );
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
         assert!(
             growth < PEAK_BOUND,
@@ -249,15 +274,20 @@ fn stripped_values_keep_no_capacity_of_their_source() {
 
 #[test]
 fn nested_strip_patterns_charge_the_source_they_hold() {
+    let alone = SERIAL.lock();
     let nested = format!("{}x{}", "${s#".repeat(20), "}".repeat(20));
-    let (outcome, growth) = peak_growth(&format!("{}; y={nested}; echo reached", doubled(18)));
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!("{}; y={nested}; echo reached", doubled(18)),
+    );
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
 }
 
 #[test]
 fn an_append_loop_grows_in_place_until_the_value_limit() {
-    let (outcome, growth) = peak_growth("s=; while :; do s+=xxxxxxxxxxxxxxxx; done");
+    let alone = SERIAL.lock();
+    let (outcome, growth) = peak_growth(&alone, "s=; while :; do s+=xxxxxxxxxxxxxxxx; done");
     let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
     assert_eq!(
         (outcome.exit_code, outcome.output.as_str()),
@@ -269,10 +299,14 @@ fn an_append_loop_grows_in_place_until_the_value_limit() {
 
 #[test]
 fn a_prefix_append_charges_a_parameter_before_copying_it() {
-    let (outcome, growth) = peak_growth(&format!(
-        "{}; u=$s; v=$s; x=; mark; x+=$s :; echo reached",
-        doubled(18)
-    ));
+    let alone = SERIAL.lock();
+    let (outcome, growth) = peak_growth(
+        &alone,
+        &format!(
+            "{}; u=$s; v=$s; x=; mark; x+=$s :; echo reached",
+            doubled(18)
+        ),
+    );
     assert!(outcome.output.contains("bytes of values"), "{outcome:?}");
     assert!(!outcome.output.contains("reached"), "{outcome:?}");
     assert!(growth < 384 * 1024, "peak heap growth {growth} bytes");
@@ -280,16 +314,19 @@ fn a_prefix_append_charges_a_parameter_before_copying_it() {
 
 #[test]
 fn an_append_charges_its_word_once() {
+    let alone = SERIAL.lock();
     let literal = "x".repeat(640 * 1024);
-    let (outcome, _) = peak_growth(&format!("s=; s+={literal}; echo reached"));
+    let (outcome, _) = peak_growth(&alone, &format!("s=; s+={literal}; echo reached"));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "reached");
 }
 
 #[test]
 fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
+    let alone = SERIAL.lock();
     let nested = (0..20).fold(":".to_owned(), |inner, _| format!("s+=$({inner}) :"));
-    let (outcome, growth) = peak_growth(&format!("{}; {nested}; echo reached", doubled(18)));
+    let (outcome, growth) =
+        peak_growth(&alone, &format!("{}; {nested}; echo reached", doubled(18)));
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "reached");
     assert!(growth < PEAK_BOUND, "peak heap growth {growth} bytes");
@@ -297,8 +334,9 @@ fn nested_prefix_appends_hold_no_copy_while_their_word_runs() {
 
 #[test]
 fn an_amplifying_json_capture_is_refused_before_its_tree_is_built() {
+    let alone = SERIAL.lock();
     let text = format!("[{}0]", "0,".repeat(256 * 1024));
-    let (outcome, growth) = peak_growth(&format!("x=$(echo '{text}'); echo reached"));
+    let (outcome, growth) = peak_growth(&alone, &format!("x=$(echo '{text}'); echo reached"));
     let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
     assert_eq!(
         (outcome.exit_code, outcome.output.as_str()),
@@ -310,13 +348,16 @@ fn an_amplifying_json_capture_is_refused_before_its_tree_is_built() {
 
 #[test]
 fn reading_an_element_or_the_count_does_not_copy_the_array() {
+    let alone = SERIAL.lock();
     const ELEMENTS: usize = 20_000;
     let array = format!("[{}]", vec!["0"; ELEMENTS].join(","));
     let copy = ELEMENTS * size_of::<serde_json::Value>();
     for read in ["${x[0]}", "${#x[@]}", "${#x}"] {
         let reads = vec![format!("y={read}"); 1000].join(" ");
-        let (outcome, allocated) =
-            allocated_since_mark(&format!("x=$(echo '{array}'); mark; {reads}; echo reached"));
+        let (outcome, allocated) = allocated_since_mark(
+            &alone,
+            &format!("x=$(echo '{array}'); mark; {reads}; echo reached"),
+        );
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
         assert_eq!(outcome.output, "reached");
         assert!(
@@ -328,16 +369,18 @@ fn reading_an_element_or_the_count_does_not_copy_the_array() {
 
 #[test]
 fn a_background_job_charges_its_copy_of_the_locals_before_holding_it() {
+    let alone = SERIAL.lock();
     let local = "x".repeat(600 * 1024);
     for value in [local.clone(), format!("({local})")] {
-        assert_bounded_value_refusal(&format!(
-            "f() {{ local big; big={value}; true & }}; f; echo reached"
-        ));
+        assert_bounded_value_refusal(
+            &alone,
+            &format!("f() {{ local big; big={value}; true & }}; f; echo reached"),
+        );
     }
 }
 
-fn assert_bounded_value_refusal(script: &str) {
-    let (outcome, growth) = peak_growth(script);
+fn assert_bounded_value_refusal(alone: &Alone, script: &str) {
+    let (outcome, growth) = peak_growth(alone, script);
     assert_value_refusal(script, &outcome);
     assert!(
         growth < PEAK_BOUND,
@@ -356,31 +399,41 @@ fn assert_value_refusal(script: &str, outcome: &ScriptOutcome) {
 
 #[test]
 fn an_array_append_loop_grows_in_place_until_the_value_limit() {
+    let alone = SERIAL.lock();
     let element = "x".repeat(64);
-    assert_bounded_value_refusal(&format!("while :; do a+=({element}); done"));
-    assert_bounded_value_refusal(&format!("a=(); while :; do a[0]+={element}; done"));
-    assert_bounded_value_refusal(&format!("while :; do a[${{#a[@]}}]={element}; done"));
+    assert_bounded_value_refusal(&alone, &format!("while :; do a+=({element}); done"));
+    assert_bounded_value_refusal(&alone, &format!("a=(); while :; do a[0]+={element}; done"));
+    assert_bounded_value_refusal(
+        &alone,
+        &format!("while :; do a[${{#a[@]}}]={element}; done"),
+    );
 }
 
 #[test]
 fn an_empty_element_loop_reaches_the_value_limit_before_the_step_limit() {
+    let alone = SERIAL.lock();
     // With serde_json's preserve_order, the empty entries alone can exceed PEAK_BOUND.
     let script = "while :; do a+=(''); done";
-    let (outcome, _) = peak_growth(script);
+    let (outcome, _) = peak_growth(&alone, script);
     assert_value_refusal(script, &outcome);
 }
 
 #[test]
 fn a_write_far_past_the_end_charges_its_holes_before_allocating_them() {
-    assert_bounded_value_refusal("a[200000000]=x; echo reached");
+    let alone = SERIAL.lock();
+    assert_bounded_value_refusal(&alone, "a[200000000]=x; echo reached");
 }
 
 #[test]
 fn indexed_appends_allocate_linearly() {
+    let alone = SERIAL.lock();
     let appends = |count: usize| {
-        let (outcome, allocated) = allocated_since_mark(&format!(
-            "i=0; while [ $i -lt {count} ]; do a[${{#a[@]}}]=v; i=$((i+1)); done; echo \"${{#a[@]}}\""
-        ));
+        let (outcome, allocated) = allocated_since_mark(
+            &alone,
+            &format!(
+                "i=0; while [ $i -lt {count} ]; do a[${{#a[@]}}]=v; i=$((i+1)); done; echo \"${{#a[@]}}\""
+            ),
+        );
         assert_eq!(outcome.output, count.to_string(), "{outcome:?}");
         allocated
     };
