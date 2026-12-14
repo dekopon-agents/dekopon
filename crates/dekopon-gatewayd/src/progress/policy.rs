@@ -8,6 +8,7 @@ use std::{
 
 use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent, progress::FOLLOW_ACTIVITY_DELAY};
 use dekopon_model::ModelText;
+use futures_util::future::BoxFuture;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
@@ -233,6 +234,7 @@ impl ProgressPolicy {
         let Some(sender) = self.terminal.take() else {
             return Delivery::NotDelivered;
         };
+        self.seal();
         let (done, wait) = oneshot::channel();
         let delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
             wait.await.unwrap_or(Delivery::NotDelivered)
@@ -514,6 +516,12 @@ impl Pending {
     }
 }
 
+enum Reaction {
+    Idle,
+    Adding(BoxFuture<'static, Option<Result<(), &'static str>>>),
+    Finished(Result<(), &'static str>),
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the existing renderer independently tracks each native surface's attempted writes"
@@ -555,7 +563,7 @@ struct Live {
     status_attempted: bool,
     status_active: bool,
     status_text: StatusTextState,
-    reaction_attempted: bool,
+    reaction: Reaction,
     sent: Option<String>,
 }
 
@@ -614,7 +622,7 @@ impl Live {
             status_attempted: false,
             status_active: false,
             status_text: StatusTextState::Waiting,
-            reaction_attempted: false,
+            reaction: Reaction::Idle,
             sent: None,
         }
     }
@@ -745,10 +753,18 @@ impl Live {
         if !self.native() || !self.coordination.running() {
             return;
         }
-        let auto = self.settings.progress == ProgressSurface::Auto;
         if self.settings.working == WorkingReaction::On {
-            self.open_reaction().await;
+            let reaction = self.open_reaction();
+            let (outcome, ()) = tokio::join!(biased; reaction, self.open_status_and_typing());
+            self.observe_reaction(outcome);
+        } else {
+            self.open_status_and_typing().await;
+            self.fallback_reaction().await;
         }
+    }
+
+    async fn open_status_and_typing(&mut self) {
+        let auto = self.settings.progress == ProgressSurface::Auto;
         if !auto && self.settings.typing == IndicatorSurface::Auto {
             self.renew_typing().await;
         }
@@ -756,25 +772,54 @@ impl Live {
         if auto && self.settings.typing == IndicatorSurface::Auto && !self.status_active {
             self.renew_typing().await;
         }
+    }
+
+    async fn fallback_reaction(&mut self) {
+        match self.reaction {
+            Reaction::Idle => {}
+            Reaction::Adding(_) | Reaction::Finished(_) => return,
+        }
         if self.settings.working == WorkingReaction::Auto && !self.indicator_active {
-            self.open_reaction().await;
+            let outcome = self.open_reaction().await;
+            self.observe_reaction(outcome);
         }
     }
 
-    async fn open_reaction(&mut self) {
-        if self.settings.working == WorkingReaction::Off || self.reaction_attempted {
-            return;
-        }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
+    fn open_reaction(&self) -> impl Future<Output = Reaction> + use<> {
         let driver = Arc::clone(&self.driver);
-        if let Some(reaction) = driver.reaction() {
-            self.reaction_attempted = true;
-            let outcome = bounded(reaction.set(&target, true)).await;
-            self.indicator_active |= outcome.is_ok();
-            self.observe(outcome, "reaction");
+        let target = self.target.clone();
+        let coordination = Arc::clone(&self.coordination);
+        let cancellation = self.cancellation.clone();
+        async move {
+            let Some(target) = target else {
+                return Reaction::Idle;
+            };
+            let mut call = Box::pin(async move {
+                let reaction = driver.reaction()?;
+                Some(bounded(reaction.set(&target, true)).await)
+            });
+            let changed = coordination.changed.notified();
+            if !coordination.running() {
+                return Reaction::Idle;
+            }
+            tokio::select! {
+                biased;
+                outcome = &mut call => outcome.map_or(Reaction::Idle, Reaction::Finished),
+                () = changed => Reaction::Adding(call),
+                () = cancellation.cancelled() => Reaction::Adding(call),
+            }
         }
+    }
+
+    fn observe_reaction(&mut self, reaction: Reaction) {
+        match reaction {
+            Reaction::Finished(outcome) => {
+                self.indicator_active |= outcome.is_ok();
+                self.observe(outcome, "reaction");
+            }
+            Reaction::Idle | Reaction::Adding(_) => {}
+        }
+        self.reaction = reaction;
     }
 
     async fn on_text(&mut self) {
@@ -836,9 +881,7 @@ impl Live {
         self.observe(outcome, "typing");
         if !self.breakers.typing.allows() {
             self.indicator_active = self.status_active;
-            if self.settings.working == WorkingReaction::Auto && !self.indicator_active {
-                self.open_reaction().await;
-            }
+            self.fallback_reaction().await;
         }
         if self.breakers.typing.allows() {
             self.typing.arm(Instant::now(), typing.renew_every(), ());
@@ -1439,7 +1482,7 @@ impl Live {
     }
 
     async fn deliver_images(
-        &self,
+        &mut self,
         thread: &ReplyTarget,
         images: Vec<dekopon_agent::attachment::GeneratedImage>,
     ) -> Delivery {
@@ -1504,9 +1547,18 @@ impl Live {
             let outcome = bounded(status.set(&target, Status::Idle)).await;
             self.observe(outcome, "status");
         }
-        if self.reaction_attempted
-            && let Some(reaction) = driver.reaction()
-        {
+        match &mut self.reaction {
+            Reaction::Idle => return,
+            Reaction::Adding(call) => {
+                if let Some(outcome) = call.await {
+                    self.observe(outcome, "reaction");
+                } else {
+                    return;
+                }
+            }
+            Reaction::Finished(_) => {}
+        }
+        if let Some(reaction) = driver.reaction() {
             let outcome = bounded(reaction.set(&target, false)).await;
             self.observe(outcome, "reaction");
         }

@@ -3490,14 +3490,6 @@ fn resolve_liveness(
             reason,
         })
     };
-    if matches!(transport, TransportConfig::WhatsappCloudApi { .. })
-        && settings.working != WorkingReaction::Off
-    {
-        unsupported(
-            "reaction.working",
-            "WhatsApp cannot clear a working reaction",
-        );
-    }
     if settings.mode == LivenessMode::Native {
         if settings.status_text
             && !matches!(
@@ -5252,12 +5244,15 @@ routes:
     }
 
     #[test]
-    fn whatsapp_working_refuses_both_on_and_auto_even_when_typing_exists() {
-        for working in ["on", "auto"] {
-            let error = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).unwrap_err();
-            assert!(
-                matches!(error, ConfigError::Invalid { problems, .. } if problems.iter().any(|p| matches!(p, super::ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "reaction.working", .. })))
-            );
+    fn whatsapp_routes_can_add_a_working_reaction_or_use_it_as_a_fallback() {
+        use super::WorkingReaction;
+        use dekopon_broker_protocol::ConversationKind;
+
+        for (working, expected) in [("on", WorkingReaction::On), ("auto", WorkingReaction::Auto)] {
+            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ mode: native, reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
+            let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
+            assert_eq!(settings.working, expected);
+            assert_eq!(settings.seen, SeenReaction::Off);
         }
     }
 
