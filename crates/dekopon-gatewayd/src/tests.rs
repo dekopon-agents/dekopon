@@ -11383,23 +11383,18 @@ async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lacks_scope() {
-    use dekopon_test_support::Record;
-
     const FIRST: &str = "1700000000.000001";
     const SECOND: &str = "1700000000.000002";
     const LOOKUP: &str = "/api/conversations.info?channel=";
+    let mut addressed = channel_message("u9xyz", SECOND, None, "<@u0botbot> second question");
+    addressed["channel"] = json!("c0789abc");
+    addressed.as_object_mut().unwrap().remove("channel_type");
     let mut unaddressed = channel_message("u9xyz", "1700000000.000003", None, "just chatting");
     unaddressed["channel"] = json!("c0456def");
     unaddressed.as_object_mut().unwrap().remove("channel_type");
     let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "first",
-            app_mention("u9xyz", FIRST, None, "<@u0botbot> first question"),
-        ),
-        events_envelope(
-            "second",
-            app_mention("u9xyz", SECOND, None, "<@u0botbot> second question"),
-        ),
+        events_envelope("first", app_mention("u9xyz", FIRST, None, "first question")),
+        events_envelope("second", addressed),
         events_envelope("unaddressed", unaddressed),
         events_envelope(
             "dm",
@@ -11408,7 +11403,9 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
     ]);
     let handler = slack_handler(vec![socket.url.clone()]);
     let http = spawn_http_mock(move |path, body| {
-        if path.starts_with(LOOKUP) {
+        if path == "/api/conversations.info?channel=c0123abc" {
+            json!({"ok": false, "error": "missing_scope", "needed": "channels:read"})
+        } else if path.starts_with(LOOKUP) {
             json!({"ok": false, "error": "missing_scope"})
         } else {
             handler(path, body)
@@ -11459,21 +11456,60 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
         lookups(),
         [
             "/api/conversations.info?channel=c0123abc",
-            "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0789abc",
             "/api/conversations.info?channel=c0456def"
         ],
     );
+
+    assert_slack_lookup_drops(&capture, transport.name(), FIRST, SECOND);
+
+    let replies = http
+        .calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["channel"], "d0123abc");
+    assert_eq!(replies[0]["text"], "Direct answer.");
+}
+
+fn assert_slack_lookup_drops(
+    capture: &dekopon_test_support::CaptureLayer,
+    transport: &str,
+    first_ts: &str,
+    second_ts: &str,
+) {
+    use dekopon_test_support::Record;
 
     let unresolved = capture.events_where(
         "dekopon_gatewayd::transport::slack",
         &[("event", "gateway_conversation_unresolved")],
     );
-    assert_eq!(unresolved.len(), 3);
-    assert!(
-        unresolved
-            .iter()
-            .all(|entry| entry.field("cause") == Some("response"))
+    let [first, second, chatter] = unresolved.as_slice() else {
+        panic!("expected one drop per unresolved message: {unresolved:?}");
+    };
+    for (record, channel, ts) in [
+        (first, "c0123abc", first_ts),
+        (second, "c0789abc", second_ts),
+    ] {
+        assert!(matches!(record, Record::Event { level: "WARN", .. }));
+        assert_eq!(record.field("transport"), Some(transport));
+        assert_eq!(record.field("conversation.container"), Some(TEAM));
+        assert_eq!(record.field("conversation.id"), Some(channel));
+        assert_eq!(record.field("message.id"), Some(ts));
+        assert_eq!(record.field("cause"), Some("response"));
+        assert_eq!(record.field("slack.error"), Some("missing_scope"));
+    }
+    assert_eq!(first.field("slack.needed"), Some("channels:read"));
+    assert_eq!(first.field("hint"), None);
+    assert_eq!(second.field("slack.needed"), None);
+    assert_eq!(
+        second.field("hint"),
+        Some("For private channels, check the groups:read bot scope")
     );
+    assert!(matches!(chatter, Record::Event { level: "DEBUG", .. }));
+    assert_eq!(chatter.field("cause"), Some("response"));
     assert_eq!(
         capture
             .records()
@@ -11490,16 +11526,6 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
             .count(),
         3,
     );
-
-    let replies = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path == "/api/chat.postMessage")
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
-        .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0]["channel"], "d0123abc");
-    assert_eq!(replies[0]["text"], "Direct answer.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
