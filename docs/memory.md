@@ -1,8 +1,7 @@
 # Memory
 
-An agent remembers a conversation by replaying its transcript into the next prompt. Summaries are
-written before they are needed, and the replayed history changes as rarely as possible, so the
-provider's prompt cache keeps matching. The keys are in
+An agent remembers a conversation by replaying its transcript into the next prompt. The gateway
+keeps replayed history stable so the provider's prompt cache keeps matching. The keys are in
 [`config/memory.rs`](../crates/dekopon-gatewayd/src/config/memory.rs) and the route's `memory:`
 block in [`config.rs`](../crates/dekopon-gatewayd/src/config.rs).
 
@@ -17,9 +16,10 @@ notices about the room's own turns, never reasoning or undelivered text; it keep
 sent only when the message carries no forwarded text and no file list. Records are plaintext files
 under the gateway's UID, with no encryption at rest, evicted whole by age and per-agent size.
 
-A background engine then writes each record's summary parts through the route's model or
-`summaries.model`. Each part adds detail to those before it, so `summary-1` is a gist and the last
-part the fullest. No reply or turn waits on them, and a failed part stays failed, never faked.
+Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
+The gateway writes each record's summary parts through the route's model or `summaries.model`.
+Each part adds detail, from a gist (`summary-1`) to the fullest account. No reply or turn waits on
+them, and a failed part stays failed, never faked.
 Summary calls are metered but never admitted against the agent's token budget, which does not cap
 them.
 
