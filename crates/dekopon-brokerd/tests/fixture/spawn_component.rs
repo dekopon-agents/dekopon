@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use dekopon_capability::EffectKind;
 use serde_json::json;
 
 pub const SCRIPT: &str = "printf child";
@@ -13,6 +14,14 @@ pub fn component() -> tempfile::NamedTempFile {
 }
 
 pub fn component_for(script: &str) -> tempfile::NamedTempFile {
+    component_with_effects(script, EffectKind::ReadOnly, EffectKind::ExternalWrite)
+}
+
+pub fn component_with_effects(
+    script: &str,
+    upper: EffectKind,
+    write: EffectKind,
+) -> tempfile::NamedTempFile {
     let proposal = json!({
         "outcome": "proposed",
         "capability": "cli-probe.write",
@@ -27,13 +36,13 @@ pub fn component_for(script: &str) -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "cli-probe.upper",
             "description": "Runs a child script",
-            "effect": "read-only",
+            "effect": upper,
             "risk": "Low",
             "inputSchema": {"type": "object"}
         }, {
             "id": "cli-probe.write",
             "description": "Tests denial of a nested write",
-            "effect": "external-write",
+            "effect": write,
             "risk": "High",
             "inputSchema": {"type": "object"}
         }]
