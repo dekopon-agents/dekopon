@@ -131,6 +131,41 @@ pub(crate) enum Kind {
 pub(crate) struct Snapshot {
     pub file: Arc<File>,
     pub records: Vec<Head>,
+    pub(super) tail: Tail,
+}
+
+pub(super) enum Tail {
+    Clean,
+    Torn { at: u64, bytes: u64 },
+}
+
+impl Tail {
+    fn new(at: u64, end: u64) -> Self {
+        if at == end {
+            Self::Clean
+        } else {
+            Self::Torn {
+                at,
+                bytes: end - at,
+            }
+        }
+    }
+
+    pub(super) fn trim(&self, path: &std::path::Path) -> Result<u64, JournalError> {
+        match *self {
+            Self::Clean => Ok(0),
+            Self::Torn { at, bytes } => {
+                OpenOptions::new().write(true).open(path)?.set_len(at)?;
+                tracing::warn!(
+                    event = "gateway_journal_tail_truncated",
+                    reason = "incomplete-record",
+                    memory.discarded_bytes = bytes,
+                    "gateway.journal.tail.truncated"
+                );
+                Ok(bytes)
+            }
+        }
+    }
 }
 
 impl Snapshot {
@@ -657,10 +692,10 @@ impl Journal {
         }) {
             return Ok(false);
         }
-        OpenOptions::new()
-            .append(true)
-            .open(self.path(stem))?
-            .write_all(&bytes)?;
+        let path = self.path(stem);
+        snapshot.tail.trim(&path)?;
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        append_to(&mut file, |file| Ok(file.write_all(&bytes)?))?;
         Ok(true)
     }
 
@@ -1137,6 +1172,7 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
             if strict {
                 return Err(JournalError::Corrupt);
             }
+            offset = at;
             break;
         }
         if is_body {
@@ -1193,11 +1229,15 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
     if strict && body.is_some() {
         return Err(JournalError::Corrupt);
     }
-    Ok(Snapshot { file, records })
+    Ok(Snapshot {
+        file,
+        records,
+        tail: Tail::new(body.map_or(offset, |(at, _)| at), end),
+    })
 }
 
 pub(crate) fn scan_path(path: &std::path::Path) -> Result<Snapshot, JournalError> {
-    scan(File::open(path)?, true, None)
+    scan(File::open(path)?, false, None)
 }
 
 #[derive(Clone, Debug)]
@@ -1752,7 +1792,7 @@ impl Journal {
                 drop(marker_file);
                 let loaded = marked
                     .map_err(JournalError::from)
-                    .and_then(|()| self.record_snapshot(&stem, true));
+                    .and_then(|()| self.record_snapshot(&stem, false));
                 let booted = match loaded {
                     Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot),
                     Ok(None) => Ok(()),
@@ -1781,16 +1821,32 @@ fn boot_file(
     queue: NonZeroUsize,
     boot: &mut Boot,
 ) -> Result<(), JournalError> {
+    snapshot.tail.trim(path)?;
     let mut append = OpenOptions::new().append(true).open(path)?;
-    let length = append.metadata()?.len();
-    let appended = snapshot
-        .records
-        .iter()
-        .try_for_each(|head| boot_record(&mut append, stem, head, queue, boot));
-    if appended.is_err() {
-        append.set_len(length)?;
+    append_to(&mut append, |file| {
+        snapshot
+            .records
+            .iter()
+            .try_for_each(|head| boot_record(file, stem, head, queue, boot))
+    })
+}
+
+pub(super) fn append_to<T>(
+    file: &mut File,
+    write: impl FnOnce(&mut File) -> Result<T, JournalError>,
+) -> Result<T, JournalError> {
+    let length = file.metadata()?.len();
+    let result = write(file);
+    if result.is_err()
+        && let Err(error) = file.set_len(length)
+    {
+        tracing::warn!(
+            event = "gateway_journal_truncate_failed",
+            error.kind = ?error.kind(),
+            "gateway.journal.truncate.failed"
+        );
     }
-    appended
+    result
 }
 
 fn boot_record(

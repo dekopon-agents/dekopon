@@ -165,6 +165,128 @@ fn header_ids(path: &Path) -> Vec<u64> {
         .collect()
 }
 
+fn leave_tail(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let second = append_user(&journal, STEM, now, "second");
+    journal
+        .write_pin(STEM, pin(second, Some(Rung::Native)))
+        .unwrap();
+    let path = journal.path(STEM);
+    let before = fs::read(&path).unwrap();
+    drop(journal);
+    for tail in [
+        b"{".as_slice(),
+        b"{\"b\":[\"text",
+        b"{\"b\":[]}\n",
+        b"{\"b\":[]}\n{\"h\":{",
+        b"{\"s\":{",
+    ] {
+        leave_tail(&path, tail);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (journal, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            RETENTION,
+            NonZeroUsize::MIN,
+            now,
+        )
+        .unwrap();
+        assert_eq!(boot.reset, 0, "{tail:?}");
+        let warnings = capture.events_where(
+            "dekopon_gatewayd",
+            &[("event", "gateway_journal_tail_truncated")],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field("reason"), Some("incomplete-record"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(recalled_pins(&journal), [None, Some(Rung::Native)]);
+    }
+}
+
+#[test]
+fn the_next_writer_discards_only_the_unfinished_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let first = append_user(&journal, STEM, now, "first");
+    let path = journal.path(STEM);
+    leave_tail(&path, b"{\"b\":[]}\n{\"h\":");
+    assert!(
+        journal
+            .write_pin(STEM, pin(first, Some(Rung::Native)))
+            .unwrap()
+    );
+    leave_tail(&path, b"{\"p\":{");
+    append_user(&journal, STEM, now, "second");
+    leave_tail(&path, b"{\"b\":[]}\n");
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert_eq!(recalled_pins(&journal), [Some(Rung::Native), None]);
+    assert_eq!(users(&path), ["first", "second"]);
+    assert_eq!(header_ids(&path), [1, 2]);
+}
+
+#[test]
+fn an_interrupted_write_in_another_chat_does_not_cost_a_turn_at_the_agent_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = open(dir.path());
+    let now = SystemTime::now();
+    let other = format!("reviewer/room-{}", "a".repeat(64));
+    append_user(&journal, STEM, now - Duration::from_secs(1), "older");
+    append_user(&journal, &other, now, "newer");
+    let path = journal.path(&other);
+    journal.max_bytes_per_agent =
+        fs::metadata(journal.path(STEM)).unwrap().len() + fs::metadata(&path).unwrap().len();
+    leave_tail(&path, b"{\"b\":[");
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert_eq!(users(&journal.path(STEM)), ["older"]);
+    assert_eq!(users(&path), ["newer"]);
+}
+
+#[test]
+fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "first");
+    let path = journal.path(STEM);
+    let middle = fs::metadata(&path).unwrap().len();
+    append_user(&journal, STEM, now, "second");
+    append_user(&journal, STEM, now, "third");
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(b"!", middle)
+        .unwrap();
+    leave_tail(&path, b"{\"b\":[");
+    drop(journal);
+    let (_, boot) = Journal::boot(
+        dir.path(),
+        Limits::of_age(RETENTION),
+        RETENTION,
+        RETENTION,
+        NonZeroUsize::MIN,
+        now,
+    )
+    .unwrap();
+    assert_eq!(boot.reset, 1);
+    assert!(!path.exists());
+}
+
 #[test]
 fn an_unlocked_reader_never_resets_a_journal() {
     let dir = tempfile::tempdir().unwrap();

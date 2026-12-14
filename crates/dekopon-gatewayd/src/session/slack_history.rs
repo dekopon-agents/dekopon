@@ -224,12 +224,17 @@ async fn record_message(
     let model = route_model_key(&route.model);
     let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    enum Failure {
+        Recall(journal::RecallFailure),
+        Append(journal::AppendError),
+        Retention,
+    }
     let result = offload(move || {
         let at = SystemTime::now();
         let audience = Audience::SlackRoom(GrantDigest::of(&[]));
         let prior = journal
             .recall(&stem, &audience, window, at)
-            .map_err(|err| err.label())?;
+            .map_err(Failure::Recall)?;
         if prior.contains_message(&source) {
             return Ok(());
         }
@@ -248,18 +253,30 @@ async fn record_message(
                     next_asset_id: prior.next_asset_id.max(asset::FIRST_ROOM_ASSET_ID),
                 },
             )
-            .map_err(|err| err.label())?
-            .ok_or("retention")?;
-        Ok::<_, &'static str>(())
+            .map_err(Failure::Append)?
+            .ok_or(Failure::Retention)?;
+        Ok(())
     })
     .await;
-    if !matches!(result, Ok(Ok(()))) {
-        tracing::warn!(
-            event = "gateway_room_message_write_failed",
-            ?result,
-            "gateway.room.message.write.failed"
-        );
-    }
+    let reason = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(Failure::Append(error))) => return error.report(),
+        Ok(Err(Failure::Recall(error))) => error.label(),
+        Ok(Err(Failure::Retention)) => "retention",
+        Err(error) => {
+            tracing::warn!(
+                event = "gateway_room_message_write_failed",
+                ?error,
+                "gateway.room.message.write.failed"
+            );
+            return;
+        }
+    };
+    tracing::warn!(
+        event = "gateway_room_message_write_failed",
+        reason,
+        "gateway.room.message.write.failed"
+    );
 }
 
 // Resolving a move's source reads Slack more than a recall does; it happens once per marker.
