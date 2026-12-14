@@ -99,7 +99,7 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
     const LINK: &str = "<https://example.slack.com/archives/C0123ABC/p1700000000000100>";
     const MARKER: &str = "[gateway: Slack supplied a link preview]";
     const QUOTE: &str = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]";
-    for steps in [2, 1] {
+    for steps in [3, 2] {
         let directory = temporary();
         let journal = temporary();
         let (broker, _) = stub_broker(
@@ -107,10 +107,19 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             vec![
                 mapped("alice", "cli-probe.upper"),
                 mapped("bob", "cli-probe.reverse"),
+                mapped("alice", "cli-probe.upper"),
             ],
         )
         .await;
-        let models = InterruptibleModel::new([answer("draft"), answer("done"), answer("next")]);
+        let models = InterruptibleModel::at_request(
+            [
+                reasoned_tool_step(),
+                answer("draft"),
+                answer("done"),
+                answer("next"),
+            ],
+            2,
+        );
         let runner = journaled_runner(
             broker.clone(),
             Arc::new(Arc::clone(&models)),
@@ -135,7 +144,7 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         models.release();
         task.await.unwrap();
         assert!(runner.gate.enrich(Box::new(late)).is_err());
-        let sent = steps == 2;
+        let sent = steps == 3;
         assert_eq!(models.requests(), steps as usize);
         assert_eq!(
             joined(&models.prompt(models.requests() - 1)).contains(QUOTE),
@@ -154,13 +163,18 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         assert!(post.contains(LINK));
         assert_eq!(post.contains(MARKER), sent, "{post}");
         assert!(!body.to_string().contains("PRIVATE-TITLE"));
+        assert_eq!(body.to_string().contains("private-reasoning-0"), !sent);
         drop(runner);
-        let restarted = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let restarted = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
         run_session(
             restarted,
-            route,
+            route.clone(),
             said("u2", "1700000000.000002", ROOT, "How did you know?"),
-            driver,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
         let replay = joined(&models.prompt(steps as usize));
@@ -171,6 +185,16 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             "{replay}"
         );
         assert!(!replay.contains("PRIVATE-TITLE") && !replay.contains("quoted Slack forward"));
+        let server = LoopbackServer::once(&router_answer());
+        run_session(
+            journaled_runner(broker, automatic_router(&server), journal.path()),
+            route,
+            said("u1", "1700000000.000003", ROOT, "Continue"),
+            driver,
+        )
+        .await;
+        let requests = wire_requests(server);
+        assert_eq!(reasoning_steps(&requests[0]), usize::from(!sent));
     }
 }
 
@@ -1814,16 +1838,10 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     }
 }
 
+const ROUTER_MODEL: &str = "anthropic/test";
+
 fn router_answer() -> Vec<u8> {
-    let body = concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n"
-    );
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    router_response(json!({"content":"done"}), "stop")
 }
 
 fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
@@ -1835,7 +1853,7 @@ fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
         },
     };
     let client = OpenRouterClient::new(
-        "anthropic/test",
+        ROUTER_MODEL,
         "synthetic-key".into(),
         Duration::from_secs(5),
         Settings {
@@ -2138,9 +2156,13 @@ async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
 }
 
 fn router_step(delta: serde_json::Value) -> Vec<u8> {
+    router_response(delta, "tool_calls")
+}
+
+fn router_response(delta: serde_json::Value, finish_reason: &str) -> Vec<u8> {
     let body = format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]})
+        json!({"model": ROUTER_MODEL, "choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]})
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2153,6 +2175,30 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
     json!({"index":0,"id":id,"type":"function","function":{
         "name":name,"arguments":json!({"command":command}).to_string()
     }})
+}
+
+fn reasoned_tool_step() -> AssistantTurn {
+    let server = LoopbackServer::once(&router_step(json!({
+        "tool_calls": [router_call("call-0", "bash", "printf ran")],
+        "reasoning_details": [{"index":0,"type":"reasoning.encrypted","id":"r0",
+            "format":"opaque","data":"private-reasoning-0"}]
+    })));
+    let model = automatic_router(&server)
+        .build_bound(
+            &Arc::new(model_config()),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+        )
+        .unwrap();
+    let turn = tokio::task::block_in_place(|| {
+        model
+            .complete(&[], &[], &CompletionOptions::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap()
+    });
+    server.join();
+    turn
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -58,7 +58,7 @@ step as sent. The next turn's first request then begins with that turn's last re
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
 and that last request was not a retry without reasoning. In shared Slack history, removing
-forwarded text also drops the turn's reasoning. An unsent draft breaks the match at its step.
+forwarded text or a file list drops the turn's reasoning. An unsent draft breaks the match at its step.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
