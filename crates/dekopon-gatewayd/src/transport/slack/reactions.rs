@@ -8,8 +8,8 @@ use tracing::Span;
 
 use super::{SlackReplier, SlackTransport, canonical_timestamp};
 use crate::transport::{
-    InboundMessage, MessageId, ReplyTarget, TransportError, TransportEvent, bound_inbound,
-    record_conversation,
+    InboundMessage, MessageId, ReplyTarget, SlackRoomText, TransportError, TransportEvent,
+    bound_inbound, record_conversation,
 };
 
 #[derive(Clone, Debug)]
@@ -241,7 +241,8 @@ impl SlackTransport {
         received.record("message.id", event_ts);
         received.record("subject", tracing::field::display(subject.name()));
         record_conversation(received, conversation);
-        let text = bound_inbound(&format!("Thumbs-up on Slack reply {ts}:\n{}", answer.text));
+        let gesture = format!("Thumbs-up on Slack reply {ts}");
+        let text = bound_inbound(&format!("{gesture}:\n{}", answer.text));
         self.pending
             .push_back(TransportEvent::Message(Box::new(InboundMessage {
                 transport: self.name.clone(),
@@ -249,7 +250,7 @@ impl SlackTransport {
                 subject,
                 conversation: conversation.clone(),
                 message_id: MessageId::Native(event_ts.to_owned()),
-                slack_room_text: turn.room.then(|| text.clone()),
+                slack_room_text: turn.room.then_some(SlackRoomText::Authored(gesture)),
                 slack_private_follow: turn.room
                     && conversation.kind == ConversationKind::Thread
                     && self

@@ -16,8 +16,9 @@ use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry,
     CompiledCacheMode, LoadedProviderMetadata, LockedProviderSource,
 };
+use dekopon_capability::EffectKind;
 use dekopon_core::{
-    AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, ProviderId,
+    AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
     check_trusted_ancestors, check_trusted_metadata, offload,
     private_file::{
         TemporarySweep, replace_private_file, replace_private_file_noclobber,
@@ -105,6 +106,29 @@ pub struct LockedProvider {
     pub component_digest: String,
     pub component_bytes: u64,
     pub provider_id: ProviderId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access: Option<ProviderAccess>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderAccess {
+    imports: BTreeSet<String>,
+    effects: BTreeMap<CapabilityId, EffectKind>,
+}
+
+impl From<LoadedProviderMetadata> for ProviderAccess {
+    fn from(loaded: LoadedProviderMetadata) -> Self {
+        Self {
+            imports: loaded.imports,
+            effects: loaded
+                .manifest
+                .capabilities
+                .into_iter()
+                .map(|capability| (capability.id, capability.effect))
+                .collect(),
+        }
+    }
 }
 
 impl ProviderLock {
@@ -192,6 +216,11 @@ pub struct ProviderManager {
     registry: RegistryClient,
 }
 
+enum SyncTarget<'a> {
+    Check,
+    Installation { accepted: Option<&'a str> },
+}
+
 impl ProviderManager {
     pub async fn new(options: ProviderManagerOptions) -> Result<Self, ProviderManagerError> {
         let registry =
@@ -203,13 +232,42 @@ impl ProviderManager {
     }
 
     pub async fn sync(&self) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_for_check(NonZeroUsize::MIN, None).await
+        self.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation { accepted: None },
+        )
+        .await
+    }
+
+    pub async fn sync_accepting(
+        &self,
+        approval: &str,
+    ) -> Result<ProviderSyncReport, ProviderManagerError> {
+        self.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation {
+                accepted: Some(approval),
+            },
+        )
+        .await
     }
 
     pub(crate) async fn sync_for_check(
         &self,
         concurrency: NonZeroUsize,
+        timings: Option<&mut CheckTimings>,
+    ) -> Result<ProviderSyncReport, ProviderManagerError> {
+        self.sync_inner(concurrency, timings, SyncTarget::Check)
+            .await
+    }
+
+    async fn sync_inner(
+        &self,
+        concurrency: NonZeroUsize,
         mut timings: Option<&mut CheckTimings>,
+        target: SyncTarget<'_>,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
         let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
@@ -224,14 +282,10 @@ impl ProviderManager {
         let _store_operation = store.lock()?;
         let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
         let old_by_source = old_lock
-            .as_ref()
-            .map(|lock| {
-                lock.providers
-                    .iter()
-                    .map(|provider| (provider.source.clone(), provider.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+            .iter()
+            .flat_map(|lock| &lock.providers)
+            .map(|provider| (provider.source.as_str(), provider))
+            .collect::<BTreeMap<_, _>>();
 
         let provider_count = desired.providers.len();
         let started = std::time::Instant::now();
@@ -242,9 +296,9 @@ impl ProviderManager {
                 async move {
                     let source = provider.source;
                     let result = async {
-                        if let Some(locked) = old_by_source.get(&source) {
+                        if let Some(&locked) = old_by_source.get(source.as_str()) {
                             let fetched = store.ensure_locked_blob(&self.registry, locked).await?;
-                            Ok((CandidateProvider::from_locked(locked.clone()), fetched))
+                            Ok((CandidateProvider::from_locked(locked), fetched))
                         } else {
                             let resolved = self.registry.resolve(&source).await?;
                             let fetched = store.install_resolved(&self.registry, &resolved).await?;
@@ -299,10 +353,26 @@ impl ProviderManager {
             ));
         }
         let (lock, _) = validated?;
-        let encoded = encode_lock(&lock)?;
-        let previous = old_lock.as_ref().map(encode_lock).transpose()?;
-        let lock_changed = previous.as_deref() != Some(encoded.as_slice());
+        let lock_changed = old_lock.as_ref() != Some(&lock);
         if lock_changed {
+            let encoded = encode_lock(&lock)?;
+            match (target, old_lock) {
+                (SyncTarget::Check, _) | (SyncTarget::Installation { .. }, None) => {}
+                (SyncTarget::Installation { accepted }, Some(previous)) => {
+                    let before = encode_lock(&previous)?;
+                    let changes = access_changes(previous, &lock, &store).await?;
+                    if !changes.is_empty() {
+                        let digest = Sha256::new()
+                            .chain_update(Sha256::digest(before))
+                            .chain_update(&encoded)
+                            .finalize();
+                        let approval = format!("sha256:{}", hex_digest(&digest));
+                        if accepted != Some(&approval) {
+                            return Err(ProviderManagerError::AccessChanged { changes, approval });
+                        }
+                    }
+                }
+            }
             atomic_write(&self.paths.lock_file, &encoded, uid)?;
         }
         let mut report = ProviderSyncReport {
@@ -641,14 +711,14 @@ struct CandidateProvider {
 }
 
 impl CandidateProvider {
-    fn from_locked(locked: LockedProvider) -> Self {
+    fn from_locked(locked: &LockedProvider) -> Self {
         Self {
-            source: locked.source,
-            resolved_version: locked.resolved_version,
-            manifest_digest: locked.manifest_digest,
-            component_digest: locked.component_digest,
+            source: locked.source.clone(),
+            resolved_version: locked.resolved_version.clone(),
+            manifest_digest: locked.manifest_digest.clone(),
+            component_digest: locked.component_digest.clone(),
             component_bytes: locked.component_bytes,
-            expected_provider_id: Some(locked.provider_id),
+            expected_provider_id: Some(locked.provider_id.clone()),
         }
     }
 
@@ -681,7 +751,7 @@ async fn validate_candidates(
     )
     .await
     .map_err(ProviderManagerError::Host)?;
-    let metadata = registry
+    let mut metadata = registry
         .loaded_provider_metadata()
         .map(|metadata| (metadata.source.clone(), metadata))
         .collect::<BTreeMap<_, _>>();
@@ -689,7 +759,7 @@ async fn validate_candidates(
     let mut providers = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let path = store.blob_path(&candidate.component_digest)?;
-        let loaded = metadata.get(&path).ok_or_else(|| {
+        let loaded = metadata.remove(&path).ok_or_else(|| {
             ProviderManagerError::lock_detail(
                 "validated provider set omitted a component",
                 path.display().to_string(),
@@ -728,6 +798,7 @@ async fn validate_candidates(
             component_digest: candidate.component_digest,
             component_bytes: candidate.component_bytes,
             provider_id: loaded.manifest.id.clone(),
+            access: Some(loaded.into()),
         });
     }
     providers.sort_by(|left, right| left.source.cmp(&right.source));
@@ -737,6 +808,64 @@ async fn validate_candidates(
     };
     validate_lock_shape(&lock)?;
     Ok((lock, registry.compiled_cache_counts()))
+}
+
+async fn access_changes(
+    mut previous: ProviderLock,
+    next: &ProviderLock,
+    store: &ProviderStore,
+) -> Result<Vec<String>, ProviderManagerError> {
+    let mut baseline = BTreeMap::new();
+    let mut repositories = BTreeMap::new();
+    for provider in &mut previous.providers {
+        repositories.insert(
+            ParsedSource::parse(&provider.source)?.repository_key(),
+            provider.provider_id.clone(),
+        );
+        if let Some(access) = provider.access.take() {
+            baseline.insert(provider.provider_id.clone(), access);
+        }
+    }
+    // Older locks pin the evidence in the installed component alone.
+    previous
+        .providers
+        .retain(|provider| !baseline.contains_key(&provider.provider_id));
+    if !previous.providers.is_empty() {
+        for loaded in validate_lock(&previous, store, store.cache_options()).await? {
+            baseline.insert(loaded.manifest.id.clone(), loaded.into());
+        }
+    }
+    let effects = baseline
+        .values()
+        .flat_map(|access| &access.effects)
+        .map(|(id, effect)| (id, *effect))
+        .collect::<BTreeMap<_, _>>();
+    let mut changes = Vec::new();
+    for provider in &next.providers {
+        let id = &provider.provider_id;
+        let access = provider.access.as_ref().ok_or_else(|| {
+            ProviderManagerError::lock("validated provider lacks access metadata")
+        })?;
+        let repository = ParsedSource::parse(&provider.source)?.repository_key();
+        if let Some(old) = baseline.get(id).or_else(|| {
+            repositories
+                .get(&repository)
+                .and_then(|prior| baseline.get(prior))
+        }) {
+            for name in access.imports.difference(&old.imports) {
+                changes.push(format!("{id} adds host import {name}"));
+            }
+        }
+        for (capability, effect) in &access.effects {
+            if *effect == EffectKind::ReadOnly
+                && let Some(old) = effects.get(capability)
+                && *old != EffectKind::ReadOnly
+            {
+                changes.push(format!("{id} changes {capability} from {old} to read-only"));
+            }
+        }
+    }
+    Ok(changes)
 }
 
 async fn validate_lock(
@@ -2651,6 +2780,14 @@ pub enum RegistryCaBundleCause {
 
 #[derive(Debug, Error)]
 pub enum ProviderManagerError {
+    #[error(
+        "provider update refused: {}. To accept this update, rerun provider sync with --accept-access-change {approval}",
+        changes.join("; ")
+    )]
+    AccessChanged {
+        changes: Vec<String>,
+        approval: String,
+    },
     #[error("provider sync failed: {}", render_provider_failures(.failures))]
     SyncFailed { failures: Vec<(String, Self)> },
     #[error("relaxed verification failed: {}", render_provider_failures(.failures))]
@@ -2835,6 +2972,7 @@ impl ProviderManagerError {
             | Self::DuplicateSkill { .. }
             | Self::Configuration { .. }
             | Self::Expansion { .. }
+            | Self::AccessChanged { .. }
             | Self::StateConflicts { .. }
             | Self::FileSecurity { .. }
             | Self::Registry { .. }
@@ -2999,6 +3137,10 @@ impl ProviderManagerError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/fixture/spawn_component.rs"]
+mod spawn_component;
 
 #[cfg(test)]
 mod tests {
@@ -3972,6 +4114,7 @@ mod tests {
                     component_digest: digest,
                     component_bytes: bytes.len() as u64,
                     provider_id: name.parse().expect("provider id"),
+                    access: None,
                 }
             })
             .collect();
@@ -4682,6 +4825,7 @@ mod tests {
                     component_digest: format!("sha256:{}", "2".repeat(64)),
                     component_bytes: 12,
                     provider_id: "z".parse().expect("provider"),
+                    access: None,
                 },
                 LockedProvider {
                     source: "ghcr.io/org/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -4690,6 +4834,7 @@ mod tests {
                     component_digest: format!("sha256:{}", "b".repeat(64)),
                     component_bytes: 34,
                     provider_id: "a".parse().expect("provider"),
+                    access: None,
                 },
             ],
         };
@@ -4712,6 +4857,7 @@ mod tests {
             component_digest: format!("sha256:{}", "2".repeat(64)),
             component_bytes: 12,
             provider_id: "same".parse().expect("provider"),
+            access: None,
         };
         let lock = ProviderLock {
             api_version: ProviderLockApiVersion::V1Alpha1,
@@ -4744,6 +4890,7 @@ mod tests {
             component_digest: format!("sha256:{}", "c".repeat(64)),
             component_bytes: 12,
             provider_id: "provider".parse().expect("provider ID"),
+            access: None,
         };
         let lock = ProviderLock {
             api_version: ProviderLockApiVersion::V1Alpha1,
@@ -4932,6 +5079,202 @@ providers:
             Err(ProviderManagerError::FileSecurity { .. })
         ));
 
+        registry.stop().await;
+    }
+
+    async fn update_manager(
+        directory: &Path,
+        registry: &TestRegistry,
+        version: u32,
+    ) -> ProviderManager {
+        test_manager(
+            directory,
+            &registry.authority,
+            &[format!(
+                "{}/test/provider:{version}.0.0",
+                registry.authority
+            )],
+        )
+        .await
+        .0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_check_store_can_validate_new_imports_before_installation_approval() {
+        let check = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let original = TestRegistry::start(cli_probe_component()).await;
+        update_manager(check.path(), &original, 1)
+            .await
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap();
+        update_manager(installed.path(), &original, 1)
+            .await
+            .sync()
+            .await
+            .unwrap();
+        original.stop().await;
+
+        let spawn = TestRegistry::start(fs::read(spawn_component::component()).unwrap()).await;
+        let candidate = update_manager(check.path(), &spawn, 2).await;
+        let update = update_manager(installed.path(), &spawn, 2).await;
+        let checked = candidate
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap();
+        assert!(checked.lock_changed);
+        candidate.precompile().await.unwrap();
+        let refusal = update.sync().await.unwrap_err();
+        let ProviderManagerError::AccessChanged { approval, .. } = refusal else {
+            panic!("{refusal:?}");
+        };
+        update.sync_accepting(&approval).await.unwrap();
+        assert_eq!(
+            fs::read(&candidate.paths.lock_file).unwrap(),
+            fs::read(&update.paths.lock_file).unwrap()
+        );
+        spawn.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refusing_spawn_preserves_the_installed_command_and_approval_is_specific() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = TestRegistry::start(cli_probe_component()).await;
+        let manager = update_manager(directory.path(), &original, 1).await;
+        manager.sync().await.unwrap();
+        original.stop().await;
+        let paths = &manager.paths;
+        let installed = fs::read(&paths.lock_file).unwrap();
+        let lock = decode_lock(&paths.lock_file, &installed).unwrap();
+        let access = lock.providers[0].access.as_ref().unwrap();
+        assert_eq!(
+            access.imports,
+            BTreeSet::from(["dekopon:stdio/streams@0.1.0".to_owned()])
+        );
+
+        let spawn = TestRegistry::start(fs::read(spawn_component::component()).unwrap()).await;
+        let update = update_manager(directory.path(), &spawn, 2).await;
+        let refusal = update.sync().await.unwrap_err();
+        let ProviderManagerError::AccessChanged { changes, approval } = &refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(
+            changes,
+            &["cli-probe adds host import dekopon:spawn/run@0.1.0"]
+        );
+        validate_digest(approval).unwrap();
+        assert_eq!(fs::read(&paths.lock_file).unwrap(), installed);
+        let sources = load_locked_sources(&paths.lock_file, &paths.store, socket::current_uid())
+            .await
+            .unwrap();
+        let active = BrokerProviderRegistry::load_locked_with_options(
+            sources,
+            BrokerHostLimits::default(),
+            None,
+            &BrokerHostOptions {
+                cwasm_dir: Some(paths.store.join("cwasm")),
+                ..BrokerHostOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            active
+                .run_command("probe", &["--help".to_owned()], false)
+                .await
+                .unwrap(),
+            dekopon_broker_host::CommandRunOutcome::Rendered { status: 0, .. }
+        ));
+
+        let changed = TestRegistry::start(
+            fs::read(spawn_component::component_for("printf changed")).unwrap(),
+        )
+        .await;
+        let other = update_manager(directory.path(), &changed, 2).await;
+        assert!(matches!(
+            other.sync_accepting(approval).await,
+            Err(ProviderManagerError::AccessChanged { approval: different, .. }) if &different != approval
+        ));
+        changed.stop().await;
+
+        let retry = update_manager(directory.path(), &spawn, 2).await;
+        assert!(retry.sync_accepting(approval).await.unwrap().lock_changed);
+        assert!(!retry.sync().await.unwrap().lock_changed);
+        spawn.stop().await;
+
+        let bump = TestRegistry::start(
+            fs::read(spawn_component::component_for("printf updated")).unwrap(),
+        )
+        .await;
+        let update = update_manager(directory.path(), &bump, 3).await;
+        assert!(update.sync().await.unwrap().lock_changed);
+        bump.stop().await;
+        let accepted = fs::read(&paths.lock_file).unwrap();
+        let relabeled = spawn_component::component_with_effects(
+            "printf updated",
+            EffectKind::ReadOnly,
+            EffectKind::ReadOnly,
+        );
+        let relabeled = TestRegistry::start(fs::read(relabeled).unwrap()).await;
+        let update = update_manager(directory.path(), &relabeled, 4).await;
+        let refusal = update.sync_accepting(approval).await.unwrap_err();
+        let ProviderManagerError::AccessChanged {
+            changes,
+            approval: next,
+        } = refusal
+        else {
+            panic!("{refusal:?}");
+        };
+        assert_ne!(approval, &next);
+        assert_eq!(
+            changes,
+            ["cli-probe changes cli-probe.write from external-write to read-only"]
+        );
+        assert_eq!(fs::read(&paths.lock_file).unwrap(), accepted);
+        assert!(update.sync_accepting(&next).await.unwrap().lock_changed);
+        relabeled.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_lock_uses_the_pinned_component_to_report_all_relabels() {
+        let directory = tempfile::tempdir().unwrap();
+        let writes = spawn_component::component_with_effects(
+            spawn_component::SCRIPT,
+            EffectKind::LocalWrite,
+            EffectKind::ExternalWrite,
+        );
+        let (_, paths) = local_locked_fixture(
+            directory.path(),
+            &[("cli-probe", fs::read(writes).unwrap())],
+        )
+        .await;
+        let original = fs::read(&paths.lock_file).unwrap();
+        let reads = spawn_component::component_with_effects(
+            spawn_component::SCRIPT,
+            EffectKind::ReadOnly,
+            EffectKind::ReadOnly,
+        );
+        let registry = TestRegistry::start(fs::read(reads).unwrap()).await;
+        let update = update_manager(directory.path(), &registry, 2).await;
+        let refusal = update.sync().await.unwrap_err();
+        let ProviderManagerError::AccessChanged { changes, .. } = refusal else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(
+            changes,
+            [
+                "cli-probe changes cli-probe.upper from local-write to read-only",
+                "cli-probe changes cli-probe.write from external-write to read-only",
+            ]
+        );
+        let old = update.list().await.unwrap().remove(0);
+        fs::remove_file(old.path).unwrap();
+        assert!(matches!(
+            update.sync().await,
+            Err(ProviderManagerError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
+        ));
+        assert_eq!(fs::read(&paths.lock_file).unwrap(), original);
         registry.stop().await;
     }
 

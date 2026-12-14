@@ -113,7 +113,7 @@ impl Scenario {
     }
 }
 
-fn native_response(
+pub(crate) fn native_response(
     response: &dekopon_provider_sdk::provider::Response,
 ) -> dekopon_http_host::Response {
     dekopon_http_host::Response {

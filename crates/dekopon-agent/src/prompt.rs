@@ -4950,9 +4950,7 @@ mod tests {
         );
         assert!(truncated.truncated, "{truncated:?}");
         assert!(
-            truncated
-                .output
-                .contains("... Output truncated (10 total lines) ..."),
+            truncated.output.contains("6 of 10 lines omitted"),
             "{truncated:?}"
         );
         assert!(truncated.output.starts_with("1\n"), "{truncated:?}");

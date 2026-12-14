@@ -954,11 +954,13 @@ async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
 }
 
 #[tokio::test]
-async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
+async fn steering_defaults_to_abort_and_each_mode_survives_route_binding() {
     let directory = temporary();
     for (value, expected) in [
         (None, crate::config::Steering::Abort),
+        (Some("abort"), crate::config::Steering::Abort),
         (Some("boundary"), crate::config::Steering::Boundary),
+        (Some("queue"), crate::config::Steering::Queue),
     ] {
         let mut document = document(directory.path());
         if let Some(value) = value {
@@ -975,7 +977,7 @@ async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
             expected
         );
     }
-    for value in ["Abort", "queue"] {
+    for value in ["Abort", "unknown"] {
         let mut document = document(directory.path());
         document["routes"][0]["steering"] = json!(value);
         assert!(matches!(
@@ -4632,6 +4634,21 @@ pub(super) async fn stub_with_host_actions(
     responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
     actions: &[&str],
 ) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    scripted_broker(directory, responses, actions, None).await
+}
+
+#[derive(Default)]
+struct HeldRun {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+async fn scripted_broker(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+    mut hold: Option<Arc<HeldRun>>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
     let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
@@ -4650,6 +4667,12 @@ pub(super) async fn stub_with_host_actions(
             else {
                 return;
             };
+            if matches!(request.request, BrokerRequest::Run { .. })
+                && let Some(hold) = hold.take()
+            {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+            }
             let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
                 if actions.iter().any(|action| action == invocation.capability.as_str()));
             let (mut response, descriptors) = if authorization {
@@ -4868,7 +4891,7 @@ pub(crate) fn append_captured(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
 ) -> crate::memory::record::RecordId {
-    append_captured_at(journal, stem, grants, captured, SystemTime::now())
+    append_captured_at(journal, stem, grants, captured, SystemTime::now(), None)
 }
 
 fn append_captured_at(
@@ -4877,6 +4900,7 @@ fn append_captured_at(
     grants: &[&str],
     captured: &dekopon_agent::prompt::CapturedTurn,
     at: SystemTime,
+    room_message: Option<crate::memory::record::RoomMessage>,
 ) -> crate::memory::record::RecordId {
     journal
         .append(
@@ -4885,7 +4909,7 @@ fn append_captured_at(
                 at,
                 grant: &crate::memory::record::GrantDigest::of(&granted(grants)),
                 captured,
-                keep: crate::journal::Keep::Journal(None),
+                keep: crate::journal::Keep::Journal(room_message),
                 plan: None,
                 attachments: Default::default(),
                 arrivals: &[],
@@ -12211,6 +12235,10 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
         .filter(|(role, _)| role == "user")
         .map(|(_, text)| text.clone())
         .collect::<String>();
+    assert!(
+        answered.contains("Slack added a link preview to the opening post (1700000000.000001)")
+    );
+    assert!(!answered.contains("sent while you were working"));
     assert_eq!(
         answered
             .matches("[quoted Slack forward — author: \"UBOT123\"; channel: \"d0123abc\"; time: \"1700000000.000100\"]\nthe original answer")
