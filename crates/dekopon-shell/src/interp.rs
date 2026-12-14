@@ -2884,18 +2884,19 @@ impl<'a> Evaluator<'a> {
             StageInput::Piped(_) => true,
         };
         let (call_permit, feeder_permit) = self.call_permits(needs_feeder.then_some(()))?;
-        let unopened = |_error: std::io::Error| {
+        let unopened = |error: std::io::Error| {
+            crate::Streams::open_failed(&error);
             CommandFailure::failed(format!(
                 "{capability}: failed: its standard streams could not be opened"
             ))
         };
-        let (stdout, provider_stdout) = UnixStream::pair().map_err(unopened)?;
+        let (stdout, provider_stdout) = crate::Streams::socket_pair().map_err(unopened)?;
         let output = PipeReader::from_socket(stdout, None, crate::interp::telemetry::stage_read)
             .map_err(unopened)?;
         let stdin = match input {
             StageInput::Inherited if !self.provider_reads_script_stdin() => None,
             StageInput::Piped(_) | StageInput::Inherited => {
-                Some(UnixStream::pair().map_err(unopened)?)
+                Some(crate::Streams::socket_pair().map_err(unopened)?)
             }
         };
         let (feed, provider_stdin) = match stdin {

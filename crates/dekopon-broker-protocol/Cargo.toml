@@ -22,7 +22,7 @@ base64.workspace = true
 ring.workspace = true
 schemars.workspace = true
 dekopon-capability.workspace = true
-dekopon-core.workspace = true
+dekopon-core = { workspace = true, features = ["spawn-lock"] }
 dekopon-provider-sdk.workspace = true
 rustix = { workspace = true, features = ["rand"] }
 serde.workspace = true

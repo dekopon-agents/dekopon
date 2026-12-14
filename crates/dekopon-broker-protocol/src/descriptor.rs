@@ -129,6 +129,8 @@ impl DescriptorStream {
         let capacity = rustix::cmsg_space!(ScmRights(self.receive_capacity));
         #[cfg(not(test))]
         let capacity = space.len();
+        #[cfg(target_os = "macos")]
+        let guard = dekopon_core::SPAWN_LOCK.lock();
         let mut ancillary = RecvAncillaryBuffer::new(&mut space[..capacity]);
         #[cfg(target_os = "linux")]
         let flags = RecvFlags::CMSG_CLOEXEC;
@@ -156,8 +158,6 @@ impl DescriptorStream {
                 .filter_map(|descriptor| rustix::fs::fstat(descriptor).ok())
                 .map(|stat| stat.st_ino),
         );
-        // macOS has no MSG_CMSG_CLOEXEC, so every received descriptor must be secured before it is
-        // exposed.
         #[cfg(not(target_os = "linux"))]
         for descriptor in &descriptors {
             if let Err(source) = rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::CLOEXEC) {
@@ -167,6 +167,8 @@ impl DescriptorStream {
                 return Err(io::Error::other("could not secure received descriptor"));
             }
         }
+        #[cfg(target_os = "macos")]
+        drop(guard);
         #[cfg(all(test, target_os = "linux"))]
         let descriptor_limit = self.descriptor_limit;
         #[cfg(not(all(test, target_os = "linux")))]

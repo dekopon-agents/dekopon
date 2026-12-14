@@ -1,12 +1,12 @@
 use std::{
-    path::PathBuf,
-    process::{Child, ExitCode},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitCode, Stdio},
     sync::OnceLock,
 };
 
 use jaq_json::Val;
 
-pub(crate) use dekopon_core::env_file::JQ_WORKER_MARKER;
+use dekopon_core::env_file::JQ_WORKER_MARKER;
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_jq_worker_executable(path: PathBuf) -> Result<(), PathBuf> {
@@ -84,6 +84,21 @@ fn limit_address_space() -> Result<(), String> {
 }
 
 pub(crate) struct WorkerChild(pub(crate) Child);
+
+impl WorkerChild {
+    pub(crate) fn spawn(path: &Path) -> std::io::Result<Self> {
+        let mut command = Command::new(path);
+        command
+            .env_clear()
+            .env(JQ_WORKER_MARKER, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        let _guard = dekopon_core::SPAWN_LOCK.lock();
+        command.spawn().map(Self)
+    }
+}
 
 impl Drop for WorkerChild {
     fn drop(&mut self) {

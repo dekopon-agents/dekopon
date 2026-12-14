@@ -15,6 +15,7 @@ include = ["src/**", "README.md", "Cargo.toml"]
 
 [features]
 native = ["dep:base64"]
+spawn-lock = ["dep:parking_lot"]
 cli = ["dep:clap"]
 tokio-task = ["dep:tokio"]
 offload-tracing = ["tokio-task", "dep:tracing"]
@@ -35,6 +36,9 @@ libc.workspace = true
 rustix.workspace = true
 serde_yaml.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+parking_lot = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
