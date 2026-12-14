@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use dekopon_agent::{
     BudgetLimit, CancelSource, CancelVia, ProgressEvent, ProgressSink, SessionOutcome,
 };
-use dekopon_model::{ModelText, error::InferenceErrorKind};
+use dekopon_model::ModelText;
 
 use crate::{
     config::{
@@ -28,8 +28,7 @@ use crate::{
         text::{RenderState, TemplateField},
     },
     session::{
-        FAILURE_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY,
-        MODEL_RATE_LIMITED_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
+        FAILURE_REPLY, MODEL_DECLINED_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
     },
     transport::{
         CancelButton, CancelPress, ChatDriver, InboundReaction, LivenessTarget, MessageRef,
@@ -478,7 +477,7 @@ impl ChatDriver for TestDriver {
 }
 
 fn templates() -> Templates {
-    Templates::resolve(&TemplateOverrides::default(), STOPPED_REPLY, FAILURE_REPLY).0
+    Templates::resolve(&TemplateOverrides::default()).0
 }
 
 fn liveness(stream: bool) -> Arc<ResolvedLiveness> {
@@ -2432,9 +2431,9 @@ fn every_unrenderable_template_placeholder_is_reported_together() {
         note: Some("{word} {eta_s}".to_owned()),
         note_eta: Some("{word}".to_owned()),
         stopped: Some("Stopped after {elapsed_s} s".to_owned()),
-        failed: None,
+        failed: Some("Failed on turn {turn}".to_owned()),
     };
-    let (_, problems) = Templates::resolve(&overrides, STOPPED_REPLY, FAILURE_REPLY);
+    let (_, problems) = Templates::resolve(&overrides);
     let reported: Vec<(TemplateField, String)> = problems
         .into_iter()
         .map(|problem| (problem.field, problem.placeholder))
@@ -2451,6 +2450,7 @@ fn every_unrenderable_template_placeholder_is_reported_together() {
             (TemplateField::Note, "eta_s".to_owned()),
             (TemplateField::NoteEta, "word".to_owned()),
             (TemplateField::Stopped, "elapsed_s".to_owned()),
+            (TemplateField::Failed, "turn".to_owned()),
         ],
         "every mistake is reported in one pass"
     );
@@ -3096,29 +3096,91 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
 }
 
 #[test]
-fn a_model_stop_uses_the_failure_template_only_for_causes_without_a_fixed_reply() {
+fn stopped_turns_use_the_failure_template_only_for_causes_without_a_fixed_reply() {
+    use dekopon_model::error::{
+        AuthError, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError, RequestError,
+        TransportFailure,
+    };
+    use dekopon_model_token_governor::{MeterKind, Refusal, Retry, Tokens};
+
     let overrides = TemplateOverrides {
         failed: Some("Custom failure.".to_owned()),
         ..TemplateOverrides::default()
     };
-    let templates = Templates::resolve(&overrides, STOPPED_REPLY, FAILURE_REPLY).0;
-    for (kind, expected) in [
-        (InferenceErrorKind::InvalidRequest, "Custom failure."),
-        (InferenceErrorKind::Provider, "Custom failure."),
-        (InferenceErrorKind::Declined, MODEL_DECLINED_REPLY),
-        (InferenceErrorKind::Transport, "Custom failure."),
-        (InferenceErrorKind::Protocol, "Custom failure."),
-        (InferenceErrorKind::Attachment, "Custom failure."),
-        (
-            InferenceErrorKind::Authentication,
-            MODEL_AUTHENTICATION_REPLY,
-        ),
-        (InferenceErrorKind::RateLimited, MODEL_RATE_LIMITED_REPLY),
-        (InferenceErrorKind::DeadlineExceeded, MODEL_DEADLINE_REPLY),
-        (InferenceErrorKind::Cancelled, "Custom failure."),
-        (InferenceErrorKind::OverBudget, "Custom failure."),
+    let custom = Templates::resolve(&overrides).0;
+    let defaults = templates();
+    let mut declined = ProviderFailure::new(400, "blocked");
+    declined.code = Some("content_filter".to_owned());
+    for error in [
+        InferenceError::InvalidRequest(RequestError::EmptyModel),
+        InferenceError::Provider(ProviderFailure::new(400, "bad request")),
+        InferenceError::Transport(TransportFailure::Body(
+            std::io::ErrorKind::UnexpectedEof.into(),
+        )),
+        InferenceError::Protocol(ProtocolFailure::NoChoices),
+        InferenceError::Attachment(dekopon_model::asset::BlobError::Unknown),
+        InferenceError::Cancelled,
+        InferenceError::OverBudget(Refusal {
+            agent: "reviewer".parse().unwrap(),
+            meter: MeterKind::Credit,
+            limit: Tokens(10),
+            remaining: 0,
+            requested: Tokens(11),
+            retry: Retry::Never,
+        }),
     ] {
-        assert_eq!(StopCause::Model(kind, None).line(&templates), expected);
+        let cause = StopCause::model(&error);
+        assert_eq!(cause.line(&defaults), FAILURE_REPLY);
+        assert_eq!(cause.line(&custom), "Custom failure.");
+    }
+    for (cause, expected) in [
+        (
+            StopCause::model(&InferenceError::Provider(declined)),
+            MODEL_DECLINED_REPLY,
+        ),
+        (
+            StopCause::model(&InferenceError::Authentication(AuthError::Provider(
+                ProviderFailure::new(401, "unauthorized"),
+            ))),
+            "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::model(&InferenceError::RateLimited(RateLimitError(
+                ProviderFailure::new(429, "busy"),
+            ))),
+            "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::model(&InferenceError::DeadlineExceeded),
+            "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::EmptyAnswer,
+            "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::MaxSteps,
+            "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::SessionTask,
+            "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::Cancelled(CancelSource::Budget {
+                limit: BudgetLimit::WallClock,
+            }),
+            "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.",
+        ),
+        (
+            StopCause::Cancelled(CancelSource::User {
+                via: CancelVia::Button,
+            }),
+            "Stopped. Anything I already did was not undone.",
+        ),
+    ] {
+        assert_eq!(cause.line(&defaults), expected);
+        assert_eq!(cause.line(&custom), expected);
     }
 }
 

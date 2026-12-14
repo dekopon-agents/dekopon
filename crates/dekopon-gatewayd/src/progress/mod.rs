@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
-use dekopon_model::error::InferenceErrorKind;
+use dekopon_model::error::{InferenceError, InferenceErrorKind, TransportFailure};
 
 use crate::session::{
-    EMPTY_ANSWER_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY, MODEL_DEADLINE_REPLY,
-    MODEL_DECLINED_REPLY, MODEL_RATE_LIMITED_REPLY, SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
+    EMPTY_ANSWER_REPLY, FAILURE_REPLY, MAX_STEPS_REPLY, MODEL_AUTHENTICATION_REPLY,
+    MODEL_DEADLINE_REPLY, MODEL_DECLINED_REPLY, MODEL_PROVIDER_REPLY, MODEL_RATE_LIMITED_REPLY,
+    SESSION_TASK_REPLY, WALL_CLOCK_REPLY,
 };
 
 mod adapter;
@@ -63,15 +64,56 @@ pub(crate) const fn cancel_label(source: CancelSource) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum ModelReply {
+    Wait(Duration),
+    Fixed(&'static str),
+    Failed(&'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum StopCause {
     Cancelled(CancelSource),
-    Model(InferenceErrorKind, Option<Duration>),
+    Model(InferenceErrorKind, ModelReply),
     EmptyAnswer,
     MaxSteps,
     SessionTask,
 }
 
 impl StopCause {
+    pub(crate) fn model(error: &InferenceError) -> Self {
+        let kind = error.kind();
+        if let Some(delay) = error.long_retry_after() {
+            return Self::Model(kind, ModelReply::Wait(delay));
+        }
+        if kind == InferenceErrorKind::Declined {
+            return Self::Model(kind, ModelReply::Fixed(MODEL_DECLINED_REPLY));
+        }
+        let reply = match error {
+            InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
+            InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
+            InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
+            InferenceError::Provider(context) if matches!(context.status, Some(400..=499)) => {
+                ModelReply::Failed(FAILURE_REPLY)
+            }
+            InferenceError::Provider(_)
+            | InferenceError::Transport(TransportFailure::Http { .. }) => {
+                ModelReply::Failed(MODEL_PROVIDER_REPLY)
+            }
+            InferenceError::InvalidRequest(_)
+            | InferenceError::Transport(
+                TransportFailure::Body(_)
+                | TransportFailure::Blocking(_)
+                | TransportFailure::Encoding(_)
+                | TransportFailure::Credential(_),
+            )
+            | InferenceError::Protocol(_)
+            | InferenceError::Attachment(_)
+            | InferenceError::Cancelled
+            | InferenceError::OverBudget(_) => ModelReply::Failed(FAILURE_REPLY),
+        };
+        Self::Model(kind, reply)
+    }
+
     pub(crate) fn line(self, templates: &Templates) -> String {
         crate::transport::bound_outbound(match self {
             Self::Cancelled(CancelSource::User { .. } | CancelSource::Operator) => {
@@ -80,26 +122,14 @@ impl StopCause {
             Self::Cancelled(CancelSource::Budget {
                 limit: BudgetLimit::WallClock,
             }) => WALL_CLOCK_REPLY,
-            Self::Model(_, Some(delay)) => {
+            Self::Model(_, ModelReply::Wait(delay)) => {
                 let minutes = delay.as_secs().saturating_add(30) / 60;
                 return format!(
-                    "I stopped because the model provider asked me to wait about {minutes} minutes before retrying. Anything I already did was not undone."
+                    "Stopped: the model provider told me to wait about {minutes} minutes, so I'm not going to keep you hanging. Ask again after that. Anything I already did was not undone."
                 );
             }
-            Self::Model(InferenceErrorKind::DeadlineExceeded, None) => MODEL_DEADLINE_REPLY,
-            Self::Model(InferenceErrorKind::RateLimited, None) => MODEL_RATE_LIMITED_REPLY,
-            Self::Model(InferenceErrorKind::Declined, None) => MODEL_DECLINED_REPLY,
-            Self::Model(InferenceErrorKind::Authentication, None) => MODEL_AUTHENTICATION_REPLY,
-            Self::Model(
-                InferenceErrorKind::InvalidRequest
-                | InferenceErrorKind::Provider
-                | InferenceErrorKind::Transport
-                | InferenceErrorKind::Protocol
-                | InferenceErrorKind::Attachment
-                | InferenceErrorKind::Cancelled
-                | InferenceErrorKind::OverBudget,
-                None,
-            ) => templates.failed(),
+            Self::Model(_, ModelReply::Fixed(reply)) => reply,
+            Self::Model(_, ModelReply::Failed(default)) => templates.failed_or(default),
             Self::EmptyAnswer => EMPTY_ANSWER_REPLY,
             Self::MaxSteps => MAX_STEPS_REPLY,
             Self::SessionTask => SESSION_TASK_REPLY,
