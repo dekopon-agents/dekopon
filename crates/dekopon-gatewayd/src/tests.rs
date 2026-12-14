@@ -15973,7 +15973,15 @@ async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media()
 #[tokio::test]
 async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
     let mut leaks = Vec::new();
-    for ending in ["\n", "\r\n"] {
+    for loaded in [
+        "12345:test-token\n",
+        "12345:test-token\r\n",
+        "\n12345:test-token",
+        "\r\n12345:test-token",
+        "12345:test\n-token",
+        "12345:test\r\n-token",
+        "12345:test\t-token",
+    ] {
         let http = spawn_http_mock(|path, body| {
             let request: Value = serde_json::from_str(body).unwrap();
             if request["text"].as_str().unwrap().len() == 4096 {
@@ -15991,7 +15999,7 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
         let driver = crate::transport::telegram::TelegramTransport::new(
             "tg".into(),
             http.base.clone(),
-            credential_value("BOT", format!("12345:test-token{ending}")).unwrap(),
+            credential_value("BOT", loaded.into()).unwrap(),
             liveness_settings(LivenessMode::Off),
         )
         .unwrap()
@@ -16018,7 +16026,7 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
                     .contains("message thread not found")
             );
             if capture.events_text().contains("test-token") {
-                leaks.push((ending, event));
+                leaks.push((loaded, event));
             }
         }
         assert_eq!(http.calls().len(), 3);

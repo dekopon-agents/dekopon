@@ -86,7 +86,8 @@ impl TelegramTransport {
         mut token: String,
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
-        token.truncate(token.trim_end().len());
+        // The URL parser drops line breaks and tabs; redaction must look for the token as sent.
+        token.retain(|c| !c.is_whitespace());
         let http = credential_client(POLL_TIMEOUT)
             .build()
             .map_err(|source| TransportError::Request(Box::new(source)))?;
