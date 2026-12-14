@@ -11,6 +11,7 @@ use crate::session::{
 
 mod adapter;
 mod footer;
+mod line;
 mod policy;
 mod text;
 
@@ -19,6 +20,7 @@ mod tests;
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;
+pub(crate) use line::{FooterFields, TurnTiming};
 pub(crate) use policy::{Delivery, ProgressInputs, ProgressPolicy, Terminal, Visibility, bounded};
 pub(crate) use text::{ProgressDetail, ProgressText, Templates};
 

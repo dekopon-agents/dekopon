@@ -202,18 +202,7 @@ impl OpenRouterClient {
             }
         }
         if let Some(reasoning) = &self.settings.reasoning {
-            span.record(
-                "reasoning.effort",
-                match reasoning.effort {
-                    settings::Effort::None => "none",
-                    settings::Effort::Minimal => "minimal",
-                    settings::Effort::Low => "low",
-                    settings::Effort::Medium => "medium",
-                    settings::Effort::High => "high",
-                    settings::Effort::Xhigh => "xhigh",
-                    settings::Effort::Max => "max",
-                },
-            );
+            span.record("reasoning.effort", reasoning.effort.label());
         }
         if let Some(routing) = &self.settings.routing {
             if let Some(value) = routing.allow_fallbacks {

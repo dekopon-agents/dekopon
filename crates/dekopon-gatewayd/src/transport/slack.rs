@@ -1947,7 +1947,7 @@ impl ProgressMessage for SlackReplier {
             "channel": channel_id,
             "ts": message.id,
             "text": reply.text,
-            "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_block_id)?,
+            "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_uuid)?,
         });
         self.liveness_call("chat.update", &body).await.map(|_| ())
     }
@@ -1981,7 +1981,7 @@ impl SlackReplier {
         let mut body = json!({
             "channel": channel,
             "text": text,
-            "blocks": answer_blocks(text, footer, footer_block_id)?,
+            "blocks": answer_blocks(text, footer, footer_uuid)?,
         });
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
@@ -2172,7 +2172,7 @@ impl SlackReplier {
             "channel_id": channel,
         });
         if footer.is_some() {
-            let blocks = answer_blocks(comment, footer, footer_block_id)?;
+            let blocks = answer_blocks(comment, footer, footer_uuid)?;
             body["blocks"] = Value::String(blocks.to_string());
         } else if !comment.is_empty() {
             body["initial_comment"] = Value::String(comment.to_owned());
@@ -2686,11 +2686,14 @@ fn answer_blocks(
         vec![markdown_block(text)]
     };
     if let Some(footer) = footer {
-        blocks.push(
-            json!({"type": "context", "block_id": marker()?, "elements": [
-                {"type": "plain_text", "text": format!("{FOOTER_CHEVRON}{}", footer.line())}
-            ]}),
-        );
+        let uuid = marker()?;
+        let id = match footer {
+            crate::progress::Footer::Standard(_) => format!("{FOOTER_MARKER}{uuid}"),
+            crate::progress::Footer::Custom(_) => trailer::single_id(&uuid),
+        };
+        blocks.push(json!({"type": "context", "block_id": id, "elements": [
+            {"type": "plain_text", "text": format!("{FOOTER_CHEVRON}{}", footer.line())}
+        ]}));
     }
     Ok(Value::Array(blocks))
 }
@@ -2698,13 +2701,16 @@ fn answer_blocks(
 const FOOTER_CHEVRON: &str = "\u{203a} ";
 const FOOTER_MARKER: &str = "dekopon-footer:";
 
-fn footer_block_id() -> Result<String, TransportError> {
+pub(crate) fn fits_trailer(line: &str) -> bool {
+    line.len() + FOOTER_CHEVRON.len() <= trailer::MAX_BYTES
+}
+
+fn footer_uuid() -> Result<String, TransportError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(TransportError::Entropy)?;
     bytes[6] = bytes[6] & 0x0f | 0x40;
     bytes[8] = bytes[8] & 0x3f | 0x80;
-    let mut id = String::with_capacity(FOOTER_MARKER.len() + 36);
-    id.push_str(FOOTER_MARKER);
+    let mut id = String::with_capacity(36);
     for (index, byte) in bytes.iter().enumerate() {
         if matches!(index, 4 | 6 | 8 | 10) {
             id.push('-');
@@ -4472,7 +4478,7 @@ mod driver_tests {
     fn an_attachment_only_answer_has_a_footer_without_an_empty_markdown_block() {
         let footer =
             crate::progress::Footer::new(&["model-a".into()], 1, std::time::Duration::from_secs(7));
-        let blocks = super::answer_blocks("", Some(&footer), super::footer_block_id).unwrap();
+        let blocks = super::answer_blocks("", Some(&footer), super::footer_uuid).unwrap();
         let [block] = blocks.as_array().unwrap().as_slice() else {
             panic!("one footer block: {blocks}");
         };
@@ -7058,6 +7064,46 @@ mod driver_tests {
                 "an unconfirmed move reads nothing more"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn both_slack_history_endpoints_keep_uploads_and_strip_only_the_marked_line() {
+        let footer = crate::progress::Footer::Custom("☃️ · queue 180 s".into());
+        let blocks = super::answer_blocks("Answer.", Some(&footer), super::footer_uuid).unwrap();
+        let mut upload = reply(
+            BOT_USER,
+            true,
+            "Answer. › ☃️ · queue 180 s",
+            blocks[1].clone(),
+        );
+        upload["ts"] = json!("1700000000.000002");
+        let mut reset = reply(BOT_USER, true, &format!("Answer. {FOOTER}"), marked());
+        reset["ts"] = json!("1700000000.000003");
+        let mock = spawn_slack_mock(move |path, _| {
+            let messages = if path.starts_with("/api/conversations.history?") {
+                json!([reset, upload])
+            } else {
+                json!([upload, reset])
+            };
+            (200, json!({"ok":true,"messages":messages}))
+        });
+        let reader = replier(&mock.base, SlackExperience::Classic);
+        for conversation in [direct_conversation(), thread_conversation()] {
+            let messages = reader
+                .recent(&conversation, None, Some(POSTED_TS), 3)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 2);
+            for message in messages {
+                assert_eq!(message.text, "Answer.");
+                assert_eq!(message.assets.len(), 1);
+                assert_eq!(message.assets[0].name, "cat.png");
+            }
+        }
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].0.starts_with("/api/conversations.history?"));
+        assert!(calls[1].0.starts_with("/api/conversations.replies?"));
     }
 
     #[tokio::test]

@@ -192,7 +192,7 @@ impl Children {
                     let model = models
                         .client_bound(&config, model_runtime, signal.watch())
                         .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config);
+                    let model = ChatProviderGovernor::wrap(model, &metering, &agent, &config, None);
                     let upstream = model.model_key().upstream().to_owned();
                     let inputs = SessionInputs::new(&prompt, limits)
                         .with_system(instructions.as_deref())

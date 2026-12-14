@@ -23,6 +23,12 @@ pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
+    pub report: &'a (dyn Fn(AttemptOutcome, Option<Duration>) + Sync),
+}
+
+pub enum AttemptOutcome {
+    Succeeded(Option<ModelUsage>),
+    Failed(Option<ModelUsage>),
 }
 
 impl CallBudget<'_> {
@@ -34,18 +40,22 @@ impl CallBudget<'_> {
 }
 
 pub(crate) fn settle(
+    budget: &CallBudget<'_>,
     admission: Admission,
+    retry_wait: Option<Duration>,
     result: &Result<AssistantTurn, InferenceError>,
     partial_usage: Option<ModelUsage>,
 ) {
     match result {
         Ok(turn) => {
+            (budget.report)(AttemptOutcome::Succeeded(turn.usage), retry_wait);
             if let Some(usage) = turn.usage {
                 admission.observe_usage(usage);
             }
             admission.settle(Outcome::Succeeded);
         }
         Err(error) => {
+            (budget.report)(AttemptOutcome::Failed(partial_usage), retry_wait);
             if let Some(usage) = partial_usage {
                 admission.observe_usage(usage);
             }
@@ -102,6 +112,7 @@ pub(crate) struct Attempt {
 }
 
 struct Retry {
+    waited: Duration,
     deadline: Instant,
     cause: InferenceError,
 }
@@ -282,8 +293,14 @@ impl ModelClient {
                         .await
                 }
             };
-            if let Some(admission) = admission {
-                settle(admission, &attempt.result, attempt.usage);
+            if let (Some(budget), Some(admission)) = (&budget, admission) {
+                settle(
+                    budget,
+                    admission,
+                    retry.as_ref().map(|retry| retry.waited),
+                    &attempt.result,
+                    attempt.usage,
+                );
             }
             let mut error = match attempt.result {
                 Ok(turn) => return Ok(turn),
@@ -321,11 +338,13 @@ impl ModelClient {
             if observe(TurnEvent::Retrying { deadline }).is_break() {
                 return Err(InferenceError::Cancelled);
             }
+            let waiting = Instant::now();
             control.run(sleep_until(wake.min(deadline))).await?;
             if Instant::now() >= deadline {
                 return Err(error);
             }
             retry = Some(Retry {
+                waited: waiting.elapsed(),
                 deadline,
                 cause: error,
             });

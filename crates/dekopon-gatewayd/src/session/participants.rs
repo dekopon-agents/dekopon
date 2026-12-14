@@ -185,7 +185,7 @@ impl SessionGate {
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.running()
                     {
-                        running.queue_request(queued.message);
+                        running.queue_request(queued.message, queued.admitted_at);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }

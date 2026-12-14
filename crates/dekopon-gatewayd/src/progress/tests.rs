@@ -3539,3 +3539,81 @@ async fn a_failed_image_upload_under_a_finalized_answer_reports_the_missing_imag
         assert_eq!(policy.accepted_text().as_deref(), Some("done"));
     }
 }
+
+#[test]
+fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
+    use dekopon_model::inference::AttemptOutcome;
+    use dekopon_model_token_governor::ModelUsage;
+
+    for name in ["a".repeat(1100), "two\nlines".to_owned()] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(
+            serde_json::from_str(r#"["cache","model","tokens"]"#).unwrap(),
+            super::TurnTiming::start(tokio::time::Instant::now()),
+        );
+        for cached in [0, 100] {
+            adapter.attempt(
+                AttemptOutcome::Succeeded(Some(ModelUsage {
+                    cached_input_tokens: Some(cached),
+                    total_tokens: Some(120),
+                    ..ModelUsage::default()
+                })),
+                None,
+                None,
+            );
+        }
+        let mut event = finished();
+        if let ProgressEvent::Finished { models, .. } = &mut event {
+            models[0] = name;
+        }
+        adapter.emit(event);
+        assert_eq!(adapter.take_footer().unwrap().line(), "☃️ · ? · 240 tokens");
+    }
+}
+
+#[test]
+fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries() {
+    use dekopon_model::{inference::AttemptOutcome, openrouter::settings::Effort};
+    use dekopon_model_token_governor::ModelUsage;
+
+    let usage = |cached, total| {
+        Some(ModelUsage {
+            input_tokens: Some(20),
+            output_tokens: Some(5),
+            cached_input_tokens: cached,
+            total_tokens: total,
+            ..ModelUsage::default()
+        })
+    };
+    for (first, expected) in [(Some(0), "☃️"), (Some(4), "🔥"), (None, "?")] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(
+            serde_json::from_str(r#"["cache","tokens","model","effort","steps","failedAttempts","retries","retryWait"]"#).unwrap(),
+            super::TurnTiming::start(tokio::time::Instant::now()),
+        );
+        let effort = Some(Effort::High);
+        adapter.attempt(AttemptOutcome::Failed(usage(first, Some(22))), None, effort);
+        adapter.attempt(
+            AttemptOutcome::Failed(usage(Some(0), Some(3))),
+            Some(Duration::from_secs(2)),
+            effort,
+        );
+        adapter.attempt(
+            AttemptOutcome::Succeeded(usage(Some(9), None)),
+            Some(Duration::from_secs(5)),
+            effort,
+        );
+        adapter.attempt(
+            AttemptOutcome::Succeeded(usage(Some(15), Some(31))),
+            None,
+            effort,
+        );
+        adapter.emit(finished());
+        assert_eq!(
+            adapter.take_footer().unwrap().line(),
+            format!(
+                "{expected} (retry ☃️) · 81 tokens · model-a · effort high · 1 step · failed 2 · retries 2 · retry wait 7 s"
+            )
+        );
+    }
+}
