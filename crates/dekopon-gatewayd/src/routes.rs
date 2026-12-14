@@ -45,10 +45,15 @@ pub(crate) struct BoundRoute {
     pub memory_knobs: Option<MemoryKnobs>,
     pub indicators: std::collections::BTreeMap<ConversationKind, Arc<ResolvedLiveness>>,
     pub follow: bool,
+    pub wake_on_thumbs_up: bool,
     pub trigger: Option<crate::config::MessageTrigger>,
 }
 
 impl BoundRoute {
+    pub(crate) fn accepts_reaction(&self, agent: &AgentId) -> bool {
+        self.wake_on_thumbs_up && self.agent == *agent
+    }
+
     pub(crate) fn models(&self) -> &[Arc<ModelConfig>] {
         self.failover
             .as_ref()
@@ -246,6 +251,7 @@ impl RoutingTable {
                 memory_knobs: route.memory_knobs.clone(),
                 indicators: route.indicators.clone(),
                 follow: route.follow,
+                wake_on_thumbs_up: route.wake_on_thumbs_up,
                 trigger: route.trigger.clone(),
             });
         }
@@ -328,6 +334,11 @@ impl RoutingTable {
             &message.conversation,
             message.subject.name(),
         )
+        .filter(|(_, route)| {
+            message
+                .reaction_agent()
+                .is_none_or(|agent| route.accepts_reaction(agent))
+        })
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {

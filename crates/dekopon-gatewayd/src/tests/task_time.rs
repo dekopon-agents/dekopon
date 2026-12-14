@@ -54,7 +54,7 @@ pub(super) fn assert_pause(prompt: &[ModelMessage], duration: Option<&str>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_thread_pause_counts_from_the_last_answer_and_is_never_replayed() {
+async fn a_thread_pause_counts_from_the_last_activity_and_is_never_replayed() {
     let directory = temporary();
     let journal = temporary();
     let grants = ["cli-probe.upper"];
@@ -78,18 +78,20 @@ async fn a_thread_pause_counts_from_the_last_answer_and_is_never_replayed() {
         &grants,
         &captured("question", Some("old answer")),
         at,
+        None,
     );
-    let answered = i64::try_from(crate::journal::millis(at)).unwrap();
+    let path = journal.path().join(stem).with_extension("jsonl");
     for (index, (seconds, expected)) in [
         (-3600, None),
         (3599, None),
         (3600, Some("1 hour")),
-        (3601, None),
+        (1, None),
     ]
     .into_iter()
     .enumerate()
     {
-        clock.store(answered + seconds * 1000, Ordering::SeqCst);
+        let last = journal_records(&path)[index].0["atMs"].as_i64().unwrap();
+        clock.store(last + seconds * 1000, Ordering::SeqCst);
         inbound.message_id = MessageId::Native(index.to_string());
         inbound.text = format!("check {index}");
         run_session(
@@ -112,7 +114,7 @@ async fn a_thread_pause_counts_from_the_last_answer_and_is_never_replayed() {
             .iter()
             .any(|message| message_text(message).1 == recorded)
     );
-    let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
+    let rows = journal_records(&path);
     assert_eq!(rows.len(), 5);
     assert!(!rows[3].1.to_string().contains("This thread resumed"));
 }

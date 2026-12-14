@@ -58,6 +58,7 @@ principals:
   # The only place a Slack user becomes a principal. An unmapped sender reaches nothing, which is
   # why the Slack app can be installed workspace-wide without widening anything.
   alice:
+    githubLogin: alice-dev
     subjects: [drn:slack:user:t0123abcd:u0123abcd]
 
 capabilities:

@@ -401,6 +401,13 @@ fn read_chunk(mut active: ActiveFile) -> io::Result<Chunk> {
     })
 }
 
+impl crate::UsageFormat {
+    pub(crate) fn read_spool(self, file: &File) -> Option<crate::HttpUsage> {
+        let reader = io::BufReader::new(PositionalReader { file, offset: 0 });
+        self.read(serde_json::Deserializer::from_reader(reader))
+    }
+}
+
 struct PositionalReader<'a> {
     file: &'a File,
     offset: u64,
@@ -576,13 +583,15 @@ impl BufferedHttpClient {
             }
         }
         self.evidence[index].status = Some(status);
+        let (body, usage) = spool
+            .finish_with_usage(self.usage_format)
+            .await
+            .map_err(|error| self.asset_error(error))?;
+        self.evidence[index].usage = usage;
         Ok(StreamedResponse {
             status,
             headers,
-            body: spool
-                .finish()
-                .await
-                .map_err(|error| self.asset_error(error))?,
+            body,
         })
     }
 }
@@ -1935,6 +1944,9 @@ mod tests {
             .unwrap()
         });
         let mut client = client(server.authority(), maximum, credential);
+        if secret.is_some() {
+            client.set_usage_format(crate::UsageFormat::GptImage);
+        }
         let result = match path {
             Path::Send => client
                 .send(Request {
@@ -1972,6 +1984,9 @@ mod tests {
                 .contains("accept-encoding: gzip, deflate\r\n")
         );
         server.join();
+        if secret.is_some() {
+            assert!(client.into_evidence()[0].usage.is_none());
+        }
         result.map_err(|error| error.code)
     }
 
@@ -2184,7 +2199,13 @@ mod tests {
         let secret = "secret-with-sixteen-bytes";
         let response = encoded(
             "gzip",
-            &gzip(format!("{}Bearer {secret}", "echo ".repeat(64)).as_bytes()),
+            &gzip(
+                format!(
+                    r#"{{"usage":{{"total_tokens":7}},"text":"{}Bearer {secret}"}}"#,
+                    "echo ".repeat(64)
+                )
+                .as_bytes(),
+            ),
         );
         assert!(
             !response

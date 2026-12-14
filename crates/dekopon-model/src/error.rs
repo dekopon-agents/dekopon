@@ -100,6 +100,8 @@ impl InferenceError {
 
 #[derive(Debug, Error)]
 pub enum RequestError {
+    #[error("invalid Bedrock region")]
+    InvalidBedrockRegion,
     #[error("could not prepare model {model:?}")]
     Unavailable { model: String },
     #[error("invalid model CA bundle")]
@@ -204,7 +206,31 @@ pub enum TransportFailure {
 }
 
 #[derive(Debug, Error)]
+pub enum BedrockFailure {
+    #[error("missing event stream header")]
+    MissingHeader,
+    #[error("expected a string event stream header")]
+    HeaderType,
+    #[error("unexpected message type")]
+    MessageType,
+    #[error("content after messageStop")]
+    AfterStop,
+    #[error("expected assistant role")]
+    Role,
+    #[error("ambiguous delta")]
+    AmbiguousDelta,
+    #[error("missing usage metadata")]
+    MissingUsage,
+    #[error("truncated event stream frame")]
+    TruncatedFrame,
+}
+
+#[derive(Debug, Error)]
 pub enum ProtocolFailure {
+    #[error("invalid Bedrock response: {0}")]
+    Bedrock(BedrockFailure),
+    #[error("invalid AWS event stream: {0}")]
+    EventStream(#[source] aws_smithy_eventstream::error::Error),
     #[error("{source}")]
     RetryAfter {
         delay: std::time::Duration,
@@ -263,7 +289,21 @@ impl FailurePhase {
 }
 
 #[derive(Debug, Error)]
+pub enum AwsAuthError {
+    #[error("AWS credential resolution failed: {0}")]
+    Credentials(String),
+    #[error("AWS signing parameters: {0}")]
+    SigningParameters(#[source] aws_sigv4::sign::v4::signing_params::BuildError),
+    #[error("AWS request signing failed: {0}")]
+    Signing(#[source] aws_sigv4::http_request::SigningError),
+    #[error("invalid AWS signing header: {0}")]
+    Header(#[source] http::header::InvalidHeaderValue),
+}
+
+#[derive(Debug, Error)]
 pub enum AuthError {
+    #[error(transparent)]
+    Aws(#[from] AwsAuthError),
     #[error("{0}")]
     Credential(#[source] ChatGptError),
     #[error("{0}")]

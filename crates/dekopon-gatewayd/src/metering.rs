@@ -411,6 +411,7 @@ impl ModelConfig {
     pub const fn backend(&self) -> &'static str {
         match self {
             Self::OpenaiCompatible { .. } => "openai-compatible",
+            Self::Bedrock { .. } => "bedrock",
             Self::Openrouter { .. } => "openrouter",
             Self::ChatgptSubscription { .. } => "codex",
             Self::Anthropic { .. } => "anthropic",
@@ -425,7 +426,9 @@ impl ModelConfig {
             Self::OpenaiCompatible { generation, .. } => {
                 Some(generation.unwrap_or_default().output_limit())
             }
-            Self::ChatgptSubscription { .. } | Self::Anthropic { .. } => None,
+            Self::Bedrock { .. } | Self::ChatgptSubscription { .. } | Self::Anthropic { .. } => {
+                None
+            }
         };
         Estimate::output_reserve(
             max_output.map(|tokens| u64::from(tokens.get())),

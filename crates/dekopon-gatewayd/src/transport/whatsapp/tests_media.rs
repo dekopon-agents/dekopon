@@ -177,6 +177,10 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
         (heic, ["document", "image/heic", "admitted"]),
         (
+            document_webhook(json!({"id":"789", "mime_type":"Text/CSV; charset=utf-8"})),
+            ["document", "text/csv", "admitted"],
+        ),
+        (
             photo_webhook("image/heif", Some(CAPTION)),
             ["image", "image/heif", "admitted"],
         ),
@@ -404,11 +408,11 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
     for (case, reason) in [
         ("status", "http-401"),
         ("metadata-large", "response-too-large"),
-        ("length", "image-too-large"),
+        ("length", "5000001 bytes"),
         ("mime", "asset-metadata"),
         ("id", "asset-metadata"),
         ("signature", "image-signature"),
-        ("stream", "response-too-large"),
+        ("stream", "5000001 bytes"),
         ("size", "media-size-mismatch"),
         ("json", "valid JSON"),
     ] {
@@ -446,11 +450,12 @@ async fn media_errors_are_bounded_and_name_the_failed_check() {
 async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
     const AVIF: &[u8] = b"\0\0\0\x14ftypavif\0\0\0\0mif1";
     let oversized = vec![0; media::MAX_IMAGE_BYTES + 1];
-    for (advertised, body, reason, requests) in [
-        (AVIF, AVIF, "image-signature", 2),
-        (oversized.as_slice(), HEIC, "image-too-large", 1),
-        (HEIC, oversized.as_slice(), "response-too-large", 2),
+    for (advertised, body, requests) in [
+        (AVIF, AVIF, 2),
+        (oversized.as_slice(), HEIC, 1),
+        (HEIC, oversized.as_slice(), 2),
     ] {
+        let wrong_brand = advertised == AVIF;
         let (advertised, body) = (advertised.to_vec(), body.to_vec());
         let peer = MediaPeer::new(move |origin, index| match index {
             0 => metadata(origin, "image/heif", &advertised),
@@ -461,7 +466,19 @@ async fn whatsapp_heif_refuses_wrong_brands_and_oversized_downloads() {
         let result = driver(&peer.origin)
             .fetch(&source("image/heif"), 8_000_000)
             .await;
-        assert!(matches!(result, Err(TransportError::Service { code }) if code == reason));
+        if wrong_brand {
+            assert!(
+                matches!(result, Err(TransportError::Service { code }) if code == "image-signature")
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(TransportError::AssetTooLarge {
+                    size: 5_000_001,
+                    limit: 5_000_000
+                })
+            ));
+        }
         assert_eq!(peer.requests.lock().len(), requests);
         peer.finish().await;
     }
@@ -771,7 +788,8 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
             error,
             TransportError::MediaSend(MediaSendRefusal::WhatsappSize {
                 asset: AttachmentReference::ReplyAttachment(2),
-                megabytes: 5,
+                size: 5_000_001,
+                limit: 5_000_000,
                 ..
             })
         ));
@@ -793,13 +811,14 @@ async fn oversized_whatsapp_media_names_the_cap_before_any_upload_or_text() {
         error,
         TransportError::MediaSend(MediaSendRefusal::WhatsappSize {
             asset: AttachmentReference::ReplyAttachment(1),
-            megabytes: 16,
+            size: 16_000_001,
+            limit: 16_000_000,
             ..
         })
     ));
     assert_eq!(
         error.to_string(),
-        "WhatsApp caps audio and video at 16 MB. Ask the user for a smaller copy of attachment 1."
+        "WhatsApp cannot send attachment 1 (16000001 bytes). The limit for audio and video is 16000000 bytes. Ask for a smaller copy."
     );
     assert!(peer.requests.lock().is_empty());
     peer.finish().await;
@@ -1050,7 +1069,10 @@ async fn pdf_fetch_refusals_carry_their_typed_cause_without_the_token_url_or_bod
             .await
             .expect_err(case);
         let expected = match case {
-            "advertised" | "streamed" => TransportError::AssetTooLarge { size: LIMIT + 1 },
+            "advertised" | "streamed" => TransportError::AssetTooLarge {
+                size: LIMIT + 1,
+                limit: LIMIT,
+            },
             "signature" => TransportError::AssetRefused {
                 cause: MediaRefusal::Signature,
             },
@@ -1075,11 +1097,11 @@ async fn pdf_fetch_refusals_carry_their_typed_cause_without_the_token_url_or_bod
 
 #[tokio::test]
 async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched() {
-    for case in ["word", "media-id", "no-mime", "caption"] {
+    for case in ["archive", "media-id", "no-mime", "caption"] {
         let peer = MediaPeer::new(|_, _| panic!("a refused document is never fetched")).await;
         let mut document = json!({"id":"789", "mime_type":"application/pdf", "filename":"a.pdf"});
         match case {
-            "word" => document["mime_type"] = json!("application/msword"),
+            "archive" => document["mime_type"] = json!("application/zip"),
             "media-id" => document["id"] = json!("../trap?token"),
             "no-mime" => document = json!({"id":"789"}),
             _ => document["caption"] = json!(32),

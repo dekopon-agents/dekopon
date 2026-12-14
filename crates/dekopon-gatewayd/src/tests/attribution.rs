@@ -2,19 +2,20 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dm_message_steer_and_follow_keep_authenticated_attribution_in_prompt_and_history() {
-    for steering in [
-        crate::config::Steering::Abort,
-        crate::config::Steering::Boundary,
+    for (steering, turns) in [
+        (
+            crate::config::Steering::Abort,
+            vec![answer("done"), answer("followed")],
+        ),
+        (
+            crate::config::Steering::Boundary,
+            vec![answer("draft"), answer("done"), answer("followed")],
+        ),
     ] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), principal_listings(&["pascal", "pascal"])).await;
-        let turns = match steering {
-            crate::config::Steering::Abort => vec![answer("done"), answer("followed")],
-            crate::config::Steering::Boundary => {
-                vec![answer("draft"), answer("done"), answer("followed")]
-            }
-        };
+
         let models = InterruptibleModel::new(turns);
         let mut runner = Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&models)), 1))
             .expect("runner is uniquely owned");

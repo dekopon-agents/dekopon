@@ -332,7 +332,7 @@ pub(crate) async fn run(
                 github: None,
                 transport: file.scope.transport.clone(),
                 kind: file.scope.transport_kind,
-                conversation: conversation(
+                conversation: sample_conversation(
                     file.scope.transport_kind,
                     file.scope.conversation,
                     &file.subject,
@@ -478,7 +478,8 @@ fn provider(
 
 // Canonical for the kind and subject; a Slack DM carries the thread an Agent DM has, so a template
 // that needs it is a miss on an unthreaded DM rather than a false red on an Agent DM.
-fn conversation(
+#[must_use]
+pub fn sample_conversation(
     transport: ChatTransportKind,
     kind: ConversationKind,
     subject: &Subject,

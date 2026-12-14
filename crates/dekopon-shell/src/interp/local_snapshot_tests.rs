@@ -7,7 +7,8 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    Evaluator, Frame, ShellOptions, StatusOrigin, reduce_charged, rendered_bytes, telemetry,
+    Binding, Evaluator, Frame, ShellOptions, StatusOrigin, reduce_charged, rendered_bytes,
+    telemetry,
 };
 use crate::{
     CapabilityCallResult, CapabilityInvoker, CommandProposal,
@@ -48,13 +49,13 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         output: OutputBuffer::new(&limits),
         globals: Arc::new(BTreeMap::from([(
             "big".into(),
-            Value::String("x".repeat(64 * 1024)),
+            Binding::Scalar(Value::String("x".repeat(64 * 1024))),
         )])),
         global_charges: BTreeMap::new(),
         buffer_charges: BTreeMap::new(),
         frames: vec![Frame {
             kind: super::FrameKind::Function,
-            locals: BTreeMap::from([("n".into(), Some(Value::from(0)))]),
+            locals: BTreeMap::from([("n".into(), Some(Binding::Scalar(Value::from(0))))]),
             positional: Vec::new(),
             local_charges: BTreeMap::new(),
             _positional_charges: Vec::new(),

@@ -11,10 +11,10 @@ On a route that recalls from `sessions.journal`, the gateway appends one record 
 reply: the message as the model received it, with its gateway notices, time sample, memory notes and
 reply-mode instruction, then the answer, reasoning, and every tool call with its result. A message
 that lists the conversation's files keeps the person's text and arrival markers instead. A Slack
-room record keeps authored text, delivered replies, tool calls with their results and gateway
-notices about the room's own turns, never reasoning or undelivered text; it keeps the message as
-sent only when the message carries no forwarded text and no file list. Records are plaintext files
-under the gateway's UID, with no encryption at rest, evicted whole by age and per-agent size.
+room record keeps authored text, delivered replies, tool exchanges and room notices. It excludes
+unsent drafts and keeps the message as sent only without forwarded text or a file list.
+Records are plaintext files under the gateway's UID, with no encryption at rest, evicted whole
+by age and per-agent size.
 
 Background summaries are off by default. Set `summaries: {}` on the route or agent to enable them.
 The gateway writes each record's summary parts through the route's model or `summaries.model`.
@@ -57,8 +57,8 @@ notice, file list or natively shown fetched file, replays its instruction, messa
 step as sent. The next turn's first request then begins with that turn's last request, byte for
 byte, while the model, tools, leading system messages and cache key stay the same, no repack, rung
 step or omission falls between the two turns, nothing in the earlier turn's record was cut to fit,
-and that last request was not a retry without reasoning. In shared Slack history the match can
-end where the gateway removes forwarded text, private reasoning or an undelivered reply.
+and that last request was not a retry without reasoning. In shared Slack history, removing
+forwarded text or a file list drops the turn's reasoning. An unsent draft breaks the match at its step.
 `explicitPrefix` moves its cache marker as history grows, which changes an earlier message's bytes,
 so it has no byte guarantee. Other backends replay the message with no byte guarantee and never
 replay the instruction. The per-conversation cache key is a routing hint, never isolation, and it
@@ -94,13 +94,16 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-Direct messages belong to their sender. Other conversations normally share history across
-participants with matching grants.
+Direct messages belong to their sender. Ordinary channels share history among participants
+with matching grants. With [relaxed continuity](#durable-memory), journal replay and record
+reads cross grant changes within the conversation. A participant can recall results from
+tools they cannot run.
 
 On journal routes, registered participants in a Slack group DM or invited or followed private
-thread share retained turns across grant changes. This includes tool results and record reads.
-Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools
-them. Only the current file list identifies usable files.
+thread share retained turns, including tool results and record reads, across grant changes.
+Tool-step reasoning replays only with matching grants. Private threads stay separate. Group DMs
+share by thread unless `memory.level: channel` pools them. Only the current file list identifies
+usable files.
 
 ## Durable memory
 
@@ -110,9 +113,10 @@ the chat service accepted the answer, and the model may retrieve but never recor
 turns never enter a prompt on their own. Recording does not deduplicate, and there is no deletion,
 export or encryption at rest.
 
-`continuityPolicy: paranoid` starts a new durable-memory generation when the sender's effective
-authority changes, even between turns whose GitHub facts or trigger a policy reads, though message
-and probe turns share one; `relaxed` never does.
+The broker's `chatMemory.continuityPolicy` covers journals and durable memory for the enabled
+agents. Set it alone for journals on all agents without durable storage.
+`paranoid` starts a new durable generation when effective authority changes, including GitHub
+facts or triggers a policy reads. Message and probe turns share one. `relaxed` never rotates.
 
 | `paranoid` [rotates](../crates/dekopon-broker/src/continuity.rs) on | Neither rotates on |
 |---|---|

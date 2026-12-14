@@ -139,13 +139,23 @@ async fn direct_wit_lists_are_bounded_before_payload_copy_and_non_http_reads_rec
             assert_eq!(result.unwrap().assets.attached[0].bytes, bytes as u64);
             assert_eq!(stdout.json(), json!({"caught":false}));
         } else {
-            assert!(matches!(
-                *result.unwrap_err().error,
-                BrokerHostError::HostCallRejected {
-                    reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
-                    ..
-                }
-            ));
+            let BrokerHostError::HostCallRejected {
+                reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(detail),
+                ..
+            } = *result.unwrap_err().error
+            else {
+                panic!("the host must retain the caught asset refusal");
+            };
+            assert_eq!(
+                detail.code,
+                dekopon_provider_sdk::asset::AssetErrorCode::TooLarge
+            );
+            assert_eq!(
+                detail.message,
+                format!(
+                    "asset write chunk would require {bytes} bytes, over the 65536 byte limit. Process the original in smaller parts."
+                )
+            );
             assert_eq!(stdout.json(), json!({"caught":true}));
         }
         let summaries = capture.events_where(

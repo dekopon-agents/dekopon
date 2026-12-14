@@ -43,6 +43,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use dekopon_capability::ContinuityPolicy;
 use dekopon_capability::{
     ConversationLevel, StorageAccess, StorageInterface, StorageIsolation, StorageScope,
 };
@@ -109,14 +110,6 @@ fn instance_values(provider: String, agent: String, principal: String) -> Vec<St
 fn namespace_token(values: &[String]) -> String {
     let fields = values.iter().map(String::as_bytes).collect::<Vec<_>>();
     token(DOMAIN_NAMESPACE_PATH, &fields)
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ContinuityPolicy {
-    Relaxed,
-    #[default]
-    Paranoid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

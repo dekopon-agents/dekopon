@@ -282,6 +282,13 @@ impl Spool {
     }
 
     pub async fn finish(self) -> Result<AssetFile, AssetIoError> {
+        self.finish_with_usage(None).await.map(|(file, _)| file)
+    }
+
+    pub(crate) async fn finish_with_usage(
+        self,
+        format: Option<crate::UsageFormat>,
+    ) -> Result<(AssetFile, Option<crate::HttpUsage>), AssetIoError> {
         let jobs = self.jobs.clone();
         jobs.run(move || {
             // A failed reopen must drop the intact sink before releasing its reservation.
@@ -304,7 +311,8 @@ impl Spool {
             };
             path.close()?;
             drop(slot);
-            Ok(output)
+            let usage = format.and_then(|format| format.read_spool(output.file()));
+            Ok((output, usage))
         })
         .await
     }

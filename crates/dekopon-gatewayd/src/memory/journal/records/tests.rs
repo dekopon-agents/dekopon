@@ -1047,12 +1047,9 @@ fn seal_readers_keep_a_whole_inode_and_never_wait_on_the_writer() {
     );
 }
 
-#[test]
-fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
-    let (_dir, journal) = journal();
-    let mut record = fixture();
-    record.assets.push(AssetRow {
-        id: 1,
+fn generated(id: u64) -> AssetRow {
+    AssetRow {
+        id,
         at_ms: 1,
         name: "fixture".to_owned(),
         mime: "text/plain".to_owned(),
@@ -1062,7 +1059,14 @@ fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
             invocation: "fixture".to_owned(),
             derivation: None,
         }),
-    });
+    }
+}
+
+#[test]
+fn unknown_nested_span_slot_and_asset_source_fields_are_corrupt() {
+    let (_dir, journal) = journal();
+    let mut record = fixture();
+    record.assets.push(generated(1));
     record.next_asset_id = 2;
     journal.append_record(STEM, &record, Vec::new()).unwrap();
     let path = journal.path(STEM);
@@ -1571,6 +1575,19 @@ fn room_row(record: u64, ts: &str, at_ms: u64) -> TurnRecord {
     row
 }
 
+#[test]
+fn relaxed_admission_still_checks_room_membership_expiry_and_seals() {
+    let audience = Audience::Relaxed(GrantDigest([1; 8]));
+    let header = encode_record(&mut std::io::sink(), &fixture(), vec![]).unwrap();
+    assert!(audience.admits(&header, 0, None));
+    assert!(!audience.admits(&header, 2, None));
+    assert!(!audience.admits(&header, 0, Some(1)));
+    let room = room_row(1, "1700000000.000010", 1);
+    let header = encode_record(&mut std::io::sink(), &room, vec![]).unwrap();
+    assert!(!audience.admits(&header, 0, None));
+    assert!(Audience::SlackRoom(GrantDigest([1; 8])).admits(&header, 0, None));
+}
+
 fn completed(journal: &Journal, stem: &str) -> Vec<(u64, u64)> {
     journal
         .record_snapshot(stem, true)
@@ -1580,6 +1597,31 @@ fn completed(journal: &Journal, stem: &str) -> Vec<(u64, u64)> {
         .iter()
         .map(|head| (head.header.id.0.get(), head.header.at_ms))
         .collect()
+}
+
+#[test]
+fn copied_room_turns_reserve_their_numbers_without_replacing_the_destination_inventory() {
+    let (_dir, journal) = journal();
+    let (from, into) = ("agent/room-from", "agent/room-into");
+    for (stem, ts, id) in [
+        (from, "1700000000.000002", 1003),
+        (into, "1700000000.000001", 1001),
+    ] {
+        let mut row = room_row(1, ts, 10);
+        row.assets.push(generated(id));
+        row.next_asset_id = id + 1;
+        journal.append_record(stem, &row, Vec::new()).unwrap();
+    }
+    journal
+        .adopt(from, into, Duration::from_secs(3600), |_| true, &mut |_| {})
+        .unwrap();
+    let snapshot = journal.record_snapshot(into, true).unwrap().unwrap();
+    let latest = &snapshot.records.last().unwrap().header;
+    assert_eq!(latest.next_asset_id, 1004);
+    assert!(matches!(
+        latest.assets.as_slice(),
+        [AssetRow { id: 1001, .. }]
+    ));
 }
 
 #[test]
@@ -1616,7 +1658,7 @@ fn a_merged_room_keeps_completion_times_and_ages_out_only_expired_records() {
     };
     let recalled = |journal: &Journal| {
         journal
-            .recall(into, &Audience::SlackRoom, window, now)
+            .recall(into, &Audience::SlackRoom(GrantDigest([1; 8])), window, now)
             .unwrap()
             .snapshot
             .unwrap()

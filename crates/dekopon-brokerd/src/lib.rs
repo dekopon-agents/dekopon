@@ -30,6 +30,7 @@ mod server;
 mod socket;
 mod token_issuer;
 mod workflows;
+pub use workflows::sample_conversation;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -454,6 +455,30 @@ pub async fn check<P: AsRef<Path>>(
     report
 }
 
+pub struct AccessSnapshot {
+    pub broker: Arc<Broker>,
+    pub peers: BTreeMap<u32, MappedPeer>,
+}
+
+pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
+    let (loaded, report) = load_candidate(path, Mode::Access).await;
+    if !report.problems.is_empty() {
+        return Err(BrokerdError::from_problems(report.problems));
+    }
+    match loaded {
+        Some(Loaded::Candidate(candidate)) => Ok(AccessSnapshot {
+            broker: candidate.ready.broker,
+            peers: candidate.ready.identities,
+        }),
+        Some(Loaded::Diff(snapshot)) if snapshot.managed_set_validation_skipped => {
+            Err(BrokerdError::MissingProviderArtifacts)
+        }
+        Some(Loaded::Diff(_) | Loaded::Unchanged) | None => Err(BrokerdError::DiffIncomplete {
+            path: path.to_path_buf(),
+        }),
+    }
+}
+
 pub async fn check_diff(config: &Path, previous: &Path) -> Result<BrokerChanges, BrokerdError> {
     let previous = load_diff_snapshot(previous).await;
     let proposed = load_diff_snapshot(config).await;
@@ -520,6 +545,7 @@ enum Mode<'a> {
         materialized: bool,
     },
     Diff,
+    Access,
 }
 
 #[derive(Clone, Copy)]
@@ -818,7 +844,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
-            Mode::Boot | Mode::Reload(_) | Mode::Diff => false,
+            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
         },
         ..CheckReport::default()
     };
@@ -830,7 +856,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 .as_ref()
                 .is_some_and(|providers| providers.verification == ProviderVerification::Relaxed)
         }
-        Mode::Boot | Mode::Reload(_) | Mode::Diff => false,
+        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
     };
     if relaxed {
         for stage in [Stage::Providers, Stage::Workflows] {
@@ -852,7 +878,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             provider_lock: active.provider_lock.as_ref(),
         },
         Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff => LoadMode::Diff,
+        Mode::Diff | Mode::Access => LoadMode::Diff,
     };
     let essential = match &mode {
         Mode::Check {
@@ -865,7 +891,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 None
             }
         },
-        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff => None,
+        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -895,10 +921,11 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         }
         return (None, report);
     };
+    let diff = matches!(mode, Mode::Diff);
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
         Mode::Reload(active) => (true, Residents::Borrow(active)),
-        Mode::Diff => (true, Residents::Check(CheckStorage::ReadOnly)),
+        Mode::Diff | Mode::Access => (true, Residents::Check(CheckStorage::ReadOnly)),
         Mode::Check { providers, .. } => {
             if config.identities.is_empty() {
                 report.warnings.push(StartupWarning::IdentitiesRequired);
@@ -1082,12 +1109,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
     let locked_providers = config.locked_providers.clone();
-    let diff_paths = match residents {
-        Residents::Check(CheckStorage::ReadOnly) => {
-            Some((config.source.clone(), config.providers.clone()))
-        }
-        Residents::Open | Residents::Borrow(_) | Residents::Check(CheckStorage::Scratch) => None,
-    };
+    let diff_paths = diff.then(|| (config.source.clone(), config.providers.clone()));
     let reuse_registry = provider_lock.is_some() || restart_categories.is_empty();
     let storage = runtime.storage.clone();
     let assets = runtime.assets.clone();
@@ -1607,7 +1629,10 @@ struct Runtime {
     assets: Option<dekopon_http_host::asset::AssetDirectory>,
 }
 
+type GithubLogins = BTreeMap<PrincipalId, dekopon_core::github::GithubLogin>;
+
 struct Ready {
+    github_logins: GithubLogins,
     identity_digest: String,
     broker: Arc<Broker>,
     scheduled: secrets::ScheduledCatalog,
@@ -1890,9 +1915,15 @@ async fn prepare(
             },
         );
     }
-    validate_capability_responses(&broker, &identities, max_frame_bytes)
+    let github_logins = config
+        .principals
+        .into_iter()
+        .filter_map(|(id, entry)| entry.github_login.map(|login| (id, login)))
+        .collect();
+    validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
         .map_err(|error| vec![error])?;
     Ok(Ready {
+        github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),
         broker: Arc::new(broker),
         scheduled: scheduled.unwrap_or_default(),
@@ -2079,6 +2110,7 @@ impl StartupWarning {
 fn validate_capability_responses(
     broker: &Broker,
     identities: &BTreeMap<u32, MappedPeer>,
+    github_logins: &GithubLogins,
     maximum: usize,
 ) -> Result<(), BrokerdError> {
     for peer in identities.values() {
@@ -2105,6 +2137,13 @@ fn validate_capability_responses(
         command_word_help,
         broker.chat_memory_ceiling(),
         broker.principal_ceiling(),
+    )
+    .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_github_login(
+        github_logins
+            .values()
+            .max_by_key(|login| login.as_str().len())
+            .cloned(),
     )
     .with_space(Some(space));
     let length = encoded_capability_response(&response)?;
@@ -2208,6 +2247,10 @@ pub enum BrokerdError {
     RestartRequired { categories: Vec<String> },
     #[error("configuration validation did not complete for {}", path.display())]
     DiffIncomplete { path: PathBuf },
+    #[error(
+        "the configured providerSet lock and store are both absent; sync the providers before checking access"
+    )]
+    MissingProviderArtifacts,
     #[error("the configuration names a providerSet; check it with --provider-set and --store")]
     ProviderSetRequired,
     #[error("the configuration names provider paths; --provider-set does not apply to it")]
@@ -2251,6 +2294,52 @@ impl BrokerdError {
     }
 }
 
+#[must_use]
+pub fn policy_cause(error: &PolicyBuildError) -> String {
+    let cause = match error {
+        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
+            let offsets = offsets
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("policy source could not be parsed (byte offsets {offsets})");
+        }
+        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
+        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
+        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
+        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
+        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
+        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
+        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
+        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
+        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
+        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
+        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
+        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
+        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
+        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
+        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
+        PolicyBuildError::IdFormSubject { .. } => {
+            "policy compares context.subject with the id form"
+        }
+        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
+        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
+        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
+        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
+        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
+        PolicyBuildError::WorldConflicts { .. } => {
+            "policy world has conflicting actions or capabilities"
+        }
+        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
+        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
+        PolicyBuildError::PolicyTooLarge { .. }
+        | PolicyBuildError::TooManyPolicies { .. }
+        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
+    };
+    cause.to_owned()
+}
+
 fn reload_entries(problem: &BrokerdError) -> Vec<String> {
     if let BrokerdError::Secrets(SecretMapError::Validation { problems }) = problem {
         problems
@@ -2262,6 +2351,8 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
             .iter()
             .map(|item| format!("capability configuration is invalid: {item}"))
             .collect()
+    } else if let BrokerdError::Policy { source, .. } = problem {
+        vec![policy_cause(source)]
     } else if let BrokerdError::Config(error) = problem {
         vec![format!("{problem}: {error}")]
     } else if let BrokerdError::Secrets(error) = problem {

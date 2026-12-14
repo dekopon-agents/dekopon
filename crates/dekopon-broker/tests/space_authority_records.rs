@@ -54,6 +54,7 @@ async fn broker_fixture(broker: &str) -> Broker {
         @id("asker-capability") permit(principal == Dekopon::Principal::"asker", action == Dekopon::Action::"cli-probe.reverse", resource);
         @id("space-forbid") forbid(principal == Dekopon::Principal::"space", action == Dekopon::Action::"cli-probe.reverse", resource);
     "#;
+    dekopon_broker_host::enable_test_component_memoization();
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("cli-probe-provider.wasm")],
         BrokerHostLimits::default(),

@@ -1361,8 +1361,10 @@ async fn a_reported_model_drift_retries_once_without_opaque_reasoning() {
         MockResponse::sse(&changed),
         MockResponse::sse(&changed),
     ]);
+    let turn = generate(&client(&server, Settings::default()), &[])
+        .await
+        .unwrap();
     let client = client(&server, Settings::default());
-    let turn = generate(&client, &[]).await.unwrap();
     let mut events = Vec::new();
     let answer = client
         .generate(

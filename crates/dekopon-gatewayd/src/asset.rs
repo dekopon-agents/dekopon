@@ -19,7 +19,7 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use dekopon_agent::attachment::GeneratedImage;
 use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
-    prompt::{AssetSource, FetchedAsset},
+    prompt::{AssetSource, FetchedAsset, model_asset_limit_note},
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
@@ -158,7 +158,7 @@ pub(crate) struct AssetFence {
     grant: Arc<String>,
 }
 
-const FIRST_ROOM_ASSET_ID: u64 = 1001;
+pub(crate) const FIRST_ROOM_ASSET_ID: u64 = 1001;
 
 impl AssetFence {
     pub fn new() -> Self {
@@ -251,6 +251,12 @@ impl AssetAccess {
         self.fence
             .as_ref()
             .map_or(1, |fence| fence.next_asset_id.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn advance_asset_id(&self, next_id: u64) {
+        if let Some(fence) = &self.fence {
+            fence.next_asset_id.fetch_max(next_id, Ordering::AcqRel);
+        }
     }
 
     fn with_active<T>(&self, operation: impl FnOnce(&AssetStateKey) -> T) -> Option<T> {
@@ -485,7 +491,7 @@ impl AssetStore {
                             retention.tombstone((key.clone(), row.asset.id));
                         }
                     }
-                    Attachment::Evicted => match retention.lookup(key, &row.asset) {
+                    Attachment::Evicted => match retention.lookup(key, &mut row.asset) {
                         state @ Attachment::Resident(_) => row.state = state,
                         Attachment::Registered
                         | Attachment::Downloading(_)
@@ -521,16 +527,10 @@ impl AssetStore {
                         .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
                     entry.touched = now;
                     for pending in arriving {
-                        let asset = AssetRef {
-                            id: access.allocate_id(&self.next_one_shot_id),
-                            name: pending.name,
-                            mime: pending.mime,
-                            size: pending.size,
-                            source: pending.source,
-                            arrived: SystemTime::now(),
-                            encoding: AssetEncoding::Identity,
-                            sent: false,
-                        };
+                        let asset = pending.registered(
+                            access.allocate_id(&self.next_one_shot_id),
+                            SystemTime::now(),
+                        );
                         arrived.push(asset.id);
                         entry.assets.push(Row {
                             asset,
@@ -552,13 +552,11 @@ impl AssetStore {
     pub fn restore(
         &self,
         access: &AssetAccess,
-        recalled: Vec<RecalledAsset>,
+        recalled: Vec<AssetRef>,
         next_id: u64,
         now: Instant,
     ) {
-        if let Some(fence) = access.fence.as_ref() {
-            fence.next_asset_id.fetch_max(next_id, Ordering::AcqRel);
-        }
+        access.advance_asset_id(next_id);
         if recalled.is_empty() {
             return;
         }
@@ -567,22 +565,14 @@ impl AssetStore {
             let mut retention = self.retention.lock();
             Self::expire(&mut entries, &mut retention, self.one_shot_idle, now);
             Self::refresh_states(&mut entries, &mut retention);
-            let entry = entries
-                .entry(state_key.clone())
-                .or_insert_with(|| ConversationAssets::new(access.weak_fence(), now));
-            entry.touched = now;
-            entry.assets.extend(recalled.into_iter().map(|recalled| {
-                let asset = AssetRef {
-                    id: recalled.id,
-                    name: recalled.asset.name,
-                    mime: recalled.asset.mime,
-                    size: recalled.asset.size,
-                    source: recalled.asset.source,
-                    arrived: recalled.arrived,
-                    encoding: AssetEncoding::Identity,
-                    sent: false,
-                };
-                let state = retention.lookup(state_key, &asset);
+            // A new participant can join a room whose live inventory supersedes the journal.
+            let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(state_key.clone())
+            else {
+                return;
+            };
+            let entry = slot.insert(ConversationAssets::new(access.weak_fence(), now));
+            entry.assets.extend(recalled.into_iter().map(|mut asset| {
+                let state = retention.lookup(state_key, &mut asset);
                 Row { asset, state }
             }));
             entry.assets.sort_by_key(|row| row.asset.id);
@@ -669,11 +659,19 @@ pub(crate) struct PendingAsset {
     pub source: Option<AssetSourceRef>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecalledAsset {
-    pub id: u64,
-    pub asset: PendingAsset,
-    pub arrived: SystemTime,
+impl PendingAsset {
+    pub(crate) fn registered(self, id: u64, arrived: SystemTime) -> AssetRef {
+        AssetRef {
+            id,
+            name: self.name,
+            mime: self.mime,
+            size: self.size,
+            source: self.source,
+            arrived,
+            encoding: AssetEncoding::Identity,
+            sent: false,
+        }
+    }
 }
 
 // Mirrors operations::cat and media_type in the dekopon-provider-asset release that adds SVG
@@ -1208,19 +1206,16 @@ impl AssetSource for SessionAssets {
                     ContentPart::Text(_) => continue,
                 };
                 if data.len() > remaining {
-                    *part = ContentPart::Text(format!(
-                        "chat-asset:{} will not be shown: the model request would exceed the 40 MiB decoded asset limit.",
-                        data.id()
-                    ));
+                    *part =
+                        ContentPart::Text(model_asset_limit_note(data.id(), data.len(), remaining));
                     continue;
                 }
                 let id = data.id();
                 if let Some(decoded) = seen.get(&id).copied() {
                     if let Some(decoded) = decoded {
                         if decoded > remaining {
-                            *part = ContentPart::Text(format!(
-                                "chat-asset:{id} will not be shown: the model request would exceed the 40 MiB decoded asset limit."
-                            ));
+                            *part =
+                                ContentPart::Text(model_asset_limit_note(id, decoded, remaining));
                         } else {
                             remaining -= decoded;
                             *data = self.reference(id, decoded);
@@ -1250,9 +1245,8 @@ impl AssetSource for SessionAssets {
                     Ok((pin, decoded)) => {
                         seen.insert(id, Some(decoded));
                         if decoded > remaining {
-                            *part = ContentPart::Text(format!(
-                                "chat-asset:{id} will not be shown: the model request would exceed the 40 MiB decoded asset limit."
-                            ));
+                            *part =
+                                ContentPart::Text(model_asset_limit_note(id, decoded, remaining));
                             continue;
                         }
                         remaining -= decoded;
@@ -1386,22 +1380,13 @@ impl ChatAssetSource for SessionAssets {
 
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
         Box::pin(async move {
-            let asset = self.asset(id).map_err(AssetFailure::for_capability)?;
+            let asset = self
+                .asset(id)
+                .map_err(|failure| failure.for_capability(id))?;
             let blob = self
                 .resolve(&asset, Recency::Touch)
                 .await
-                .map_err(|failure| {
-                    if let AssetFailure::TooLarge { limit, .. } = failure
-                        && matches!(
-                            AssetKind::of(&asset.mime),
-                            AssetKind::Audio | AssetKind::Video
-                        )
-                    {
-                        ChatAssetRefusal::AssetTooLarge { asset: id, limit }
-                    } else {
-                        failure.for_capability()
-                    }
-                })?;
+                .map_err(|failure| failure.for_capability(id))?;
             Ok(ResolvedInput {
                 row: asset.row(Some(blob.len() as u64)),
                 blob,
@@ -1467,8 +1452,7 @@ impl SessionAssets {
             return Err(AssetFailure::TooLarge { size, limit });
         }
         self.store
-            .check_size(asset.id, asset.size.unwrap_or_default() as usize)
-            .map_err(AssetFailure::Storage)?;
+            .check_size(asset.id, asset.size.unwrap_or_default() as usize)?;
         let (Some(fetcher), Some(source)) = (self.fetcher.as_ref(), asset.source.as_ref()) else {
             return Err(AssetFailure::Unavailable);
         };
@@ -1544,7 +1528,7 @@ impl Attempt {
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
             .map_err(|error| {
-                if let crate::transport::TransportError::AssetTooLarge { size } = error {
+                if let crate::transport::TransportError::AssetTooLarge { size, limit } = error {
                     return AssetFailure::TooLarge { size, limit };
                 }
                 if let crate::transport::TransportError::AssetRefused {
@@ -1607,7 +1591,7 @@ impl Attempt {
         }
         self.outcome = match completion {
             Ok(()) => RefetchOutcome::Refetched,
-            Err(failure) => match failure.for_capability() {
+            Err(failure) => match failure.for_capability(self.ticket.id) {
                 ChatAssetRefusal::PlatformGone => RefetchOutcome::PlatformGone,
                 ChatAssetRefusal::Revoked => RefetchOutcome::Revoked,
                 ChatAssetRefusal::Storage(_)
@@ -1616,7 +1600,7 @@ impl Attempt {
                 | ChatAssetRefusal::UnknownAsset
                 | ChatAssetRefusal::UnsupportedMedia
                 | ChatAssetRefusal::PerInvocationLimit
-                | ChatAssetRefusal::ByteBudget
+                | ChatAssetRefusal::ByteBudget { .. }
                 | ChatAssetRefusal::AssetTooLarge { .. }
                 | ChatAssetRefusal::Unavailable
                 | ChatAssetRefusal::DataUrl => RefetchOutcome::Unavailable,
@@ -1713,7 +1697,10 @@ impl AssetStore {
                         return Err(AssetFailure::Refused(ChatAssetRefusal::PlatformGone));
                     }
                     Attachment::NotStored(_) => {
-                        return Err(AssetFailure::Refused(ChatAssetRefusal::StoreFailed));
+                        return Err(AssetFailure::not_stored(
+                            row.asset.size,
+                            &self.retention.lock(),
+                        ));
                     }
                     Attachment::Evicted => match source.refill() {
                         storage::Refill::Platform => (),
@@ -1822,7 +1809,9 @@ impl AssetStore {
                 }
                 Self::admit_locked(&mut entries, &mut retention, key, ticket.id, bytes)
                     .map(drop)
-                    .map_err(|_recorded| AssetFailure::Refused(ChatAssetRefusal::StoreFailed))
+                    .map_err(|_recorded| {
+                        AssetFailure::not_stored(Some(bytes.len() as u64), &retention)
+                    })
             })
             .unwrap_or(Err(AssetFailure::Refused(ChatAssetRefusal::Revoked)))
     }
@@ -1855,6 +1844,17 @@ enum AssetFailure {
 }
 
 impl AssetFailure {
+    fn not_stored(size: Option<u64>, retention: &Retention) -> Self {
+        let limit = retention.size_limit() as u64;
+        if let Some(size) = size
+            && limit > 0
+            && size > limit
+        {
+            return Self::TooLarge { size, limit };
+        }
+        Self::Refused(ChatAssetRefusal::StoreFailed)
+    }
+
     fn for_model(self, id: u64) -> String {
         match self {
             Self::Refused(reason) => format!("chat-asset:{id} is unavailable: {reason}."),
@@ -1871,11 +1871,7 @@ impl AssetFailure {
             Self::Unreadable { reason } => {
                 format!("chat-asset:{id} cannot be opened: {reason}.")
             }
-            Self::TooLarge { size, limit } => format!(
-                "chat-asset:{id} is {} which is over the {} the gateway will read.",
-                kibibytes(size),
-                kibibytes(limit)
-            ),
+            Self::TooLarge { .. } => self.for_capability(id).note(),
             Self::Media(MediaRefusal::Gone) => {
                 Self::Refused(ChatAssetRefusal::PlatformGone).for_model(id)
             }
@@ -1893,7 +1889,7 @@ impl AssetFailure {
         }
     }
 
-    const fn for_capability(self) -> ChatAssetRefusal {
+    const fn for_capability(self, id: u64) -> ChatAssetRefusal {
         match self {
             Self::Refused(reason) => reason,
             Self::Unknown | Self::Storage(BlobError::Unknown) => ChatAssetRefusal::UnknownAsset,
@@ -1903,8 +1899,12 @@ impl AssetFailure {
             Self::Media(MediaRefusal::Gone) => ChatAssetRefusal::PlatformGone,
             Self::Storage(BlobError::Reclaimed) => ChatAssetRefusal::Evicted,
             Self::Storage(BlobError::Unauthorized) => ChatAssetRefusal::Revoked,
+            Self::TooLarge { size, limit } => ChatAssetRefusal::AssetTooLarge {
+                asset: id,
+                size,
+                limit,
+            },
             Self::Storage(_)
-            | Self::TooLarge { .. }
             | Self::Media(MediaRefusal::Download { .. })
             | Self::Transport { .. }
             | Self::TimedOut
@@ -2086,8 +2086,15 @@ impl AssetStore {
         self.assets_for_access(access, Vec::new(), Instant::now())
             .inventory
     }
-    fn check_size(&self, id: u64, bytes: usize) -> Result<(), BlobError> {
-        self.retention.lock().check_size(id, bytes)
+    fn check_size(&self, id: u64, bytes: usize) -> Result<(), AssetFailure> {
+        let retention = self.retention.lock();
+        match retention.check_size(id, bytes) {
+            Err(BlobError::TooLarge) => Err(AssetFailure::TooLarge {
+                size: bytes as u64,
+                limit: retention.size_limit() as u64,
+            }),
+            result => result.map_err(AssetFailure::Storage),
+        }
     }
     fn retains(&self) -> bool {
         self.retention.lock().budget > 0
@@ -2103,17 +2110,17 @@ impl AssetStore {
             Err(BlobError::Reclaimed) => access
                 .with_active(|key| {
                     let mut entries = self.entries.lock();
-                    let row = row_mut(&mut entries, key, id);
-                    match row.map(|row| &row.state) {
-                        Some(Attachment::PlatformGone) => {
+                    let row = row_mut(&mut entries, key, id)
+                        .ok_or(AssetFailure::Refused(ChatAssetRefusal::Evicted))?;
+                    match &row.state {
+                        Attachment::PlatformGone => {
                             Err(AssetFailure::Refused(ChatAssetRefusal::PlatformGone))
                         }
-                        Some(Attachment::NotStored(_)) => {
-                            Err(AssetFailure::Refused(ChatAssetRefusal::StoreFailed))
-                        }
-                        Some(Attachment::Evicted) => {
-                            let row =
-                                row_mut(&mut entries, key, id).ok_or(AssetFailure::Unknown)?;
+                        Attachment::NotStored(_) => Err(AssetFailure::not_stored(
+                            row.asset.size,
+                            &self.retention.lock(),
+                        )),
+                        Attachment::Evicted => {
                             match row.asset.source.as_ref().map(AssetSourceRef::refill) {
                                 Some(storage::Refill::Platform) => Ok(None),
                                 Some(storage::Refill::None) | None => {
@@ -2121,9 +2128,9 @@ impl AssetStore {
                                 }
                             }
                         }
-                        Some(Attachment::Registered | Attachment::Downloading(_)) => Ok(None),
-                        Some(Attachment::Resident(_)) => Ok(None),
-                        None => Err(AssetFailure::Refused(ChatAssetRefusal::Evicted)),
+                        Attachment::Registered
+                        | Attachment::Downloading(_)
+                        | Attachment::Resident(_) => Ok(None),
                     }
                 })
                 .unwrap_or_else(|| Err(AssetFailure::Refused(ChatAssetRefusal::Revoked))),
@@ -2370,6 +2377,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     return Err(BlobError::Unauthorized);
                 }
                 let mut retention = self.store.retention.lock();
+                retention.unbind(key, &entry.assets[index].asset)?;
                 retention.release_all(key, [entry.assets.remove(index)]);
                 Ok(())
             })
@@ -2385,6 +2393,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     return Ok(None);
                 }
                 row.asset.sent = true;
+                // The following pin persists send state and recency in one index write.
+                self.store.retention.lock().mark_sent(key, &row.asset);
                 Ok(Some((row.asset.mime.clone(), row.asset.encoding)))
             })
             .unwrap_or(Err(BlobError::Unauthorized))?;
@@ -4361,8 +4371,139 @@ pub(crate) mod retention_tests {
         assert_eq!(std::fs::read_dir(path.join("blobs")).unwrap().count(), 0);
     }
 
+    #[tokio::test]
+    async fn sent_base64_files_keep_the_previous_journal_row_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = crate::memory::journal::Journal::open(
+            directory.path(),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let turn = session(store(8), access("pictures"));
+        let (fd, metadata) = received(b"YWJj", "image/png", AssetEncoding::Base64);
+        let id = turn
+            .register(fd, &metadata, "image.edit", "invocation")
+            .unwrap();
+        assert!(turn.send(id).unwrap().is_some());
+        let inventory = turn.store.inventory(&turn.access);
+        journal_inventory(&journal, &turn.access, &inventory, SystemTime::now());
+        let snapshot = journal
+            .record_snapshot(&turn.access.key.conversation.journal_stem(), true)
+            .unwrap()
+            .unwrap();
+        let rows = &snapshot.records[0].header.assets;
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            serde_json::json!([{
+                "id": id, "atMs": rows[0].at_ms, "name": "image.edit output",
+                "mime": "image/png", "size": 4,
+                "source": {"kind": "generated", "capability": "image.edit", "invocation": "invocation"}
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_recall_preserves_encoding_and_send_state_and_never_reuses_removed_numbers() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = crate::memory::journal::Journal::open(
+            &directory.path().join("journal"),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let open = || {
+            let store = AssetStore::with_retention(8, Duration::from_secs(3600), 8)
+                .with_storage(&directory.path().join("assets"))
+                .unwrap();
+            store.attach_journal(&journal).unwrap();
+            session(Arc::new(store), access("pictures"))
+        };
+        let save = |turn: &SessionAssets| {
+            journal_inventory(
+                &journal,
+                &turn.access,
+                &turn.store.inventory(&turn.access),
+                SystemTime::now(),
+            );
+        };
+        let restore = || {
+            let turn = open();
+            let recalled = journal
+                .recall(
+                    &turn.access.key.conversation.journal_stem(),
+                    &crate::memory::journal::records::Audience::Grant(test_grant()),
+                    durable_window(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            turn.store.restore(
+                &turn.access,
+                recalled.assets,
+                recalled.next_asset_id,
+                Instant::now(),
+            );
+            turn
+        };
+        let generate = |turn: &SessionAssets, bytes: &[u8]| {
+            let (fd, metadata) = received(
+                STANDARD.encode(bytes).as_bytes(),
+                "image/png",
+                AssetEncoding::Base64,
+            );
+            turn.register(fd, &metadata, "image.edit", "invocation")
+                .unwrap()
+        };
+        let turn = open();
+        let sent = generate(&turn, b"abc");
+        let draft = generate(&turn, b"def");
+        let removed = generate(&turn, b"def");
+        assert!(turn.send(sent).unwrap().is_some());
+        save(&turn);
+        let pending = directory.path().join("assets/index.pending");
+        std::fs::create_dir(&pending).unwrap();
+        assert_eq!(
+            turn.remove(removed),
+            Err(BlobError::Io(std::io::ErrorKind::InvalidData))
+        );
+        std::fs::remove_dir(pending).unwrap();
+        assert!(turn.resolve_input(removed).await.is_ok());
+        turn.remove(removed).unwrap();
+        drop(turn);
+
+        let turn = restore();
+        assert!(matches!(
+            turn.resolve_input(removed).await,
+            Err(ChatAssetRefusal::Evicted)
+        ));
+        assert!(turn.send(sent).unwrap().is_none());
+        assert_eq!(turn.remove(sent), Err(BlobError::Unauthorized));
+        let row = turn.resolve_input(draft).await.unwrap().row;
+        assert!(!row.sent);
+        assert_eq!(row.encoding, AssetEncoding::Base64);
+        assert_eq!(row.origin, "provider:image.edit");
+        assert_eq!(turn.send(draft).unwrap().unwrap().bytes().unwrap(), b"def");
+        let fresh = generate(&turn, b"ghi");
+        assert_eq!(fresh, removed + 1);
+        assert_eq!(turn.store.retained_bytes(), 8);
+        turn.remove(fresh).unwrap();
+        save(&turn);
+        drop(turn);
+
+        let turn = restore();
+        assert!(matches!(
+            turn.resolve_input(sent).await,
+            Err(ChatAssetRefusal::Evicted)
+        ));
+        assert!(matches!(
+            turn.resolve_input(fresh).await,
+            Err(ChatAssetRefusal::UnknownAsset)
+        ));
+        assert_eq!(generate(&turn, b"jkl"), fresh + 1);
+    }
+
     #[test]
-    fn generated_files_are_not_restored_after_restart() {
+    fn unjournaled_generated_files_are_not_restored_after_restart() {
         let directory = tempfile::tempdir().unwrap();
         let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
             .with_storage(directory.path())
@@ -5025,15 +5166,14 @@ pub(crate) mod retention_tests {
                 true,
             );
             tokio::task::spawn_blocking(move || {
-                let first = session.fetch(id).unwrap_err();
-                assert!(first.contains("store-failed"), "{first}");
-                assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
-                let second = session.fetch(id).unwrap_err();
-                assert!(second.contains("store-failed"), "{second}");
-                assert_eq!(
-                    input(&session, id).unwrap_err(),
-                    ChatAssetRefusal::StoreFailed
-                );
+                let refused = ChatAssetRefusal::AssetTooLarge {
+                    asset: id,
+                    size: 3,
+                    limit: 2,
+                };
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(input(&session, id).unwrap_err(), refused);
                 assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
                 assert_eq!(inventory_rows(&session)[0].bytes, Some(3));
                 assert_eq!(store.retention.lock().bytes, 0);
@@ -5059,12 +5199,13 @@ pub(crate) mod retention_tests {
         );
         tokio::task::spawn_blocking(move || {
             for _ in 0..2 {
-                assert!(
-                    session
-                        .fetch(id)
-                        .unwrap_err()
-                        .contains("attachment exceeds the byte limit")
-                );
+                let refused = ChatAssetRefusal::AssetTooLarge {
+                    asset: id,
+                    size: 3,
+                    limit: 2,
+                };
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(input(&session, id).unwrap_err(), refused);
             }
             assert_eq!(fetcher.calls.load(Ordering::Relaxed), 0);
             assert!(store.pin(&access, id, Recency::Keep).unwrap().is_none());
@@ -5206,13 +5347,14 @@ pub(crate) mod retention_tests {
             refusal,
             ChatAssetRefusal::AssetTooLarge {
                 asset: id,
+                size: CAP as u64 + 1,
                 limit: CAP as u64
             }
         );
         assert_eq!(
             refusal.note(),
             format!(
-                "chat-asset:{id} exceeds the 8 MiB asset cap. Ask the user for a smaller file."
+                "The gateway cannot read chat-asset:{id}. It is at least 8388609 bytes, over the 8388608 byte limit. Ask for a smaller copy or an extract from the original."
             )
         );
         assert_eq!(peer.requests.lock().len(), 2);
