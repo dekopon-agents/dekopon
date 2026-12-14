@@ -3582,7 +3582,7 @@ async fn session_turn(
                 },
             )
             .with_invitation(invitation.clone())
-            .with_thread_asset_import(thread_asset_import.clone())
+            .with_assets(Arc::clone(&assets), thread_asset_import.clone())
             .with_participant(asker_handle.map(participants::Handle::as_str))
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone()))),
         ));

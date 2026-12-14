@@ -145,6 +145,33 @@ impl StageOut {
         }
     }
 
+    pub(super) fn fit_job_result(
+        &self,
+        value: &mut Value,
+        output: &OutputBuffer,
+    ) -> Result<(), LimitExceeded> {
+        match self.destination {
+            Destination::Terminal => {}
+            Destination::Pipe
+            | Destination::Buffer(_)
+            | Destination::Capture
+            | Destination::Discard
+            | Destination::Diagnostics => return Ok(()),
+        }
+        let budget = output.remaining_bytes().saturating_sub(1) as u64;
+        while rendered_bytes(value, u64::MAX)? > budget {
+            let Some(Value::String(text)) = value.get_mut("output") else {
+                break;
+            };
+            if text.is_empty() {
+                break;
+            }
+            text.truncate(text.floor_char_boundary(text.len() / 2));
+            value["truncated"] = Value::Bool(true);
+        }
+        Ok(())
+    }
+
     pub(super) fn value(
         &mut self,
         evaluator: &mut Evaluator<'_>,

@@ -4690,6 +4690,23 @@ impl JobControl for StubJobs {
             .collect()
     }
 
+    fn result(&self, id: JobId) -> Result<std::sync::Arc<dekopon_shell::JobResult>, JobRefusal> {
+        let output = self
+            .outputs
+            .lock()
+            .get(id.get() as usize - 1)
+            .cloned()
+            .ok_or(JobRefusal::NotYours)?;
+        Ok(std::sync::Arc::new(dekopon_shell::JobResult {
+            outcome: dekopon_process::JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            output,
+            truncated: false,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+        }))
+    }
+
     fn kill(&self, _id: JobId) -> Result<(), JobRefusal> {
         Ok(())
     }
@@ -4752,6 +4769,40 @@ fn a_pipeline_snapshot_waits_for_the_job_started_before_it() {
         .run("sleep 1 & { wait; echo $?; } | cat", &invoker);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1)]);
+}
+
+#[test]
+fn collecting_in_a_pipeline_does_not_make_the_next_batch_wait_again() {
+    let invoker = WithJobs::default();
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        "echo one & { wait; jobs --result 1; } | jq -r .output; echo two & wait",
+        &invoker,
+    );
+    assert_eq!(outcome.output, "[1]\none\n[2]");
+    assert_eq!(*invoker.jobs.waited.lock(), [JobId::new(1), JobId::new(2)]);
+}
+
+#[test]
+fn a_large_job_result_stays_json_at_the_terminal_and_complete_in_a_pipe() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(
+        Limits {
+            max_output_bytes: 256,
+            ..Limits::default()
+        },
+        shell_threads(),
+    );
+    let text = "\"".repeat(200);
+    let outcome = shell.run(&format!("echo '{text}' & wait; jobs --result 1"), &invoker);
+    let result: Value = serde_json::from_str(outcome.output.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(result["truncated"], true);
+    assert!(text.starts_with(result["output"].as_str().unwrap()));
+    assert_eq!(
+        shell
+            .run("jobs --result 1 | jq -r '.output | length'", &invoker)
+            .output,
+        "200"
+    );
 }
 
 #[test]

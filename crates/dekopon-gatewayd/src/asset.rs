@@ -1089,6 +1089,7 @@ pub(crate) struct SessionAssets {
 #[derive(Default)]
 pub(crate) struct InventoryUsage {
     notes: Vec<InventoryListing>,
+    job_assets: HashMap<u64, ScopedBlob>,
     used: HashSet<u64>,
 }
 
@@ -1153,6 +1154,53 @@ impl SessionAssets {
 }
 
 impl SessionAssets {
+    pub(crate) fn access(&self) -> &AssetAccess {
+        &self.access
+    }
+
+    pub(crate) fn job_asset(&self, source: &AssetAccess, id: u64) -> Result<u64, BlobError> {
+        self.store
+            .pin(source, id, Recency::Keep)?
+            .ok_or(BlobError::Reclaimed)?;
+        if source.key == self.access.key {
+            return Ok(id);
+        }
+        if !self.access.is_active() {
+            return Err(BlobError::Unauthorized);
+        }
+        let mut inventory = self.inventory.lock();
+        if let Some((&alias, _)) = inventory
+            .job_assets
+            .iter()
+            .find(|(_, blob)| blob.access.key == source.key && blob.id == id)
+        {
+            return Ok(alias);
+        }
+        let alias = self.access.allocate_id(&self.store.next_one_shot_id);
+        inventory.job_assets.insert(
+            alias,
+            ScopedBlob {
+                store: Arc::downgrade(&self.store),
+                access: source.clone(),
+                id,
+            },
+        );
+        Ok(alias)
+    }
+
+    fn scoped(&self, id: u64) -> ScopedBlob {
+        self.inventory
+            .lock()
+            .job_assets
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| ScopedBlob {
+                store: Arc::downgrade(&self.store),
+                access: self.access.clone(),
+                id,
+            })
+    }
+
     pub(crate) fn memory_assets(&self) -> MemoryAssets<'_> {
         MemoryAssets {
             store: &self.store,
@@ -1427,30 +1475,30 @@ enum Recency {
 
 impl SessionAssets {
     fn reference(&self, id: u64, decoded: usize) -> BlobReference {
-        BlobReference::new(
-            Arc::new(ScopedBlob {
-                store: Arc::downgrade(&self.store),
-                access: self.access.clone(),
-                id,
-            }),
-            decoded,
-            id,
-        )
+        BlobReference::new(Arc::new(self.scoped(id)), decoded, id)
     }
 
     fn asset(&self, id: u64) -> Result<AssetRef, AssetFailure> {
-        self.store
-            .get_access(&self.access, id, Instant::now())
-            .ok_or_else(
-                || match self.store.pin_for_use(&self.access, id, Recency::Keep) {
+        let source = self.scoped(id);
+        let mut asset = self
+            .store
+            .get_access(&source.access, source.id, Instant::now())
+            .ok_or_else(|| {
+                match self
+                    .store
+                    .pin_for_use(&source.access, source.id, Recency::Keep)
+                {
                     Ok(_) => AssetFailure::Unknown,
                     Err(failure) => failure,
-                },
-            )
+                }
+            })?;
+        asset.id = id;
+        Ok(asset)
     }
 
     fn locate(&self, asset: &AssetRef, recency: Recency) -> Result<Located, AssetFailure> {
-        if let Some(data) = self.store.pin_for_use(&self.access, asset.id, recency)? {
+        let source = self.scoped(asset.id);
+        if let Some(data) = self.store.pin_for_use(&source.access, source.id, recency)? {
             return Ok(Located::Resident(data));
         }
         let limit = byte_limit(&asset.mime, asset.source.as_ref());
@@ -2267,6 +2315,7 @@ impl AssetStore {
     }
 }
 
+#[derive(Clone)]
 struct ScopedBlob {
     store: Weak<AssetStore>,
     access: AssetAccess,
@@ -2364,7 +2413,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
         }).unwrap_or(Err(BlobError::Unauthorized))
     }
     fn remove(&self, id: u64) -> Result<(), BlobError> {
-        self.access
+        let ScopedBlob { access, id, .. } = self.scoped(id);
+        access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
                 let entry = entries.get_mut(key).ok_or(BlobError::Unknown)?;
@@ -2384,8 +2434,8 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             .unwrap_or(Err(BlobError::Unauthorized))
     }
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError> {
-        let asset = self
-            .access
+        let ScopedBlob { access, id, .. } = self.scoped(id);
+        let asset = access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
                 let row = row_mut(&mut entries, key, id).ok_or(BlobError::Unknown)?;
@@ -2402,7 +2452,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             .map(|(mime, encoding)| {
                 let data = self
                     .store
-                    .pin(&self.access, id, Recency::Touch)?
+                    .pin(&access, id, Recency::Touch)?
                     .ok_or(BlobError::Reclaimed)?;
                 Ok(GeneratedImage::new(data, mime, encoding))
             })

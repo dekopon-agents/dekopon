@@ -3,7 +3,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{ast::Statement, interp::JobScope};
-use dekopon_process::{JOBS_OFF, JobId, JobSummary, JobWait, LimitExceeded, TreeContext};
+use dekopon_process::{
+    ExitCode, JOBS_OFF, JobId, JobOutcome, JobSummary, JobWait, LimitExceeded, TreeContext,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum JobRefusal {
@@ -13,6 +15,8 @@ pub enum JobRefusal {
     Full { maximum: usize },
     #[error("no job of this person has that id")]
     NotYours,
+    #[error("the job is still running")]
+    Running,
     #[error("no such job")]
     Finished,
     #[error("{}", JOBS_OFF)]
@@ -23,6 +27,16 @@ pub const START_JOB_CAPABILITY: &str = "gateway-actions.start-job";
 pub(crate) const LIST_JOBS_CAPABILITY: &str = "gateway-actions.list-jobs";
 pub(crate) const WAIT_JOBS_CAPABILITY: &str = "gateway-actions.wait-jobs";
 pub(crate) const CANCEL_JOB_CAPABILITY: &str = "gateway-actions.cancel-job";
+
+#[derive(Clone, Debug)]
+pub struct JobResult {
+    pub outcome: JobOutcome,
+    pub exit: ExitCode,
+    pub output: String,
+    pub truncated: bool,
+    pub assets: Vec<u64>,
+    pub asset_errors: Vec<String>,
+}
 
 pub trait JobControl: Send + Sync {
     /// An external job service must check the caller's current authorization at the shell boundary.
@@ -43,6 +57,10 @@ pub trait JobControl: Send + Sync {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>>;
+
+    fn result(&self, _id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
+        Err(JobRefusal::Off)
+    }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal>;
 }
