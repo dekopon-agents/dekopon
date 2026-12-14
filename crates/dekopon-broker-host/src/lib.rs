@@ -1979,6 +1979,14 @@ impl BrokerProviderRegistry {
                 source: provider.source.clone(),
                 artifact_bytes: provider.artifact_bytes,
                 artifact_sha256: provider.artifact_sha256.clone(),
+                imports: provider
+                    .pre
+                    .instance_pre()
+                    .component()
+                    .component_type()
+                    .imports(&provider.runtime.engine)
+                    .map(|(name, _)| name.to_owned())
+                    .collect(),
                 manifest: provider.manifest.clone(),
             })
     }
