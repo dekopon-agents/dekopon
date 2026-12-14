@@ -814,6 +814,7 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::Startup { .. }
         | BrokerdError::RestartRequired { .. }
         | BrokerdError::DiffIncomplete { .. }
+        | BrokerdError::MissingProviderArtifacts
         | BrokerdError::ProviderSetRequired
         | BrokerdError::ProviderSetUnused
         | BrokerdError::ProviderSet(_)

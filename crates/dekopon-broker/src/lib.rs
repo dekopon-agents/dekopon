@@ -28,6 +28,9 @@ use std::{
     time::Instant,
 };
 
+mod access;
+pub use access::{SessionAccess, ToolAccess};
+pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod egress;
 
@@ -1332,11 +1335,14 @@ impl AttestorGrant {
 
     #[must_use]
     pub fn permits(&self, subjects: &AttestedSubject) -> bool {
-        subjects.forms().all(|subject| {
-            self.namespaces
-                .as_ref()
-                .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
-        })
+        subjects.forms().all(|subject| self.covers(subject))
+    }
+
+    #[must_use]
+    pub fn covers(&self, subject: &Subject) -> bool {
+        self.namespaces
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
     }
 }
 
@@ -1426,21 +1432,44 @@ impl Default for BrokerLimits {
     }
 }
 
-fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
-    match scope.conversation.kind {
+impl ConstraintSet {
+    fn policy_target(&self, capability: &CapabilityId) -> PolicyTarget {
+        PolicyTarget::Capability {
+            capability: capability.clone(),
+            provider: self.provider.clone(),
+            effect: self.effect,
+            risk: self.risk,
+        }
+    }
+
+    fn available_in(&self, context: &AuthenticatedContext) -> bool {
+        self.route.is_generic()
+            && storage_scope_permits(context, self)
+            && (self.constraints.storage.is_none() || context.chat_scope().is_some())
+            && render_chat_slots(self.constraints.http.as_ref(), context.chat_scope()).is_ok()
+            && probe_permits(context, self.effect)
+    }
+}
+
+fn space_kind(transport: ChatTransportKind, conversation: ConversationKind) -> Option<SubjectKind> {
+    match conversation {
         ConversationKind::Channel | ConversationKind::Thread => {}
-        ConversationKind::GroupDirectMessage if scope.kind == ChatTransportKind::Slack => {}
+        ConversationKind::GroupDirectMessage if transport == ChatTransportKind::Slack => {}
         ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => return None,
     }
-    let kind = match scope.kind {
-        ChatTransportKind::Fauxlack => SubjectKind::FauxlackChannel,
-        ChatTransportKind::Slack => SubjectKind::SlackChannel,
-        ChatTransportKind::Discord => SubjectKind::DiscordChannel,
+    match transport {
+        ChatTransportKind::Fauxlack => Some(SubjectKind::FauxlackChannel),
+        ChatTransportKind::Slack => Some(SubjectKind::SlackChannel),
+        ChatTransportKind::Discord => Some(SubjectKind::DiscordChannel),
         ChatTransportKind::Telegram
         | ChatTransportKind::Whatsapp
         | ChatTransportKind::Github
-        | ChatTransportKind::Local => return None,
-    };
+        | ChatTransportKind::Local => None,
+    }
+}
+
+fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
+    let kind = space_kind(scope.kind, scope.conversation.kind)?;
     let container = scope.conversation.container.as_deref()?;
     Subject::new(kind, container, &scope.conversation.id).ok()
 }
@@ -2298,12 +2327,7 @@ impl Broker {
     ) -> EvaluatedDecision {
         let request = PolicyRequest {
             principal: context.principal().clone(),
-            target: PolicyTarget::Capability {
-                capability: capability.clone(),
-                provider: set.provider.clone(),
-                effect: set.effect,
-                risk: set.risk,
-            },
+            target: set.policy_target(capability),
             context: policy_context(context),
         };
         Self::evaluate(
@@ -2464,12 +2488,7 @@ impl Broker {
         self.constraints
             .iter()
             .filter(|(capability, set)| {
-                set.route.is_generic()
-                    && storage_scope_permits(context, set)
-                    && (set.constraints.storage.is_none() || context.chat_scope().is_some())
-                    && render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
-                        .is_ok()
-                    && probe_permits(context, set.effect)
+                set.available_in(context)
                     && self
                         .authorize_capability(context, capability, set, None)
                         .allowed
@@ -3237,7 +3256,7 @@ impl Broker {
         self.chat_memory_words().iter().any(|value| value == word)
     }
 
-    fn memory_surface(
+    fn configured_memory(
         &self,
         context: &AuthenticatedContext,
         agent: &AgentId,
@@ -3246,6 +3265,18 @@ impl Broker {
         if !config.enabled_for(agent) || context.chat_scope().is_none() {
             return None;
         }
+        Some(ChatMemorySurface {
+            max_lookback_turns: config.max_lookback_turns,
+            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
+        })
+    }
+
+    fn memory_surface(
+        &self,
+        context: &AuthenticatedContext,
+        agent: &AgentId,
+    ) -> Option<ChatMemorySurface> {
+        let surface = self.configured_memory(context, agent)?;
         for route in CapabilityRoute::CHAT_MEMORY {
             let (capability, set) = self.constraints.routed(route)?;
             if !self
@@ -3255,10 +3286,7 @@ impl Broker {
                 return None;
             }
         }
-        Some(ChatMemorySurface {
-            max_lookback_turns: config.max_lookback_turns,
-            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
-        })
+        Some(surface)
     }
 
     fn available_capability(&self, capability: &CapabilityId) -> Option<AvailableCapability> {
