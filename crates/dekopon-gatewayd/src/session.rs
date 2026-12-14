@@ -546,14 +546,14 @@ struct TurnId {
 }
 
 pub(crate) enum Queued {
-    Request(InboundMessage),
+    Request(InboundMessage, tokio::time::Instant),
     Enrichment(InboundMessage),
 }
 
 impl Queued {
     pub(crate) fn message(&self) -> &InboundMessage {
         match self {
-            Self::Request(message) | Self::Enrichment(message) => message,
+            Self::Request(message, _) | Self::Enrichment(message) => message,
         }
     }
 }
@@ -592,7 +592,11 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
 }
 
 impl Running {
-    pub(crate) fn queue_request(&mut self, message: InboundMessage) {
+    pub(crate) fn queue_request(
+        &mut self,
+        message: InboundMessage,
+        admitted_at: tokio::time::Instant,
+    ) {
         if let Some(id) = message.message_id.native_id() {
             self.turn.push_back(TurnId {
                 id: id.to_owned(),
@@ -602,7 +606,7 @@ impl Running {
                 self.turn.pop_front();
             }
         }
-        self.steers.push_back(Queued::Request(message));
+        self.steers.push_back(Queued::Request(message, admitted_at));
     }
 
     fn new(route: &BoundRoute, message: &InboundMessage) -> Self {
@@ -633,6 +637,7 @@ enum FollowUpKind {
 }
 
 pub(crate) struct FollowUp {
+    admitted_at: tokio::time::Instant,
     kind: FollowUpKind,
     pub route: BoundRoute,
     pub message: InboundMessage,
@@ -788,6 +793,7 @@ impl SessionGate {
         mut message: InboundMessage,
         mut receipts: Dispositions,
     ) -> Admit {
+        let admitted_at = tokio::time::Instant::now();
         let key = admission_key(&message);
         let mut entries = self.in_flight.lock();
         if let Some(holder) = entries.get_mut(&key) {
@@ -835,7 +841,7 @@ impl SessionGate {
                 && running.participation == TurnParticipation::Ordinary
                 && running.follow_invitation.is_none();
             if participant && running.mapping == participants::Mapping::Mapped {
-                running.queue_request(message);
+                running.queue_request(message, admitted_at);
                 return Admit::Steered(receipts);
             }
             let notice = match &message.message_id {
@@ -856,7 +862,7 @@ impl SessionGate {
                 && (!message.is_slack_room() || running.follow_ups.is_empty())
             {
                 record_admission(&message, MessageOutcome::Steered.label(), depth + 1, None);
-                running.queue_request(message);
+                running.queue_request(message, admitted_at);
                 if running.steering == Steering::Abort && chat && running.aborts < MAX_INTERRUPTS {
                     running.aborts += 1;
                     running.cancellation.interrupt_model();
@@ -870,6 +876,7 @@ impl SessionGate {
                 FollowUpKind::Turn
             };
             running.follow_ups.push_back(FollowUp {
+                admitted_at,
                 kind,
                 route: route.clone(),
                 message,
@@ -886,6 +893,7 @@ impl SessionGate {
         entries.insert(key.clone(), Holder::Session(Box::new(running)));
         Admit::Admitted(
             SessionAdmission {
+                admitted_at,
                 kind: TurnAdmission::New,
                 _permit: permit,
                 key,
@@ -1086,7 +1094,7 @@ impl Running {
                 || queued.message().conversation.key() != request.conversation_id;
             if !keep {
                 match queued {
-                    Queued::Request(message) => {
+                    Queued::Request(message, _) => {
                         for receipt in &message.constituents {
                             crate::collection::disposition(receipt, "stopped");
                         }
@@ -1175,6 +1183,7 @@ impl SessionGate {
 }
 
 struct TurnStart {
+    timing: crate::progress::TurnTiming,
     cancellation: SessionCancellation,
     admission: TurnAdmission,
     calls: Option<TurnCalls>,
@@ -1186,6 +1195,7 @@ pub(crate) struct Serving {
 }
 
 pub(crate) struct SessionAdmission {
+    admitted_at: tokio::time::Instant,
     kind: TurnAdmission,
     _permit: OwnedSemaphorePermit,
     key: AdmissionKey,
@@ -1234,9 +1244,11 @@ impl SessionAdmission {
             let mut requests = VecDeque::with_capacity(running.steers.len());
             for queued in running.steers.drain(..) {
                 match queued {
-                    Queued::Request(message) => requests.push_back(message),
+                    Queued::Request(message, admitted_at) => {
+                        requests.push_back((message, admitted_at))
+                    }
                     Queued::Enrichment(late) => {
-                        if let Some(post) = requests.iter_mut().find(|post| {
+                        if let Some((post, _)) = requests.iter_mut().find(|(post, _)| {
                             post.message_id.native_id() == late.message_id.native_id()
                                 && post.subject == late.subject
                                 && same_native_conversation(&post.conversation, &late.conversation)
@@ -1249,17 +1261,18 @@ impl SessionAdmission {
                 }
             }
             let mut leftovers = Vec::new();
-            while let Some(mut message) = requests.pop_front() {
+            while let Some((mut message, admitted_at)) = requests.pop_front() {
                 if folds_in(&message) {
                     let mut grouped = Vec::new();
-                    while let Some(next) = requests
-                        .pop_front_if(|steer| folds_in(steer) && steer.subject == message.subject)
-                    {
+                    while let Some((next, _)) = requests.pop_front_if(|(steer, _)| {
+                        folds_in(steer) && steer.subject == message.subject
+                    }) {
                         grouped.push(next);
                     }
                     fold(&mut message, grouped);
                 }
                 leftovers.push(FollowUp {
+                    admitted_at,
                     kind: FollowUpKind::Turn,
                     route: (*self.route).clone(),
                     receipts: crate::collection::Dispositions::new(message.constituents.clone()),
@@ -1308,6 +1321,7 @@ impl SessionAdmission {
                     follow_ups: std::mem::take(&mut running.follow_ups),
                     ..Running::new(&next.route, &next.message)
                 };
+                self.admitted_at = next.admitted_at;
                 self.kind = TurnAdmission::FollowUp;
                 self.cancellation = running.cancellation.clone();
                 *self.route = next.route.clone();
@@ -2345,6 +2359,7 @@ async fn run_admitted(
         driver,
         TurnStart {
             cancellation,
+            timing: crate::progress::TurnTiming::start(admission.admitted_at),
             admission: admission.kind,
             calls: serving.calls.clone(),
         },
@@ -2491,7 +2506,7 @@ impl SteerSource for SessionSteers {
 impl SessionSteers {
     fn stage(&self, steers: Vec<Queued>) -> Vec<Steer> {
         self.stage_participants(steers.into_iter().map(|queued| match queued {
-            Queued::Request(message) => participants::Authorized::Request {
+            Queued::Request(message, _) => participants::Authorized::Request {
                 message,
                 participant: self.participant.clone(),
                 join: None,
@@ -2715,6 +2730,7 @@ async fn session_turn(
     message: &InboundMessage,
     driver: &Arc<dyn ChatDriver>,
     TurnStart {
+        timing,
         cancellation,
         admission,
         calls: turn_calls,
@@ -3550,6 +3566,9 @@ async fn session_turn(
         max_duration: route.max_duration,
         visibility,
     });
+    if let Some(fields) = personalization.footer() {
+        sink.custom_footer(fields, timing);
+    }
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
@@ -3819,7 +3838,15 @@ async fn session_turn(
             let bind = |config: &Arc<ModelConfig>| {
                 models
                     .client_bound(config, model_runtime.clone(), model_cancel.clone())
-                    .map(|model| ChatProviderGovernor::wrap(model, &metering, &agent_id, config))
+                    .map(|model| {
+                        ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent_id,
+                            config,
+                            Some(Arc::clone(&adapter)),
+                        )
+                    })
             };
             let model = match bind(&model_config) {
                 Ok(model) => model,
@@ -5039,12 +5066,10 @@ async fn personal_settings(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
 ) -> Overrides {
-    if message.transport_kind != ChatTransportKind::Slack
-        || message.conversation.kind != ConversationKind::DirectMessage
-        || !matches!(
-            message.message_id,
-            MessageId::Native(_) | MessageId::QuestionAnswer(_)
-        )
+    if !matches!(
+        message.transport_kind,
+        ChatTransportKind::Slack | ChatTransportKind::Discord
+    ) || message.message_id.native_id().is_none()
     {
         return Overrides::default();
     }
@@ -5055,7 +5080,18 @@ async fn personal_settings(
     let principal = principal.clone();
     let agent = route.agent.clone();
     match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(overrides)) => overrides,
+        Ok(Ok(mut overrides)) => {
+            if message.transport_kind != ChatTransportKind::Slack
+                || message.conversation.kind != ConversationKind::DirectMessage
+                || !matches!(
+                    message.message_id,
+                    MessageId::Native(_) | MessageId::QuestionAnswer(_)
+                )
+            {
+                overrides.retain_footer();
+            }
+            overrides
+        }
         Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
         Err(error) => {
             tracing::warn!(

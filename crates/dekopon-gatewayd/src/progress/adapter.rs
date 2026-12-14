@@ -6,7 +6,7 @@ use std::sync::{
 use dekopon_agent::{ProgressEvent, ProgressSink, SessionOutcome};
 use parking_lot::Mutex;
 
-use super::Footer;
+use super::{Footer, FooterFields, TurnTiming, line::CustomFooter};
 use dekopon_model::ModelText;
 use tokio::sync::{mpsc, watch};
 
@@ -35,6 +35,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
+    custom: Option<CustomFooter>,
     switched: Option<Switch>,
     children: Vec<String>,
 }
@@ -76,6 +77,21 @@ impl ProgressAdapter {
 }
 
 impl ProgressAdapter {
+    pub(crate) fn custom_footer(&self, fields: FooterFields, timing: TurnTiming) {
+        self.models.lock().custom = Some(CustomFooter::new(fields, timing));
+    }
+
+    pub(crate) fn attempt(
+        &self,
+        outcome: dekopon_model::inference::AttemptOutcome,
+        wait: Option<std::time::Duration>,
+        effort: Option<dekopon_model::openrouter::settings::Effort>,
+    ) {
+        if let Some(custom) = &mut self.models.lock().custom {
+            custom.attempt(outcome, wait, effort);
+        }
+    }
+
     pub(crate) fn switched(&self, from: &str, to: &str) {
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),
@@ -127,7 +143,11 @@ impl ProgressSink for ProgressAdapter {
             ..
         } = &mut event
         {
-            let Models { switched, children } = std::mem::take(&mut *self.models.lock());
+            let Models {
+                switched,
+                children,
+                custom,
+            } = std::mem::take(&mut *self.models.lock());
             let mut labels = switched.as_ref().map(|change| {
                 if !models.contains(&change.to) {
                     models.push(change.to.clone());
@@ -146,11 +166,13 @@ impl ProgressSink for ProgressAdapter {
                 }
             }
             *self.footer.lock() = match outcome {
-                SessionOutcome::Answered => Some(Footer::new(
-                    labels.as_deref().unwrap_or(models),
-                    *turns,
-                    *elapsed,
-                )),
+                SessionOutcome::Answered => {
+                    let names = labels.as_deref().unwrap_or(models);
+                    Some(match custom {
+                        Some(line) => line.finish(names, *turns),
+                        None => Footer::new(names, *turns, *elapsed),
+                    })
+                }
                 SessionOutcome::Declined => None,
             };
         }

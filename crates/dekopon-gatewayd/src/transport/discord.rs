@@ -1111,9 +1111,7 @@ impl ChatDriver for DiscordDriver {
             footer,
             ..
         } = reply;
-        let suffix = footer
-            .as_ref()
-            .map(|footer| format!("-# {}", footer.line()));
+        let suffix = footer.as_ref().map(crate::progress::Footer::discord_suffix);
         super::hydration::validate_file_types(&images)?;
         let mut images = super::hydration::ImageQueue::new(images);
         let ReplyTarget::Discord {
@@ -1669,7 +1667,7 @@ impl DiscordDriver {
         let suffix = reply
             .footer
             .as_ref()
-            .map(|footer| format!("-# {}", footer.line()));
+            .map(crate::progress::Footer::discord_suffix);
         let chunks = crate::progress::Footer::chunks(
             &reply.text,
             suffix.as_deref(),
