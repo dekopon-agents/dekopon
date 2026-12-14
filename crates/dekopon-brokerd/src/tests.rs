@@ -3330,6 +3330,151 @@ pub(super) fn generation_invocation(
     }
 }
 
+thread_local! {
+    pub(super) static READ_ONLY_MOUNT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test]
+async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_last_policy() {
+    use std::os::unix::fs::symlink;
+
+    use dekopon_broker_protocol::{Attestation, BrokerClient, FrameLimits, GenerationOutcome};
+    use tracing_subscriber::prelude::*;
+
+    let fixture = ManagedBroker::gateway();
+    fixture.publish_lock('1');
+    let root = fixture.directory.path().join("broker.d");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let mut host: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.config()).unwrap()).unwrap();
+    let peers = host.as_object_mut().unwrap().remove("identities").unwrap();
+    host.as_object_mut().unwrap().remove("policiesPath");
+    host["socketPath"] = json!("../broker.sock");
+    host["providerSet"] = json!({"lockPath": "../providers.lock.yaml", "storePath": "../store"});
+    let policy = fs::read_to_string(fixture.directory.path().join("policies.cedar")).unwrap();
+    let (prompt, grant) = policy.split_at(policy.find("@id(\"chat-agent-upper\")").unwrap());
+    let publish = |name: &str, extra: &[(&str, &str)]| {
+        let generation = root.join(name);
+        fs::create_dir(&generation).unwrap();
+        write_config(&generation.join("host.yaml"), &host);
+        write_config(
+            &generation.join("peers@chart.yaml"),
+            &json!({"apiVersion": config::CONFIG_API_VERSION, "identities": peers}),
+        );
+        fs::write(generation.join("prompt.cedar"), prompt).unwrap();
+        for (key, body) in extra {
+            fs::write(generation.join(key), body).unwrap();
+        }
+        symlink(name, root.join("..data_tmp")).unwrap();
+        fs::rename(root.join("..data_tmp"), root.join("..data")).unwrap();
+        for entry in fs::read_dir(&generation).unwrap() {
+            let key = entry.unwrap().file_name();
+            fs::set_permissions(generation.join(&key), fs::Permissions::from_mode(0o444)).unwrap();
+            if !root.join(&key).is_symlink() {
+                symlink(Path::new("..data").join(&key), root.join(key)).unwrap();
+            }
+        }
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_symlink() && !path.exists() {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    };
+
+    publish("..initial", &[]);
+    assert!(matches!(
+        config::load(&root, current_uid()).await,
+        Err(config::ConfigError::Projection(
+            dekopon_core::projection::ProjectionError::Untrusted { .. }
+        ))
+    ));
+    READ_ONLY_MOUNT.set(Some(root.clone()));
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(super::serve(
+        root.clone(),
+        async { stopped.await.unwrap() },
+        super::ShutdownDeadline::default(),
+        LOCK_POLL,
+    ));
+    fixture.ready(&task).await;
+    let client =
+        BrokerClient::new(fixture.socket(), current_uid(), FrameLimits::default()).unwrap();
+    let granted = async || {
+        let claim = Attestation::for_subject(slack_subjects(), "chat-agent".parse().unwrap());
+        let surface = client.session_surface(Some(claim)).await.unwrap();
+        surface
+            .capabilities
+            .iter()
+            .any(|item| item.capability.id.as_str() == "cli-probe.upper")
+    };
+    let apply = async || {
+        let (old, _) = client.observe_generation().await.unwrap();
+        let (next, outcome) = client.prepare_generation(old).await.unwrap();
+        assert_eq!(outcome, GenerationOutcome::Prepared);
+        assert_eq!(
+            client.commit_generation(next).await.unwrap(),
+            GenerationOutcome::Applied
+        );
+    };
+
+    assert!(!granted().await);
+    publish("..added", &[("grant.cedar", grant)]);
+    assert!(!granted().await);
+    apply().await;
+    assert!(granted().await);
+    publish("..removed", &[]);
+    apply().await;
+    assert!(!granted().await);
+
+    let (active, _) = client.observe_generation().await.unwrap();
+    for (name, key, body, reason) in [
+        (
+            "..collision",
+            "peers.yaml",
+            "{}",
+            "broker configuration is invalid: peers.yaml collides with the chart-rendered identities. Rename it or set broker.configDirectory.peers=false",
+        ),
+        (
+            "..resident",
+            "limits.yaml",
+            "serverLimits: {maxConnections: 12}",
+            r#"broker configuration changed restart-required categories: ["serverLimits"]"#,
+        ),
+        (
+            "..invalid-policy",
+            "bad.cedar",
+            "permit(principal, action, resource);",
+            "policy is missing an @id annotation",
+        ),
+        (
+            "..broken",
+            "bad.yaml",
+            "strict: \"open\n",
+            "broker configuration is invalid: broker configuration is not strict valid YAML/JSON (line 2, column 1)",
+        ),
+    ] {
+        publish(name, &[("grant.cedar", grant), (key, body)]);
+        assert_eq!(
+            client.prepare_generation(active.clone()).await.unwrap(),
+            (active.clone(), GenerationOutcome::Refused)
+        );
+        assert!(!granted().await);
+        let errors = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+        assert_eq!(errors.last().unwrap().field("error"), Some(reason));
+    }
+    publish("..repaired", &[("grant.cedar", grant)]);
+    apply().await;
+    assert!(granted().await);
+    stop.send(()).unwrap();
+    stopped_within(task).await.unwrap();
+    READ_ONLY_MOUNT.set(None);
+}
+
 #[tokio::test]
 async fn captured_old_broker_leg_retains_its_grant_after_new_policy_activates() {
     use dekopon_broker_protocol::{
