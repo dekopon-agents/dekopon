@@ -51,11 +51,19 @@ fn target(state: &Control, scope: Scope) -> Result<Target, StatusCode> {
         .durable
         .clone()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let allowed_thread_models: Vec<_> = if scope.conversation.thread.is_some() {
+        route.thread_models.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
     Ok(Target {
         store,
         principal: scope.principal,
         agent: scope.agent,
         defaults: Defaults {
+            thread_model: (!allowed_thread_models.is_empty())
+                .then(|| route.model.name().to_owned()),
+            allowed_thread_models,
             progress_detail: route.progress_detail,
             has_authored_prompt: route
                 .instructions
@@ -147,7 +155,9 @@ pub(super) async fn patch(State(state): State<Arc<Control>>, request: Request<Bo
     let Ok(patch) = serde_json::from_value::<Patch>(serde_json::Value::Object(fields)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if !target.defaults.private_prompt_overrides && patch.touches_prompt() {
+    if (!target.defaults.private_prompt_overrides && patch.touches_prompt())
+        || !patch.thread_model_allowed(&target.defaults.allowed_thread_models)
+    {
         return StatusCode::CONFLICT.into_response();
     }
     match offload(move || {

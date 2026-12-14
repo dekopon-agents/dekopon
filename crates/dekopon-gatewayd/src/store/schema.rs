@@ -55,12 +55,21 @@ pub(crate) const STEPS: &[Step] = &[
         to: SchemaVersion(3),
         sql: PRIVATE_PROMPT_FENCE,
     },
+    Step {
+        to: SchemaVersion(4),
+        sql: "CREATE TABLE private_thread_models (
+            principal TEXT NOT NULL,
+            conversation TEXT NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (principal, conversation)
+        ) STRICT;",
+    },
 ];
 
 const PRIVATE_PROMPT_FENCE: &str = "";
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(3);
+    pub(crate) const CURRENT: Self = Self(4);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

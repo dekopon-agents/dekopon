@@ -66,7 +66,7 @@ use crate::{
     metering::ChatProviderGovernor,
     progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
-    settings::Overrides,
+    settings::{Overrides, PrivateThread, ThreadTurn},
     transport::{
         AssetFetcher, CancelRequest, ChatDriver, InboundMessage, MessageId, OutboundReply,
         PastMessage, ReplyTarget, ThreadOwnership, TransportError, bound_inbound, bound_outbound,
@@ -3312,7 +3312,11 @@ async fn session_turn(
     claim_thread_ownership(runner, route, message).await;
     let participant = leg.participant().cloned();
     let principal = participant.as_ref().map(|speaker| &speaker.principal);
-    let personalization = personal_settings(runner, route, message, principal).await;
+    let (personalization, thread_model) =
+        match personal_settings(runner, route, message, principal, &key).await {
+            Ok(settings) => settings,
+            Err(crate::store::StoreFailed) => return MessageOutcome::Failed.into(),
+        };
     let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
     {
         Some("") => None,
@@ -3514,11 +3518,14 @@ async fn session_turn(
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
     let memory_stem = journal_key.journal_stem();
-    let chain = route.failover.clone();
+    let (candidates, chain) = match &thread_model {
+        Some(model) => (std::slice::from_ref(model), None),
+        None => (route.models(), route.failover.clone()),
+    };
     let start = chain.as_ref().map_or(0, |chain| {
         chain.start(&memory_stem, window.map(|window| window.idle_timeout))
     });
-    let model_config = Arc::clone(route.models().get(start).unwrap_or(&route.model));
+    let model_config = Arc::clone(candidates.get(start).unwrap_or(&route.model));
     let models = Arc::clone(&runner.models);
     let limits = route.limits;
     let assets_note = match &message.reply {
@@ -3544,7 +3551,7 @@ async fn session_turn(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let mut remaining_models = route.models().iter().skip(start);
+    let mut remaining_models = candidates.iter().skip(start);
     let images_supported = remaining_models.clone().all(|model| model.accepts_images());
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
@@ -4551,7 +4558,7 @@ async fn session_turn(
                     original: vec![dekopon_agent::memory::Item::User(
                         dekopon_agent::memory::Kept::new(&request?, cap),
                     )],
-                    model: route_model_key(route),
+                    model: route_model_key(thread_model.as_deref().unwrap_or(&route.model)),
                 })
             })
             .map(|captured| stopped_record(captured, stop_reply.as_deref(), cap))
@@ -5212,16 +5219,16 @@ fn retain_completed_work(
     captured.original = original;
 }
 
-fn route_model_key(route: &BoundRoute) -> dekopon_model::model::ModelKey {
+fn route_model_key(model: &ModelConfig) -> dekopon_model::model::ModelKey {
     use dekopon_model::model::{Backend, ModelKey};
-    let backend = match route.model.as_ref() {
+    let backend = match model {
         ModelConfig::ChatgptSubscription { .. } => Backend::Codex,
         ModelConfig::OpenaiCompatible { .. } => Backend::OpenAiCompatible,
         ModelConfig::Bedrock { .. } => Backend::Bedrock,
         ModelConfig::Openrouter { .. } => Backend::OpenRouter,
         ModelConfig::Anthropic { .. } => Backend::Anthropic,
     };
-    ModelKey::new(backend, route.model.vendor_model())
+    ModelKey::new(backend, model.vendor_model())
 }
 
 const fn seals(by: CancelSource) -> bool {
@@ -5328,42 +5335,75 @@ async fn personal_settings(
     route: &BoundRoute,
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
-) -> Overrides {
+    key: &ConversationKey,
+) -> Result<(Overrides, Option<Arc<ModelConfig>>), crate::store::StoreFailed> {
     if !matches!(
         message.transport_kind,
         ChatTransportKind::Slack | ChatTransportKind::Discord
-    ) || message.message_id.native_id().is_none()
-    {
-        return Overrides::default();
+    ) {
+        return Ok(Default::default());
     }
     let (Some(store), Some(principal)) = (&runner.durable, principal) else {
-        return Overrides::default();
+        return Ok(Default::default());
     };
+    let private = message.transport_kind == ChatTransportKind::Slack
+        && message.conversation.kind == ConversationKind::DirectMessage
+        && match message.message_id {
+            MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
+            | MessageId::Job { .. }
+            | MessageId::Wake { .. } => true,
+            MessageId::Follow(..) | MessageId::Github(_) => false,
+        };
+    let native = message.message_id.native_id();
+    let thread = message
+        .conversation
+        .thread
+        .as_deref()
+        .filter(|_| private && !route.thread_models.is_empty())
+        .map(|root| PrivateThread {
+            stem: key.journal_stem(),
+            turn: match native {
+                Some(id) if id == root => ThreadTurn::Opening(Arc::clone(&route.model)),
+                Some(_) => ThreadTurn::Reply,
+                None => ThreadTurn::Background,
+            },
+            choices: Arc::clone(&route.thread_models),
+        });
+    let threaded = thread.is_some();
+    if !threaded && native.is_none() {
+        return Ok(Default::default());
+    }
     let store = Arc::clone(store);
     let principal = principal.clone();
     let agent = route.agent.clone();
-    match offload(move || store.settings(&principal, &agent)).await {
-        Ok(Ok(mut overrides)) => {
-            if message.transport_kind != ChatTransportKind::Slack
-                || message.conversation.kind != ConversationKind::DirectMessage
-                || !matches!(
-                    message.message_id,
-                    MessageId::Native(_) | MessageId::QuestionAnswer(_)
-                )
-            {
-                overrides.retain_footer();
-            }
-            overrides
+    let result = offload(move || {
+        if let Some(thread) = thread {
+            return store.thread_settings(&principal, &agent, &thread);
         }
-        Ok(Err(crate::store::StoreFailed)) => Overrides::default(),
-        Err(error) => {
-            tracing::warn!(
-                event = "personal_settings_read_task_failed",
-                error = %error,
-                "personal.settings.read.task.failed"
-            );
-            Overrides::default()
+        let mut overrides = store.settings(&principal, &agent)?;
+        if !private {
+            overrides.retain_footer();
         }
+        Ok((overrides, None))
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(
+            event = "personal_settings_read_task_failed",
+            error = %error,
+            "personal.settings.read.task.failed"
+        );
+        Err(crate::store::StoreFailed)
+    });
+    if threaded {
+        let (overrides, model) = result?;
+        Ok((
+            overrides,
+            model.filter(|model| model.name() != route.model.name()),
+        ))
+    } else {
+        Ok(result.unwrap_or_default())
     }
 }
 

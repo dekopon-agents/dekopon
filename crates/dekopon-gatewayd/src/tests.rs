@@ -3524,6 +3524,40 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
+async fn only_agent_slack_dm_routes_bind_private_thread_models() {
+    let root = temporary();
+    let mut config = document(root.path());
+    let mut alternate = config["models"][0].clone();
+    alternate["name"] = json!("alternate");
+    config["models"].as_array_mut().unwrap().push(alternate);
+    config["privateThreadModels"] = json!({"reviewer":["alternate"]});
+    let table = |experience, kind| {
+        let mut config = config.clone();
+        let root = root.path();
+        async move {
+            config["transports"][0] = json!({
+                "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
+                "botTokenEnv":"BOT", "experience":experience
+            });
+            config["routes"][0]["conversation"]["kind"] = json!([kind]);
+            RoutingTable::bind(
+                &resolved(root, &config).await,
+                &catalog(true, Some("reasoning")),
+            )
+            .unwrap()
+        }
+    };
+    let classic = table("classic", "directMessage").await;
+    let shared = table("agent", "channel").await;
+    let private = table("agent", "directMessage").await;
+    assert_eq!(private.routes()[0].model.name(), "local-qwen");
+    assert_eq!(private.bound_models().len(), 2);
+    assert!(private.new_binding("alternate", &classic));
+    assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
+    assert!(shared.serving("alternate").is_empty());
+}
+
+#[tokio::test]
 async fn every_bound_route_gets_its_own_prompt_cache_lane() {
     let directory = temporary();
     let mut document = document(directory.path());
@@ -4773,6 +4807,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         model_class: Some("reasoning".to_owned()),
         instructions: Some("Answer briefly.".to_owned()),
         private_prompt_overrides: false,
+        thread_models: Arc::default(),
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
         failover: None,
@@ -11772,6 +11807,10 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
     let mut route = route(model_config());
     route.instructions = Some(AUTHORED.to_owned());
     route.private_prompt_overrides = true;
+    route.thread_models = Arc::new(BTreeMap::from([(
+        route.model.name().to_owned(),
+        Arc::clone(&route.model),
+    )]));
     let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
         [|_| {}, as_wake, as_job, as_local];
 
@@ -11868,6 +11907,13 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
             "runtime guidance missing from {content}"
         );
     }
+    let pins: i64 = store
+        .hold_for_test()
+        .query_row("SELECT count(*) FROM private_thread_models", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pins, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
