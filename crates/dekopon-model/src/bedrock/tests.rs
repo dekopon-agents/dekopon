@@ -35,13 +35,14 @@ fn control() -> TurnControl {
 }
 
 fn event(kind: &'static str, value: Value) -> Vec<u8> {
+    frame("event", ":event-type", kind, value)
+}
+
+fn frame(ty: &'static str, header: &'static str, kind: &'static str, value: Value) -> Vec<u8> {
     let mut bytes = Vec::new();
     let message = Message::new(serde_json::to_vec(&value).unwrap())
-        .add_header(Header::new(
-            ":message-type",
-            HeaderValue::String("event".into()),
-        ))
-        .add_header(Header::new(":event-type", HeaderValue::String(kind.into())));
+        .add_header(Header::new(":message-type", HeaderValue::String(ty.into())))
+        .add_header(Header::new(header, HeaderValue::String(kind.into())));
     write_message_to(&message, &mut bytes).unwrap();
     bytes
 }
@@ -53,10 +54,10 @@ fn text(value: &str) -> Vec<u8> {
     )
 }
 
-fn finish() -> Vec<u8> {
+fn finish(reason: &str) -> Vec<u8> {
     [
         event("contentBlockStop", json!({"contentBlockIndex":0})),
-        event("messageStop", json!({"stopReason":"end_turn"})),
+        event("messageStop", json!({"stopReason":reason})),
         event(
             "metadata",
             json!({"usage":{"inputTokens":41,"outputTokens":7,"totalTokens":48}}),
@@ -66,10 +67,38 @@ fn finish() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn bedrock_tool_calls_with_absent_or_empty_input_return_an_empty_object() {
+    for delta in [
+        Vec::new(),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":""}}}),
+        ),
+    ] {
+        let start = event(
+            "contentBlockStart",
+            json!({"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call_1","name":"decline_reply"}}}),
+        );
+        let server = MockServer::start(vec![MockResponse::event_stream(
+            [start, delta, finish("tool_use")].concat(),
+        )]);
+        let turn = ModelCall::default()
+            .generate(&client(&server), &control())
+            .await
+            .unwrap();
+        let [call] = turn.tool_calls.as_slice() else {
+            panic!("expected one tool call")
+        };
+        assert_eq!(call.function.name, "decline_reply");
+        assert_eq!(call.function.arguments, "{}");
+    }
+}
+
+#[tokio::test]
 async fn text_reaches_the_observer_before_bedrock_finishes() {
     let prefix = text("first");
     let (response, _, release) =
-        MockResponse::event_stream([prefix.clone(), text(" second"), finish()].concat())
+        MockResponse::event_stream([prefix.clone(), text(" second"), finish("end_turn")].concat())
             .stalled_after(prefix.len());
     let server = MockServer::start(vec![response]);
     let mut deltas = Vec::new();
@@ -111,23 +140,41 @@ async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
             json!({"contentBlockIndex":0,"delta":{"future":{"more":1}}}),
         ),
         text("answer"),
-        finish(),
+        finish("end_turn"),
     ]
     .concat();
-    let server = MockServer::start(vec![
+    let throttled = frame(
+        "exception",
+        ":exception-type",
+        "throttlingException",
+        json!({}),
+    );
+    let unavailable = frame(
+        "error",
+        ":error-code",
+        "serviceUnavailableException",
+        json!({}),
+    );
+    for failure in [
         MockResponse::failure(429, json!({})),
-        MockResponse::event_stream(body).split(11),
-    ]);
-    let mut call = ModelCall::default();
-    call.run(&client(&server), &control(), &[2]).await.unwrap();
-    assert_eq!(call.text, ["answer"]);
-    assert_eq!(call.answered_retries, 1);
-    assert_eq!(server.connections(), 2);
+        MockResponse::event_stream([text(""), throttled].concat()),
+        MockResponse::event_stream(unavailable),
+    ] {
+        let server = MockServer::start(vec![
+            failure,
+            MockResponse::event_stream(body.clone()).split(11),
+        ]);
+        let mut call = ModelCall::default();
+        call.run(&client(&server), &control(), &[2]).await.unwrap();
+        assert_eq!(call.text, ["answer"]);
+        assert_eq!(call.answered_retries, 1);
+        assert_eq!(server.connections(), 2);
+    }
 }
 
 #[tokio::test]
 async fn a_broken_bedrock_stream_never_replays_visible_output_or_accepts_a_partial_tool() {
-    let mut broken = finish();
+    let mut broken = finish("end_turn");
     *broken.last_mut().unwrap() ^= 1;
     for (tail, expected) in [
         (broken, "checksum"),

@@ -191,6 +191,7 @@ impl Answer {
             "contentBlockDelta" => {
                 let delta: Delta = decode(message, secrets)?;
                 match (delta.delta.text, delta.delta.tool_use) {
+                    (Some(text), None) if text.is_empty() => {}
                     (Some(text), None) => {
                         self.text.push_str(&text);
                         return Ok(StreamEvent::Text(ModelText::from_model(text)));
@@ -211,9 +212,12 @@ impl Answer {
             }
             "contentBlockStop" => {
                 let stop: BlockStop = decode(message, secrets)?;
-                if let Some((index, call)) = self.pending.take() {
+                if let Some((index, mut call)) = self.pending.take() {
                     if index != stop.content_block_index {
                         return Err(ProtocolFailure::IncompleteToolCall.into());
+                    }
+                    if call.function.arguments.is_empty() {
+                        call.function.arguments.push_str("{}");
                     }
                     let input: &serde_json::value::RawValue =
                         serde_json::from_str(&call.function.arguments)
