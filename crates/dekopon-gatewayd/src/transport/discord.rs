@@ -698,6 +698,7 @@ impl DiscordTransport {
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
+            tracking: Default::default(),
             asset_overflow: message["attachments"]
                 .as_array()
                 .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
@@ -2733,6 +2734,7 @@ mod unit_tests {
             ..LivenessSettings::default()
         };
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            tracking: Default::default(),
             driver,
             target: Some(target()),
             reply: ReplyTarget::Discord {

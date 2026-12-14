@@ -76,7 +76,8 @@ impl Debounce {
                 );
                 pending.text.truncate(end);
             }
-            pending.message = message;
+            let previous = std::mem::replace(&mut pending.message, message);
+            pending.message.tracking.absorb(previous.tracking);
             pending.latest = now;
             return true;
         }

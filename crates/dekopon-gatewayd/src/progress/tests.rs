@@ -593,6 +593,7 @@ fn inputs(
     max_duration: Option<Duration>,
 ) -> ProgressInputs {
     ProgressInputs {
+        tracking: Default::default(),
         driver,
         target: Some(LivenessTarget::Local { connection: 1 }),
         reply: ReplyTarget::Local { connection: 1 },
@@ -1298,7 +1299,13 @@ fn note_adapter() -> (
     let (text, _receiver) = tokio::sync::watch::channel(StreamedText::default());
     let counters = Arc::new(super::adapter::ProgressCounters::default());
     (
-        ProgressAdapter::new("local".to_owned(), events, text, Arc::clone(&counters)),
+        ProgressAdapter::new(
+            Default::default(),
+            "local".to_owned(),
+            events,
+            text,
+            Arc::clone(&counters),
+        ),
         receiver,
         counters,
     )

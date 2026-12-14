@@ -120,6 +120,7 @@ impl ServingGeneration {
 pub(crate) struct CurrentGeneration(
     Arc<ArcSwap<ServingGeneration>>,
     Arc<std::sync::OnceLock<Option<Arc<follow::FollowTable>>>>,
+    Arc<crate::message_status::History>,
 );
 
 impl CurrentGeneration {
@@ -137,7 +138,12 @@ impl CurrentGeneration {
                 _broker_digest: String::new(),
             })),
             Arc::default(),
+            Arc::default(),
         )
+    }
+
+    pub(crate) fn messages(&self) -> &Arc<crate::message_status::History> {
+        &self.2
     }
 
     #[cfg(test)]
@@ -412,7 +418,11 @@ impl Gateway {
     }
 
     pub(crate) fn proxy_router(&self) -> axum::Router {
-        ModelProxy::router_current(CurrentGeneration(Arc::clone(&self.active), Arc::default()))
+        ModelProxy::router_current(CurrentGeneration(
+            Arc::clone(&self.active),
+            Arc::default(),
+            Arc::default(),
+        ))
     }
 
     #[cfg(test)]
@@ -849,7 +859,7 @@ impl Gateway {
                     sessions.spawn(
                         async move {
                             let _reply = reply;
-                            session::answer(&driver, &message, &stop_reply).await;
+                            session::answer_outside_session(&driver, &message, &stop_reply).await;
                         }
                         .instrument(receipt),
                     );
@@ -885,7 +895,7 @@ impl Gateway {
                     sessions.spawn(
                         async move {
                             let _reply = reply;
-                            session::answer(&driver, &message, &stop_reply).await;
+                            session::answer_outside_session(&driver, &message, &stop_reply).await;
                         }
                         .instrument(receipt),
                     );
@@ -1032,7 +1042,7 @@ impl Gateway {
                         "unsupported-message" => "Please resend as text, a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file, or a PNG, JPEG, HEIC or HEIF image.",
                         _ => "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece.",
                     };
-                    session::answer(&driver, &message, reply).await;
+                    session::answer_outside_session(&driver, &message, reply).await;
                 }.instrument(receipt));
                 }
             }
@@ -1612,6 +1622,7 @@ fn reload_reason(problem: &GatewaydError) -> &'static str {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::MessageStatus(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => "preparation",
     }
@@ -1675,6 +1686,7 @@ pub(crate) fn reload_problem(problem: &GatewaydError) -> String {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::MessageStatus(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Problems { .. } => error_chain(problem),
     }
@@ -1704,6 +1716,7 @@ fn reload_entries(problem: &GatewaydError) -> Vec<(&'static str, String)> {
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)
+        | GatewaydError::MessageStatus(_)
         | GatewaydError::ReloadTask(_)
         | GatewaydError::Probe(_)
         | GatewaydError::Problems { .. } => vec![(reload_reason(problem), reload_problem(problem))],
@@ -2082,7 +2095,11 @@ mod snapshot_tests {
         let serving = tokio::spawn(async move {
             axum::serve(
                 listener,
-                ModelProxy::router_current(CurrentGeneration(routed, Arc::default())),
+                ModelProxy::router_current(CurrentGeneration(
+                    routed,
+                    Arc::default(),
+                    Arc::default(),
+                )),
             )
             .await
             .unwrap()

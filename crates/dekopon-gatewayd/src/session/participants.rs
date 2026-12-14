@@ -1,4 +1,5 @@
 use super::*;
+use dekopon_agent::prompt::ScriptRuntime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
@@ -52,17 +53,14 @@ impl Table {
     }
 }
 
-pub(super) struct Runtime<I> {
+pub(super) struct Runtime<'a, I> {
+    pub tracking: &'a Tracking,
     pub asker: ShellRuntime<I>,
     pub table: Option<Arc<Mutex<Table>>>,
 }
 
-impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime for Runtime<I> {
-    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
-        self.asker.authorize_host_action(capability, input)
-    }
-
-    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+impl<I: dekopon_shell::CapabilityInvoker> Runtime<'_, I> {
+    fn run_as(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
             return self.asker.run_script(script, None);
         };
@@ -93,6 +91,19 @@ impl<I: dekopon_shell::CapabilityInvoker> dekopon_agent::prompt::ScriptRuntime f
                 steps: 0,
             },
         }
+    }
+}
+
+impl<I: dekopon_shell::CapabilityInvoker> ScriptRuntime for Runtime<'_, I> {
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.asker.authorize_host_action(capability, input)
+    }
+
+    fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+        self.tracking.set(Stage::Command);
+        let outcome = self.run_as(script, participant);
+        self.tracking.set(Stage::Processing);
+        outcome
     }
 
     fn capability_calls_used(&self) -> u32 {

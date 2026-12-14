@@ -24,8 +24,10 @@ mod gateway;
 mod jobs;
 mod memory;
 use memory::journal;
+mod message_status;
 mod meter_restore;
 mod metering;
+pub use message_status::{LookupError, lookup as message_status};
 mod probe;
 mod progress;
 mod proxy;
@@ -397,6 +399,14 @@ where
         Arc::clone(&thread_owner),
         runner_threads.clone(),
     ));
+    if config
+        .transports
+        .iter()
+        .any(|transport| transport.chat_kind() == dekopon_broker_protocol::ChatTransportKind::Slack)
+    {
+        message_status::listen(Arc::clone(generation.messages()), &mut owned_tasks)
+            .map_err(GatewaydError::MessageStatus)?;
+    }
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -1700,6 +1710,8 @@ pub enum GatewaydError {
     Store(#[from] StoreError),
     #[error("guest model proxy could not start")]
     Proxy(#[source] proxy::ProxyStartError),
+    #[error("could not open the Slack message status socket")]
+    MessageStatus(#[source] std::io::Error),
     #[error("could not start the gateway control API")]
     ControlApi(#[source] dekopon_model_proxy::tls::ListenError),
     #[error(transparent)]
