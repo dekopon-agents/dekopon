@@ -120,17 +120,6 @@ impl ChatMemory {
     }
 
     #[must_use]
-    pub fn continuity_for(&self, agent: &AgentId) -> ContinuityPolicy {
-        if self
-            .durable()
-            .is_some_and(|config| !config.enabled_for(agent))
-        {
-            return ContinuityPolicy::default();
-        }
-        self.continuity_policy()
-    }
-
-    #[must_use]
     pub fn continuity_policy(&self) -> ContinuityPolicy {
         match self {
             Self::Journal { continuity_policy } => *continuity_policy,
@@ -3512,7 +3501,7 @@ impl Broker {
         };
         let memory_route = set.route.is_chat_memory();
         let (policy, authority, memory) = if memory_route {
-            let memory = match self.chat_memory.continuity_for(&agent) {
+            let memory = match self.chat_memory.continuity_policy() {
                 ContinuityPolicy::Relaxed => MemoryContinuity::Relaxed,
                 ContinuityPolicy::Paranoid => MemoryContinuity::Paranoid {
                     surface: self.memory_surface_v2(context)?,

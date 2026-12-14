@@ -100,8 +100,14 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
             };
             let (broker, task) =
                 start_chat_broker(directory.path(), policy, config.clone(), stopped).await;
-            for kind in [ConversationKind::DirectMessage, ConversationKind::Channel] {
-                let request = format!("{request} in {}", kind.as_str());
+            for (agent, kind, has_durable_memory) in [
+                ("reviewer", ConversationKind::DirectMessage, true),
+                ("assistant", ConversationKind::DirectMessage, false),
+                ("reviewer", ConversationKind::Channel, true),
+            ] {
+                let mut route = persistent_route(model_config(), window());
+                route.agent = agent.parse().unwrap();
+                let request = format!("{request} in {} with {agent}", kind.as_str());
                 let models = if turn == 1 {
                     ModelScript::new([answer(reply)])
                 } else {
@@ -118,17 +124,24 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                         Arc::new(Arc::clone(&models)),
                         journal.path(),
                     ),
-                    persistent_route(model_config(), window()),
+                    route,
                     inbound(kind, turn * 2, &request),
                     Arc::clone(&driver) as Arc<dyn ChatDriver>,
                 )
                 .await;
                 assert_eq!(driver.replies(), [reply]);
+                assert_eq!(
+                    models.tools.lock()[0]
+                        .iter()
+                        .any(|tool| tool.description.contains("smokerecent")),
+                    has_durable_memory,
+                    "{agent}"
+                );
                 if turn == 1 {
                     continue;
                 }
                 let prior = if turn == 2 {
-                    format!("Remember this request in {}", kind.as_str())
+                    format!("Remember this request in {} with {agent}", kind.as_str())
                 } else {
                     "KUMQUAT".into()
                 };
@@ -136,7 +149,7 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                 assert_eq!(
                     replay.iter().any(|(_, text)| text.contains(&prior)),
                     relaxed,
-                    "{replay:?}"
+                    "{agent}: {replay:?}"
                 );
                 let result = |step| {
                     let (role, text) = models.prompt(step).pop().unwrap();
@@ -159,6 +172,9 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                     assert!(call.contains("not granted in this session"), "{call}");
                 }
 
+                if !has_durable_memory {
+                    continue;
+                }
                 let durable = recent(&broker, journal.path(), kind, turn * 2 + 1).await;
                 assert!(durable.contains(reply), "{durable}");
                 let saved = if turn == 2 {
