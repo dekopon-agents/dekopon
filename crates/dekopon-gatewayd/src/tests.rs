@@ -8265,31 +8265,119 @@ async fn an_oversized_failure_template_is_bounded_before_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_answer_longer_than_chat_accepts_is_bounded_on_the_way_out() {
-    let directory = temporary();
-    let (broker, _observed) =
-        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-    let long = format!("BEGIN{}END", "y".repeat(MAX_OUTBOUND_TEXT_BYTES * 2));
-    let models = ModelScript::new([answer(&long)]);
-    let driver = Arc::new(RecordingDriver::default());
+async fn slack_delivers_the_whole_model_answer_with_one_final_footer() {
+    let long = format!("{}UNIQUE-MIDDLE!{}", "a".repeat(11_100), "b".repeat(11_100));
+    assert_eq!(long.len(), 22_214);
+    for (text, count) in [
+        ("😸".repeat(12_000), 1),
+        (long, 2),
+        ("1.\n".repeat(4_000), 2),
+    ] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([answer(&text)]);
+        let api = spawn_http_mock(slack_handler(Vec::new()));
+        let mut inbound = message("write a lot");
+        inbound.reply = ReplyTarget::Slack {
+            channel: "C1".into(),
+            thread_ts: Some("1700000000.000001".into()),
+        };
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            route(model_config()),
+            inbound,
+            slack(&api.base).driver(),
+        )
+        .await;
 
+        assert_eq!(models.requests(), 1);
+        let calls = api.calls();
+        assert_eq!(calls.len(), count);
+        let mut received = String::new();
+        for (index, (path, body)) in calls.iter().enumerate() {
+            assert_eq!(path, "/api/chat.postMessage");
+            let post: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(post["channel"], "C1");
+            assert_eq!(post["thread_ts"], "1700000000.000001");
+            assert_eq!(post["blocks"][0]["type"], "markdown");
+            let rendered = post["blocks"][0]["text"].as_str().unwrap();
+            assert!(rendered.chars().count() <= 12_000);
+            let part = post["text"].as_str().unwrap();
+            assert_eq!(rendered, part.replace("1.\n", "1\\.\n"));
+            received.push_str(part);
+            let blocks = post["blocks"].as_array().unwrap();
+            if index + 1 == count {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[1]["type"], "context");
+            } else {
+                assert_eq!(blocks.len(), 1);
+            }
+        }
+        assert_eq!(received, text);
+    }
+}
+
+#[tokio::test]
+async fn slack_delivers_even_an_answer_too_large_for_a_broker_memory_record() {
+    let directory = temporary();
+    let (broker, mut observed) =
+        stub_broker(directory.path(), vec![memory_surface_response()]).await;
+    let text = "😸".repeat(18_000);
+    let api = spawn_http_mock(slack_handler(Vec::new()));
+    let (capture, _subscriber) = capture_spans();
     run_session(
-        runner(broker, Arc::clone(&models), 4),
+        runner(broker, ModelScript::new([answer(&text)]), 4),
         route(model_config()),
-        message("write a lot"),
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        owned_slack_message("write a lot", false),
+        slack(&api.base).driver(),
     )
     .await;
+    let mut received = String::new();
+    for (path, body) in api.calls() {
+        assert_eq!(path, "/api/chat.postMessage");
+        let post: Value = serde_json::from_str(&body).unwrap();
+        received.push_str(post["text"].as_str().unwrap());
+    }
+    assert_eq!(received, text);
+    assert_eq!(capability_listings(&mut observed), 1);
+    let trace = capture.text();
+    assert!(trace.contains("gateway_memory_record_skipped"));
+    assert!(trace.contains("reason=\"turn-too-large\""));
+    assert!(trace.contains("outcome=\"answered\""));
+}
 
-    let replies = driver.replies();
-    assert_eq!(replies.len(), 1);
-    assert!(
-        replies[0].len() <= MAX_OUTBOUND_TEXT_BYTES,
-        "{}",
-        replies[0].len()
-    );
-    assert!(replies[0].starts_with("BEGIN"));
-    assert!(replies[0].ends_with("END"));
+#[tokio::test]
+async fn slack_reopens_fenced_code_in_each_message() {
+    let api = spawn_http_mock(slack_handler(Vec::new()));
+    let code = "let value = 1;\n".repeat(1800);
+    slack(&api.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Slack {
+                channel: "D1".into(),
+                thread_ts: None,
+            },
+            OutboundReply::text(format!("```rust\n{code}```")),
+        )
+        .await
+        .unwrap();
+    let mut received = String::new();
+    let calls = api.calls();
+    assert!(calls.len() > 1);
+    for (_, body) in calls {
+        let post: Value = serde_json::from_str(&body).unwrap();
+        assert!(post.get("thread_ts").is_none());
+        let text = post["blocks"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 12_000);
+        received.push_str(
+            text.strip_prefix("```rust\n")
+                .unwrap()
+                .strip_suffix("```")
+                .unwrap(),
+        );
+    }
+    assert_eq!(received, code);
 }
 
 fn message_from(subject: &str, text: &str) -> InboundMessage {
@@ -11105,13 +11193,16 @@ fn slack_with(
 
 fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + Sync + 'static {
     let sockets = Mutex::new(VecDeque::from(sockets));
-    move |path, _body| match path {
+    move |path, body| match path {
         "/api/auth.test" => json!({"ok": true, "user_id": BOT_USER, "team_id": TEAM}),
         "/api/apps.connections.open" => {
             let url = sockets.lock().pop_front().unwrap_or_default();
             json!({"ok": true, "url": url})
         }
-        "/api/chat.postMessage" => json!({"ok": true, "ts": "1700000000.000100"}),
+        "/api/chat.postMessage" => {
+            let post: Value = serde_json::from_str(body).unwrap();
+            json!({"ok": true, "channel": post["channel"], "ts": "1700000000.000100"})
+        }
         _ if path.starts_with("/api/conversations.info?channel=") => {
             let channel = path.rsplit('=').next().unwrap_or_default();
             json!({"ok": true, "channel": {

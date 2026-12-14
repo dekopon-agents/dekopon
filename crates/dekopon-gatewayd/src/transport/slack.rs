@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
+use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
 use tokio::{
@@ -51,6 +52,7 @@ const SLACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
+const MARKDOWN_MAX_CHARS: usize = 12_000;
 pub(crate) const PROGRESS_MAX_CHARS: usize = 4_000;
 const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
@@ -1300,8 +1302,80 @@ pub(crate) struct SlackReplier {
     bot_user: OnceLock<String>,
 }
 
+pub(crate) struct Multipart<'a> {
+    driver: &'a SlackReplier,
+    reply: &'a OutboundReply,
+    max_chars: usize,
+}
+
+impl Multipart<'_> {
+    pub(crate) async fn send(
+        self,
+        target: &ReplyTarget,
+        stop: &CancelSignal,
+    ) -> Result<(), TransportError> {
+        let mut parts =
+            super::message_parts(&self.reply.text, self.max_chars, super::TextUnit::Scalar)
+                .peekable();
+        let mut confirmed = 0;
+        while let Some(part) = parts.next() {
+            let footer = if parts.peek().is_none() {
+                self.reply.footer.as_ref()
+            } else {
+                None
+            };
+            let result = self
+                .driver
+                .post_answer(target, &part.text, footer, stop, confirmed)
+                .await;
+            match result {
+                Ok(()) => confirmed = part.end,
+                Err(error @ TransportError::AnswerStopped { .. }) => return Err(error),
+                Err(source) if confirmed > 0 => {
+                    return Err(TransportError::PartialText {
+                        confirmed,
+                        source: Box::new(source),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ChatDriver for SlackReplier {
+    fn multipart<'a>(&'a self, reply: &'a OutboundReply) -> Option<Multipart<'a>> {
+        // Escaping a bare "1." line can add one backslash per three characters.
+        const ESCAPED_MAX: usize = MARKDOWN_MAX_CHARS * 3 / 4;
+        let text = &reply.text;
+        if !reply.images.is_empty() || text.len() <= ESCAPED_MAX {
+            return None;
+        }
+        let escapes = text
+            .lines()
+            .any(|line| bare_list_marker(line.trim_start_matches(' ')).is_some());
+        if text.chars().nth(MARKDOWN_MAX_CHARS).is_none()
+            && (!escapes
+                || escape_bare_list_markers(text)
+                    .chars()
+                    .nth(MARKDOWN_MAX_CHARS)
+                    .is_none())
+        {
+            return None;
+        }
+        Some(Multipart {
+            driver: self,
+            reply,
+            max_chars: if escapes {
+                ESCAPED_MAX
+            } else {
+                MARKDOWN_MAX_CHARS
+            },
+        })
+    }
+
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
         // files.completeUploadExternal documents no maximum for its files array, so one share stays
         // within the 10 files Slack's composer allows in one message.
@@ -1316,6 +1390,9 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        if let Some(parts) = self.multipart(&reply) {
+            return parts.send(target, &CancelSignal::never()).await;
+        }
         let OutboundReply {
             text,
             images,
@@ -1337,7 +1414,7 @@ impl ChatDriver for SlackReplier {
                 )
                 .await;
         }
-        self.post_answer(channel, thread_ts.as_deref(), &text, footer.as_ref())
+        self.post_answer(target, &text, footer.as_ref(), &CancelSignal::never(), 0)
             .await
     }
 
@@ -1881,11 +1958,15 @@ impl CancelButton for SlackReplier {
 impl SlackReplier {
     async fn post_answer(
         &self,
-        channel: &str,
-        thread_ts: Option<&str>,
+        target: &ReplyTarget,
         text: &str,
         footer: Option<&crate::progress::Footer>,
+        stop: &CancelSignal,
+        confirmed: usize,
     ) -> Result<(), TransportError> {
+        let ReplyTarget::Slack { channel, thread_ts } = target else {
+            return Err(TransportError::Response);
+        };
         let mut body = json!({
             "channel": channel,
             "text": text,
@@ -1900,7 +1981,10 @@ impl SlackReplier {
                       keys and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(&body).map_err(|_| TransportError::Response)?;
-        let post = || {
+        let post = || async {
+            if stop.is_cancelled() {
+                return Err(TransportError::AnswerStopped { confirmed });
+            }
             self.http
                 .post(format!("{}/api/chat.postMessage", self.endpoint))
                 .header(
@@ -1910,10 +1994,10 @@ impl SlackReplier {
                 .header("content-type", "application/json; charset=utf-8")
                 .body(encoded.clone())
                 .send()
+                .await
+                .map_err(|source| TransportError::Request(Box::new(source)))
         };
-        let mut response = post()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let mut response = post().await?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let backoff = retry_after(response.headers()).as_secs();
             tracing::warn!(
@@ -1923,10 +2007,12 @@ impl SlackReplier {
                 "gateway.reply.rate.limited"
             );
             drop(response);
-            tokio::time::sleep(Duration::from_secs(backoff)).await;
-            response = post()
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?;
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(TransportError::AnswerStopped { confirmed }),
+                () = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+            }
+            response = post().await?;
         }
         let body = check_ok(response).await?;
         let response_channel = body["channel"].as_str().ok_or(TransportError::Response)?;
@@ -2826,6 +2912,8 @@ impl PermanentReactionError {
             | TransportError::Io(_)
             | TransportError::InsecureSocket { .. }
             | TransportError::Subject(_)
+            | TransportError::AnswerStopped { .. }
+            | TransportError::PartialText { .. }
             | TransportError::Entropy(_) => None,
         }
     }

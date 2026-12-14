@@ -693,6 +693,10 @@ pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
+    fn multipart<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::Multipart<'a>> {
+        None
+    }
+
     fn attachments_per_reply(&self) -> AttachmentLimit;
 
     fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
@@ -906,6 +910,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
+    #[error("answer delivery stopped after {confirmed} bytes")]
+    AnswerStopped { confirmed: usize },
+    #[error("chat service accepted only {confirmed} bytes of the answer")]
+    PartialText {
+        confirmed: usize,
+        #[source]
+        source: Box<TransportError>,
+    },
     #[error("chat service accepted only part of the reply")]
     PartialDelivery { failed_attachments: Vec<usize> },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
@@ -949,6 +961,8 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
+            Self::AnswerStopped { .. } => "answer-stopped",
+            Self::PartialText { .. } => "partial-text",
             Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::Closed => "closed",
@@ -1043,11 +1057,29 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
     if text.trim().is_empty() {
         return vec!["[empty response]".to_owned()];
     }
+    message_parts(text, max_units, unit)
+        .map(|part| part.text)
+        .collect()
+}
+
+struct MessagePart {
+    text: String,
+    end: usize,
+}
+
+fn message_parts(
+    text: &str,
+    max_units: usize,
+    unit: TextUnit,
+) -> impl Iterator<Item = MessagePart> {
     let fences = Fence::scan(text, max_units, unit);
-    let mut chunks = Vec::new();
+    let content_end = text.trim_end().len();
     let mut start = 0;
-    let mut reopen: Option<&Fence> = None;
-    while !text[start..].trim().is_empty() {
+    std::iter::from_fn(move || {
+        if start >= content_end {
+            return None;
+        }
+        let reopen = open_fence_at(&fences, text, start);
         let (end, open) = chunk_end(text, start, reopen, &fences, max_units, unit);
         let mut chunk = String::new();
         if let Some(fence) = reopen {
@@ -1060,11 +1092,9 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
             }
             chunk.extend(std::iter::repeat_n(fence.marker, fence.width));
         }
-        chunks.push(chunk);
-        reopen = open;
         start = end;
-    }
-    chunks
+        Some(MessagePart { text: chunk, end })
+    })
 }
 
 struct Fence {
