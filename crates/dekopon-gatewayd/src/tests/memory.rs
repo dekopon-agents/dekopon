@@ -2448,7 +2448,7 @@ async fn no_journal_write_precedes_delivery() {
     assert!(!journal_path(journal_dir.path(), &stem).exists());
 }
 
-struct ChatFiles;
+pub(super) struct ChatFiles;
 
 impl AssetFetcher for ChatFiles {
     fn fetch(
@@ -2462,6 +2462,7 @@ impl AssetFetcher for ChatFiles {
         let bytes = match file_id.as_str() {
             "F-chart.png" => b"\x89PNG\r\n\x1a\nchart-pixels".to_vec(),
             "F-report.pdf" => b"%PDF-1.4 report-bytes".to_vec(),
+            "F-data.csv" => b"item,price\npear,2".to_vec(),
             _ => b"text-asset-content".to_vec(),
         };
         Box::pin(async move { Ok(bytes) })
@@ -3257,7 +3258,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     .with_assets(MemoryAssets {
         store: &world.store,
         access: &world.access,
-        images_supported: true,
+        native_inputs: crate::asset::NativeInputs::ALL,
     });
     for asset in &header.arrived {
         tools
@@ -3283,7 +3284,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             assets: Some(MemoryAssets {
                 store: &world.store,
                 access: &world.access,
-                images_supported: true,
+                native_inputs: crate::asset::NativeInputs::ALL,
             }),
         })
         .unwrap()
@@ -3303,7 +3304,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             world.access.clone(),
             None,
             tokio::runtime::Handle::current(),
-            true,
+            crate::asset::NativeInputs::ALL,
         )
     };
     let current = tokio::runtime::Handle::current();
@@ -3906,7 +3907,7 @@ async fn an_operator_stopped_first_turn_reclaims_its_downloaded_upload() {
         access,
         Some(Arc::new(Upload)),
         tokio::runtime::Handle::current(),
-        true,
+        crate::asset::NativeInputs::ALL,
     );
     tokio::task::spawn_blocking(move || fetching.fetch(1))
         .await

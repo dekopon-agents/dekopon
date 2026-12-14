@@ -1,6 +1,6 @@
 use super::*;
 
-async fn cold_asset_broker(
+pub(super) async fn cold_asset_broker(
     directory: &Path,
     responses: Vec<ResponseEnvelope>,
     consume: fn(Vec<std::os::fd::OwnedFd>),
@@ -173,6 +173,23 @@ async fn cold_asset_turn(command: Option<&str>) {
     assert!(observed.recv().await.is_none(), "no retry");
 }
 
+pub(super) fn python_responses() -> Vec<ResponseEnvelope> {
+    vec![
+        ResponseEnvelope::capabilities(
+            vec![capability("python.eval")],
+            vec!["python".into()],
+            BTreeMap::new(),
+        ),
+        ResponseEnvelope::command_run(
+            serde_json::from_value(json!({
+                "outcome": "proposed", "capability": "python.eval", "input": {}
+            }))
+            .unwrap(),
+        ),
+        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+    ]
+}
+
 const PDF_BYTES: usize = 80_000_000;
 struct LargePdf(parking_lot::Mutex<Option<Vec<u8>>>);
 
@@ -206,36 +223,23 @@ async fn a_pdf_too_large_for_model_preview_reaches_python_intact() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let directory = temporary();
-    let responses = vec![
-        ResponseEnvelope::capabilities(
-            vec![capability("python.eval")],
-            vec!["python".into()],
-            BTreeMap::new(),
-        ),
-        ResponseEnvelope::command_run(
-            serde_json::from_value(json!({
-                "outcome": "proposed", "capability": "python.eval", "input": {}
-            }))
-            .unwrap(),
-        ),
-        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-    ];
-    let (broker, mut observed) = cold_asset_broker(directory.path(), responses, |inputs| {
-        let [pdf, stdout] = inputs.try_into().expect("asset and stdout");
-        let script = "import hashlib, sys
+    let (broker, mut observed) =
+        cold_asset_broker(directory.path(), python_responses(), |inputs| {
+            let [pdf, stdout] = inputs.try_into().expect("asset and stdout");
+            let script = "import hashlib, sys
 h = hashlib.sha256()
 for chunk in iter(lambda: sys.stdin.buffer.read(65536), b''):
     h.update(chunk)
 print(h.hexdigest())";
-        let status = std::process::Command::new("python3")
-            .args(["-I", "-c", script])
-            .stdin(pdf)
-            .stdout(stdout)
-            .status()
-            .expect("Python reads the received descriptor");
-        assert!(status.success());
-    })
-    .await;
+            let status = std::process::Command::new("python3")
+                .args(["-I", "-c", script])
+                .stdin(pdf)
+                .stdout(stdout)
+                .status()
+                .expect("Python reads the received descriptor");
+            assert!(status.success());
+        })
+        .await;
     let models = ModelScript::new([
         fetch_asset_call(1),
         script_call("python chat-asset:1"),

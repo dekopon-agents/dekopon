@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    asset::{MemoryAssets, SummaryInput},
+    asset::{MemoryAssets, NativeInputs, SummaryInput},
     memory::{journal::tools::asset_available, record::ArrivedAsset},
 };
 use dekopon_core::{AssetNumber, asset::AssetKind};
@@ -33,17 +33,11 @@ pub(crate) struct Counts {
 
 impl Row {
     fn ladder(&self) -> Vec<Rung> {
-        let native = match self.kind {
-            AssetKind::Image | AssetKind::BinaryDocument => true,
-            AssetKind::TextDocument | AssetKind::Audio | AssetKind::Video | AssetKind::Other => {
-                false
-            }
-        };
         let mut rungs = asset_available(&self.slots, false);
         rungs.pop();
         rungs.reverse();
         rungs.push(Rung::Metadata);
-        if native {
+        if NativeInputs::ALL.accepts(self.kind) {
             rungs.insert(0, Rung::Native);
         }
         rungs
@@ -116,14 +110,7 @@ impl Row {
         if !visible || self.rung != Rung::Native {
             return;
         }
-        let showable = match self.kind {
-            AssetKind::Image => access.is_some_and(|access| access.images_supported),
-            AssetKind::BinaryDocument => true,
-            AssetKind::TextDocument | AssetKind::Audio | AssetKind::Video | AssetKind::Other => {
-                false
-            }
-        };
-        if !showable {
+        if !access.is_some_and(|access| access.native_inputs.accepts(self.kind)) {
             self.unshowable = true;
         } else if let Some(access) = access
             && access.store.is_resident(access.access, self.number)

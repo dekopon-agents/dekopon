@@ -30,7 +30,7 @@ fn inventory(count: u64) -> Registered {
 fn a_forty_attachment_conversation_lists_all_forty() {
     let note = reference_note(
         &inventory(40),
-        true,
+        NativeInputs::ALL,
         TextReader::AssetCat,
         MAX_INBOUND_TEXT_BYTES,
     );
@@ -48,7 +48,7 @@ fn a_note_that_would_cross_the_inbound_limit_omits_the_oldest_and_keeps_the_new_
     let text = "x".repeat(15 * 1024);
     let note = reference_note(
         &inventory(200),
-        true,
+        NativeInputs::ALL,
         TextReader::AssetCat,
         MAX_INBOUND_TEXT_BYTES - text.len() - 2,
     );
@@ -79,7 +79,7 @@ fn a_code_file_is_read_with_asset_cat() {
     };
     let note = reference_note(
         &registered,
-        true,
+        NativeInputs::ALL,
         TextReader::AssetCat,
         MAX_INBOUND_TEXT_BYTES,
     );
@@ -95,12 +95,16 @@ fn without_asset_cat_granted_a_text_file_is_command_only() {
         arrived: vec![],
     };
     assert_eq!(
-        NoteLine::for_asset(&registered.inventory[0], true, TextReader::Absent),
-        NoteLine::CommandOnly
+        NoteLine::for_asset(
+            &registered.inventory[0],
+            NativeInputs::ALL,
+            TextReader::Absent
+        ),
+        NoteLine::Refused(Unreadable::Unsupported)
     );
     let note = reference_note(
         &registered,
-        true,
+        NativeInputs::ALL,
         TextReader::Absent,
         MAX_INBOUND_TEXT_BYTES,
     );
@@ -115,8 +119,8 @@ fn without_asset_cat_granted_a_text_file_is_command_only() {
 fn an_application_yaml_file_is_command_only() {
     let file = asset(1, "config.yaml", "application/yaml", None);
     assert_eq!(
-        NoteLine::for_asset(&file, true, TextReader::AssetCat),
-        NoteLine::CommandOnly
+        NoteLine::for_asset(&file, NativeInputs::ALL, TextReader::AssetCat),
+        NoteLine::Refused(Unreadable::Unsupported)
     );
 }
 
@@ -155,7 +159,7 @@ fn the_cat_predicate_matches_the_provider_asset_cat_and_its_label_limits() {
     assert_eq!(
         NoteLine::for_asset(
             &asset(1, "plain.txt", "text/plain", None),
-            true,
+            NativeInputs::ALL,
             TextReader::AssetCat
         ),
         NoteLine::Shown
@@ -163,7 +167,7 @@ fn the_cat_predicate_matches_the_provider_asset_cat_and_its_label_limits() {
     assert_eq!(
         NoteLine::for_asset(
             &asset(1, "plain.txt", "Text/Plain; charset=utf-8", None),
-            true,
+            NativeInputs::ALL,
             TextReader::AssetCat
         ),
         NoteLine::Cat
@@ -177,7 +181,13 @@ fn an_svg_is_read_with_asset_cat_only_when_the_leg_holds_it_and_the_label_is_in_
         arrived: vec![2],
     };
     let line = |label: &str, reader| {
-        reference_note(&svg(label), true, reader, MAX_INBOUND_TEXT_BYTES).text
+        reference_note(
+            &svg(label),
+            NativeInputs::ALL,
+            reader,
+            MAX_INBOUND_TEXT_BYTES,
+        )
+        .text
     };
     for label in ["image/svg+xml", "image/svg+xml; charset=utf-8"] {
         assert!(line(label, TextReader::AssetCat).contains(&format!(
@@ -216,14 +226,14 @@ fn the_whole_note_uses_the_frozen_line_templates() {
             asset(6, "chart.png", "image/png", Some(88 * 1024)),
             true,
         ),
-        (NoteLine::Invisible, hidden, false),
+        (NoteLine::Refused(Unreadable::Invisible), hidden, false),
         (
-            NoteLine::CommandOnly,
+            NoteLine::Refused(Unreadable::Unsupported),
             asset(4, "recording.mov", "video/quicktime", Some(43307008)),
             false,
         ),
         (
-            NoteLine::ImagesOff,
+            NoteLine::Refused(Unreadable::ImagesOff),
             asset(3, "photo.jpg", "image/jpeg", Some(1259000)),
             false,
         ),
@@ -254,7 +264,7 @@ fn the_whole_note_uses_the_frozen_line_templates() {
 fn a_note_with_a_slack_source_contains_only_safe_metadata() {
     let note = reference_note(
         &inventory(2),
-        true,
+        NativeInputs::ALL,
         TextReader::AssetCat,
         MAX_INBOUND_TEXT_BYTES,
     );
@@ -274,10 +284,10 @@ fn a_tiny_note_shrinks_before_it_drops() {
     let line = NoteLine::Shown.render(&registered.inventory[199], true);
     let omission = "\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
     let budget = line.len() + omission.len();
-    let note = reference_note(&registered, true, TextReader::AssetCat, budget);
+    let note = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, budget);
     assert_eq!(note.text, format!("{line}{omission}"));
     assert_eq!((note.listed, note.omitted), (1, 199));
-    let dropped = reference_note(&registered, true, TextReader::AssetCat, 1);
+    let dropped = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, 1);
     assert_eq!(
         (
             dropped.text.as_str(),
