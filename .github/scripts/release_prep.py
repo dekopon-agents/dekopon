@@ -128,7 +128,7 @@ def release_section(changelog, anchor, name, release_date, entries):
 
 
 def chart_entries(commit_range, version, chart_version):
-    entries = parse_trailers(git("log", "--format=%B", commit_range, "--", str(CHART.parent)))
+    entries = parse_trailers(git("log", "--format=%B%n", commit_range, "--", str(CHART.parent)))
     entries["Changed"].insert(
         0, f"Chart {chart_version} targets core v{version} and renders the `v{version}` image tag.",
     )
@@ -145,7 +145,7 @@ def prepare_changelog(version, chart_version, head):
     if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
         raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
     commit_range = f"{base}..{head}"
-    entries = parse_trailers(git("log", "--format=%B", commit_range))
+    entries = parse_trailers(git("log", "--format=%B%n", commit_range))
     changelog = CHANGELOG.read_text(encoding="utf-8")
     if not any(entries.values()) and f"## [{version}] - " not in changelog:
         raise ValueError(f"no Changelog trailers between {previous} and {head}")
