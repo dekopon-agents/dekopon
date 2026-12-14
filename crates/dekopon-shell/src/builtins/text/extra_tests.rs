@@ -106,34 +106,59 @@ fn cut_selects_characters_from_a_near_limit_line_without_retaining_copies() {
 }
 
 #[test]
+fn cut_character_runs_fit_the_default_budget() {
+    let kept = "é🙂".repeat(100);
+    let line = format!("{kept}{}\n", "x".repeat(50));
+    check_cut(
+        &["-c1-200"],
+        &line.repeat(5000),
+        &format!("{kept}\n").repeat(5000),
+    );
+}
+
+#[test]
+fn cut_field_runs_fit_the_default_budget() {
+    let line = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30\n";
+    let kept = "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21\n";
+    check_cut(&["-d,", "-f2-21"], &line.repeat(5000), &kept.repeat(5000));
+}
+
+#[test]
 fn streaming_cut_selects_unsorted_overlapping_fields_and_characters() {
     for (arguments, input, expected) in [
         (vec!["-d", ":", "-f", "3,1-2,2"], "a:b:c:d\n", "a:b:c\n"),
         (vec!["-c", "3,1-2,2"], "éßγδ\n", "éßγ\n"),
+        (vec!["-d🙂", "-f1,3-4,6-"], "🙂b🙂🙂d🙂e🙂", "🙂🙂d🙂"),
+        (vec!["-d,", "-f2-"], ",b,,d", "b,,d"),
+        (vec!["-c2-3,5-"], "aé🙂bç", "é🙂ç"),
     ] {
-        let mut reader = PipeReader::from_bytes(
-            input.as_bytes().to_vec(),
-            None,
-            crate::interp::telemetry::stage_read,
-        );
-        let mut budget = Budget::start(Limits::default());
-        let mut output = Vec::new();
-        Builtin::Cut
-            .run_text(
-                &arguments
-                    .iter()
-                    .map(|arg| (*arg).to_owned())
-                    .collect::<Vec<_>>(),
-                &mut reader,
-                &mut budget,
-                |part| {
-                    output.extend_from_slice(part);
-                    Ok(true)
-                },
-            )
-            .expect("selected spans stream");
-        assert_eq!(output, expected.as_bytes());
+        check_cut(&arguments, input, expected);
     }
+}
+
+fn check_cut(arguments: &[&str], input: &str, expected: &str) {
+    let mut reader = PipeReader::from_bytes(
+        input.as_bytes().to_vec(),
+        None,
+        crate::interp::telemetry::stage_read,
+    );
+    let mut budget = Budget::start(Limits::default());
+    let mut output = Vec::new();
+    Builtin::Cut
+        .run_text(
+            &arguments
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>(),
+            &mut reader,
+            &mut budget,
+            |part| {
+                output.extend_from_slice(part);
+                Ok(true)
+            },
+        )
+        .expect("selected spans stream");
+    assert_eq!(output, expected.as_bytes());
 }
 
 fn sorted(arguments: &[&str], input: &str) -> Result<String, CommandFailure> {
