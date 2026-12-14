@@ -272,6 +272,7 @@ pub enum SendRefusal {
 }
 
 struct Queued {
+    registered: Vec<u64>,
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
     spent: u8,
@@ -297,6 +298,7 @@ impl ReplyAttachments {
             transport,
             preflight: None,
             queued: Mutex::new(Queued {
+                registered: Vec::new(),
                 images: Vec::new(),
                 ids: Vec::new(),
                 spent: 0,
@@ -311,6 +313,9 @@ impl ReplyAttachments {
     }
     pub fn remaining(&self) -> u8 {
         self.limit.count.saturating_sub(self.queued.lock().spent)
+    }
+    pub fn take_registered(&self) -> Vec<u64> {
+        std::mem::take(&mut self.queued.lock().registered)
     }
     pub fn has_queued(&self) -> bool {
         !self.queued.lock().images.is_empty()
@@ -363,8 +368,11 @@ impl ReplyAttachments {
     ) -> String {
         let mut note = String::new();
         for id in removed {
-            if let Err(error) = self.registrar.remove(id) {
-                note.push_str(&format!("[gateway: asset removal refused: {error}]\n"));
+            match self.registrar.remove(id) {
+                Ok(()) => self.queued.lock().registered.retain(|number| *number != id),
+                Err(error) => {
+                    note.push_str(&format!("[gateway: asset removal refused: {error}]\n"))
+                }
             }
         }
         for id in sent {
@@ -396,6 +404,7 @@ impl ReplyAttachments {
         for (metadata, descriptor) in attached.into_iter().zip(descriptors) {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
+                    self.queued.lock().registered.push(id);
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
                     note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
                 }

@@ -62,6 +62,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+wat = "=1.262.0"
 tower-service = "0.3.3"
 dekopon-broker.workspace = true
 dekopon-broker-host.workspace = true

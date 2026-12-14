@@ -2161,21 +2161,20 @@ Run one script in Dekopon's sandboxed shell. Call this tool with JSON arguments,
 tools. Optional `as`: current participant handle in mapped channels; ignored on unmapped routes; default: asker. Returns the script's combined output followed by an \
 `[exit code: N]` trailer.
 
-- Batch provider commands in one Bash script; send another \
-only when the next step needs a result you do not have yet.
-- Provider command words are programs inside the script, like `gh pr view 12`; their `--help` \
-pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. A \
-refusal is a fact to report: nothing escalates past the grants.
+- Batch commands in one Bash script. For concurrent checks use `&`, save each `$!`, then `wait`. \
+After waiting or a notice, `jobs --result N` reads JSON with output, exit, outcome, truncated and assets until eviction.
+- Run provider commands like `gh pr view 12`; their `--help` \
+pages are below, or run `<word> --help`. `cap --list` prints the granted capability IDs. Report refusals. Grants cannot escalate.
 - Files: an unquoted `chat-asset:N` word hands that file to a command: \
 `asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. Builtins never read \
 files. Name and type come from the list, contents only from a read that succeeded.
 - Sandbox: no processes, files, environment variables, network, `ls` or `cd`; \
 `case` supports unquoted globs (`*`, `?`, brackets); other patterns are literal unless `grep -E`/`sed -E`; JSON values. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
-- The output is your only evidence: never guess what a command returned, accepts, or whether it \
+- Use output as evidence. Never guess what a command returned, accepts, or whether it \
 exists. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
 budget; 124 deadline; 126 authorization refused this use, do not retry; 127 not a command here or \
-not granted, do not guess more names. Nothing survives between scripts except what was printed.
+not granted, do not guess more names. Variables are script-local.
 - Builtins: `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `jobs`, `wait`, `kill`. \
 Every builtin answers `--help`; there is no separate `help` builtin.";

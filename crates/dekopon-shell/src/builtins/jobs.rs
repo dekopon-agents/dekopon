@@ -14,9 +14,7 @@ fn id(word: &str) -> Result<JobId, CommandFailure> {
     Ok(JobId::new(number))
 }
 
-fn control<'a>(
-    context: &'a BuiltinContext<'_>,
-) -> Result<&'a dyn crate::JobControl, CommandFailure> {
+fn control<'a>(context: &BuiltinContext<'a>) -> Result<&'a dyn crate::JobControl, CommandFailure> {
     context
         .invoker
         .job_control()
@@ -52,7 +50,24 @@ pub(crate) fn jobs(
         [] => false,
         [one] if one == "-l" => false,
         [one] if one == "-p" => true,
-        _ => return Err(CommandFailure::usage("usage: jobs [-l | -p]")),
+        [option, word] if option == "--result" => {
+            let id = id(word)?;
+            let control = control(context)?;
+            authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
+            let result = control
+                .result(id)
+                .map_err(|error| CommandFailure::failed(error.to_string()))?;
+            context.started_jobs.retain(|started| *started != id);
+            return Ok(CommandResult::value(serde_json::json!({
+                "id": id.get(),
+                "outcome": result.outcome.as_str(),
+                "exit": result.exit.get(),
+                "output": result.output,
+                "truncated": result.truncated,
+                "assets": result.assets.iter().map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
+            })));
+        }
+        _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };
     let control = control(context)?;
     authorize(control, context, crate::job::LIST_JOBS_CAPABILITY)?;
@@ -101,15 +116,19 @@ pub(crate) fn wait(
     _input: Option<Value>,
 ) -> Result<CommandResult, CommandFailure> {
     let control = control(context)?;
-    let ids = if arguments.is_empty() {
-        context.started_jobs.to_vec()
-    } else {
-        arguments
-            .iter()
-            .map(|word| id(word))
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let ids = arguments
+        .iter()
+        .map(|word| id(word))
+        .collect::<Result<Vec<_>, _>>()?;
     authorize(control, context, crate::job::WAIT_JOBS_CAPABILITY)?;
+    let ids = if arguments.is_empty() {
+        std::mem::take(context.started_jobs)
+    } else {
+        context
+            .started_jobs
+            .retain(|started| !ids.contains(started));
+        ids
+    };
     let mut status = ExitCode::SUCCESS;
     let mut refusal = None;
     let answers = control.wait(&ids, &|| {

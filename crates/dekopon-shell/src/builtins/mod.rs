@@ -101,7 +101,7 @@ pub(crate) enum FatalError {
 pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
-    pub started_jobs: &'a [dekopon_process::JobId],
+    pub started_jobs: &'a mut Vec<dekopon_process::JobId>,
 }
 
 macro_rules! builtins {
@@ -126,8 +126,8 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", "";
-    Jobs => "jobs", "List this person's jobs; -p prints ids only, -l keeps the normal listing.";
-    Wait => "wait", "Wait for this script's jobs, or for named job ids.";
+    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N reads a finished job as JSON: id, outcome, exit, output, truncated, assets.";
+    Wait => "wait", "Wait for this script's remaining jobs or named ids. Save $! after each start, then read each with jobs --result N.";
     Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
@@ -415,7 +415,7 @@ pub(crate) mod test_support {
         let mut context = BuiltinContext {
             invoker,
             budget: &mut budget,
-            started_jobs: &[],
+            started_jobs: &mut Vec::new(),
         };
         let arguments = arguments
             .iter()
@@ -435,7 +435,7 @@ pub(crate) mod test_support {
         let mut context = BuiltinContext {
             invoker: &invoker,
             budget: &mut budget,
-            started_jobs: &[],
+            started_jobs: &mut Vec::new(),
         };
         let arguments = arguments
             .iter()

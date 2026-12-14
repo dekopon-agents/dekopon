@@ -2744,7 +2744,7 @@ impl<'a> Evaluator<'a> {
         let mut context = BuiltinContext {
             invoker: self.invoker,
             budget: &mut self.budget,
-            started_jobs: &self.jobs.started,
+            started_jobs: &mut self.jobs.started,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)

@@ -140,13 +140,12 @@ impl OutputBuffer {
         self.total_lines = self.total_lines.saturating_add(1);
 
         if !self.truncated {
-            let clamped = clamp_line(line, self.max_bytes);
-            let cost = clamped.len().saturating_add(1);
+            let cost = line.len().saturating_add(1);
             let fits = self.head.len() < self.max_lines
                 && self.head_bytes.saturating_add(cost) <= self.max_bytes;
             if fits {
                 self.head_bytes = self.head_bytes.saturating_add(cost);
-                self.head.push(clamped);
+                self.head.push(line.to_owned());
                 return;
             }
             self.begin_truncation();
@@ -185,10 +184,9 @@ impl OutputBuffer {
     }
 
     fn flush_pending(&mut self) {
-        let mut line = std::mem::take(&mut self.pending);
-        if self.pending_truncated {
-            line = clamp_line(&line, self.max_bytes);
-            self.pending_truncated = false;
+        let line = std::mem::take(&mut self.pending);
+        if std::mem::take(&mut self.pending_truncated) && !self.truncated {
+            self.begin_truncation();
         }
         self.push_line(&line);
     }
@@ -403,6 +401,17 @@ mod tests {
             rendered.contains("... Output truncated (20 total lines) ..."),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn a_multibyte_character_crossing_the_byte_limit_marks_output_incomplete() {
+        let mut buffer = OutputBuffer::new(&Limits {
+            max_output_bytes: 10,
+            ..Limits::default()
+        });
+        buffer.push_fragment("123456789🦀");
+        buffer.finish();
+        assert!(buffer.is_truncated());
     }
 
     #[test]

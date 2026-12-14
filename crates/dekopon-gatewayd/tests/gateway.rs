@@ -6,6 +6,9 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "../../dekopon-brokerd/tests/fixture/spawn_component.rs"]
+pub mod spawn_component;
+
 use parking_lot::{Condvar, Mutex};
 use std::{
     fs,
@@ -802,6 +805,7 @@ struct Timing {
     #[cfg(feature = "fauxlack")]
     fauxlack_memory: bool,
     jobs: bool,
+    spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
     route_seen_only: bool,
@@ -894,6 +898,11 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.progress", resourc
 fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String) {
     let mut policies = broker_policies();
     let mut broker_document = broker_config(directory, uid);
+    if let Some(component) = &timing.spawn_provider {
+        broker_document["providers"][0] = json!(component);
+        broker_document["capabilities"]["cli-probe"]["capabilities"]["cli-probe.write"] = json!({});
+        policies = policies.replace("cli-probe.upper", "cli-probe.write");
+    }
     #[cfg(feature = "fauxlack")]
     if timing.fauxlack.is_some() {
         fauxlack::configure_broker(
@@ -1011,6 +1020,9 @@ async fn boot_with(
     if timing.grant_progress.is_some() {
         config["transports"][0]["indicators"]["progress"] = json!("off");
     }
+    if timing.spawn_provider.is_some() {
+        config["routes"][0]["limits"]["maxCapabilityCalls"] = json!(16);
+    }
     if timing.jobs {
         config["routes"][0]["limits"]["backgroundJobMaxRuntimeMs"] = json!(20_000);
     }
@@ -1096,6 +1108,71 @@ async fn an_unbounded_jq_allocation_does_not_stop_the_next_gateway_message() {
         .expect("second reply");
     assert_eq!(second, "Still here.");
     let _directory = fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_and_provider_spawned_scripts_join_checks_by_job_number() {
+    let audit = Audit::exclusive().await;
+    let collect = r#"
+sleep 2 && echo green &
+first=$!
+checks=$(jq -nc --arg id "$first" '{($id): "build"}')
+sleep 1 && echo red && false &
+second=$!
+checks=$(echo "$checks" | jq -c --arg id "$second" '. + {($id): "lint"}')
+wait
+combined=$({ jobs --result "$first"; jobs --result "$second"; } | jq -rs --arg checks "$checks" 'map([($checks | fromjson)[.id | tostring], .output, .exit] | join("=")) | join(",")')
+echo "$combined"
+test "$combined" = "build=green=0,lint=red=1"
+"#;
+    let component = spawn_component::component_for(collect);
+    let fixture = boot_with(
+        temporary(),
+        vec![
+            bash_tool_call("direct", collect),
+            bash_tool_call("spawn", "probe"),
+            final_answer("done"),
+        ],
+        "off",
+        false,
+        &Timing {
+            jobs: true,
+            spawn_provider: Some(component.path().to_owned()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let socket = fixture.socket();
+    let reply = tokio::task::spawn_blocking(move || ask(&socket, MAPPED_SUBJECT, "check both"))
+        .await
+        .unwrap();
+    assert_eq!(reply, "done");
+    let direct = fixture.tool_result("direct");
+    assert!(direct.contains("build=green=0,lint=red=1"), "{direct}");
+    let spawned = fixture.tool_result("spawn");
+    assert!(spawned.contains("[exit code: 0]"), "{spawned}");
+    let records = audit
+        .capture
+        .events_where("job", &[("message", "job.finished")]);
+    let finished = records
+        .iter()
+        .map(|record| {
+            (
+                record.field("job.id").unwrap(),
+                record.field("job.outcome").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        finished,
+        [
+            ("2", "failed"),
+            ("1", "succeeded"),
+            ("4", "failed"),
+            ("3", "succeeded")
+        ]
+    );
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
