@@ -215,26 +215,24 @@ impl Media {
         }
     }
 
-    fn oversized(self, size: u64) -> TransportError {
-        match self {
-            Self::Png | Self::Jpeg | Self::Heic => failure("image-too-large"),
-            Self::Pdf | Self::Audio | Self::Video if size == 0 => failure("media-size"),
-            Self::Pdf | Self::Audio | Self::Video => {
-                refused(if self == Self::Pdf {
-                    "document-too-large"
-                } else {
-                    "media-too-large"
-                });
-                TransportError::AssetTooLarge { size }
-            }
+    fn oversized(self, size: u64, limit: usize) -> TransportError {
+        if size == 0 {
+            return failure("media-size");
+        }
+        refused(match self {
+            Self::Png | Self::Jpeg | Self::Heic => "image-too-large",
+            Self::Pdf => "document-too-large",
+            Self::Audio | Self::Video => "media-too-large",
+        });
+        TransportError::AssetTooLarge {
+            size,
+            limit: limit as u64,
         }
     }
 
-    fn body_failure(self, failure: BodyFailure) -> TransportError {
+    fn body_failure(self, failure: BodyFailure, limit: usize) -> TransportError {
         match (self, failure) {
-            (Self::Pdf | Self::Audio | Self::Video, BodyFailure::TooLarge { observed }) => {
-                self.oversized(observed)
-            }
+            (_, BodyFailure::TooLarge { observed }) => self.oversized(observed, limit),
             (Self::Pdf | Self::Audio | Self::Video, BodyFailure::Status(status)) => {
                 refused(&format!("http-{status}"));
                 TransportError::AssetRefused {
@@ -449,7 +447,8 @@ impl Upload {
             return Err(MediaSendRefusal::WhatsappSize {
                 asset: self.asset,
                 media,
-                megabytes: limit / 1_000_000,
+                size: bytes,
+                limit,
             });
         }
         Ok(())
@@ -654,7 +653,7 @@ impl AssetFetcher for WhatsappDriver {
                 .map_err(request_failed)?;
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                return Err(kind.body_failure(BodyFailure::Status(status)));
+                return Err(kind.body_failure(BodyFailure::Status(status), limit));
             }
             let metadata = json_response(response).await?;
             if metadata.get("id").and_then(Value::as_str) != Some(&id)
@@ -667,7 +666,7 @@ impl AssetFetcher for WhatsappDriver {
                 .and_then(|size| size.as_u64().or_else(|| size.as_str()?.parse::<u64>().ok()))
                 .ok_or_else(|| failure("media-size"))?;
             if size == 0 || size > limit as u64 {
-                return Err(kind.oversized(size));
+                return Err(kind.oversized(size, limit));
             }
             let url = self.download_url(
                 metadata
@@ -684,7 +683,7 @@ impl AssetFetcher for WhatsappDriver {
                 .map_err(request_failed)?;
             let bytes = bounded_body(response, limit)
                 .await
-                .map_err(|failure| kind.body_failure(failure))?;
+                .map_err(|failure| kind.body_failure(failure, limit))?;
             if bytes.len() as u64 != size {
                 return Err(failure("media-size-mismatch"));
             }

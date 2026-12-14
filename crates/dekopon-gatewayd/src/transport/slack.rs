@@ -1593,6 +1593,7 @@ impl ChatHistory for SlackReplier {
             if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
                 return Err(TransportError::AssetTooLarge {
                     size: bytes.len().saturating_add(chunk.len()) as u64,
+                    limit: MAX_METADATA_BYTES as u64,
                 });
             }
             bytes.extend_from_slice(&chunk);
@@ -3491,9 +3492,11 @@ impl AssetFetcher for SlackReplier {
                 .await
                 .map_err(|source| TransportError::Request(Box::new(source)))?
             {
-                if body.len().saturating_add(chunk.len()) as u64 > max_bytes {
-                    return Err(TransportError::Service {
-                        code: "asset-too-large".to_owned(),
+                let size = body.len().saturating_add(chunk.len()) as u64;
+                if size > max_bytes {
+                    return Err(TransportError::AssetTooLarge {
+                        size,
+                        limit: max_bytes,
                     });
                 }
                 reserve_for_chunk(&mut body, chunk.len(), limit);

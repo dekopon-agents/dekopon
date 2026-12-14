@@ -14247,6 +14247,15 @@ async fn a_slack_download_sends_the_bot_token_to_no_other_host() {
         .await
         .expect("the file host answers the first request");
     assert_eq!(direct, b"slack bytes");
+    assert!(matches!(
+        fetcher
+            .fetch(&source(format!("{}/f/F0123/shot.png", files.base)), 10)
+            .await,
+        Err(TransportError::AssetTooLarge {
+            size: 11,
+            limit: 10
+        })
+    ));
     let redirected = fetcher
         .fetch(
             &source(format!("{}/f/F0123/redirect.png", files.base)),
@@ -18545,12 +18554,12 @@ async fn a_whatsapp_pdf_fetch_refusal_tells_the_model_its_cause_and_sends_no_fil
         (
             "advertised",
             1,
-            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+            "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "streamed",
             2,
-            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+            "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "signature",

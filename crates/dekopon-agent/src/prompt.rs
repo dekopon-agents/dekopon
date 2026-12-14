@@ -1938,6 +1938,13 @@ struct AssetBytes {
     text: usize,
 }
 
+pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String {
+    let limit = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES / (1024 * 1024);
+    format!(
+        "chat-asset:{id} will not be shown because the model request would exceed the {limit} MiB decoded asset limit ({bytes} bytes needed, {remaining} left). Say that chat-asset:{id} went unseen. You can pass chat-asset:{id} as its own unquoted argument to an available command."
+    )
+}
+
 fn fetch_asset_into(
     messages: &mut Vec<ModelMessage>,
     pending_media: &[ModelMessage],
@@ -1998,10 +2005,10 @@ fn fetch_asset_into(
         (None, false)
     };
     let bytes = text.as_ref().map_or(asset.data.len(), String::len);
-    if bytes > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES.saturating_sub(asset_bytes.total) {
-        let reason = format!(
-            "chat-asset:{id} will not be shown: the model request would exceed the 40 MiB decoded asset limit. Say that chat-asset:{id} went unseen."
-        );
+    let remaining =
+        dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES.saturating_sub(asset_bytes.total);
+    if bytes > remaining {
+        let reason = model_asset_limit_note(id, bytes, remaining);
         tracing::info!(
             target: "dekopon_agent::audit",
             { audit.event = "agent.asset.refused", asset.id = id, reason = reason.as_str() },

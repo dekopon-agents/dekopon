@@ -1129,7 +1129,7 @@ fn streamed_http_without_assets_still_refuses_before_dispatch() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -1152,7 +1152,7 @@ fn asset_storage_does_not_grant_attachment() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -1275,7 +1275,7 @@ fn input_asset_bytes_and_references_do_not_leak_between_calls() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -1345,7 +1345,7 @@ fn input_images_do_not_grant_output_attachment() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));

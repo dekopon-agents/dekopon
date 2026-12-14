@@ -19,7 +19,7 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use dekopon_agent::attachment::GeneratedImage;
 use dekopon_agent::{
     attachment::{ChatAssetRefusal, ChatAssetSource, ResolveFuture, ResolvedInput},
-    prompt::{AssetSource, FetchedAsset},
+    prompt::{AssetSource, FetchedAsset, model_asset_limit_note},
 };
 use dekopon_broker_protocol::{AssetEncoding, AssetRow, Derivation, DerivedAsset, NewAsset};
 use dekopon_core::OffloadTrace;
@@ -1208,19 +1208,16 @@ impl AssetSource for SessionAssets {
                     ContentPart::Text(_) => continue,
                 };
                 if data.len() > remaining {
-                    *part = ContentPart::Text(format!(
-                        "chat-asset:{} will not be shown: the model request would exceed the 40 MiB decoded asset limit.",
-                        data.id()
-                    ));
+                    *part =
+                        ContentPart::Text(model_asset_limit_note(data.id(), data.len(), remaining));
                     continue;
                 }
                 let id = data.id();
                 if let Some(decoded) = seen.get(&id).copied() {
                     if let Some(decoded) = decoded {
                         if decoded > remaining {
-                            *part = ContentPart::Text(format!(
-                                "chat-asset:{id} will not be shown: the model request would exceed the 40 MiB decoded asset limit."
-                            ));
+                            *part =
+                                ContentPart::Text(model_asset_limit_note(id, decoded, remaining));
                         } else {
                             remaining -= decoded;
                             *data = self.reference(id, decoded);
@@ -1250,9 +1247,8 @@ impl AssetSource for SessionAssets {
                     Ok((pin, decoded)) => {
                         seen.insert(id, Some(decoded));
                         if decoded > remaining {
-                            *part = ContentPart::Text(format!(
-                                "chat-asset:{id} will not be shown: the model request would exceed the 40 MiB decoded asset limit."
-                            ));
+                            *part =
+                                ContentPart::Text(model_asset_limit_note(id, decoded, remaining));
                             continue;
                         }
                         remaining -= decoded;
@@ -1386,22 +1382,13 @@ impl ChatAssetSource for SessionAssets {
 
     fn resolve_input(&self, id: u64) -> ResolveFuture<'_> {
         Box::pin(async move {
-            let asset = self.asset(id).map_err(AssetFailure::for_capability)?;
+            let asset = self
+                .asset(id)
+                .map_err(|failure| failure.for_capability(id))?;
             let blob = self
                 .resolve(&asset, Recency::Touch)
                 .await
-                .map_err(|failure| {
-                    if let AssetFailure::TooLarge { limit, .. } = failure
-                        && matches!(
-                            AssetKind::of(&asset.mime),
-                            AssetKind::Audio | AssetKind::Video
-                        )
-                    {
-                        ChatAssetRefusal::AssetTooLarge { asset: id, limit }
-                    } else {
-                        failure.for_capability()
-                    }
-                })?;
+                .map_err(|failure| failure.for_capability(id))?;
             Ok(ResolvedInput {
                 row: asset.row(Some(blob.len() as u64)),
                 blob,
@@ -1467,8 +1454,7 @@ impl SessionAssets {
             return Err(AssetFailure::TooLarge { size, limit });
         }
         self.store
-            .check_size(asset.id, asset.size.unwrap_or_default() as usize)
-            .map_err(AssetFailure::Storage)?;
+            .check_size(asset.id, asset.size.unwrap_or_default() as usize)?;
         let (Some(fetcher), Some(source)) = (self.fetcher.as_ref(), asset.source.as_ref()) else {
             return Err(AssetFailure::Unavailable);
         };
@@ -1544,7 +1530,7 @@ impl Attempt {
             .await
             .map_err(|_elapsed| AssetFailure::TimedOut)?
             .map_err(|error| {
-                if let crate::transport::TransportError::AssetTooLarge { size } = error {
+                if let crate::transport::TransportError::AssetTooLarge { size, limit } = error {
                     return AssetFailure::TooLarge { size, limit };
                 }
                 if let crate::transport::TransportError::AssetRefused {
@@ -1607,7 +1593,7 @@ impl Attempt {
         }
         self.outcome = match completion {
             Ok(()) => RefetchOutcome::Refetched,
-            Err(failure) => match failure.for_capability() {
+            Err(failure) => match failure.for_capability(self.ticket.id) {
                 ChatAssetRefusal::PlatformGone => RefetchOutcome::PlatformGone,
                 ChatAssetRefusal::Revoked => RefetchOutcome::Revoked,
                 ChatAssetRefusal::Storage(_)
@@ -1616,7 +1602,7 @@ impl Attempt {
                 | ChatAssetRefusal::UnknownAsset
                 | ChatAssetRefusal::UnsupportedMedia
                 | ChatAssetRefusal::PerInvocationLimit
-                | ChatAssetRefusal::ByteBudget
+                | ChatAssetRefusal::ByteBudget { .. }
                 | ChatAssetRefusal::AssetTooLarge { .. }
                 | ChatAssetRefusal::Unavailable
                 | ChatAssetRefusal::DataUrl => RefetchOutcome::Unavailable,
@@ -1713,7 +1699,10 @@ impl AssetStore {
                         return Err(AssetFailure::Refused(ChatAssetRefusal::PlatformGone));
                     }
                     Attachment::NotStored(_) => {
-                        return Err(AssetFailure::Refused(ChatAssetRefusal::StoreFailed));
+                        return Err(AssetFailure::not_stored(
+                            row.asset.size,
+                            &self.retention.lock(),
+                        ));
                     }
                     Attachment::Evicted => match source.refill() {
                         storage::Refill::Platform => (),
@@ -1822,7 +1811,9 @@ impl AssetStore {
                 }
                 Self::admit_locked(&mut entries, &mut retention, key, ticket.id, bytes)
                     .map(drop)
-                    .map_err(|_recorded| AssetFailure::Refused(ChatAssetRefusal::StoreFailed))
+                    .map_err(|_recorded| {
+                        AssetFailure::not_stored(Some(bytes.len() as u64), &retention)
+                    })
             })
             .unwrap_or(Err(AssetFailure::Refused(ChatAssetRefusal::Revoked)))
     }
@@ -1855,6 +1846,17 @@ enum AssetFailure {
 }
 
 impl AssetFailure {
+    fn not_stored(size: Option<u64>, retention: &Retention) -> Self {
+        let limit = retention.size_limit() as u64;
+        if let Some(size) = size
+            && limit > 0
+            && size > limit
+        {
+            return Self::TooLarge { size, limit };
+        }
+        Self::Refused(ChatAssetRefusal::StoreFailed)
+    }
+
     fn for_model(self, id: u64) -> String {
         match self {
             Self::Refused(reason) => format!("chat-asset:{id} is unavailable: {reason}."),
@@ -1871,11 +1873,7 @@ impl AssetFailure {
             Self::Unreadable { reason } => {
                 format!("chat-asset:{id} cannot be opened: {reason}.")
             }
-            Self::TooLarge { size, limit } => format!(
-                "chat-asset:{id} is {} which is over the {} the gateway will read.",
-                kibibytes(size),
-                kibibytes(limit)
-            ),
+            Self::TooLarge { .. } => self.for_capability(id).note(),
             Self::Media(MediaRefusal::Gone) => {
                 Self::Refused(ChatAssetRefusal::PlatformGone).for_model(id)
             }
@@ -1893,7 +1891,7 @@ impl AssetFailure {
         }
     }
 
-    const fn for_capability(self) -> ChatAssetRefusal {
+    const fn for_capability(self, id: u64) -> ChatAssetRefusal {
         match self {
             Self::Refused(reason) => reason,
             Self::Unknown | Self::Storage(BlobError::Unknown) => ChatAssetRefusal::UnknownAsset,
@@ -1903,8 +1901,12 @@ impl AssetFailure {
             Self::Media(MediaRefusal::Gone) => ChatAssetRefusal::PlatformGone,
             Self::Storage(BlobError::Reclaimed) => ChatAssetRefusal::Evicted,
             Self::Storage(BlobError::Unauthorized) => ChatAssetRefusal::Revoked,
+            Self::TooLarge { size, limit } => ChatAssetRefusal::AssetTooLarge {
+                asset: id,
+                size,
+                limit,
+            },
             Self::Storage(_)
-            | Self::TooLarge { .. }
             | Self::Media(MediaRefusal::Download { .. })
             | Self::Transport { .. }
             | Self::TimedOut
@@ -2086,8 +2088,15 @@ impl AssetStore {
         self.assets_for_access(access, Vec::new(), Instant::now())
             .inventory
     }
-    fn check_size(&self, id: u64, bytes: usize) -> Result<(), BlobError> {
-        self.retention.lock().check_size(id, bytes)
+    fn check_size(&self, id: u64, bytes: usize) -> Result<(), AssetFailure> {
+        let retention = self.retention.lock();
+        match retention.check_size(id, bytes) {
+            Err(BlobError::TooLarge) => Err(AssetFailure::TooLarge {
+                size: bytes as u64,
+                limit: retention.size_limit() as u64,
+            }),
+            result => result.map_err(AssetFailure::Storage),
+        }
     }
     fn retains(&self) -> bool {
         self.retention.lock().budget > 0
@@ -2103,17 +2112,17 @@ impl AssetStore {
             Err(BlobError::Reclaimed) => access
                 .with_active(|key| {
                     let mut entries = self.entries.lock();
-                    let row = row_mut(&mut entries, key, id);
-                    match row.map(|row| &row.state) {
-                        Some(Attachment::PlatformGone) => {
+                    let row = row_mut(&mut entries, key, id)
+                        .ok_or(AssetFailure::Refused(ChatAssetRefusal::Evicted))?;
+                    match &row.state {
+                        Attachment::PlatformGone => {
                             Err(AssetFailure::Refused(ChatAssetRefusal::PlatformGone))
                         }
-                        Some(Attachment::NotStored(_)) => {
-                            Err(AssetFailure::Refused(ChatAssetRefusal::StoreFailed))
-                        }
-                        Some(Attachment::Evicted) => {
-                            let row =
-                                row_mut(&mut entries, key, id).ok_or(AssetFailure::Unknown)?;
+                        Attachment::NotStored(_) => Err(AssetFailure::not_stored(
+                            row.asset.size,
+                            &self.retention.lock(),
+                        )),
+                        Attachment::Evicted => {
                             match row.asset.source.as_ref().map(AssetSourceRef::refill) {
                                 Some(storage::Refill::Platform) => Ok(None),
                                 Some(storage::Refill::None) | None => {
@@ -2121,9 +2130,9 @@ impl AssetStore {
                                 }
                             }
                         }
-                        Some(Attachment::Registered | Attachment::Downloading(_)) => Ok(None),
-                        Some(Attachment::Resident(_)) => Ok(None),
-                        None => Err(AssetFailure::Refused(ChatAssetRefusal::Evicted)),
+                        Attachment::Registered
+                        | Attachment::Downloading(_)
+                        | Attachment::Resident(_) => Ok(None),
                     }
                 })
                 .unwrap_or_else(|| Err(AssetFailure::Refused(ChatAssetRefusal::Revoked))),
@@ -5025,15 +5034,14 @@ pub(crate) mod retention_tests {
                 true,
             );
             tokio::task::spawn_blocking(move || {
-                let first = session.fetch(id).unwrap_err();
-                assert!(first.contains("store-failed"), "{first}");
-                assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
-                let second = session.fetch(id).unwrap_err();
-                assert!(second.contains("store-failed"), "{second}");
-                assert_eq!(
-                    input(&session, id).unwrap_err(),
-                    ChatAssetRefusal::StoreFailed
-                );
+                let refused = ChatAssetRefusal::AssetTooLarge {
+                    asset: id,
+                    size: 3,
+                    limit: 2,
+                };
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(input(&session, id).unwrap_err(), refused);
                 assert_eq!(fetcher.calls.load(Ordering::Relaxed), 1);
                 assert_eq!(inventory_rows(&session)[0].bytes, Some(3));
                 assert_eq!(store.retention.lock().bytes, 0);
@@ -5059,12 +5067,13 @@ pub(crate) mod retention_tests {
         );
         tokio::task::spawn_blocking(move || {
             for _ in 0..2 {
-                assert!(
-                    session
-                        .fetch(id)
-                        .unwrap_err()
-                        .contains("attachment exceeds the byte limit")
-                );
+                let refused = ChatAssetRefusal::AssetTooLarge {
+                    asset: id,
+                    size: 3,
+                    limit: 2,
+                };
+                assert_eq!(session.fetch(id).unwrap_err(), refused.note());
+                assert_eq!(input(&session, id).unwrap_err(), refused);
             }
             assert_eq!(fetcher.calls.load(Ordering::Relaxed), 0);
             assert!(store.pin(&access, id, Recency::Keep).unwrap().is_none());
@@ -5206,13 +5215,14 @@ pub(crate) mod retention_tests {
             refusal,
             ChatAssetRefusal::AssetTooLarge {
                 asset: id,
+                size: CAP as u64 + 1,
                 limit: CAP as u64
             }
         );
         assert_eq!(
             refusal.note(),
             format!(
-                "chat-asset:{id} exceeds the 8 MiB asset cap. Ask the user for a smaller file."
+                "The gateway cannot read chat-asset:{id}. It is at least 8388609 bytes, over the 8388608 byte limit. Ask for a smaller copy or an extract from the original."
             )
         );
         assert_eq!(peer.requests.lock().len(), 2);
