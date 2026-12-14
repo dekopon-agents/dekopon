@@ -50,6 +50,7 @@ const MAX_IMAGE_ALT_BYTES: usize = 1024;
 const MAX_IMAGE_URL_BYTES: usize = 2048;
 const SLACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const SESSION_STATUS_RENEWAL: Duration = Duration::from_mins(30);
 const LIVENESS_DEADLINE: Duration = Duration::from_secs(90);
 const LIVENESS_REACTION: &str = "tangerine";
 const MARKDOWN_MAX_CHARS: usize = 12_000;
@@ -1433,6 +1434,10 @@ impl ChatDriver for SlackReplier {
         (self.experience == SlackExperience::Agent
             && self.agent_status_available.load(Ordering::Acquire))
         .then_some(self as &dyn NativeStatus)
+    }
+
+    fn session_status_renewal(&self) -> Option<Duration> {
+        (self.experience == SlackExperience::Agent).then_some(SESSION_STATUS_RENEWAL)
     }
 
     fn status_text(&self) -> Option<&dyn StatusText> {

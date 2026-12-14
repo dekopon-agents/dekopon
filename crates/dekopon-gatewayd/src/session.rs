@@ -3413,6 +3413,12 @@ async fn session_turn(
         .progress_detail()
         .unwrap_or(route.progress_detail);
     let (mut settings, keep_alive) = (liveness.settings, liveness.keep_alive.clone());
+    let reply_optional = is_follow
+        || message
+            .thread_continuation
+            .as_ref()
+            .is_some_and(|continuation| continuation.inherited);
+    let session_status = crate::progress::session_status_renewal(driver.as_ref(), &settings);
     let slack_follow_note = is_follow
         && matches!(
             message.liveness,
@@ -3421,13 +3427,12 @@ async fn session_turn(
         && settings.mode == crate::config::LivenessMode::Native
         && settings.progress == crate::config::ProgressSurface::Message
         && leg.is_granted("gateway-actions.progress");
-    let visibility = if slack_follow_note {
+    let visibility = if slack_follow_note || (reply_optional && session_status.is_some()) {
         settings.stream = false;
-        settings.status_text = false;
-        if room_follow {
-            Visibility::FollowNote
+        if room_follow || !is_follow {
+            Visibility::FollowWork
         } else {
-            Visibility::QuietFollowNote
+            Visibility::QuietFollowWork
         }
     } else if room_follow {
         // Optional ambient replies must never expose speculative model deltas.
@@ -3463,11 +3468,6 @@ async fn session_turn(
     // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
-    let reply_optional = is_follow
-        || message
-            .thread_continuation
-            .as_ref()
-            .is_some_and(|continuation| continuation.inherited);
     let decline_offer = if route.supports_follow(&message.conversation)
         || (message.conversation.kind != ConversationKind::DirectMessage
             && runner.thread_ownership.contains_key(&message.transport))

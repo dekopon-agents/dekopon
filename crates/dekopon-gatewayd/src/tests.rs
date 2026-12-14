@@ -11520,6 +11520,7 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
         let mut route = route(model_config());
         let liveness = ResolvedLiveness {
             settings: LivenessSettings {
+                status: crate::config::IndicatorSurface::Off,
                 stream: false,
                 ..route.indicators[&ConversationKind::DirectMessage].settings
             },
@@ -12900,12 +12901,121 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
     assert!(status_calls[1].get("initiator_user_id").is_none());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
+    for kind in [
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Thread,
+    ] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                probe_listing(),
+                upper_proposal("hi"),
+                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            ],
+        )
+        .await;
+        let model = InterruptibleModel::at_request(
+            [script_call("probe upper --text hi"), answer("done")],
+            2,
+        );
+        let mut runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+        let mut route = route(model_config());
+        route.follow = true;
+        route.indicators.insert(
+            kind,
+            Arc::new(ResolvedLiveness {
+                settings: LivenessSettings {
+                    mode: LivenessMode::Native,
+                    progress: ProgressSurface::Message,
+                    ..LivenessSettings::default()
+                },
+                ..ResolvedLiveness::default()
+            }),
+        );
+        let root = "1700000000.000001";
+        let mut inbound = group_turn("u1", root);
+        inbound.assets.clear();
+        inbound.conversation.kind = kind;
+        inbound.conversation.thread = Some(root.into());
+        inbound.slack_private_follow = kind == ConversationKind::Thread;
+        inbound.addressed = Some(false);
+        inbound.reply = ReplyTarget::Slack {
+            channel: "DEV".into(),
+            thread_ts: Some(root.into()),
+        };
+        inbound.liveness = Some(LivenessTarget::Slack {
+            channel_id: "DEV".into(),
+            thread_ts: root.into(),
+            message_ts: root.into(),
+            initiator_user_id: "U1".into(),
+            conversation_id: inbound.conversation.key(),
+        });
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            vec![],
+            SystemTime::now(),
+        ));
+        let key = route.follow_key(&inbound.conversation);
+        table
+            .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
+            .unwrap();
+        inbound.message_id = MessageId::Follow(
+            root.into(),
+            table.ticket(&key, SystemTime::now()).invitation().unwrap(),
+        );
+        Arc::get_mut(&mut runner).unwrap().follow = Some(table);
+
+        let working = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&working);
+        let http = spawn_http_mock(move |path, _| {
+            if path == "/api/agents.sessions.setStatus" {
+                signal.notify_one();
+            }
+            json!({"ok":true, "channel":"DEV", "ts":"1700000000.000002"})
+        });
+        let transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        );
+        let session = tokio::spawn(run_session(runner, route, inbound, transport.driver()));
+        model.wait_until_entered().await;
+        tokio::time::timeout(Duration::from_secs(3), working.notified())
+            .await
+            .expect("working before the next model answer");
+        model.release();
+        session.await.unwrap();
+        let calls = http.calls();
+        assert_eq!(calls.len(), 3, "{kind:?}: {calls:?}");
+        assert_eq!(calls[0].0, "/api/agents.sessions.setStatus");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+            json!({
+                "status": "processing", "channel_id":"DEV", "thread_ts":root, "initiator_user_id":"U1"
+            })
+        );
+        assert_eq!(calls[1].0, "/api/chat.postMessage");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[1].1).unwrap()["text"],
+            "done"
+        );
+        assert_eq!(calls[2].0, "/api/agents.sessions.setStatus");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[2].1).unwrap()["status"],
+            "active"
+        );
+    }
+}
+
 #[tokio::test]
-async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part() {
+async fn slack_agent_keeps_native_stop_through_retry_and_every_answer_part() {
     use crate::progress::{ProgressInputs, ProgressPolicy, Terminal, Visibility};
     use dekopon_agent::{ProgressEvent, ProgressSink};
 
-    for handover in [false, true] {
+    for retry in [false, true] {
         let shown = Arc::new(tokio::sync::Notify::new());
         let notify = Arc::clone(&shown);
         let http = spawn_http_mock(move |path, _| {
@@ -12946,7 +13056,7 @@ async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part(
             max_duration: None,
             visibility: Visibility::Normal,
         });
-        if handover {
+        if retry {
             sink.emit(ProgressEvent::Started {
                 agent: "tester".into(),
                 max_steps: 8,
@@ -12956,7 +13066,7 @@ async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part(
             });
             tokio::time::timeout(Duration::from_secs(5), shown.notified())
                 .await
-                .expect("retry takes over status");
+                .expect("retry shows status text");
         }
         let answer = OutboundReply::text("x".repeat(15_000));
         assert!(policy.terminal(Terminal::Answered(answer)).await.accepted());
@@ -12975,15 +13085,12 @@ async fn slack_agent_opens_or_restores_native_stop_before_the_first_answer_part(
                 other => panic!("unexpected call {other}"),
             })
             .collect();
-        assert!(
-            events.ends_with(&[
-                "processing".into(),
-                "post".into(),
-                "post".into(),
-                "active".into()
-            ]),
-            "{events:?}"
-        );
+        let mut expected = vec!["processing"];
+        if retry {
+            expected.extend(["status text", "status text"]);
+        }
+        expected.extend(["post", "post", "active"]);
+        assert_eq!(events, expected);
     }
 }
 

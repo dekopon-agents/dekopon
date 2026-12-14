@@ -514,6 +514,12 @@ impl BrokerLeg {
         self.grants.as_deref()
     }
 
+    fn work_started(&self) {
+        if let Some(sink) = &self.progress {
+            sink.work_started();
+        }
+    }
+
     fn emit(&self, event: ProgressEvent) {
         if let Some(sink) = &self.progress {
             sink.emit(event);
@@ -737,6 +743,13 @@ impl BrokerLeg {
             (word, Instant::now())
         });
         let (outcome, held) = self.run_call(call, streams, tree, hold);
+        // A command can return help without invoking a capability, leaving decline available.
+        match &outcome {
+            dekopon_shell::RunResult::Invoked { .. } | dekopon_shell::RunResult::Uncertain(_) => {
+                self.work_started();
+            }
+            dekopon_shell::RunResult::Returned(_) => {}
+        }
         if let dekopon_shell::RunResult::Invoked {
             capability,
             input,
@@ -1347,6 +1360,7 @@ impl BrokerLeg {
         if !self.capabilities.contains_key(capability) {
             return CapabilityCallResult::NotFound;
         }
+        self.work_started();
         let import = if capability == Self::THREAD_ASSET_IMPORT {
             match streams.stdout.try_clone() {
                 Ok(stdout) => Some((
@@ -1466,6 +1480,7 @@ impl BrokerLeg {
         tree: &'scope TreeContext,
         dispatcher: &tracing::Dispatch,
     ) -> UpcallExit {
+        self.work_started();
         let Upcall {
             parent,
             script,
@@ -3896,12 +3911,16 @@ mod tests {
 
         #[derive(Default)]
         struct RecordingSink {
-            events: Mutex<Vec<ProgressEvent>>,
+            events: Mutex<Vec<String>>,
         }
 
         impl ProgressSink for RecordingSink {
             fn emit(&self, event: ProgressEvent) {
-                self.events.lock().push(event);
+                self.events.lock().push(label(&event));
+            }
+
+            fn work_started(&self) {
+                self.events.lock().push("accepted".to_owned());
             }
         }
 
@@ -3913,7 +3932,7 @@ mod tests {
 
         impl RecordingSink {
             fn labels(&self) -> Vec<String> {
-                self.events.lock().iter().map(label).collect()
+                self.events.lock().clone()
             }
         }
 
@@ -4025,6 +4044,7 @@ mod tests {
                 sink.labels(),
                 vec![
                     format!("started {CAPABILITY} arguments=1 calls=0/4"),
+                    "accepted".to_owned(),
                     format!("finished {CAPABILITY} Denied"),
                 ]
             );
@@ -4180,8 +4200,10 @@ mod tests {
                 sink.labels(),
                 vec![
                     "started probe arguments=2 calls=1/4".to_owned(),
+                    "accepted".to_owned(),
                     "finished probe Denied".to_owned(),
                     "started probe arguments=2 calls=2/4".to_owned(),
+                    "accepted".to_owned(),
                     "finished probe Denied".to_owned(),
                 ]
             );

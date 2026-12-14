@@ -255,6 +255,10 @@ pub enum CancelSource {
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
 
+    fn work_started(&self) {}
+
+    fn child_started(&self, _model: &str) {}
+
     fn child_answered(&self, _upstream: &str) {}
 }
 

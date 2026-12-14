@@ -86,6 +86,7 @@ struct Recorder {
     stall_progress: AtomicU32,
     stall_finalize: AtomicU32,
     stall_status: AtomicU32,
+    stall_reply: AtomicU32,
     slow_post: AtomicU32,
     post_attempts: AtomicU32,
     posts: AtomicU32,
@@ -409,6 +410,7 @@ impl ChatDriver for TestDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        self.recorder.stalled(&self.recorder.stall_reply).await;
         if !self.offers.slack {
             assert!(matches!(target, ReplyTarget::Local { connection: 1 }));
             self.recorder.push(Call::Reply(reply.text));
@@ -443,6 +445,12 @@ impl ChatDriver for TestDriver {
         self.offers
             .status
             .then_some(&self.surfaces as &dyn NativeStatus)
+    }
+
+    fn session_status_renewal(&self) -> Option<Duration> {
+        self.offers
+            .status_text
+            .then_some(crate::transport::slack::SESSION_STATUS_RENEWAL)
     }
 
     fn status_text(&self) -> Option<&dyn StatusText> {
@@ -876,7 +884,7 @@ async fn a_note_posts_without_switching_to_status_text_when_status_text_is_off()
 }
 
 #[tokio::test]
-async fn status_text_hands_over_only_for_a_note_and_uses_existing_coalescing_and_ticks() {
+async fn status_text_keeps_working_and_the_latest_note_across_model_turns() {
     let first = note_event("rendering", Some(Duration::from_secs(40))).await;
     let later = note_event("uploading", None).await;
     tokio::time::pause();
@@ -891,7 +899,6 @@ async fn status_text_hands_over_only_for_a_note_and_uses_existing_coalescing_and
         harness.recorder.calls(),
         [
             Call::Status(Status::Working),
-            Call::Status(Status::Idle),
             Call::StatusText("rendering (~40 s)…".to_owned())
         ]
     );
@@ -903,7 +910,7 @@ async fn status_text_hands_over_only_for_a_note_and_uses_existing_coalescing_and
     });
     harness.sink.emit(later);
     settle().await;
-    assert_eq!(harness.recorder.calls().len(), 3);
+    assert_eq!(harness.recorder.calls().len(), 2);
     advance(Duration::from_secs(4)).await;
     assert_eq!(
         harness.recorder.calls().last(),
@@ -926,7 +933,7 @@ async fn status_text_hands_over_only_for_a_note_and_uses_existing_coalescing_and
     settle().await;
     assert_eq!(
         harness.recorder.calls().last(),
-        Some(&Call::StatusText("Working on it…".to_owned()))
+        Some(&Call::StatusText("uploading…".to_owned()))
     );
     assert!(harness.recorder.texts().is_empty());
     harness.policy.terminal(Terminal::Silent).await;
@@ -961,7 +968,6 @@ async fn every_terminal_clears_status_text_before_delivery_and_native_cleanup() 
         settle().await;
         let mut expected = vec![
             Call::Status(Status::Working),
-            Call::Status(Status::Idle),
             Call::StatusText("waiting…".to_owned()),
             Call::ClearStatusText,
         ];
@@ -1019,7 +1025,7 @@ async fn a_delivered_answers_idle_write_precedes_the_next_runs_working_status() 
 }
 
 #[tokio::test]
-async fn a_stop_after_handover_clears_status_text_before_the_stopped_reply() {
+async fn a_stop_during_a_note_clears_status_text_before_the_stopped_reply() {
     let note = note_event("waiting", None).await;
     tokio::time::pause();
     let mut harness = status_harness(KeepAlive::default());
@@ -1031,7 +1037,7 @@ async fn a_stop_after_handover_clears_status_text_before_the_stopped_reply() {
     }));
     settle().await;
     assert_eq!(
-        &harness.recorder.calls()[3..],
+        &harness.recorder.calls()[2..],
         [
             Call::ClearStatusText,
             Call::Reply(STOPPED_REPLY.to_owned()),
@@ -1042,7 +1048,7 @@ async fn a_stop_after_handover_clears_status_text_before_the_stopped_reply() {
 }
 
 #[tokio::test]
-async fn status_off_suppresses_native_writes_during_note_handover_and_restore() {
+async fn status_off_suppresses_native_writes_while_showing_a_note() {
     let note = note_event("waiting", None).await;
     tokio::time::pause();
     let mut config = liveness_with(false, KeepAlive::default());
@@ -1086,7 +1092,7 @@ async fn status_off_suppresses_native_writes_during_note_handover_and_restore() 
 }
 
 #[tokio::test]
-async fn two_failures_or_the_last_tick_restore_native_working_once_without_a_refresh_timer() {
+async fn failed_or_exhausted_note_updates_leave_native_working_alone() {
     let note = note_event("waiting", None).await;
     let (capture, _guard) = capture();
     tokio::time::pause();
@@ -1115,10 +1121,8 @@ async fn two_failures_or_the_last_tick_restore_native_working_once_without_a_ref
             calls,
             [
                 Call::Status(Status::Working),
-                Call::Status(Status::Idle),
                 Call::StatusText("waiting…".to_owned()),
                 Call::StatusText("waiting…".to_owned()),
-                Call::Status(Status::Working)
             ],
             "failures: {failures}"
         );
@@ -1145,7 +1149,7 @@ async fn two_failures_or_the_last_tick_restore_native_working_once_without_a_ref
 }
 
 #[tokio::test]
-async fn exhausting_status_edits_restores_working_before_the_remaining_keep_alive() {
+async fn exhausting_status_edits_does_not_interrupt_native_working() {
     let note = note_event("waiting", None).await;
     tokio::time::pause();
     let mut harness = status_harness(KeepAlive {
@@ -1173,19 +1177,11 @@ async fn exhausting_status_edits_restores_working_before_the_remaining_keep_aliv
         60
     );
     let calls = harness.recorder.calls();
-    assert_eq!(
-        &calls[calls.len() - 2..],
-        [
-            Call::StatusText("Working on it…".to_owned()),
-            Call::Status(Status::Working)
-        ]
-    );
-    assert_eq!(
-        calls
+    assert_eq!(calls.first(), Some(&Call::Status(Status::Working)));
+    assert!(
+        calls[1..]
             .iter()
-            .filter(|call| **call == Call::Status(Status::Working))
-            .count(),
-        2
+            .all(|call| *call == Call::StatusText("waiting…".to_owned()))
     );
     harness
         .sink
@@ -1194,7 +1190,10 @@ async fn exhausting_status_edits_restores_working_before_the_remaining_keep_aliv
     advance(Duration::from_secs(4)).await;
     assert_eq!(harness.recorder.calls(), calls);
     advance(Duration::from_secs(600)).await;
-    assert_eq!(harness.recorder.calls(), calls);
+    assert_eq!(
+        harness.recorder.calls().last(),
+        Some(&Call::ClearStatusText)
+    );
     harness.policy.terminal(Terminal::Silent).await;
 }
 
@@ -1229,7 +1228,7 @@ async fn abandoning_the_policy_clears_its_owned_status_text() {
     drop(harness.policy);
     settle().await;
     assert_eq!(
-        &harness.recorder.calls()[3..],
+        &harness.recorder.calls()[2..],
         [Call::ClearStatusText, Call::Status(Status::Idle)]
     );
 }
@@ -3149,6 +3148,125 @@ async fn an_autonomous_follow_stop_reports_its_delivered_text_once() {
 }
 
 #[tokio::test]
+async fn accepted_follows_renew_working_past_an_hour_until_answer_or_stop() {
+    let considering = producer_events("checking", None, Some("probe"))
+        .await
+        .into_iter()
+        .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+        .unwrap();
+    tokio::time::pause();
+    for (visibility, stop) in [
+        (crate::progress::Visibility::FollowWork, false),
+        (crate::progress::Visibility::QuietFollowWork, true),
+    ] {
+        let (recorder, driver) = test_driver(
+            Offers {
+                status_text: true,
+                typing: false,
+                ..Offers::default()
+            },
+            Duration::from_secs(3),
+        );
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            ticking(),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = visibility;
+        input.keep_alive.max = 1;
+        let cancellation = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        sink.emit(considering.clone());
+        sink.emit(ProgressEvent::Retrying {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        });
+        settle().await;
+        advance(Duration::from_secs(20)).await;
+        assert!(recorder.calls().is_empty());
+        sink.emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+        for _ in 0..EVENT_QUEUE {
+            sink.emit(answered_with_tool(2));
+        }
+        sink.work_started();
+        settle().await;
+        let mut expected = vec![Call::Status(Status::Working)];
+        assert_eq!(recorder.calls(), expected);
+        for _ in 0..2 {
+            advance(Duration::from_secs(1_801)).await;
+            expected.push(Call::Status(Status::Working));
+            assert_eq!(recorder.calls(), expected);
+        }
+        if stop {
+            assert!(cancellation.cancel(CancelSource::User {
+                via: CancelVia::NativeStop
+            }));
+            settle().await;
+            assert!(!policy.terminal(Terminal::Silent).await.accepted());
+        } else {
+            advance(Duration::from_secs(1_770)).await;
+            recorder.stall_reply.store(1, Ordering::Relaxed);
+            expected.push(Call::Status(Status::Working));
+            assert!(
+                policy
+                    .terminal(Terminal::Answered(OutboundReply::text("done")))
+                    .await
+                    .accepted()
+            );
+            expected.push(Call::Reply("done".into()));
+        }
+        expected.push(Call::Status(Status::Idle));
+        advance(Duration::from_secs(3_600)).await;
+        assert_eq!(recorder.calls(), expected);
+    }
+}
+
+#[tokio::test]
+async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() {
+    let note = note_event("checking dates", None).await;
+    tokio::time::pause();
+    let mut harness = start(
+        Offers {
+            status_text: true,
+            typing: false,
+            ..Offers::default()
+        },
+        ProgressDetail::Plain,
+        ticking(),
+    );
+    harness.sink.emit(started());
+    harness.sink.emit(answered_with_tool(1));
+    harness.sink.child_started("child");
+    settle().await;
+    advance(Duration::from_secs(16)).await;
+    assert_eq!(harness.recorder.calls(), [Call::Status(Status::Working)]);
+    harness.sink.emit(note);
+    harness
+        .sink
+        .emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+    settle().await;
+    advance(Duration::from_secs(4)).await;
+    advance(Duration::from_secs(130)).await;
+    let calls = harness.recorder.calls();
+    assert_eq!(calls[1], Call::Post("checking dates…".into()));
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|call| *call == Call::Edit("checking dates…".into()))
+    );
+    harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")))
+        .await;
+    assert_eq!(
+        &harness.recorder.calls()[calls.len()..],
+        [Call::Finalize("done".into()), Call::Status(Status::Idle)]
+    );
+}
+
+#[tokio::test]
 async fn a_note_gated_follow_only_opens_one_surface_after_acceptance() {
     let first = note_event("checking sources", None).await;
     let next = note_event("checking dates", None).await;
@@ -3159,8 +3277,8 @@ async fn a_note_gated_follow_only_opens_one_surface_after_acceptance() {
         .expect("tool-start event");
     tokio::time::pause();
     for visibility in [
-        crate::progress::Visibility::FollowNote,
-        crate::progress::Visibility::QuietFollowNote,
+        crate::progress::Visibility::FollowWork,
+        crate::progress::Visibility::QuietFollowWork,
     ] {
         for accepted in [false, true] {
             let (recorder, driver) = test_driver(Offers::default(), Duration::from_millis(20));
