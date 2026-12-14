@@ -97,6 +97,7 @@ pub struct BrokerdConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct HttpConfig {
+    pub usage_receipts: BTreeMap<ProviderId, dekopon_http_host::UsageFormat>,
     pub plaintext_hosts: Vec<String>,
     #[serde(rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
@@ -1498,6 +1499,7 @@ async fn resolve(
             plaintext_hosts: plaintext_hosts.clone(),
             extra_ca_bundles: Arc::new(extra_ca_bundles),
             non_public_https: Arc::new(non_public_https),
+            usage_receipts: Arc::new(config.http.usage_receipts),
             provider_settings: Arc::new(provider_settings),
             test_clock: None,
             loopback_https_pin: None,
