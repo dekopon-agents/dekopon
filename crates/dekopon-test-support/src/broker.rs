@@ -177,6 +177,7 @@ pub fn next_broker_reply(
         | BrokerResponse::Capabilities { .. }
         | BrokerResponse::Invocation { .. }
         | BrokerResponse::Upcall { .. }
+        | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. }) => {
             return Some((

@@ -58,6 +58,7 @@ use crate::{
     },
     jobs::JobContext,
     journal::{self, Journal},
+    left_work::{TurnWork, WorkScope},
     memory::{
         generation::{Deferred, PostReply},
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
@@ -2884,7 +2885,19 @@ async fn session_turn(
         }
     };
     let identifiers = IdSequence::for_session();
-    let leg = leg.with_identifiers(identifiers.clone());
+    let left_work = TurnWork::new(
+        WorkScope::new(
+            Arc::clone(&runner.jobs.left_work),
+            leg.attestation(),
+            runner.broker.clone(),
+            identifiers.clone(),
+            tokio::runtime::Handle::current(),
+        ),
+        cancellation.clone(),
+    );
+    let leg = leg
+        .with_identifiers(identifiers.clone())
+        .with_work_sink(left_work.sink());
     let leg = if matches!(message.message_id, MessageId::Wake { .. }) {
         let threads = runner.shell_threads.clone();
         let leg = leg.with_cancel_signal(cancellation.signal());
@@ -3692,6 +3705,7 @@ async fn session_turn(
             calls: calls.clone(),
             progress: Arc::clone(&progress_sink),
             turn_calls,
+            work: left_work.sink(),
         },
     );
     let invoker = crate::follow::FollowInvoker::new(
@@ -4119,6 +4133,7 @@ async fn session_turn(
 
     participant_worker.finish().await;
     grants.release_all();
+    left_work.settle();
     deferred.follows = std::mem::take(&mut *pending_follows.lock());
     if message.slack_private_follow && !deferred.follows.is_empty() {
         // A private thread's invitation takes over from sender-owned continuation.

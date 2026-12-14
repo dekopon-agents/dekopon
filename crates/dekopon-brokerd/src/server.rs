@@ -10,7 +10,7 @@ use std::{
 use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, WorkspaceCarry,
 };
-use dekopon_broker_host::{UpcallExit, UpcallRequest};
+use dekopon_broker_host::{ScriptRequest, UpcallExit, UpcallRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_INVALID_REQUEST, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO,
@@ -1119,12 +1119,27 @@ impl Upcaller<'_> {
         finished: &mut Option<F::Output>,
         request: UpcallRequest,
     ) -> Result<(), UpcallError> {
-        let UpcallRequest {
+        let ScriptRequest {
             script,
             stdin,
             streams,
             reply,
-        } = request;
+        } = match request {
+            UpcallRequest::Script(request) => request,
+            UpcallRequest::LeftWork { work, delivered } => {
+                let frame = ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: dekopon_broker_protocol::BrokerResponse::LeftWork { work },
+                };
+                stream
+                    .write_frame(&frame, &[], self.limits)
+                    .await
+                    .map_err(UpcallError::Frame)?;
+                // The guest may already be gone; the gateway still holds what it declared.
+                delivered.send(()).ok();
+                return Ok(());
+            }
+        };
         let trace_parent = self
             .span
             .in_scope(dekopon_telemetry::current_trace_context)

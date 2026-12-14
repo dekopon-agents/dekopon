@@ -25,8 +25,10 @@ pub use dekopon_core::ProviderFailureDetail;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
+mod left_work;
 #[cfg(unix)]
 mod send_gate;
+pub use left_work::{LeftWork, WorkPhase, WorkSink};
 #[cfg(unix)]
 pub use send_gate::{SendDecision, SendGate};
 pub mod gateway_control;
@@ -1083,6 +1085,7 @@ impl HeldRun {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -1415,6 +1418,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Generation { .. } => {}
         }
@@ -1429,6 +1433,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Generation { .. } => {}
         }
@@ -1443,6 +1448,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Generation { .. } => {}
         }
@@ -1607,6 +1613,10 @@ pub enum BrokerResponse {
         )]
         trace_parent: Option<TraceParent>,
         stdin: UpcallStdin,
+    },
+    // Unlike an upcall, the gateway sends no answer.
+    LeftWork {
+        work: LeftWork,
     },
     Error {
         code: String,
@@ -1935,6 +1945,7 @@ pub struct BrokerClient {
     limits: FrameLimits,
     connect_window: Duration,
     send_gate: Option<SendGate>,
+    work_sink: Option<WorkSink>,
 }
 
 #[cfg(unix)]
@@ -2010,6 +2021,7 @@ impl BrokerClient {
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
             send_gate: None,
+            work_sink: None,
         })
     }
 
@@ -2020,6 +2032,15 @@ impl BrokerClient {
     #[must_use]
     pub const fn send_gate(&self) -> Option<&SendGate> {
         self.send_gate.as_ref()
+    }
+
+    pub fn set_work_sink(&mut self, sink: WorkSink) {
+        self.work_sink = Some(sink);
+    }
+
+    #[must_use]
+    pub const fn work_sink(&self) -> Option<&WorkSink> {
+        self.work_sink.as_ref()
     }
 
     #[must_use]
@@ -2079,6 +2100,7 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2109,9 +2131,10 @@ impl BrokerClient {
         request: RunRequest,
         assets: InvokeAssets,
         hold_commit: bool,
-        mut upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
+        upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<RunReply, ClientError> {
         let attestation = attestation.map(|claim| claim.bound_to(request.invocation.clone()));
+        let claim = self.work_sink.as_ref().and(attestation.clone());
         if assets.descriptors.len() > MAX_ASSET_DESCRIPTORS {
             return Err(ClientError::Protocol {
                 phase: ExchangePhase::Request,
@@ -2154,37 +2177,7 @@ impl BrokerClient {
                 self.send_gate.as_ref(),
             )
             .await?;
-        let (response, descriptors) = loop {
-            let (response, descriptors) = stream
-                .read_frame_when_ready::<ResponseEnvelope>(self.limits)
-                .await
-                .and_then(|(response, descriptors)| {
-                    validate_response_descriptors(&response.response, descriptors.len())?;
-                    Ok((response.response, descriptors))
-                })
-                .map_err(response_failure)?;
-            let BrokerResponse::Upcall {
-                parent,
-                script,
-                trace_parent,
-                stdin,
-            } = response
-            else {
-                break (response, descriptors);
-            };
-            let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
-            let exit = upcalls(Upcall {
-                parent,
-                script,
-                trace_parent,
-                streams,
-            })
-            .await;
-            stream
-                .write_frame(&RequestEnvelope::upcall_result(exit), &[], self.limits)
-                .await
-                .map_err(response_failure)?;
-        };
+        let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
         match response {
             BrokerResponse::Ran {
                 outcome:
@@ -2208,6 +2201,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2217,9 +2211,10 @@ impl BrokerClient {
         attestation: Option<Attestation>,
         request: InvocationRequest,
         assets: InvokeAssets,
-        mut upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
+        upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<AssetInvocationOutcome, ClientError> {
         let attestation = attestation.map(|claim| claim.bound_to(request.id.clone()));
+        let claim = self.work_sink.as_ref().and(attestation.clone());
         if assets.descriptors.len() > MAX_ASSET_DESCRIPTORS {
             return Err(ClientError::Protocol {
                 phase: ExchangePhase::Request,
@@ -2252,37 +2247,7 @@ impl BrokerClient {
                 self.send_gate.as_ref(),
             )
             .await?;
-        let (response, descriptors) = loop {
-            let (response, descriptors) = stream
-                .read_frame_when_ready::<ResponseEnvelope>(self.limits)
-                .await
-                .and_then(|(response, descriptors)| {
-                    validate_response_descriptors(&response.response, descriptors.len())?;
-                    Ok((response.response, descriptors))
-                })
-                .map_err(response_failure)?;
-            let BrokerResponse::Upcall {
-                parent,
-                script,
-                trace_parent,
-                stdin,
-            } = response
-            else {
-                break (response, descriptors);
-            };
-            let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
-            let exit = upcalls(Upcall {
-                parent,
-                script,
-                trace_parent,
-                streams,
-            })
-            .await;
-            stream
-                .write_frame(&RequestEnvelope::upcall_result(exit), &[], self.limits)
-                .await
-                .map_err(response_failure)?;
-        };
+        let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
         match response {
             BrokerResponse::Invocation {
                 result,
@@ -2301,7 +2266,58 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    async fn converse(
+        &self,
+        stream: &mut DescriptorStream,
+        claim: Option<&Attestation>,
+        mut upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
+    ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
+        loop {
+            let (response, descriptors) = stream
+                .read_frame_when_ready::<ResponseEnvelope>(self.limits)
+                .await
+                .and_then(|(response, descriptors)| {
+                    validate_response_descriptors(&response.response, descriptors.len())?;
+                    Ok((response.response, descriptors))
+                })
+                .map_err(response_failure)?;
+            let (parent, script, trace_parent, stdin) = match response {
+                BrokerResponse::Upcall {
+                    parent,
+                    script,
+                    trace_parent,
+                    stdin,
+                } => (parent, script, trace_parent, stdin),
+                BrokerResponse::LeftWork { work } => {
+                    if let (Some(sink), Some(claim)) = (&self.work_sink, claim) {
+                        sink.declare(claim, work);
+                    }
+                    continue;
+                }
+                response @ (BrokerResponse::Ran { .. }
+                | BrokerResponse::Capabilities { .. }
+                | BrokerResponse::Invocation { .. }
+                | BrokerResponse::CommandRun { .. }
+                | BrokerResponse::Error { .. }
+                | BrokerResponse::Generation { .. }) => return Ok((response, descriptors)),
+            };
+            let streams = UpcallStreams::receive(stdin, descriptors).map_err(response_failure)?;
+            let exit = upcalls(Upcall {
+                parent,
+                script,
+                trace_parent,
+                streams,
+            })
+            .await;
+            stream
+                .write_frame(&RequestEnvelope::upcall_result(exit), &[], self.limits)
+                .await
+                .map_err(response_failure)?;
         }
     }
 
@@ -2321,6 +2337,7 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2355,6 +2372,7 @@ impl BrokerClient {
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
             | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Generation { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2378,7 +2396,8 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2409,7 +2428,8 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 
@@ -2442,7 +2462,8 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::CommandRun { .. }
-            | BrokerResponse::Upcall { .. } => Err(ClientError::UnexpectedResponse),
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::LeftWork { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
 

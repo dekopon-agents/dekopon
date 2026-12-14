@@ -146,6 +146,9 @@ impl Children {
         if let Some(gate) = &parent.gate {
             client.set_send_gate(gate.clone());
         }
+        if let Some(work) = &parent.work {
+            client.set_work_sink(work.clone());
+        }
         let calls = parent.tree.calls().clone();
         let leg = BrokerLeg::connect(client, parent.claim.clone())
             .await
@@ -267,9 +270,9 @@ pub(crate) mod tests {
     use dekopon_agent::{CallStart, CallWatch as _, IdSequence};
     use dekopon_broker_protocol::{
         Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-        Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
+        Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
         ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, SendDecision, SendGate,
-        Trigger, gateway_control::Scope,
+        Trigger, WorkPhase, WorkSink, gateway_control::Scope,
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -470,6 +473,20 @@ pub(crate) mod tests {
                                 closed.store(true, Ordering::SeqCst);
                                 return;
                             } else {
+                                let left_work = ResponseEnvelope {
+                                    api_version: ProtocolVersion::V1Alpha2,
+                                    response: BrokerResponse::LeftWork {
+                                        work: LeftWork {
+                                            phase: WorkPhase::Started,
+                                            capability: "farm.cancel".parse().unwrap(),
+                                            input: json!({}),
+                                        },
+                                    },
+                                };
+                                stream
+                                    .write_frame(&left_work, &[], FrameLimits::default())
+                                    .await
+                                    .unwrap();
                                 ResponseEnvelope {
                                     api_version: ProtocolVersion::V1Alpha2,
                                     response: BrokerResponse::Ran {
@@ -639,6 +656,7 @@ pub(crate) mod tests {
         broker: Broker,
         routes: Arc<RoutingTable>,
         threads: ShellThreads,
+        declared: Arc<Mutex<Vec<Attestation>>>,
         _directory: tempfile::TempDir,
     }
 
@@ -672,6 +690,7 @@ pub(crate) mod tests {
                 broker,
                 routes: routes().await,
                 threads,
+                declared: Arc::default(),
                 _directory: directory,
             }
         }
@@ -711,12 +730,15 @@ pub(crate) mod tests {
                 routes: Arc::clone(&self.routes),
                 progress,
             });
+            let declared = Arc::clone(&self.declared);
+            let work = WorkSink::new(move |claim, _work| declared.lock().push(claim.clone()));
             let registered = Watch::new(Arc::clone(&self.live), origin).begin(CallStart {
                 invocation: &invocation,
                 tree,
                 claim: Some(claim),
                 principal: Some(&"alice".parse().unwrap()),
                 gate,
+                work: Some(&work),
             });
             Parent {
                 scope: scope_of(claim, "alice", &invocation),
@@ -970,7 +992,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_childs_broker_calls_carry_the_parent_legs_claim_gate_and_trace() {
+    async fn the_childs_broker_calls_carry_the_parent_legs_claim_gate_work_sink_and_trace() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
         let thread = Conversation {
             kind: ConversationKind::Channel,
@@ -1021,6 +1043,7 @@ pub(crate) mod tests {
         );
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
         assert_eq!(admitted.load(Ordering::SeqCst), 1);
+        assert!(*fixture.declared.lock() == [parent_claim.bound_to(invocation.clone())]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

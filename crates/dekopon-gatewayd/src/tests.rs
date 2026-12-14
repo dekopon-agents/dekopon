@@ -20108,6 +20108,7 @@ mod jobs_burn_in;
 mod jobs_e2e;
 #[path = "tests/late_forward.rs"]
 mod late_forward;
+mod left_work;
 #[path = "tests/memory.rs"]
 pub(crate) mod memory;
 mod memory_continuity;

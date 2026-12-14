@@ -18,6 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use crate::{
     calls::TurnCalls,
     config::ResolvedBroker,
+    left_work::{LeftWork, WorkScope},
     routes::BoundRoute,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, bound_inbound,
@@ -141,6 +142,7 @@ pub(crate) struct Jobs {
     notices: mpsc::Sender<InboundMessage>,
     notice_receiver: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
     durable: Option<Arc<crate::store::DurableStore>>,
+    pub(crate) left_work: Arc<LeftWork>,
 }
 
 impl Jobs {
@@ -163,6 +165,7 @@ impl Jobs {
             notices,
             notice_receiver: Mutex::new(Some(receiver)),
             durable: None,
+            left_work: Arc::default(),
         }
     }
 
@@ -294,6 +297,7 @@ impl Jobs {
                 permit: Some(permit),
                 completed_trace: None,
                 completed_span: None,
+                left_work: None,
             },
             signal,
             thread,
@@ -334,7 +338,7 @@ impl Jobs {
             row.cancel = None;
             row.waited |= row.waiters > 0;
             (
-                row.stop == Some(Stop::Shutdown),
+                row.stop,
                 outcome,
                 row.waited,
                 Arc::clone(&row.text),
@@ -343,7 +347,11 @@ impl Jobs {
         });
         drop(permit);
         drop(table);
-        if !finished.as_ref().is_some_and(|(shutdown, ..)| *shutdown) {
+        let stop = finished.as_ref().and_then(|(stop, ..)| *stop);
+        if let (Some(Stop::Cancelled), Some(scope)) = (stop, &run.left_work) {
+            scope.stop();
+        }
+        if stop != Some(Stop::Shutdown) {
             self.record(&run.anchor, || crate::store::Change::JobEnded(id));
         }
         self.ended.notify_all();
@@ -613,6 +621,7 @@ pub(crate) struct JobRun {
     permit: Option<OwnedSemaphorePermit>,
     completed_trace: Option<TraceParent>,
     completed_span: Option<tracing::Span>,
+    left_work: Option<Arc<WorkScope>>,
 }
 
 impl JobRun {
@@ -766,7 +775,22 @@ impl JobContext {
         }
     }
 
-    fn connect(&self, signal: CancelSignal) -> Option<BrokerLeg> {
+    fn left_work(&self, identifiers: &IdSequence) -> Arc<WorkScope> {
+        WorkScope::new(
+            Arc::clone(&self.jobs.left_work),
+            Some(&self.anchor.claim(self.trigger())),
+            self.broker.clone(),
+            identifiers.clone(),
+            self.runtime.clone(),
+        )
+    }
+
+    fn connect(
+        &self,
+        signal: CancelSignal,
+        identifiers: IdSequence,
+        work: &Arc<WorkScope>,
+    ) -> Option<BrokerLeg> {
         let client = self
             .broker
             .leg_client()
@@ -801,11 +825,7 @@ impl JobContext {
             None => leg,
         };
         let leg = match &self.calls {
-            Some((calls, route)) => {
-                let identifiers = IdSequence::for_session();
-                leg.with_identifiers(identifiers.clone())
-                    .with_call_watch(calls.bound(&identifiers, route, None))
-            }
+            Some((calls, route)) => leg.with_call_watch(calls.bound(&identifiers, route, None)),
             None => leg,
         };
         let nested = Self {
@@ -813,7 +833,9 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            leg.with_cancel_signal(signal)
+            leg.with_identifiers(identifiers)
+                .with_work_sink(work.sink())
+                .with_cancel_signal(signal)
                 .with_thread_asset_import(self.thread_asset_import.clone())
                 .with_job_control(Arc::new(nested)),
         )
@@ -830,7 +852,14 @@ impl JobContext {
         }
     }
 
-    fn run(&self, seed: JobSeed, tree: &TreeContext, signal: CancelSignal) -> Ended {
+    fn run(
+        &self,
+        seed: JobSeed,
+        tree: &TreeContext,
+        signal: CancelSignal,
+        identifiers: IdSequence,
+        work: &Arc<WorkScope>,
+    ) -> Ended {
         let mut signals = vec![signal.clone()];
         signals.extend(
             self.invitation
@@ -845,7 +874,7 @@ impl JobContext {
                 ending: Ending::Ran { expired: false },
             };
         }
-        let Some(leg) = self.connect(signal) else {
+        let Some(leg) = self.connect(signal, identifiers, work) else {
             return Ended {
                 exit: ExitCode::FAILURE,
                 output: "[gateway: the broker could not be reached to run the job]".to_owned(),
@@ -876,7 +905,7 @@ impl Started {
     fn run(self) {
         let Self {
             context,
-            run,
+            mut run,
             seed,
             tree,
             signal,
@@ -898,8 +927,11 @@ impl Started {
             );
         }
         let parent = span.in_scope(current_trace_parent);
+        let identifiers = span.in_scope(IdSequence::for_session);
+        let work = span.in_scope(|| context.left_work(&identifiers));
+        run.left_work = Some(Arc::clone(&work));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            span.in_scope(|| context.run(seed, &tree, signal))
+            span.in_scope(|| context.run(seed, &tree, signal, identifiers, &work))
         }));
         match result {
             Ok(ended) => run.finish_with_trace(ended, parent, span),

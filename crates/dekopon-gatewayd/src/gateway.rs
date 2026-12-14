@@ -769,6 +769,15 @@ impl Gateway {
             summaries.stop();
         }
         self.runner.thread_owner.shutdown().await;
+        if timeout(grace, self.runner.jobs.left_work.drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                event = "gateway_left_work_cancel_abandoned",
+                "gateway.left_work.cancel.abandoned"
+            );
+        }
         outcome
     }
 

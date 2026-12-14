@@ -12,8 +12,8 @@ use std::{
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
-    HostCallRejection, TestImports, TestWorkspace, TestWorkspaceSession, UpcallExit, UpcallRequest,
-    UpcallStdin,
+    HostCallRejection, LeftWork, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
+    UpcallExit, UpcallRequest, UpcallStdin, WorkPhase,
 };
 use dekopon_capability::{
     AssetConstraints, ChatSlot, ChatSlotValues, ExecutionConstraints, HttpConstraints,
@@ -446,7 +446,7 @@ impl<P: Provider> Run<P> {
         });
         assets.upcalls = Some(upcalls);
         let children = self.children;
-        let (result, captured, fed, children) = runtime().block_on(async {
+        let (result, captured, fed, answered) = runtime().block_on(async {
             let (capture, ready) = capture_stdout(stdout, self.close_stdout_after);
             ready
                 .await
@@ -454,13 +454,13 @@ impl<P: Provider> Run<P> {
             let invoke =
                 registry.invoke_with_test_imports(authorized, self.slots, assets, Some(&imports));
             let feed = feeder.map(offload);
-            let (result, captured, children) =
-                tokio::join!(invoke, capture, answer_children(answers, children));
+            let (result, captured, answered) =
+                tokio::join!(invoke, capture, answer_upcalls(answers, children));
             let fed = match feed {
                 Some(task) => Some(task.await),
                 None => None,
             };
-            Ok::<_, HarnessError>((result, captured, fed, children))
+            Ok::<_, HarnessError>((result, captured, fed, answered))
         })?;
         let http_request = match &mut fixture {
             Some(HttpFixture::Single(server)) => server.finish(self.limits.max_timeout),
@@ -479,7 +479,10 @@ impl<P: Provider> Run<P> {
         if fed.is_some_and(|result| result.is_err()) {
             return Err(HarnessError::Fixture("stdin feeder"));
         }
-        let children = children?;
+        let Answered {
+            children,
+            left_work,
+        } = answered?;
         let stdout = captured.map_err(|_error| HarnessError::Fixture("stdout capture"))??;
         if stdout.len() > 16 * 1024 * 1024 {
             return Err(HarnessError::Fixture("stdout exceeds capture limit"));
@@ -507,6 +510,7 @@ impl<P: Provider> Run<P> {
             http_request: http_request?,
             assets,
             children,
+            left_work,
         })
     }
 }
@@ -541,18 +545,31 @@ fn capture_stdout(
     (capture, ready)
 }
 
-async fn answer_children(
+#[derive(Default)]
+struct Answered {
+    children: Vec<ChildRun>,
+    left_work: Vec<LeftWork>,
+}
+
+async fn answer_upcalls(
     mut upcalls: tokio::sync::mpsc::Receiver<UpcallRequest>,
     mut scripts: VecDeque<ChildScript>,
-) -> Result<Vec<ChildRun>, HarnessError> {
-    let mut runs = Vec::new();
-    while let Some(UpcallRequest {
-        script,
-        stdin,
-        streams,
-        reply,
-    }) = upcalls.recv().await
-    {
+) -> Result<Answered, HarnessError> {
+    let mut answered = Answered::default();
+    while let Some(request) = upcalls.recv().await {
+        let ScriptRequest {
+            script,
+            stdin,
+            streams,
+            reply,
+        } = match request {
+            UpcallRequest::Script(request) => request,
+            UpcallRequest::LeftWork { work, delivered } => {
+                answered.left_work.push(work);
+                delivered.send(()).ok();
+                continue;
+            }
+        };
         let Some(expected) = scripts.pop_front().filter(|next| next.script == script) else {
             return Err(HarnessError::Fixture(UNEXPECTED_CHILD));
         };
@@ -569,7 +586,7 @@ async fn answer_children(
                 input.extend_from_slice(&chunk[..size.min(remaining)]);
             }
         }
-        runs.push(ChildRun {
+        answered.children.push(ChildRun {
             script,
             stdin: match stdin {
                 UpcallStdin::None => ChildInput::None,
@@ -589,7 +606,7 @@ async fn answer_children(
     if !scripts.is_empty() {
         return Err(HarnessError::Fixture("expected child not run"));
     }
-    Ok(runs)
+    Ok(answered)
 }
 
 fn async_stream(fd: OwnedFd) -> std::io::Result<tokio::net::UnixStream> {
@@ -607,6 +624,7 @@ pub struct ComponentOutput {
     pub http_request: Option<Request>,
     pub assets: dekopon_broker_host::asset::AssetOutputs,
     pub children: Vec<ChildRun>,
+    pub left_work: Vec<LeftWork>,
 }
 
 struct Exchanges {
@@ -906,6 +924,7 @@ pub struct Native<P: Provider> {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: VecDeque<ChildScript>,
     children: Arc<Mutex<Vec<ChildRun>>>,
+    left_work: Arc<Mutex<Vec<LeftWork>>>,
     workspace: Option<(Workspace, StorageAccess)>,
     _provider: PhantomData<P>,
 }
@@ -923,6 +942,7 @@ impl<P: Provider> Default for Native<P> {
             requests: Arc::new(Mutex::new(Vec::new())),
             scripts: VecDeque::new(),
             children: Arc::new(Mutex::new(Vec::new())),
+            left_work: Arc::default(),
             workspace: None,
             _provider: PhantomData,
         }
@@ -1000,6 +1020,10 @@ impl<P: Provider> Native<P> {
         self.children.lock().clone()
     }
     #[must_use]
+    pub fn left_work(&self) -> Vec<LeftWork> {
+        self.left_work.lock().clone()
+    }
+    #[must_use]
     pub fn call(&self, capability: &str, input: &str) -> NativeOutput {
         let scripts = Arc::new(Mutex::new(self.scripts.clone()));
         let finished = Arc::new(Mutex::new(None));
@@ -1024,6 +1048,7 @@ impl<P: Provider> Native<P> {
             requests: Arc::clone(&self.requests),
             scripts: Arc::clone(&scripts),
             children: Arc::clone(&self.children),
+            left_work: Arc::clone(&self.left_work),
         };
         let stdout = Captured::default();
         let stdio = NativeStdio {
@@ -1088,6 +1113,7 @@ struct FakePort {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: Arc<Mutex<VecDeque<ChildScript>>>,
     children: Arc<Mutex<Vec<ChildRun>>>,
+    left_work: Arc<Mutex<Vec<LeftWork>>>,
 }
 
 impl FakePort {
@@ -1197,6 +1223,16 @@ impl Port for FakePort {
                 stderr: expected.stderr,
             },
         }
+    }
+    fn declare_work(&mut self, phase: WorkPhase, capability: &str, input_json: &str) {
+        self.left_work.lock().push(LeftWork {
+            phase,
+            capability: capability
+                .parse()
+                .unwrap_or_else(|error| panic!("{}", HarnessError::Identifier(error))),
+            input: serde_json::from_str(input_json)
+                .unwrap_or_else(|error| panic!("the input that ends the work: {error}")),
+        });
     }
     fn now_unix_millis(&mut self) -> u64 {
         self.clock

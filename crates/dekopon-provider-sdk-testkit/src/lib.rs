@@ -10,7 +10,7 @@ mod typed;
 pub use dekopon_http_host::test_transport::ObservedRequest;
 
 pub use conformance::{ConformanceError, conformance};
-pub use dekopon_broker_host::BrokerHostLimits;
+pub use dekopon_broker_host::{BrokerHostLimits, LeftWork, WorkPhase};
 pub use dekopon_capability::{AssetConstraints, ChatSlot, RequestTemplate, StorageAccess};
 pub use typed::{
     ChildInput, ChildRun, ChildScript, ComponentOutput, Harness, HarnessError, HttpMismatch,

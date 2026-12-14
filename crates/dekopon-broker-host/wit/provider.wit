@@ -14,6 +14,7 @@ world provider {
     import dekopon:random/source@0.1.0;
     import dekopon:settings/config@0.1.0;
     import dekopon:spawn/run@0.1.0;
+    import dekopon:stop/work@0.1.0;
 }
 
 world signed-download-host {
