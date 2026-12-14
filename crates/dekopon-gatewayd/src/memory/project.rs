@@ -182,6 +182,28 @@ struct Native {
     positions: Vec<(u32, usize)>,
 }
 
+impl Native {
+    fn trim_results(&mut self, mut excess: u64) -> Result<(), JournalError> {
+        for message in self.messages.iter_mut().rev() {
+            if excess == 0 {
+                break;
+            }
+            if let ModelMessage::Journal {
+                message: ReplayMessage::Tool { text, .. },
+            } = message
+                && let Text::File { len, .. } = *text
+                && let prefix @ Text::File { len: kept, .. } =
+                    text.prefix(len.saturating_sub(excess))?
+            {
+                *text = prefix;
+                self.bytes -= len - kept;
+                excess = excess.saturating_sub(len - kept);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Step {
     content: Option<Text>,
@@ -479,7 +501,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
             asset.prepare(&records[index], input.assets, asset_visible(rungs[index]));
         }
     }
-    let natives: Vec<_> = records
+    let mut natives: Vec<_> = records
         .iter()
         .map(|head| native(input.file, head, input.model))
         .collect::<Result<_, _>>()?;
@@ -517,19 +539,31 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
             *rung = None;
         }
         fit_native_assets(&rungs, &mut rows);
-        let target = budget.saturating_mul(3) / 4;
-        while total(&rungs, &rows) > target {
-            if visible_assets(&rungs, &mut rows).any(assets::Row::step) {
-                continue;
+        let mut bytes = total(&rungs, &rows);
+        if bytes > budget {
+            let target = budget.saturating_mul(3) / 4;
+            while bytes > target {
+                if !visible_assets(&rungs, &mut rows).any(assets::Row::step) {
+                    let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) else {
+                        break;
+                    };
+                    rungs[i] = step_down(&records[i], rungs[i]);
+                }
+                bytes = total(&rungs, &rows);
             }
-            if let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) {
-                rungs[i] = step_down(&records[i], rungs[i]);
-                continue;
+        }
+        for i in hot_from..records.len() {
+            if bytes <= budget {
+                break;
             }
-            match (hot_from..records.len()).find(|i| rungs[*i].is_some()) {
-                Some(i) => rungs[i] = None,
-                None => break,
+            if i + 1 == records.len() {
+                natives[i].trim_results(bytes - budget)?;
+                if projected_cost(&records[i], rungs[i], &natives[i], &rows[i]) <= budget {
+                    break;
+                }
             }
+            bytes -= projected_cost(&records[i], rungs[i], &natives[i], &rows[i]);
+            rungs[i] = None;
         }
     }
     assemble(input, rungs, rows, natives, repacked)

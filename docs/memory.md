@@ -37,10 +37,11 @@ original. It changes rung only when:
 - it leaves the hot window;
 - the model changes its pin.
 
-A repack runs when the history outgrows the route's byte or turn bounds. It keeps the newest
-`maxTurns` records and steps down attachments, then older records one rung at a time, then hot
-records whole, until the history fits three quarters of `maxBytes`. A record with no rung left is
-omitted and the model is told which, never silently lost.
+A repack starts with the newest `maxTurns` records. If they exceed their shared byte budget,
+the gateway steps down attachments, then older records, aiming to leave a quarter free.
+Hot records can use the full budget. The gateway drops them oldest first until they fit.
+If the newest record alone is too large, it trims tool results before dropping that record.
+The model sees which records were omitted.
 
 **Why the cache stays warm.** Providers cache exact prefixes. A history trimmed from the front, or
 summarized afresh each turn, changes the prompt's first bytes. Between repacks, everything older
