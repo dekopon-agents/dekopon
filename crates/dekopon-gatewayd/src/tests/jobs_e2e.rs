@@ -616,7 +616,7 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
     let outcomes = rows.iter().map(|row| finished(row).0).collect::<Vec<_>>();
     assert_eq!(outcomes, [JobOutcome::Killed, JobOutcome::Cancelled]);
     for row in rows {
-        let result = runner.jobs.result(&owner, row.id).unwrap();
+        let result = runner.jobs.result(&owner, row.id, None).unwrap();
         assert_eq!((result.outcome, result.exit), finished(&row));
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1167,6 +1167,48 @@ async fn job_results_keep_their_own_images_for_later_provider_inputs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_reports_an_unretained_image_without_offering_it_as_input() {
+    let directory = temporary();
+    let (broker, _) = stub_with_host_actions(
+        directory.path(),
+        vec![
+            plain_response(probe_listing()),
+            plain_response(probe_listing()),
+            plain_response(upper_proposal("sun")),
+            asset_response(b"\x89PNG\r\n\x1a\nsun", "image/png"),
+        ],
+        FIXTURE_JOB_ACTIONS,
+    )
+    .await;
+    let models = ModelScript::new([
+        script_call("probe upper --text sun & wait; jobs --result $!"),
+        answer("unavailable"),
+    ]);
+    let mut runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
+    Arc::get_mut(&mut runner).unwrap().assets =
+        Arc::new(AssetStore::with_retention(1, Duration::from_secs(60), 0));
+    let output = tool_output_of(
+        &runner,
+        &models,
+        job_route(Duration::from_secs(10), Duration::from_secs(10)),
+        message("draw"),
+    )
+    .await;
+    let result: Value =
+        serde_json::from_str(output.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+    assert_eq!(result["exit"], 0);
+    assert_eq!(result["assets"], json!([]));
+    assert_eq!(
+        result["asset_errors"],
+        json!([format!(
+            "job asset 1: {}",
+            dekopon_model::asset::BlobError::Disabled
+        )])
+    );
+    assert!(!output.contains("stored bytes"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_batch_waits_only_for_remaining_jobs_after_eviction() {
     let directory = temporary();
     let (broker, _observed) =
@@ -1262,18 +1304,30 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     let run = admitted(&jobs, "a", "work").unwrap();
     let id = JobId::new(1);
     assert_eq!(
-        jobs.result(&owned_by("a"), id).unwrap_err(),
+        jobs.result(&owned_by("a"), id, None).unwrap_err(),
         JobRefusal::Running
     );
     drop(run);
-    let abandoned = jobs.result(&owned_by("a"), id).unwrap();
+    let abandoned = jobs.result(&owned_by("a"), id, None).unwrap();
     assert_eq!(abandoned.outcome, JobOutcome::Failed);
     assert_eq!(abandoned.exit, ExitCode::FAILURE);
     assert!(!abandoned.output.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
-    for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
-        assert_eq!(jobs.result(&owner, id).unwrap_err(), JobRefusal::NotYours);
+    let mut other_container = from("a", "work");
+    other_container.conversation.container = Some("other".to_owned());
+    let mut other_kind = from("a", "work");
+    other_kind.conversation.kind = ConversationKind::Channel;
+    for owner in [
+        owned_by("b"),
+        JobOwner::of(&elsewhere),
+        JobOwner::of(&other_container),
+        JobOwner::of(&other_kind),
+    ] {
+        assert_eq!(
+            jobs.result(&owner, id, None).unwrap_err(),
+            JobRefusal::NotYours
+        );
     }
 }
 

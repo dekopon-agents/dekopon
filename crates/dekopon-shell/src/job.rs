@@ -28,13 +28,14 @@ pub(crate) const LIST_JOBS_CAPABILITY: &str = "gateway-actions.list-jobs";
 pub(crate) const WAIT_JOBS_CAPABILITY: &str = "gateway-actions.wait-jobs";
 pub(crate) const CANCEL_JOB_CAPABILITY: &str = "gateway-actions.cancel-job";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct JobResult {
     pub outcome: JobOutcome,
     pub exit: ExitCode,
     pub output: String,
     pub truncated: bool,
     pub assets: Vec<u64>,
+    pub asset_errors: Vec<String>,
 }
 
 pub trait JobControl: Send + Sync {

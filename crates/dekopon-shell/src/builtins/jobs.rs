@@ -58,14 +58,18 @@ pub(crate) fn jobs(
                 .result(id)
                 .map_err(|error| CommandFailure::failed(error.to_string()))?;
             context.started_jobs.retain(|started| *started != id);
-            return Ok(CommandResult::value(serde_json::json!({
+            let mut value = serde_json::json!({
                 "id": id.get(),
                 "outcome": result.outcome.as_str(),
                 "exit": result.exit.get(),
                 "output": result.output,
                 "truncated": result.truncated,
                 "assets": result.assets.iter().map(|id| format!("chat-asset:{id}")).collect::<Vec<_>>(),
-            })));
+            });
+            if !result.asset_errors.is_empty() {
+                value["asset_errors"] = serde_json::json!(result.asset_errors);
+            }
+            return Ok(CommandResult::value(value));
         }
         _ => return Err(CommandFailure::usage("usage: jobs [-l | -p | --result N]")),
     };

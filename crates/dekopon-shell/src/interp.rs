@@ -1,8 +1,8 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    CallBudget, ExitCode, JOBS_OFF, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
-    TreeContext,
+    CallBudget, ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName,
+    ThreadPermit, TreeContext,
 };
 mod case_pattern;
 mod ifs;
@@ -224,7 +224,15 @@ impl Builtin {
                 return evaluator.run_simple_builtin(builtins::misc::sleep, arguments, input);
             }
             Self::Jobs => {
-                return evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input);
+                let mut executed =
+                    evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input)?;
+                if let Executed::Result(result) = &mut executed
+                    && result.value.is_object()
+                {
+                    StageOut::new(evaluator, stdout_sink, OutputMode::Value)
+                        .fit_job_result(&mut result.value, &evaluator.output)?;
+                }
+                return Ok(executed);
             }
             Self::Wait => {
                 return evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
@@ -401,6 +409,7 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 }
 
 struct StageOutcome {
+    collected: BTreeSet<JobId>,
     status: Result<ExitCode, FatalError>,
     diagnostics: Vec<Diagnostic>,
     enclosing: Option<PipeReader<StageObservation>>,
@@ -1783,6 +1792,11 @@ impl<'a> Evaluator<'a> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
+                    if !outcome.collected.is_empty() {
+                        self.jobs
+                            .started
+                            .retain(|id| !outcome.collected.contains(id));
+                    }
                     for diagnostic in outcome.diagnostics {
                         self.write_diagnostic(diagnostic);
                     }
@@ -1899,6 +1913,7 @@ impl<'a> Evaluator<'a> {
                     telemetry::record_compound_stage(span);
                 }
                 let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
+                let mut collected = stage.jobs.started.iter().copied().collect::<BTreeSet<_>>();
                 let inherited = enclosing.is_some();
                 if let Some(reader) = enclosing {
                     stage.stdin.push(reader);
@@ -1927,7 +1942,11 @@ impl<'a> Evaluator<'a> {
                     .pop()
                     .map(StderrCapture::finish)
                     .unwrap_or_default();
+                for pending in stage.jobs.started {
+                    collected.remove(&pending);
+                }
                 StageOutcome {
+                    collected,
                     status,
                     diagnostics,
                     enclosing,

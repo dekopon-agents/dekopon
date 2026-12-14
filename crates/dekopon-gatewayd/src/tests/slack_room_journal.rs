@@ -3929,6 +3929,86 @@ impl SharedRoom {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_notice_can_send_its_room_images_without_importing_the_room() {
+    for kind in [
+        ConversationKind::GroupDirectMessage,
+        ConversationKind::Thread,
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_with_host_actions(
+            directory.path(),
+            [alice()]
+                .into_iter()
+                .chain(edit(ALICE_SENT))
+                .chain([alice()])
+                .chain(edit(BOB_SENT))
+                .chain(edit(LATER))
+                .chain([alice()])
+                .chain(send(1))
+                .chain(send(2))
+                .collect(),
+            FIXTURE_JOB_ACTIONS,
+        )
+        .await;
+        let models = ModelScript::new([
+            edit_call(None),
+            script_call("sleep 1 && gpt-image edit && gpt-image edit &"),
+            answer("started"),
+            script_call("jobs --result 1; jobs --result 1"),
+            edit_call(Some(1001)),
+            script_call("gpt-image send chat-asset:1; gpt-image send chat-asset:2"),
+            answer("collected"),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let mut notices = runner.jobs.take_notices();
+        let mut route = room_route();
+        route.limits.max_capability_calls = 16;
+        route.background_job_max_runtime = Duration::from_secs(10);
+        let mut start = said("u1", ROOT, ROOT, "draw");
+        if kind == ConversationKind::Thread {
+            route.follow = true;
+            route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+            start.conversation.kind = kind;
+            start.slack_private_follow = true;
+        }
+        let driver = Arc::new(RecordingDriver::default());
+        let turn = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        turn(start).await;
+        assert!(minted(&models, 1, 1001));
+        let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        turn(notice).await;
+        let output = tool_message(&models, 4);
+        let results = output
+            .lines()
+            .take(2)
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results[0], results[1]);
+        assert_eq!(
+            results[0]["assets"],
+            json!(["chat-asset:1", "chat-asset:2"]),
+            "{kind} {output}"
+        );
+        assert!(unknown_asset(&models, 5));
+        assert_eq!(
+            driver.image_bytes(),
+            [vec![], vec![BOB_SENT.len(), LATER.len()]]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_room_participant_draws_numbers_from_one_sequence_starting_at_1001() {
     let room = SharedRoom::with_three_outputs(Vec::new(), Vec::new()).await;
     assert_eq!(listed(&room.models.prompt(0)), [1001]);

@@ -126,7 +126,7 @@ builtins! {
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", "";
-    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N reads a finished job as JSON: id, outcome, exit, output, truncated, assets.";
+    Jobs => "jobs", "List your jobs (-p for ids, -l for details). jobs --result N reads a finished job as JSON: id, outcome, exit, output, truncated, assets and any asset_errors. Use assets for this turn’s references. Pipe to jq to select from large results.";
     Wait => "wait", "Wait for this script's remaining jobs or named ids. Save $! after each start, then read each with jobs --result N.";
     Kill => "kill", "Cancel a job by id; signal options are accepted but all cancel.";
     Cap => "cap", cap::USAGE;

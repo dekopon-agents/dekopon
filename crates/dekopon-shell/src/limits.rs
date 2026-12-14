@@ -136,6 +136,12 @@ impl OutputBuffer {
         (self.max_bytes / 2).max(1)
     }
 
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.max_bytes
+            .saturating_sub(self.head_bytes)
+            .saturating_sub(self.pending.len())
+    }
+
     pub fn push_line(&mut self, line: &str) {
         self.total_lines = self.total_lines.saturating_add(1);
 

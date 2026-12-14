@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dekopon_agent::attachment::{AttachmentLimit, ChatAssetInputs, ReplyAttachments};
+use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
-use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
+use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::AgentId;
 use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 use crate::{
-    asset::SessionAssets,
+    asset::{AssetAccess, SessionAssets},
     calls::TurnCalls,
     config::ResolvedBroker,
     routes::BoundRoute,
@@ -33,7 +33,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JobOwner {
     transport: String,
-    conversation: String,
+    conversation: Conversation,
     subject: String,
 }
 
@@ -41,7 +41,7 @@ impl JobOwner {
     pub(crate) fn of(message: &InboundMessage) -> Self {
         Self {
             transport: message.transport.clone(),
-            conversation: message.conversation.key(),
+            conversation: message.conversation.clone(),
             subject: message.subject.name().canonical(),
         }
     }
@@ -58,6 +58,7 @@ enum RowState {
     Running,
     Finished {
         result: Arc<JobResult>,
+        scope: Option<Arc<AssetAccess>>,
         ended: Instant,
     },
 }
@@ -98,7 +99,7 @@ impl Row {
                 RowState::Running => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
                 },
-                RowState::Finished { result, ended } => JobState::Finished {
+                RowState::Finished { result, ended, .. } => JobState::Finished {
                     outcome: result.outcome,
                     exit: result.exit,
                     after: ended.saturating_duration_since(self.started),
@@ -322,15 +323,18 @@ impl Jobs {
                 (None, Ending::Ran { .. }) => JobOutcome::Failed,
             };
             let now = Instant::now();
+            let (scope, assets) = ended.assets.unzip();
             let result = Arc::new(JobResult {
                 outcome,
                 exit: ended.exit,
                 output: ended.output,
                 truncated: ended.truncated,
-                assets: ended.assets,
+                assets: assets.unwrap_or_default(),
+                asset_errors: Vec::new(),
             });
             row.state = RowState::Finished {
                 result: Arc::clone(&result),
+                scope,
                 ended: now,
             };
             row.cancel = None;
@@ -418,11 +422,37 @@ impl Jobs {
             .collect()
     }
 
-    pub(crate) fn result(&self, owner: &JobOwner, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
-        match &self.table.lock().owned(owner, id)?.state {
-            RowState::Running => Err(JobRefusal::Running),
-            RowState::Finished { result, .. } => Ok(Arc::clone(result)),
+    pub(crate) fn result(
+        &self,
+        owner: &JobOwner,
+        id: JobId,
+        reader: Option<&SessionAssets>,
+    ) -> Result<Arc<JobResult>, JobRefusal> {
+        let (mut result, scope) = match &self.table.lock().owned(owner, id)?.state {
+            RowState::Running => return Err(JobRefusal::Running),
+            RowState::Finished { result, scope, .. } => (Arc::clone(result), scope.clone()),
+        };
+        if let Some(scope) = scope {
+            let answer = Arc::make_mut(&mut result);
+            answer.assets.retain_mut(|number| {
+                let imported = reader
+                    .ok_or(dekopon_model::asset::BlobError::Unauthorized)
+                    .and_then(|assets| assets.job_asset(&scope, *number));
+                match imported {
+                    Ok(id) => {
+                        *number = id;
+                        true
+                    }
+                    Err(error) => {
+                        answer
+                            .asset_errors
+                            .push(format!("job asset {number}: {error}"));
+                        false
+                    }
+                }
+            });
         }
+        Ok(result)
     }
 
     pub(crate) fn wait(
@@ -513,7 +543,7 @@ impl Jobs {
         for row in &mut table.rows {
             if scope.includes(row.turn_received_at, row.invitation.is_some())
                 && row.owner.transport == request.transport
-                && row.owner.conversation == request.conversation_id
+                && row.owner.conversation.key() == request.conversation_id
                 && row.owner.subject == request.subject
             {
                 stopped |= row.stop_running(Stop::Cancelled);
@@ -578,7 +608,7 @@ impl Notice {
             job.id = %self.id,
             job.notice.delivery = delivery,
             agent = %self.agent,
-            conversation.id = %self.owner.conversation,
+            conversation.id = %self.owner.conversation.key(),
             subject = %self.owner.subject,
         }, "job.notice");
     }
@@ -607,12 +637,11 @@ enum Ending {
     Abandoned,
 }
 
-#[derive(Debug)]
 struct Ended {
     exit: ExitCode,
     output: String,
     truncated: bool,
-    assets: Vec<u64>,
+    assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
     ending: Ending,
 }
 
@@ -622,7 +651,7 @@ impl Ended {
             exit: ExitCode::FAILURE,
             output: message.to_owned(),
             truncated: false,
-            assets: Vec::new(),
+            assets: None,
             ending: Ending::Abandoned,
         }
     }
@@ -762,7 +791,7 @@ impl JobContext {
     ) -> Self {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
-            conversation: anchor.conversation().key(),
+            conversation: anchor.conversation().clone(),
             subject: anchor.subject().canonical(),
         };
         Self {
@@ -869,15 +898,14 @@ impl JobContext {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
         let attachments = if let Some(assets) = &self.assets {
-            let slot = Arc::new(ReplyAttachments::new(
-                AttachmentLimit::NONE,
+            let slot = Arc::new(ReplyAttachments::for_job(
                 Arc::<SessionAssets>::clone(assets),
                 self.owner.transport.clone(),
             ));
             leg = leg
                 .with_provider_attachments(Arc::clone(&slot))
                 .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
-            Some(slot)
+            Some((assets, slot))
         } else {
             None
         };
@@ -887,9 +915,10 @@ impl JobContext {
             exit: outcome.exit_code,
             output: outcome.output,
             truncated: outcome.truncated,
-            assets: attachments
-                .map(|slot| slot.take_registered())
-                .unwrap_or_default(),
+            assets: attachments.and_then(|(assets, slot)| {
+                let ids = slot.take_job_assets();
+                (!ids.is_empty()).then(|| (Arc::new(assets.access().clone()), ids))
+            }),
             ending: Ending::Ran {
                 expired: tree.expired(),
             },
@@ -1030,7 +1059,7 @@ impl JobControl for JobContext {
     }
 
     fn result(&self, id: JobId) -> Result<Arc<JobResult>, JobRefusal> {
-        self.jobs.result(&self.owner, id)
+        self.jobs.result(&self.owner, id, self.assets.as_deref())
     }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
