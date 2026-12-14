@@ -160,6 +160,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let request = observed.try_recv().expect("fresh space authorization");
     let BrokerRequest::Capabilities {
         attestation: Some(claim),
+        ..
     } = request.request
     else {
         panic!("space leg")

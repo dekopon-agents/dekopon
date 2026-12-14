@@ -210,6 +210,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     for (request, index) in requests.iter().zip([9, 8]) {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         else {
             panic!("lookup expected")
@@ -574,6 +575,7 @@ async fn final_step_leftovers_never_fold_an_unchecked_participant_into_another_s
         for (request, subject) in requests.iter().zip([9, 8, 7]) {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } = &request.request
             else {
                 panic!("each leftover must get its own capability lookup");
@@ -1046,7 +1048,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
     models.wait_until_entered().await;
     let initial = observed.recv().await.unwrap();
     assert!(
-        matches!(initial.request,BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }) } if subjects == first.subject)
+        matches!(initial.request,BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == first.subject)
     );
     run_session(
         Arc::clone(&runner),
@@ -1080,7 +1082,7 @@ async fn another_speakers_grant_cannot_authorize_a_pr_link_turn() {
         matches!(&requests[0].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == first.subject)
     );
     assert!(
-        matches!(&requests[1].request,BrokerRequest::Capabilities { attestation: Some(claim) } if claim.subjects == other.subject)
+        matches!(&requests[1].request,BrokerRequest::Capabilities { attestation: Some(claim), .. } if claim.subjects == other.subject)
     );
     assert!(
         matches!(&requests[2].request,BrokerRequest::Run { attestation: Some(claim), .. } if claim.subjects == other.subject)

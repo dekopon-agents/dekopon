@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 
+SUBJECT = "drn:tel:number::16034700182"
 PAYLOAD = "DEKOPON_OTEL_SMOKE_INPUT_MUST_APPEAR"
 CREDENTIAL = "DEKOPON_OTEL_SMOKE_CREDENTIAL_MUST_NOT_APPEAR"
 ANSWER = "The authorized probe completed."
@@ -141,7 +142,7 @@ permit(principal == Dekopon::Principal::"smoke-user",
             "identities": [{"uid": os.geteuid(), "principal": "dekopon-gatewayd",
                 "actor": {"type": "service", "principal": "dekopon-gatewayd"},
                 "attestor": {"namespaces": ["drn:tel:*:*:*"]}}],
-            "principals": {"smoke-user": {"subjects": ["drn:tel:number::16034700182"]}},
+            "principals": {"smoke-user": {"subjects": [SUBJECT]}},
             "capabilities": {"cli-probe": {
                 "constraints": {"timeoutMs": 30000},
                 "capabilities": {"cli-probe.upper": {}}}},
@@ -154,7 +155,8 @@ permit(principal == Dekopon::Principal::"smoke-user",
         gateway_config = write("gateway.json", {
             "apiVersion": "dekopon.dev/gatewayd/v1alpha1", "catalogPath": catalog,
             "broker": {"socketPath": str(directory / "broker.sock"), "serverUid": os.geteuid()},
-            "transports": [{"name": "dev", "kind": "local", "socketPath": str(directory / "dev.sock")}],
+            "transports": [{"name": "dev", "kind": "local", "allowedSubjects": [SUBJECT],
+                            "socketPath": str(directory / "dev.sock")}],
             # The stub answers one JSON completion and ignores `stream`, which is exactly the
             # endpoint `stream: false` exists for; the default asks for an event stream.
             "models": [{"name": "stub", "kind": "openaiCompatible", "model": "smoke-model",
@@ -169,7 +171,7 @@ permit(principal == Dekopon::Principal::"smoke-user",
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(60)
             client.connect(str(path))
-            client.sendall((json.dumps({"subject": "drn:tel:number::16034700182",
+            client.sendall((json.dumps({"subject": SUBJECT,
                 "conversation": {"kind": "directMessage", "id": "dev"},
                 "text": PAYLOAD}) + "\n").encode())
             with client.makefile("rb") as reader:

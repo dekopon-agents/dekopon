@@ -138,6 +138,7 @@ async fn github_report_claim_requires_a_fresh_prompt_grant_and_never_posts() {
     for (request, _guid) in requests.iter().zip(["guid-one", "guid-two"]) {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         else {
             panic!("fresh attested capabilities required")
