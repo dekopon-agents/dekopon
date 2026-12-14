@@ -556,6 +556,91 @@ async fn image_upload_is_multipart_and_only_message_acceptance_is_delivery() {
 }
 
 #[tokio::test]
+async fn whatsapp_retries_only_the_throttled_upload_message_or_text_part() {
+    let peer = MediaPeer::new(|_, index| match index {
+        0 => (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "0")]).into_response(),
+        1 => json_reply(json!({"id":"987"})),
+        2 | 5 => (
+            StatusCode::BAD_REQUEST,
+            [("retry-after", "0")],
+            json_reply(json!({
+                "error": {"code": if index == 2 { 130429 } else { 131056 }}
+            })),
+        )
+            .into_response(),
+        _ => accepted(),
+    })
+    .await;
+    let text = format!("{}tail", "a".repeat(4096));
+    driver(&peer.origin)
+        .reply(
+            &target(),
+            OutboundReply::with_images(text.clone(), vec![png()]),
+        )
+        .await
+        .expect("the image and both parts arrive");
+    {
+        let requests = peer.requests.lock();
+        assert_eq!(requests.len(), 7);
+        for request in &requests[..2] {
+            assert_eq!(request.path, "/v25.0/456/media");
+            assert!(request.body.windows(PNG.len()).any(|part| part == PNG));
+        }
+        let messages = requests[2..]
+            .iter()
+            .map(|request| {
+                assert_eq!(request.path, "/v25.0/456/messages");
+                serde_json::from_slice::<Value>(&request.body).expect("message")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages[0], messages[1]);
+        assert_eq!(messages[1]["image"]["id"], "987");
+        assert_eq!(messages[3], messages[4]);
+        assert_eq!(messages[2]["text"]["body"], &text[..4096]);
+        assert_eq!(messages[4]["text"]["body"], "tail");
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
+    use tracing_subscriber::prelude::*;
+
+    for (status, code, attempts) in [
+        (StatusCode::TOO_MANY_REQUESTS, 130429, 2),
+        (StatusCode::BAD_REQUEST, 100, 1),
+    ] {
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let peer = MediaPeer::new(move |_, index| {
+            let message = if index + 1 == attempts {
+                "final refusal TOKEN_SENTINEL"
+            } else {
+                "first refusal"
+            };
+            (
+                status,
+                json_reply(json!({"error":{"code":code, "message":message}, "unused":"raw body"})),
+            )
+                .into_response()
+        })
+        .await;
+        let error = driver(&peer.origin)
+            .reply(&target(), OutboundReply::text("answer"))
+            .await
+            .expect_err("refused");
+        assert!(matches!(error, TransportError::Service { .. }));
+        assert_eq!(peer.requests.lock().len(), attempts);
+        let log = capture.events_text();
+        assert!(log.contains("final refusal"), "{log}");
+        assert!(!log.contains("TOKEN_SENTINEL") && !log.contains("raw body"));
+        peer.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn upload_success_is_not_delivery_and_later_failures_are_partial() {
     for fail_at in [0, 1, 2, 3, 4] {
         let peer = MediaPeer::new(move |_, index| {

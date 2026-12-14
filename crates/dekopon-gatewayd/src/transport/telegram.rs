@@ -15,8 +15,8 @@ use crate::{
     transport::{
         AckToken, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
         ChatTransport, InboundMessage, InboundReaction, LinkPreviews, LivenessTarget, MessageId,
-        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, SteerAck,
-        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
+        MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry, ReplyTarget,
+        SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
         TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
         floor_boundary, receive_span, record_conversation, reserve_for_chunk,
         retry_after_from_body, split_message,
@@ -56,6 +56,13 @@ enum Routed {
 struct StopPress {
     press: CancelPress,
     request: CancelRequest,
+}
+
+fn topic_id(message: &Value) -> Option<i64> {
+    // Ordinary supergroup replies also carry message_thread_id, naming the replied-to message.
+    message["message_thread_id"]
+        .as_i64()
+        .filter(|_| message["is_topic_message"] == true)
 }
 
 fn conversation_id(chat_id: i64, message_thread_id: Option<i64>) -> String {
@@ -188,12 +195,7 @@ impl TelegramTransport {
         let Some(chat_id) = chat.get("id").and_then(Value::as_i64) else {
             return Ok(None);
         };
-        // message_thread_id is also set on an ordinary reply in a non-forum supergroup, naming the
-        // replied-to message rather than a topic; only is_topic_message confirms a real forum
-        // topic.
-        let topic = message["message_thread_id"]
-            .as_i64()
-            .filter(|_| message["is_topic_message"].as_bool() == Some(true));
+        let topic = topic_id(message);
         if topic.is_some_and(|id| id <= 0) {
             received.record("drop.reason", "malformed-envelope");
             return Ok(None);
@@ -1105,38 +1107,16 @@ impl TelegramDriver {
         if let Some(message_thread_id) = message_thread_id {
             body["message_thread_id"] = json!(message_thread_id);
         }
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let response = self
-            .http
-            .post(self.url("sendMessage"))
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(&body).map_err(|_| TransportError::Response)?)
-            .send()
-            .await
-            .map_err(request_failed)?;
-        let response = decode(response).await?;
-        let result = response["result"]
-            .as_object()
-            .ok_or(TransportError::Response)?;
-        let posted = result
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .is_some_and(|id| id > 0);
-        let response_chat = result
-            .get("chat")
-            .and_then(Value::as_object)
-            .and_then(|chat| chat.get("id"))
-            .and_then(Value::as_i64)
-            .ok_or(TransportError::Response)?;
-        let response_thread = result.get("message_thread_id").and_then(Value::as_i64);
-        if !posted || response_chat != chat_id || response_thread != message_thread_id {
-            return Err(TransportError::Response);
-        }
-        Ok(())
+        let payload = axum::body::Bytes::from(body.to_string());
+        self.send_part(chat_id, message_thread_id, || {
+            Ok(self
+                .http
+                .post(self.url("sendMessage"))
+                .header("content-type", "application/json")
+                .body(payload.clone()))
+        })
+        .await
+        .map(drop)
     }
 
     async fn send_media(
@@ -1147,64 +1127,86 @@ impl TelegramDriver {
         caption: Option<(&str, Option<&crate::progress::Footer>)>,
         (kind, image): (TelegramMedia, super::hydration::HydratedImage),
     ) -> Result<(), TransportError> {
-        let filename = image.filename;
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "mime_str only rejects strings that are not a media type, and this one is the \
-                      literal above it"
-        )]
-        let part = reqwest::multipart::Part::bytes(image.bytes)
-            .file_name(filename)
-            .mime_str(&image.media_type)
-            .map_err(|_| TransportError::Response)?;
-        let mut form = reqwest::multipart::Form::new()
-            .text("chat_id", chat_id.to_string())
-            .part(kind.field(), part);
-        if let Some((caption, footer)) = caption {
-            form = form.text("caption", caption.to_owned());
-            if let Some(entities) = footer_entities(caption, footer) {
-                form = form.text("caption_entities", entities.to_string());
+        let bytes = axum::body::Bytes::from(image.bytes);
+        let result = self
+            .send_part(chat_id, message_thread_id, || {
+                let part =
+                    reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
+                        .file_name(image.filename.clone())
+                        .mime_str(&image.media_type)?;
+                let mut form = reqwest::multipart::Form::new()
+                    .text("chat_id", chat_id.to_string())
+                    .part(kind.field(), part);
+                if let Some((caption, footer)) = caption {
+                    form = form.text("caption", caption.to_owned());
+                    if let Some(entities) = footer_entities(caption, footer) {
+                        form = form.text("caption_entities", entities.to_string());
+                    }
+                }
+                if let Some(reply_to) = reply_to {
+                    form = form.text(
+                        "reply_parameters",
+                        json!({"message_id": reply_to}).to_string(),
+                    );
+                }
+                if let Some(message_thread_id) = message_thread_id {
+                    form = form.text("message_thread_id", message_thread_id.to_string());
+                }
+                Ok(self.http.post(self.url(kind.method())).multipart(form))
+            })
+            .await?;
+        kind.accepted(result.get(kind.field()))
+            .then_some(())
+            .ok_or(TransportError::Response)
+    }
+
+    async fn send_part(
+        &self,
+        chat_id: i64,
+        message_thread_id: Option<i64>,
+        request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
+    ) -> Result<Value, TransportError> {
+        let mut retry = RateLimitRetry::Once;
+        loop {
+            let response = request()
+                .map_err(request_failed)?
+                .send()
+                .await
+                .map_err(request_failed)?;
+            let status = response.status();
+            let header = super::retry_after_header(&response);
+            let bytes = response.bytes().await.map_err(request_failed)?;
+            let mut body = super::reply_body(status, &bytes)?;
+            if status.is_success() && body["ok"] == true {
+                let result = body["result"].take();
+                if result["message_id"].as_i64().is_none_or(|id| id <= 0)
+                    || result["chat"]["id"].as_i64() != Some(chat_id)
+                    || topic_id(&result) != message_thread_id
+                    || (result["is_topic_message"] == true && message_thread_id.is_none())
+                {
+                    return Err(TransportError::Response);
+                }
+                return Ok(result);
             }
+            let code = body["error_code"].as_i64();
+            let delay = retry_after_from_body(&body["parameters"], RateLimitRetry::LIMIT)
+                .map(|retry| retry.wait);
+            let flooded = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || code == Some(429)
+                || (status.is_success()
+                    && code.is_none()
+                    && body["ok"] == false
+                    && delay.is_some());
+            if flooded && retry.wait(delay.or(header)).await {
+                continue;
+            }
+            return Err(super::reply_refused(
+                status,
+                code,
+                body["description"].as_str(),
+                &self.token,
+            ));
         }
-        if let Some(reply_to) = reply_to {
-            form = form.text(
-                "reply_parameters",
-                json!({"message_id": reply_to}).to_string(),
-            );
-        }
-        if let Some(message_thread_id) = message_thread_id {
-            form = form.text("message_thread_id", message_thread_id.to_string());
-        }
-        let response = self
-            .http
-            .post(self.url(kind.method()))
-            .multipart(form)
-            .send()
-            .await
-            .map_err(request_failed)?;
-        let response = decode(response).await?;
-        let result = response["result"]
-            .as_object()
-            .ok_or(TransportError::Response)?;
-        let posted = result
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .is_some_and(|id| id > 0);
-        let response_chat = result
-            .get("chat")
-            .and_then(Value::as_object)
-            .and_then(|chat| chat.get("id"))
-            .and_then(Value::as_i64)
-            .ok_or(TransportError::Response)?;
-        let response_thread = result.get("message_thread_id").and_then(Value::as_i64);
-        if !posted
-            || response_chat != chat_id
-            || response_thread != message_thread_id
-            || !kind.accepted(result.get(kind.field()))
-        {
-            return Err(TransportError::Response);
-        }
-        Ok(())
     }
 }
 
