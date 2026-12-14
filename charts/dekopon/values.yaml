@@ -150,16 +150,12 @@ broker:
     # Key containing the complete broker.yaml document. Store bare tokens under separate keys.
     existingSecretKey: broker.yaml
 
-  # The alternative to config and policies: a ConfigMap whose every *.yaml and *.cedar key becomes
-  # a fragment in <paths.configDir>/broker.d, and the broker starts with --config on that
-  # directory. broker.config.inline (clear the default), existingSecret and broker.policies must
-  # all be empty. secretMap and chatgpt still land as single files beside broker.d;
-  # a fragment names them by path. Nothing rolls the pod when the ConfigMap changes: annotate it
-  # for Reloader.
+  # Mount a ConfigMap at <paths.configDir>/broker.d. The broker loads *.yaml and *.cedar
+  # keys except those starting with a dot. Clear broker.config.inline and leave existingSecret
+  # and broker.policies empty. Refer to secretMap and chatgpt by path beside broker.d.
   configDirectory:
     configMap: ""
-    # Renders peers.yaml into broker.d: identities for the broker's own UID (the probe), the
-    # gateway's 65533 when gateway.enabled, and the console's 65535 scoped to console.subject.
+    # Disable this to supply peers.yaml yourself instead of the probe, gateway and console identities.
     peers: true
 
   # Cedar policy set. Required whenever broker.yaml declares any capabilities, because a broker
@@ -530,7 +526,7 @@ gateway:
 configCheck:
   enabled: false
   broker:
-    # Candidate broker.d: every *.yaml and *.cedar key.
+    # Candidate broker.d uses the same keys as broker.configDirectory.
     configMap: ""
     # ConfigMap whose providers.yaml key is the candidate provider set, required when broker.d names
     # a providerSet. The resolved store is kept under <paths.stateDir>/config-check between runs, so

@@ -14,6 +14,7 @@ use dekopon_http_host::{
     asset::{AssetDirectory, AssetFile, AssetIoError, AssetJobs, AssetReader, Spool},
     read_decoded,
 };
+use dekopon_provider_sdk::asset::{AssetError, AssetErrorCode};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
@@ -22,6 +23,11 @@ use std::{
     sync::Arc,
 };
 use wasmtime::component::Resource;
+
+dekopon_core::wit_codes!(wit::ErrorCode => AssetErrorCode {
+    UnknownReference, Denied, SendsExhausted, AlreadySent, NotSeekable, InvalidEncoding, TooLarge,
+    OverBudget, TooManyAssets, Unconfigured, Io, Internal,
+});
 
 const MAX_ASSET_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 const MAX_INVOCATION_BYTES: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
@@ -39,8 +45,10 @@ pub enum AssetAdmissionError {
     UnknownReference,
     #[error("asset descriptor is not a matching read-only file")]
     InvalidDescriptor,
-    #[error("asset input exceeds invocation byte limit")]
-    TooLarge,
+    #[error(
+        "asset input totals {size} decoded bytes, over the {MAX_INPUT_BYTES} byte invocation limit. Pass fewer files at a time."
+    )]
+    TooLarge { size: u64 },
     #[error("asset descriptor inspection failed")]
     Io(#[from] AssetIoError),
 }
@@ -137,7 +145,7 @@ pub(crate) struct AssetState {
     #[cfg(test)]
     channel_sink: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     origin: String,
-    violation: Option<wit::ErrorCode>,
+    violation: Option<AssetError>,
     active: bool,
     attempted: bool,
     directory: Option<AssetDirectory>,
@@ -169,32 +177,33 @@ impl AssetState {
         }
     }
 
-    pub(crate) fn reject(&mut self, code: wit::ErrorCode) {
+    pub(crate) fn reject(&mut self, code: wit::ErrorCode, message: &str) {
         if self.violation.is_none() || matches!(code, wit::ErrorCode::OverBudget) {
-            self.violation = Some(code);
+            self.violation = Some(AssetError {
+                code: code.into(),
+                message: message.to_owned(),
+            });
         }
     }
 
-    pub(crate) fn violation(&self) -> Option<wit::ErrorCode> {
-        self.violation
+    pub(crate) fn violation(&self) -> Option<&AssetError> {
+        self.violation.as_ref()
     }
 
-    pub(crate) fn refuse<T>(&mut self, failure: wit::Error) -> Result<T, wit::Error> {
-        self.reject(failure.code);
+    fn refuse<T>(&mut self, failure: wit::Error) -> Result<T, wit::Error> {
+        self.reject(failure.code, &failure.message);
         Err(failure)
     }
 
     pub(crate) fn charge_stream(&mut self, decoded_bytes: u64) -> Result<(), wit::Error> {
-        let Some(total) = self
-            .written
-            .checked_add(decoded_bytes)
-            .filter(|bytes| *bytes <= MAX_INVOCATION_BYTES)
-        else {
-            return self.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "streamed asset parts exceed the decoded invocation byte ceiling",
+        let total = self.written.saturating_add(decoded_bytes);
+        if total > MAX_INVOCATION_BYTES {
+            return self.refuse(too_large(
+                "streamed asset parts and writes",
+                total,
+                MAX_INVOCATION_BYTES,
             ));
-        };
+        }
         self.written = total;
         Ok(())
     }
@@ -238,11 +247,9 @@ impl AssetState {
                     return Err(AssetAdmissionError::InvalidDescriptor);
                 }
                 let decoded = file_decoded_length(&file, encoding(row.encoding), metadata.len())?;
-                total = total
-                    .checked_add(decoded)
-                    .ok_or(AssetAdmissionError::TooLarge)?;
+                total = total.saturating_add(decoded);
                 if total > MAX_INPUT_BYTES {
-                    return Err(AssetAdmissionError::TooLarge);
+                    return Err(AssetAdmissionError::TooLarge { size: total });
                 }
                 passed.push((AssetId(id), AssetReader::input(file, jobs.clone())));
             }
@@ -295,6 +302,15 @@ fn error(code: wit::ErrorCode, message: &str) -> wit::Error {
         message: message.to_owned(),
     }
 }
+fn too_large(operation: &str, size: u64, limit: u64) -> wit::Error {
+    error(
+        wit::ErrorCode::TooLarge,
+        &format!(
+            "{operation} would require {size} bytes, over the {limit} byte limit. Process the original in smaller parts."
+        ),
+    )
+}
+
 fn io_error(error_value: AssetIoError) -> wit::Error {
     match error_value {
         AssetIoError::OverBudget => error(
@@ -498,7 +514,7 @@ impl wit::HostHandle for StoreState {
             *cursor += bytes.len() as u64;
         }
         if let Err(failure) = &result {
-            self.assets.violation.get_or_insert(failure.code);
+            self.assets.reject(failure.code, &failure.message);
         }
         Ok(result)
     }
@@ -511,7 +527,7 @@ impl wit::HostHandle for StoreState {
         self.assets.require_active()?;
         let result = self.table.get_mut(&resource)?.read_at(offset, len).await;
         if let Err(failure) = &result {
-            self.assets.violation.get_or_insert(failure.code);
+            self.assets.reject(failure.code, &failure.message);
         }
         Ok(result)
     }
@@ -542,9 +558,10 @@ pub(crate) fn link_bounded_writer(
                         );
                         let state = store.data_mut();
                         state.assets.require_active()?;
-                        let result: Result<(), wit::Error> = state.assets.refuse(error(
-                            wit::ErrorCode::TooLarge,
-                            "asset write exceeds its byte ceiling",
+                        let result: Result<(), wit::Error> = state.assets.refuse(too_large(
+                            "asset write chunk",
+                            bytes.len() as u64,
+                            CHUNK_BYTES as u64,
                         ));
                         return Ok((result,));
                     }
@@ -575,18 +592,24 @@ impl wit::HostWriter for StoreState {
                 .assets
                 .refuse(error(wit::ErrorCode::Io, "asset writer is closed")));
         };
-        let next = spool.len().checked_add(bytes.len() as u64);
+        if bytes.len() > CHUNK_BYTES {
+            return Ok(self.assets.refuse(too_large(
+                "asset write chunk",
+                bytes.len() as u64,
+                CHUNK_BYTES as u64,
+            )));
+        }
+        let next = spool.len().saturating_add(bytes.len() as u64);
         let stored_limit = match writer.encoding {
             wit::Encoding::Identity => MAX_ASSET_BYTES,
             wit::Encoding::Base64 => {
                 base64::encoded_len(MAX_ASSET_BYTES).expect("bounded asset length")
             }
         };
-        if bytes.len() > CHUNK_BYTES || next.is_none_or(|len| len > stored_limit) {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "asset write exceeds its byte ceiling",
-            )));
+        if next > stored_limit {
+            return Ok(self
+                .assets
+                .refuse(too_large("stored asset write", next, stored_limit)));
         }
         let previous_decoded = writer.validator.decoded_len();
         if matches!(writer.encoding, wit::Encoding::Base64) && {
@@ -606,20 +629,22 @@ impl wit::HostWriter for StoreState {
             )));
         }
         let (decoded, added) = match writer.encoding {
-            wit::Encoding::Identity => (next.expect("stored length checked"), bytes.len() as u64),
+            wit::Encoding::Identity => (next, bytes.len() as u64),
             wit::Encoding::Base64 => (
                 writer.validator.decoded_len(),
                 writer.validator.decoded_len() - previous_decoded,
             ),
         };
-        let total = self.assets.written.checked_add(added);
-        if decoded > MAX_ASSET_BYTES || total.is_none_or(|len| len > MAX_INVOCATION_BYTES) {
-            return Ok(self.assets.refuse(error(
-                wit::ErrorCode::TooLarge,
-                "asset write exceeds its decoded byte ceiling",
+        if decoded > MAX_ASSET_BYTES {
+            return Ok(self.assets.refuse(too_large(
+                "decoded asset write",
+                decoded,
+                MAX_ASSET_BYTES,
             )));
         }
-        self.assets.written = total.expect("invocation length checked");
+        if let Err(failure) = self.assets.charge_stream(added) {
+            return Ok(Err(failure));
+        }
         match spool.write(bytes).await {
             Ok(spool) => {
                 writer.spool = Some(spool);
@@ -643,23 +668,22 @@ impl wit::Host for StoreState {
         let Some(id) = AssetNumber::parse(&text).map(AssetNumber::get) else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                &format!(
-                    "{text} was not handed to this command; write it as its own unquoted word"
-                ),
+                "asset.open requires a chat-asset:<N> reference as its own unquoted word",
             )));
         };
         let Some((_, file)) = self.assets.inputs.iter().find(|(key, _)| key.0 == id) else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
                 &format!(
-                    "{text} was not handed to this command; write it as its own unquoted word"
+                    "chat-asset:{id} was not handed to this command; write it as its own unquoted word"
                 ),
             )));
         };
         if self.assets.outputs.removed.contains(&id) {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::UnknownReference, "asset was removed")));
+            return Ok(self.assets.refuse(error(
+                wit::ErrorCode::UnknownReference,
+                "asset.open failed because the asset was removed",
+            )));
         }
         let Some(row) = self.assets.rows.iter().find(|row| row.id == id) else {
             return Ok(self.assets.refuse(error(
@@ -820,7 +844,7 @@ impl wit::Host for StoreState {
         let Some(id) = info.id else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                "asset has not joined the conversation table",
+                "asset.remove requires an asset in the conversation table",
             )));
         };
         if info.sent || self.assets.outputs.sent.contains(&id) {
@@ -840,32 +864,36 @@ impl wit::Host for StoreState {
     ) -> wasmtime::Result<Result<(), wit::Error>> {
         self.assets.require_active()?;
         if !self.assets.grant.send {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::Denied, "asset.send is not granted")));
+            return Ok(self.assets.refuse(error(
+                wit::ErrorCode::Denied,
+                "asset.send is not granted. The original is unchanged. Use a command with send permission or reply in text.",
+            )));
         }
         let info = &self.table.get(&resource)?.info;
         let Some(id) = info.id else {
             return Ok(self.assets.refuse(error(
                 wit::ErrorCode::UnknownReference,
-                "asset has not joined the conversation table",
+                "asset.send requires an asset in the conversation table",
             )));
         };
         if self.assets.outputs.removed.contains(&id) {
-            return Ok(self
-                .assets
-                .refuse(error(wit::ErrorCode::UnknownReference, "asset was removed")));
-        }
-        if info.sent || self.assets.outputs.sent.contains(&id) {
-            return Ok(Ok(()));
-        }
-        if self.assets.sends_remaining == 0 {
             return Ok(self.assets.refuse(error(
-                wit::ErrorCode::SendsExhausted,
-                "asset send allowance is exhausted",
+                wit::ErrorCode::UnknownReference,
+                "asset.send failed because the asset was removed",
             )));
         }
-        self.assets.sends_remaining -= 1;
+        if self.assets.outputs.sent.contains(&id) {
+            return Ok(Ok(()));
+        }
+        if !info.sent {
+            if self.assets.sends_remaining == 0 {
+                return Ok(self.assets.refuse(error(
+                    wit::ErrorCode::SendsExhausted,
+                    "asset send allowance is exhausted for this reply. Keep the original for a later reply.",
+                )));
+            }
+            self.assets.sends_remaining -= 1;
+        }
         self.assets.outputs.sent.push(id);
         Ok(Ok(()))
     }
@@ -959,6 +987,29 @@ mod tests {
         assert_eq!(
             failure.message,
             "chat-asset:9 was not handed to this command; write it as its own unquoted word"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_refusal_does_not_echo_an_invalid_guest_reference() {
+        let mut state = state(
+            None,
+            AssetConstraints::default(),
+            AssetInputs::default(),
+            vec![],
+        )
+        .await;
+        for reference in ["untrusted guest text", "chat-asset:9"] {
+            let failure = state.open(reference.to_owned()).await.unwrap().unwrap_err();
+            assert_eq!(failure.code, wit::ErrorCode::UnknownReference);
+        }
+        assert_eq!(
+            state.assets.violation(),
+            Some(&AssetError {
+                code: AssetErrorCode::UnknownReference,
+                message: "asset.open requires a chat-asset:<N> reference as its own unquoted word"
+                    .into()
+            })
         );
     }
 
@@ -1173,7 +1224,10 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.code, http::ErrorCode::RequestTooLarge);
-        assert_eq!(state.assets.violation(), Some(wit::ErrorCode::TooLarge));
+        assert_eq!(
+            state.assets.violation().unwrap().code,
+            AssetErrorCode::TooLarge
+        );
         assert_eq!(state.assets.written, MAX_INVOCATION_BYTES);
         assert_eq!(state.http.into_evidence().len(), 2);
         assert!(server.recorded().is_empty());
@@ -1478,7 +1532,9 @@ mod tests {
             if extra == 0 {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(AssetAdmissionError::TooLarge)));
+                assert!(
+                    matches!(result, Err(AssetAdmissionError::TooLarge { size }) if size == MAX_INPUT_BYTES + 1)
+                );
             }
         }
     }
@@ -1690,6 +1746,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_previously_marked_send_reports_the_id_once_without_spending_allowance() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for remaining in [0, 1] {
+            let mut inputs = input(File::open(file.path()).unwrap(), 0, true);
+            inputs.sends_remaining = remaining;
+            let mut state = state(
+                None,
+                AssetConstraints {
+                    send: true,
+                    ..Default::default()
+                },
+                inputs,
+                vec![1],
+            )
+            .await;
+            let handle = state
+                .open("chat-asset:1".to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 0..2 {
+                state
+                    .send(Resource::new_borrow(handle.rep()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(state.assets.outputs.sent, [1]);
+            assert_eq!(state.assets.sends_remaining, remaining);
+        }
+    }
+
+    #[tokio::test]
     async fn dropping_invocation_resources_removes_unattached_files_and_releases_budget() {
         let root = tempfile::tempdir().unwrap();
         let directory = AssetDirectory::new(root.path().to_owned(), 4);
@@ -1849,7 +1938,9 @@ mod tests {
             if bytes == MAX_INPUT_BYTES {
                 assert!(admitted.is_ok());
             } else {
-                assert!(matches!(admitted, Err(AssetAdmissionError::TooLarge)));
+                assert!(
+                    matches!(admitted, Err(AssetAdmissionError::TooLarge { size }) if size == MAX_INPUT_BYTES + 1)
+                );
             }
         }
     }

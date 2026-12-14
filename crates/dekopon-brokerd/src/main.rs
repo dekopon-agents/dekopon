@@ -208,6 +208,9 @@ enum ProviderCommand {
         /// Refuse any resolution change and materialize only the existing lock.
         #[arg(long)]
         locked: bool,
+        /// Accept the exact provider update identified by a previous access refusal.
+        #[arg(long, value_name = "SHA256", conflicts_with = "locked")]
+        accept_access_change: Option<String>,
     },
     /// Show locked references and local verification state without network access.
     List,
@@ -596,9 +599,14 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
     .await
     .map_err(AppError::Provider)?;
     match provider.command {
-        ProviderCommand::Sync { locked } => {
+        ProviderCommand::Sync {
+            locked,
+            accept_access_change,
+        } => {
             let report = if locked {
                 manager.sync_locked().await
+            } else if let Some(approval) = accept_access_change {
+                manager.sync_accepting(&approval).await
             } else {
                 manager.sync().await
             }
@@ -780,7 +788,7 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         }
         BrokerdError::Host(error) => error.to_string(),
         BrokerdError::Policy { path, source } => {
-            let cause = diff_policy_cause(source);
+            let cause = dekopon_brokerd::policy_cause(source);
             match path {
                 Some(path) => format!("{}: {cause}", path.display()),
                 None => cause,
@@ -806,6 +814,7 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::Startup { .. }
         | BrokerdError::RestartRequired { .. }
         | BrokerdError::DiffIncomplete { .. }
+        | BrokerdError::MissingProviderArtifacts
         | BrokerdError::ProviderSetRequired
         | BrokerdError::ProviderSetUnused
         | BrokerdError::ProviderSet(_)
@@ -818,54 +827,6 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::WorkflowFile(_)
         | BrokerdError::Workflow(_) => problem.to_string(),
     }
-}
-
-#[cfg(unix)]
-fn diff_policy_cause(error: &dekopon_broker::PolicyBuildError) -> String {
-    use dekopon_broker::PolicyBuildError;
-
-    let cause = match error {
-        PolicyBuildError::Parse { offsets, .. } if !offsets.is_empty() => {
-            let offsets = offsets
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("policy source could not be parsed (byte offsets {offsets})");
-        }
-        PolicyBuildError::Parse { .. } => "policy source could not be parsed",
-        PolicyBuildError::Schema { .. } => "policy schema could not be generated",
-        PolicyBuildError::Validation { .. } => "policy set failed strict validation",
-        PolicyBuildError::InvalidRequestShapes { .. } => "invalid request policy shape",
-        PolicyBuildError::UnknownPrincipal { .. } => "policy names an undeclared principal",
-        PolicyBuildError::MalformedPrincipal { .. } => "policy names a malformed principal",
-        PolicyBuildError::UnknownSecret { .. } => "policy names an undeclared secret",
-        PolicyBuildError::MalformedSecret { .. } => "policy names a malformed secret DRN",
-        PolicyBuildError::UnknownGroup { .. } => "policy names a group with no principal members",
-        PolicyBuildError::MalformedGroup { .. } => "policy names a malformed group",
-        PolicyBuildError::UnknownProvider { .. } => "policy names an undeclared provider",
-        PolicyBuildError::UnknownAction { .. } => "policy names an undeclared action",
-        PolicyBuildError::NonCanonicalDrn { .. } => "policy compares a non-canonical DRN",
-        PolicyBuildError::NonCanonicalPattern { .. } => "policy uses a non-canonical DRN pattern",
-        PolicyBuildError::NonCanonicalSecret { .. } => "policy names a non-canonical secret",
-        PolicyBuildError::IdFormSubject { .. } => {
-            "policy compares context.subject with the id form"
-        }
-        PolicyBuildError::ReservedPolicyId { .. } => "policy identifier uses a reserved prefix",
-        PolicyBuildError::UnknownEntityType { .. } => "policy names an unknown entity type",
-        PolicyBuildError::InvalidPolicyId { .. } => "policy has an invalid @id annotation",
-        PolicyBuildError::MissingPolicyId { .. } => "policy is missing an @id annotation",
-        PolicyBuildError::DuplicatePolicyId { .. } => "policy identifier is duplicated",
-        PolicyBuildError::WorldConflicts { .. } => {
-            "policy world has conflicting actions or capabilities"
-        }
-        PolicyBuildError::Entities { .. } => "policy entity store could not be built",
-        PolicyBuildError::Digest { .. } => "policy could not be canonicalized",
-        PolicyBuildError::PolicyTooLarge { .. }
-        | PolicyBuildError::TooManyPolicies { .. }
-        | PolicyBuildError::TemplateUnsupported => return error.to_string(),
-    };
-    cause.to_owned()
 }
 
 #[cfg(unix)]
@@ -1238,6 +1199,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_access_approval_is_only_for_resolving_sync() {
+        let approval = format!("sha256:{}", "a".repeat(64));
+        let refusal = dekopon_brokerd::ProviderManagerError::AccessChanged {
+            changes: vec!["example adds host import dekopon:spawn/run@0.1.0".to_owned()],
+            approval: approval.clone(),
+        };
+        let message = dekopon_core::error_chain(&super::AppError::Provider(refusal));
+        let (_, flags) = message.rsplit_once("rerun provider sync with ").unwrap();
+        let mut args = vec!["dekopon-brokerd", "provider", "sync"];
+        args.extend(flags.split_whitespace());
+        let cli = Cli::try_parse_from(&args).unwrap();
+        let Some(Command::Provider(provider)) = cli.command else {
+            panic!("provider command");
+        };
+        assert!(matches!(
+            provider.command,
+            ProviderCommand::Sync { accept_access_change: Some(value), .. } if value == approval
+        ));
+        args.push("--locked");
+        assert_eq!(
+            Cli::try_parse_from(args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
     fn provider_mode_is_independent_of_daemon_configuration() {
         let cli = Cli::try_parse_from([
             "dekopon-brokerd",
@@ -1261,7 +1248,7 @@ mod tests {
         assert_eq!(provider.output, OutputFormat::Json);
         assert!(matches!(
             provider.command,
-            ProviderCommand::Sync { locked: true }
+            ProviderCommand::Sync { locked: true, .. }
         ));
 
         let list = Cli::try_parse_from([

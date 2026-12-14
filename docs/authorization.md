@@ -1,11 +1,21 @@
 # Authorization
 
+From the checkout, list prompt and tool access per route.
+
+```console
+cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
+```
+
+Find the gateway's peer UID. Wildcards cover chats left after earlier routes and named rooms.
+Message sessions only. Wake and job grants may differ.
+[Secret](#secretuse-and-public-drns) and [HTTP checks](#each-outbound-request-is-checked-again) still apply.
+
 ## Cedar decides who; constraint sets decide how far
 
-[Cedar](../crates/dekopon-policy) allows or denies a principal's action on a resource in context.
-A permit can't add a host, raise a byte ceiling or bind a credential. The
-[broker](../crates/dekopon-broker) checks the owner's constraint sets against provider manifests,
-host limits and credential bindings at startup.
+[Cedar](../crates/dekopon-policy) decides whether a principal may act on a resource in context.
+It cannot add hosts, raise limits or bind credentials. At startup the
+[broker](../crates/dekopon-broker) checks constraint sets against provider manifests,
+host limits and credential bindings.
 
 A capability without a constraint set is denied before Cedar runs. A watch probe and its jobs may
 only read because they run unattended. Storage needs a chat scope. Space storage requires a mapped
@@ -70,37 +80,34 @@ fences that capability only, not the agent's Slack replies.
 
 ## Limit reads to the current thread
 
-From `examples/thread-reader` in a fresh checkout, check [broker.yaml](../examples/thread-reader/broker.yaml)
-and [policies.cedar](../examples/thread-reader/policies.cedar) with the
-[example map](../examples/thread-reader/secret-map.yaml.example). Without it, the check skips
-credential bindings.
+In a fresh checkout's `examples/thread-reader`, check [broker.yaml](../examples/thread-reader/broker.yaml)
+and [policies.cedar](../examples/thread-reader/policies.cedar). Install the
+[example map](../examples/thread-reader/secret-map.yaml.example) to check bindings.
 
 ```sh
 install -m 600 secret-map.yaml.example secret-map.yaml
 dekopon-brokerd check broker.yaml
 ```
 
-For deployment, replace the UID, Slack IDs and paths. Use credentials for the same workspace.
-In a Slack thread, have the agent request one page of replies.
+Replace the UID, Slack IDs and paths before deployment. Use one workspace's credentials.
+Ask the agent for replies in a Slack thread.
 
 ```sh
 httpprobe fetch --uri 'https://slack.com/api/conversations.replies?limit=5'
 ```
 
-`requestTemplates` fixes the method and path. The broker fills `channel` and `ts` from the attested
-channel and thread. Without a thread the call fails. The provider chooses `limit` and `cursor`
-and can still set permitted headers. The broker rejects pinned or unlisted query keys supplied
-by the provider and any GET body. For [path slots](../crates/dekopon-capability/src/template.rs)
-like `/channels/{conversation.apiChannel}/messages`, the provider sends the literal placeholder
-and the broker fills the segment.
+`requestTemplates` pins method and path. The broker fills `channel` and `ts` from the attested
+channel and thread, refusing threadless calls. Providers control `limit`, `cursor` and
+permitted headers. The broker rejects other provider query keys (including pinned ones) and GET
+bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
+`/channels/{conversation.apiChannel}/messages`, the broker replaces the provider's literal placeholder.
 
 | Reads only | All provider actions, including writes |
 |---|---|
 | `action in Dekopon::Action::"http-probe:read-only"` | `action in Dekopon::Action::"http-probe:*"` |
 
-Replace broader permits when choosing `:read-only`. Only `fetch` has a constraint set in the
-thread reader. In the [conditional writer](../examples/conditional-write/broker.yaml), `:*`
-would also allow `http-probe.conditional-write`.
+Replace broader permits with `:read-only`. Only `fetch` has constraints here. In the
+[conditional writer](../examples/conditional-write/broker.yaml), `:*` also allows `http-probe.conditional-write`.
 
 ## `secret.use` and public DRNs
 
@@ -113,9 +120,9 @@ authority. Both bindings allow the query the broker adds.
 The broker's own `secret.use` permit applies when the command names no secret or names the
 effective default (same DRN, sink and Basic username). An owner `forbid` still wins.
 
-As `reader`, append `--bearer drn:secret:slack/archive` to the command. This choice needs the
-owner's `reader-may-select-archive` permit. Every non-default choice needs both an owner grant
-and a matching binding. If either is missing, the broker denies the call without falling back.
+As `reader`, append `--bearer drn:secret:slack/archive`. Non-default choices require an owner
+grant (here `reader-may-select-archive`) and a matching binding. Otherwise the broker denies
+the call without fallback.
 Refusals conceal which names exist, but a public DRN can reveal its purpose.
 Only the broker injects credentials.
 

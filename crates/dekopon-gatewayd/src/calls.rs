@@ -138,6 +138,7 @@ impl TurnCalls {
         match message {
             MessageId::Follow(..) => None,
             MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. } => Some(self.bound(identifiers, route, Some(progress))),

@@ -24,7 +24,8 @@ use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
     Attestation, BrokerClient, ChatMemorySurface, ClientError, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationRequest, SessionSurface, Upcall, UpcallExit, UpcallStreams,
+    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
+    UpcallStreams,
 };
 #[cfg(unix)]
 use dekopon_core::{CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -358,7 +359,8 @@ pub struct BrokerLeg {
     identifiers: IdSequence,
     attestation: Option<Attestation>,
     chat_memory: Option<ChatMemorySurface>,
-    principal: Option<PrincipalId>,
+    continuity_policy: dekopon_broker_protocol::ContinuityPolicy,
+    participant: Option<SessionParticipant>,
     space: Option<Vec<dekopon_core::CapabilityId>>,
     cancel: CancelSignal,
     script_tree: parking_lot::Mutex<Option<TreeContext>>,
@@ -395,7 +397,8 @@ impl BrokerLeg {
             command_words,
             command_word_help,
             chat_memory,
-            principal,
+            continuity_policy,
+            participant,
             space,
         } = surface;
         let reuse = available
@@ -414,7 +417,8 @@ impl BrokerLeg {
             identifiers: IdSequence::for_session(),
             attestation,
             chat_memory,
-            principal,
+            continuity_policy,
+            participant,
             space,
             cancel: CancelSignal::never(),
             script_tree: parking_lot::Mutex::new(None),
@@ -514,6 +518,12 @@ impl BrokerLeg {
         self.grants.as_deref()
     }
 
+    fn work_started(&self) {
+        if let Some(sink) = &self.progress {
+            sink.work_started();
+        }
+    }
+
     fn emit(&self, event: ProgressEvent) {
         if let Some(sink) = &self.progress {
             sink.emit(event);
@@ -531,13 +541,18 @@ impl BrokerLeg {
     }
 
     #[must_use]
+    pub fn continuity_policy(&self) -> dekopon_broker_protocol::ContinuityPolicy {
+        self.continuity_policy
+    }
+
+    #[must_use]
     pub fn space_grants(&self) -> Option<&[dekopon_core::CapabilityId]> {
         self.space.as_deref()
     }
 
     #[must_use]
-    pub fn principal(&self) -> Option<&PrincipalId> {
-        self.principal.as_ref()
+    pub fn participant(&self) -> Option<&SessionParticipant> {
+        self.participant.as_ref()
     }
 
     #[must_use]
@@ -737,6 +752,13 @@ impl BrokerLeg {
             (word, Instant::now())
         });
         let (outcome, held) = self.run_call(call, streams, tree, hold);
+        // A command can return help without invoking a capability, leaving decline available.
+        match &outcome {
+            dekopon_shell::RunResult::Invoked { .. } | dekopon_shell::RunResult::Uncertain(_) => {
+                self.work_started();
+            }
+            dekopon_shell::RunResult::Returned(_) => {}
+        }
         if let dekopon_shell::RunResult::Invoked {
             capability,
             input,
@@ -925,7 +947,7 @@ impl BrokerLeg {
                 invocation,
                 tree,
                 claim: self.attestation.as_ref(),
-                principal: self.principal.as_ref(),
+                principal: self.participant().map(|speaker| &speaker.principal),
                 gate: self.client.send_gate(),
             })
         })
@@ -1065,15 +1087,33 @@ impl BrokerLeg {
         let call_watch = self.watch_call(&invocation, tree);
         let submitted = upcall_scope(|scope| {
             self.runtime.block_on(async {
+                let reply = self.client.run_reply(
+                    self.attestation.clone(),
+                    RunRequest {
+                        invocation,
+                        trace_parent: self.identifiers.trace_parent(),
+                        word: call.word,
+                        argv,
+                    },
+                    assets,
+                    hold,
+                    async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
+                );
+                // Run distinguishes help from an invocation only on reply, so bound the quiet wait.
+                let pending = async {
+                    tokio::pin!(reply);
+                    tokio::select! {
+                        biased;
+                        result = &mut reply => result,
+                        () = tokio::time::sleep(progress::FOLLOW_ACTIVITY_DELAY), if self.progress.is_some() => {
+                            self.work_started();
+                            reply.await
+                        }
+                    }
+                };
                 tokio::select! {
                     biased;
-                    outcome = self.client.run_reply(
-                        self.attestation.clone(),
-                        RunRequest { invocation, trace_parent: self.identifiers.trace_parent(), word: call.word, argv },
-                        assets,
-                        hold,
-                        async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
-                    ) => Some(outcome),
+                    outcome = pending => Some(outcome),
                     () = cancel.cancelled() => None,
                     () = tokio::time::sleep(tree.remaining()) => None,
                 }
@@ -1347,6 +1387,7 @@ impl BrokerLeg {
         if !self.capabilities.contains_key(capability) {
             return CapabilityCallResult::NotFound;
         }
+        self.work_started();
         let import = if capability == Self::THREAD_ASSET_IMPORT {
             match streams.stdout.try_clone() {
                 Ok(stdout) => Some((
@@ -1466,6 +1507,7 @@ impl BrokerLeg {
         tree: &'scope TreeContext,
         dispatcher: &tracing::Dispatch,
     ) -> UpcallExit {
+        self.work_started();
         let Upcall {
             parent,
             script,
@@ -2616,7 +2658,8 @@ mod tests {
                 identifiers: IdSequence::for_session(),
                 attestation,
                 chat_memory: None,
-                principal: None,
+                continuity_policy: Default::default(),
+                participant: None,
                 space: None,
                 cancel: CancelSignal::never(),
                 script_tree: parking_lot::Mutex::new(None),
@@ -3896,12 +3939,16 @@ mod tests {
 
         #[derive(Default)]
         struct RecordingSink {
-            events: Mutex<Vec<ProgressEvent>>,
+            events: Mutex<Vec<String>>,
         }
 
         impl ProgressSink for RecordingSink {
             fn emit(&self, event: ProgressEvent) {
-                self.events.lock().push(event);
+                self.events.lock().push(label(&event));
+            }
+
+            fn work_started(&self) {
+                self.events.lock().push("accepted".to_owned());
             }
         }
 
@@ -3913,7 +3960,7 @@ mod tests {
 
         impl RecordingSink {
             fn labels(&self) -> Vec<String> {
-                self.events.lock().iter().map(label).collect()
+                self.events.lock().clone()
             }
         }
 
@@ -4025,6 +4072,7 @@ mod tests {
                 sink.labels(),
                 vec![
                     format!("started {CAPABILITY} arguments=1 calls=0/4"),
+                    "accepted".to_owned(),
                     format!("finished {CAPABILITY} Denied"),
                 ]
             );
@@ -4180,8 +4228,10 @@ mod tests {
                 sink.labels(),
                 vec![
                     "started probe arguments=2 calls=1/4".to_owned(),
+                    "accepted".to_owned(),
                     "finished probe Denied".to_owned(),
                     "started probe arguments=2 calls=2/4".to_owned(),
+                    "accepted".to_owned(),
                     "finished probe Denied".to_owned(),
                 ]
             );

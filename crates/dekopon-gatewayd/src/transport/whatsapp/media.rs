@@ -42,11 +42,36 @@ fn mime_type(media: &Value) -> Option<String> {
         .map(crate::asset::platform_mime)
 }
 
+fn document_format(mime: &str) -> Option<(&'static str, &'static str)> {
+    const FORMATS: &[(&str, &str)] = &[
+        (PDF, "document.pdf"),
+        ("application/msword", "document.doc"),
+        (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "document.docx",
+        ),
+        (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "document.xlsx",
+        ),
+        (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "document.pptx",
+        ),
+        ("application/rtf", "document.rtf"),
+        ("text/csv", "document.csv"),
+        ("text/plain", "document.txt"),
+    ];
+    FORMATS
+        .iter()
+        .copied()
+        .find(|(allowed, _)| *allowed == mime)
+}
+
 pub(super) fn declared_mime(media: &Value) -> &'static str {
     match mime_type(media).as_deref() {
         Some(PNG) => PNG,
         Some(JPEG) => JPEG,
-        Some(PDF) => PDF,
         Some(HEIC) => HEIC,
         Some(HEIF) => HEIF,
         Some("audio/ogg") => "audio/ogg",
@@ -56,7 +81,8 @@ pub(super) fn declared_mime(media: &Value) -> &'static str {
         Some("audio/amr") => "audio/amr",
         Some("video/mp4") => "video/mp4",
         Some("video/3gpp") => "video/3gpp",
-        _ => UNKNOWN,
+        Some(mime) => document_format(mime).map_or(UNKNOWN, |(mime, _)| mime),
+        None => UNKNOWN,
     }
 }
 
@@ -139,10 +165,11 @@ fn document_asset(document: &Value) -> Result<PendingAsset, ReceiveRefusal> {
     let id = declared_media_id(document)?;
     let mime = mime_type(document).ok_or(ReceiveRefusal::UnsupportedMime)?;
     let fallback = match mime.as_str() {
-        PDF => "document.pdf",
         HEIC => "photo.heic",
         HEIF => "photo.heif",
-        _ => return Err(ReceiveRefusal::UnsupportedMime),
+        mime => document_format(mime)
+            .map(|(_, fallback)| fallback)
+            .ok_or(ReceiveRefusal::UnsupportedMime)?,
     };
     Ok(PendingAsset {
         name: document_name(document.get("filename").and_then(Value::as_str), fallback),
@@ -179,7 +206,7 @@ enum Media {
     Png,
     Jpeg,
     Heic,
-    Pdf,
+    Document,
     Audio,
     Video,
 }
@@ -190,7 +217,7 @@ impl Media {
             PNG => Some(Self::Png),
             JPEG => Some(Self::Jpeg),
             HEIC | HEIF => Some(Self::Heic),
-            PDF => Some(Self::Pdf),
+            mime if document_format(mime).is_some() => Some(Self::Document),
             other => {
                 let parsed = other.parse::<mime::Mime>().ok()?;
                 if parsed.subtype() == mime::STAR {
@@ -208,34 +235,32 @@ impl Media {
     fn limit(self, max_bytes: u64) -> u64 {
         match self {
             Self::Png | Self::Jpeg | Self::Heic => max_bytes.min(MAX_IMAGE_BYTES as u64),
-            Self::Pdf => max_bytes,
+            Self::Document => max_bytes,
             Self::Audio | Self::Video => {
                 max_bytes.min(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
             }
         }
     }
 
-    fn oversized(self, size: u64) -> TransportError {
-        match self {
-            Self::Png | Self::Jpeg | Self::Heic => failure("image-too-large"),
-            Self::Pdf | Self::Audio | Self::Video if size == 0 => failure("media-size"),
-            Self::Pdf | Self::Audio | Self::Video => {
-                refused(if self == Self::Pdf {
-                    "document-too-large"
-                } else {
-                    "media-too-large"
-                });
-                TransportError::AssetTooLarge { size }
-            }
+    fn oversized(self, size: u64, limit: usize) -> TransportError {
+        if size == 0 {
+            return failure("media-size");
+        }
+        refused(match self {
+            Self::Png | Self::Jpeg | Self::Heic => "image-too-large",
+            Self::Document => "document-too-large",
+            Self::Audio | Self::Video => "media-too-large",
+        });
+        TransportError::AssetTooLarge {
+            size,
+            limit: limit as u64,
         }
     }
 
-    fn body_failure(self, failure: BodyFailure) -> TransportError {
+    fn body_failure(self, failure: BodyFailure, limit: usize) -> TransportError {
         match (self, failure) {
-            (Self::Pdf | Self::Audio | Self::Video, BodyFailure::TooLarge { observed }) => {
-                self.oversized(observed)
-            }
-            (Self::Pdf | Self::Audio | Self::Video, BodyFailure::Status(status)) => {
+            (_, BodyFailure::TooLarge { observed }) => self.oversized(observed, limit),
+            (Self::Document | Self::Audio | Self::Video, BodyFailure::Status(status)) => {
                 refused(&format!("http-{status}"));
                 TransportError::AssetRefused {
                     cause: match status {
@@ -245,7 +270,7 @@ impl Media {
                 }
             }
             (
-                Self::Png | Self::Jpeg | Self::Heic | Self::Pdf | Self::Audio | Self::Video,
+                Self::Png | Self::Jpeg | Self::Heic | Self::Document | Self::Audio | Self::Video,
                 failure,
             ) => failure.into_service(),
         }
@@ -254,14 +279,15 @@ impl Media {
     fn validate_signature(self, bytes: &[u8], mime: &str) -> Result<(), TransportError> {
         match self {
             Self::Audio | Self::Video => Ok(()),
-            Self::Png | Self::Jpeg | Self::Pdf
+            Self::Document if mime != PDF => Ok(()),
+            Self::Png | Self::Jpeg | Self::Document
                 if crate::asset::signature_mime(bytes) == Some(mime) =>
             {
                 Ok(())
             }
             Self::Heic if has_heic_brand(bytes) => Ok(()),
             Self::Png | Self::Jpeg | Self::Heic => Err(failure("image-signature")),
-            Self::Pdf => {
+            Self::Document => {
                 refused("document-signature");
                 Err(TransportError::AssetRefused {
                     cause: MediaRefusal::Signature,
@@ -449,7 +475,8 @@ impl Upload {
             return Err(MediaSendRefusal::WhatsappSize {
                 asset: self.asset,
                 media,
-                megabytes: limit / 1_000_000,
+                size: bytes,
+                limit,
             });
         }
         Ok(())
@@ -654,7 +681,7 @@ impl AssetFetcher for WhatsappDriver {
                 .map_err(request_failed)?;
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                return Err(kind.body_failure(BodyFailure::Status(status)));
+                return Err(kind.body_failure(BodyFailure::Status(status), limit));
             }
             let metadata = json_response(response).await?;
             if metadata.get("id").and_then(Value::as_str) != Some(&id)
@@ -667,7 +694,7 @@ impl AssetFetcher for WhatsappDriver {
                 .and_then(|size| size.as_u64().or_else(|| size.as_str()?.parse::<u64>().ok()))
                 .ok_or_else(|| failure("media-size"))?;
             if size == 0 || size > limit as u64 {
-                return Err(kind.oversized(size));
+                return Err(kind.oversized(size, limit));
             }
             let url = self.download_url(
                 metadata
@@ -684,7 +711,7 @@ impl AssetFetcher for WhatsappDriver {
                 .map_err(request_failed)?;
             let bytes = bounded_body(response, limit)
                 .await
-                .map_err(|failure| kind.body_failure(failure))?;
+                .map_err(|failure| kind.body_failure(failure, limit))?;
             if bytes.len() as u64 != size {
                 return Err(failure("media-size-mismatch"));
             }

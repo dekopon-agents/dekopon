@@ -460,13 +460,19 @@ impl AssetFetcher for TelegramDriver {
             if let Some(size) = response.content_length()
                 && size > max_bytes
             {
-                return Err(TransportError::AssetTooLarge { size });
+                return Err(TransportError::AssetTooLarge {
+                    size,
+                    limit: max_bytes,
+                });
             }
             let mut body = asset_buffer(response.content_length(), limit);
             while let Some(chunk) = response.chunk().await.map_err(request_failed)? {
                 let size = body.len().saturating_add(chunk.len()) as u64;
                 if size > max_bytes {
-                    return Err(TransportError::AssetTooLarge { size });
+                    return Err(TransportError::AssetTooLarge {
+                        size,
+                        limit: max_bytes,
+                    });
                 }
                 reserve_for_chunk(&mut body, chunk.len(), limit);
                 body.extend_from_slice(&chunk);

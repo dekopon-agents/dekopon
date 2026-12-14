@@ -1,0 +1,11 @@
+{{- if and .Values.broker.configDirectory.configMap .Values.broker.configDirectory.peers }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dekopon.fullname" . }}-broker-peers
+  labels:
+    {{- include "dekopon.labels" . | nindent 4 }}
+data:
+  peers.yaml: |
+    {{- include "dekopon.peersFragment" . | nindent 4 }}
+{{- end }}

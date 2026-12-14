@@ -562,6 +562,7 @@ impl BufferedHttpClient {
                 upstream_request_id: None,
                 vm_session: None,
                 credential_injected: false,
+                usage: None,
             });
             #[cfg(feature = "native-test")]
             let scripted = self.test_transport.as_ref().map(|transport| {

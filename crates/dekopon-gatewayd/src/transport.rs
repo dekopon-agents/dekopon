@@ -52,8 +52,8 @@ pub(crate) struct InboundMessage {
     pub text: String,
     pub control_text: Option<String>,
     pub slack_private_follow: bool,
-    pub slack_room_text: Option<String>,
-    pub trigger_instructions: Option<String>,
+    pub slack_room_text: Option<SlackRoomText>,
+    pub trigger_instructions: Option<slack::SlackTrigger>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
     pub input_refusal: Option<InputRefusal>,
@@ -68,11 +68,40 @@ pub(crate) struct InboundMessage {
     pub folded: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum SlackRoomText {
+    Authored(String),
+    WithPreview(String),
+}
+
+impl SlackRoomText {
+    pub(crate) fn authored(&self) -> &str {
+        match self {
+            Self::Authored(text) | Self::WithPreview(text) => text,
+        }
+    }
+}
+
 impl InboundMessage {
+    pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
+        match &self.trigger_instructions {
+            Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
+            Some(slack::SlackTrigger::Message(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn slack_authored(&self) -> Option<&str> {
+        self.slack_room_text.as_ref().map(SlackRoomText::authored)
+    }
+
     pub(crate) fn is_slack_group_dm(&self) -> bool {
         self.transport_kind == ChatTransportKind::Slack
             && self.conversation.kind
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
+    }
+
+    pub(crate) fn is_slack_room(&self) -> bool {
+        self.is_slack_group_dm() || self.slack_private_follow
     }
 
     pub(crate) fn control_text(&self) -> &str {
@@ -83,6 +112,9 @@ impl InboundMessage {
         let control = bound_inbound(&format!("{}\n{}", self.control_text(), late.control_text()));
         self.text = bound_inbound(&format!("{}\n{}", self.text, late.text));
         self.control_text = Some(control);
+        if let Some(SlackRoomText::Authored(text)) = &mut self.slack_room_text {
+            self.slack_room_text = Some(SlackRoomText::WithPreview(std::mem::take(text)));
+        }
         self.assets.extend(late.assets);
     }
 
@@ -115,6 +147,7 @@ impl InputRefusal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
+    QuestionAnswer(String),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     Wake {
@@ -131,7 +164,7 @@ pub(crate) enum MessageId {
 impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
         }
     }
@@ -139,19 +172,25 @@ impl MessageId {
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Follow(..) | Self::Github(_) => {
+                Trigger::Message
+            }
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Subscription(_),
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } => Trigger::Job,
@@ -162,7 +201,9 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => {
+                formatter.write_str(id)
+            }
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -182,6 +223,9 @@ pub(crate) fn receive_span(kind: ChatTransportKind) -> tracing::Span {
         conversation.container = tracing::field::Empty,
         conversation.id = tracing::field::Empty,
         conversation.thread = tracing::field::Empty,
+        slack.connection.first_envelope_unix_ms = tracing::field::Empty,
+        slack.retry_attempt = tracing::field::Empty,
+        slack.retry_reason = tracing::field::Empty,
         slack.event.subtype = tracing::field::Empty,
         slack.attachments.count = tracing::field::Empty,
         slack.attachments.msg_unfurl = tracing::field::Empty,
@@ -214,6 +258,7 @@ pub(crate) enum TransportEvent {
     LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
+    Question(Box<slack::question::Press>),
     FollowLeave {
         subject: Box<AttestedSubject>,
         transport: String,
@@ -566,6 +611,7 @@ pub(crate) trait ThreadOwnership: Send + Sync {
 
 #[derive(Debug)]
 pub(crate) struct OutboundReply {
+    pub slack_turn: Option<Arc<slack::AnswerTurn>>,
     pub footer: Option<crate::progress::Footer>,
     pub text: String,
     pub images: Vec<GeneratedImage>,
@@ -578,15 +624,12 @@ impl OutboundReply {
     }
 
     pub(crate) fn text(text: impl Into<String>) -> Self {
-        Self {
-            footer: None,
-            text: text.into(),
-            images: Vec::new(),
-        }
+        Self::with_images(text, Vec::new())
     }
 
     pub(crate) fn with_images(text: impl Into<String>, images: Vec<GeneratedImage>) -> Self {
         Self {
+            slack_turn: None,
             footer: None,
             text: text.into(),
             images,
@@ -693,6 +736,14 @@ pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
+    fn slack(&self) -> Option<&slack::SlackReplier> {
+        None
+    }
+
+    fn text_posts<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::TextPosts<'a>> {
+        None
+    }
+
     fn attachments_per_reply(&self) -> AttachmentLimit;
 
     fn attachment_preflight(&self) -> Option<dekopon_agent::attachment::AttachmentPreflight> {
@@ -704,6 +755,10 @@ pub(crate) trait ChatDriver: Send + Sync {
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
+        None
+    }
+
+    fn session_status_renewal(&self) -> Option<Duration> {
         None
     }
 
@@ -893,8 +948,8 @@ pub enum TransportError {
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
     Service { code: String },
-    #[error("chat service media is {size} bytes, over the limit the gateway will read")]
-    AssetTooLarge { size: u64 },
+    #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
+    AssetTooLarge { size: u64, limit: u64 },
     #[error("chat service media was refused: {cause:?}")]
     AssetRefused { cause: MediaRefusal },
     #[error(
@@ -906,6 +961,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
+    #[error("answer delivery stopped after {confirmed} bytes")]
+    AnswerStopped { confirmed: usize },
+    #[error("chat service accepted only {confirmed} bytes of the answer")]
+    PartialText {
+        confirmed: usize,
+        #[source]
+        source: Box<TransportError>,
+    },
     #[error("chat service accepted only part of the reply")]
     PartialDelivery { failed_attachments: Vec<usize> },
     #[error("chat service posted the reply without {} of its attachments", failed.len())]
@@ -949,6 +1012,8 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
+            Self::AnswerStopped { .. } => "answer-stopped",
+            Self::PartialText { .. } => "partial-text",
             Self::PartialDelivery { .. } => "partial-delivery",
             Self::AttachmentsMissing { .. } => "attachments-missing",
             Self::Closed => "closed",
@@ -1043,28 +1108,39 @@ pub(crate) fn split_message(text: &str, max_units: usize, unit: TextUnit) -> Vec
     if text.trim().is_empty() {
         return vec!["[empty response]".to_owned()];
     }
+    let content_end = text.trim_end().len();
+    message_parts(text, max_units, unit, |_| None)
+        .take_while(|part| part.source.start < content_end)
+        .map(|part| part.text)
+        .collect()
+}
+
+struct MessagePart {
+    text: String,
+    source: Range<usize>,
+}
+
+fn message_parts(
+    text: &str,
+    max_units: usize,
+    unit: TextUnit,
+    smaller_budget: impl Fn(&str) -> Option<usize>,
+) -> impl Iterator<Item = MessagePart> {
     let fences = Fence::scan(text, max_units, unit);
-    let mut chunks = Vec::new();
+    let content_end = text.trim_end().len();
     let mut start = 0;
-    let mut reopen: Option<&Fence> = None;
-    while !text[start..].trim().is_empty() {
-        let (end, open) = chunk_end(text, start, reopen, &fences, max_units, unit);
-        let mut chunk = String::new();
-        if let Some(fence) = reopen {
-            chunk.push_str(&text[fence.opener.clone()]);
+    std::iter::from_fn(move || {
+        if start >= text.len() {
+            return None;
         }
-        chunk.push_str(&text[start..end]);
-        if let Some(fence) = open {
-            if !chunk.ends_with('\n') {
-                chunk.push('\n');
-            }
-            chunk.extend(std::iter::repeat_n(fence.marker, fence.width));
+        let build = |budget| message_part(text, start, &fences, budget, unit, content_end);
+        let mut part = build(max_units);
+        if let Some(budget) = smaller_budget(&part.text) {
+            part = build(budget);
         }
-        chunks.push(chunk);
-        reopen = open;
-        start = end;
-    }
-    chunks
+        start = part.source.end;
+        Some(part)
+    })
 }
 
 struct Fence {
@@ -1171,14 +1247,15 @@ fn inside_delimiter(fences: &[Fence], cut: usize) -> bool {
     })
 }
 
-fn chunk_end<'f>(
+fn message_part(
     text: &str,
     start: usize,
-    reopen: Option<&Fence>,
-    fences: &'f [Fence],
+    fences: &[Fence],
     max_units: usize,
     unit: TextUnit,
-) -> (usize, Option<&'f Fence>) {
+    content_end: usize,
+) -> MessagePart {
+    let reopen = open_fence_at(fences, text, start);
     let mut used = reopen.map_or(0, |fence| units(&text[fence.opener.clone()], unit));
     let mut line_cut = None;
     let mut hard_cut = None;
@@ -1193,7 +1270,9 @@ fn chunk_end<'f>(
             let open = open_fence_at(fences, text, cut);
             let after_newline = text[..cut].ends_with('\n');
             let close = open.map_or(0, |fence| fence.width + usize::from(!after_newline));
-            if used + close <= max_units {
+            let leaves_only_whitespace =
+                start < content_end && cut >= content_end && cut < text.len();
+            if used + close <= max_units && (!leaves_only_whitespace || hard_cut.is_none()) {
                 hard_cut = Some((cut, open));
                 let at_line = match open {
                     None => after_newline && content,
@@ -1211,7 +1290,7 @@ fn chunk_end<'f>(
             break;
         }
     }
-    let (end, open) = line_cut
+    let (mut end, mut open) = line_cut
         .or(hard_cut)
         .unwrap_or((ceil_boundary(text, start + 1), None));
     if end < text.len()
@@ -1221,9 +1300,24 @@ fn chunk_end<'f>(
         && !text[start..fence.opener.start].trim().is_empty()
         && units(&text[fence.opener.start..fence.end], unit) <= max_units
     {
-        return (fence.opener.start, None);
+        end = fence.opener.start;
+        open = None;
     }
-    (end, open)
+    let mut chunk = String::new();
+    if let Some(fence) = reopen {
+        chunk.push_str(&text[fence.opener.clone()]);
+    }
+    chunk.push_str(&text[start..end]);
+    if let Some(fence) = open {
+        if !chunk.ends_with('\n') {
+            chunk.push('\n');
+        }
+        chunk.extend(std::iter::repeat_n(fence.marker, fence.width));
+    }
+    MessagePart {
+        text: chunk,
+        source: start..end,
+    }
 }
 
 fn reconnect_backoff() -> Backoff {

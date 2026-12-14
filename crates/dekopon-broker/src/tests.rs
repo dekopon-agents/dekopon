@@ -1881,6 +1881,34 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
 }
 
 #[test]
+fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
+    let disk = BrokerHostError::AssetOverBudget;
+    assert_eq!(public_host_error(&disk), "over-budget");
+    assert_eq!(
+        provider_failure_detail(&disk),
+        Some(ProviderFailureDetail::new(
+            "asset-storage",
+            "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space."
+        ))
+    );
+    let limit = dekopon_broker_protocol::MAX_DECODED_INPUT_BYTES as u64;
+    let size = limit + 1;
+    let input = BrokerHostError::AssetInput {
+        source: dekopon_broker_host::asset::AssetAdmissionError::TooLarge { size },
+    };
+    assert_eq!(public_host_error(&input), "invalid-input");
+    assert_eq!(
+        provider_failure_detail(&input),
+        Some(ProviderFailureDetail::new(
+            "asset-input",
+            &format!(
+                "asset input totals {size} decoded bytes, over the {limit} byte invocation limit. Pass fewer files at a time."
+            )
+        ))
+    );
+}
+
+#[test]
 fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
     let failure = BrokerHostError::HostCallRejected {
         provider: "gh".parse().unwrap(),
@@ -2010,10 +2038,17 @@ fn chat_memory_config_refuses_each_invalid_limit() {
 }
 
 #[test]
-fn chat_memory_is_enabled_only_for_its_listed_agents() {
-    let config = valid_memory_config();
-    assert!(config.enabled_for(&"reviewer".parse().expect("agent")));
-    assert!(!config.enabled_for(&"stranger".parse().expect("agent")));
+fn relaxed_continuity_applies_only_to_the_enabled_agents() {
+    use dekopon_storage_host::ContinuityPolicy::{Paranoid, Relaxed};
+    let memory = super::ChatMemory::Durable(ChatMemoryConfig {
+        continuity_policy: Relaxed,
+        ..valid_memory_config()
+    });
+    assert_eq!(memory.continuity_for(&"reviewer".parse().unwrap()), Relaxed);
+    assert_eq!(
+        memory.continuity_for(&"stranger".parse().unwrap()),
+        Paranoid
+    );
 }
 
 #[test]
@@ -2409,6 +2444,7 @@ fn the_http_calls_digest_is_the_digest_of_the_calls() {
         upstream_request_id: None,
         vm_session: None,
         credential_injected: false,
+        usage: None,
     };
     let digest = super::http_calls_digest(&[call(200)]);
     assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);
