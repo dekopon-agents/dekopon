@@ -1,5 +1,9 @@
 pub(crate) mod question;
+mod reactions;
 mod trailer;
+
+use reactions::{Answer, Reaction};
+pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 
 use parking_lot::Mutex;
 use std::{
@@ -178,6 +182,7 @@ impl SlackTransport {
                 reaction_available: AtomicBool::new(true),
                 questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
+                answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
                 progress_cooldown_until: Mutex::new(None),
                 bot_user: OnceLock::new(),
             }),
@@ -391,19 +396,7 @@ impl SlackTransport {
             }
             format!("message:{team}:{channel}:{ts}:{user}")
         } else if event["type"].as_str() == Some("reaction_added") {
-            let team = team?;
-            if let Some(id) = payload["event_id"].as_str() {
-                format!("reaction:{team}:{id}")
-            } else {
-                format!(
-                    "reaction:{team}:{}:{}:{}:{}:{}",
-                    event["item"]["channel"].as_str()?,
-                    event["item"]["ts"].as_str()?,
-                    event["user"].as_str()?,
-                    event["reaction"].as_str()?,
-                    event["event_ts"].as_str().unwrap_or_default()
-                )
-            }
+            reactions::receipt_key(team?, payload)?
         } else {
             return None;
         };
@@ -568,7 +561,7 @@ impl SlackTransport {
             record_attachment_shape(event, received);
         }
         if event["type"].as_str() == Some("reaction_added") {
-            self.reaction_added(&team, event, received, observed)
+            self.reaction_added(&team, payload, received, observed)
                 .await?;
         } else if self.experience == SlackExperience::Agent
             && event["type"].as_str() == Some("agent_session_stopped")
@@ -600,28 +593,24 @@ impl SlackTransport {
     async fn reaction_added(
         &mut self,
         team: &str,
-        event: &Value,
+        payload: &Value,
         received: &Span,
         observed: Option<Observation>,
     ) -> Result<(), TransportError> {
-        if !matches!(event["reaction"].as_str(), Some("-1" | "thumbsdown"))
-            || event["item"]["type"].as_str() != Some("message")
-            || event["item_user"].as_str() != self.identity.user_id.as_deref()
-        {
-            return Ok(());
-        }
-        let (Some(channel), Some(ts), Some(user)) = (
-            event["item"]["channel"].as_str(),
-            event["item"]["ts"].as_str(),
-            event["user"].as_str(),
-        ) else {
+        let Some(reaction) = Reaction::parse(payload, self.identity.user_id.as_deref()) else {
             return Ok(());
         };
-        if self.identity.user_id.as_deref() == Some(user)
-            || !canonical_timestamp(ts)
-            || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return Ok(());
+        let event = &payload["event"];
+        let Reaction {
+            channel, ts, user, ..
+        } = reaction;
+        match reaction.gesture {
+            reactions::Gesture::Leave => {}
+            reactions::Gesture::Wake | reactions::Gesture::Rate(_) => {
+                return self
+                    .answer_reaction(team, payload, reaction, received)
+                    .await;
+            }
         }
         let Some(generation) = self.generation.clone() else {
             return Ok(());
@@ -631,10 +620,7 @@ impl SlackTransport {
         }
         let message = match self
             .replier
-            .liveness_call(
-                "reactions.get",
-                &json!({"channel": channel, "timestamp": ts}),
-            )
+            .reaction_lookup("reactions.get", &[("channel", channel), ("timestamp", ts)])
             .await
         {
             Ok(body) => body,
@@ -686,21 +672,7 @@ impl SlackTransport {
         {
             return Ok(());
         }
-        let reactor = match self
-            .replier
-            .liveness_call("users.info", &json!({"user": user}))
-            .await
-        {
-            Ok(body) => body,
-            Err(error) => {
-                tracing::debug!(event = "gateway_follow_reaction_ignored", cause = "user-unresolved", error = %error, "gateway.follow.reaction.ignored");
-                return Ok(());
-            }
-        };
-        if reactor["user"]["id"].as_str() != Some(user)
-            || reactor["user"]["is_bot"].as_bool() != Some(false)
-            || reactor["user"]["is_app_user"].as_bool() == Some(true)
-        {
+        if !self.human_reactor(user).await {
             return Ok(());
         }
         let subject = Subject::slack_user(team, user)
@@ -900,7 +872,7 @@ impl SlackTransport {
         // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
         Ok(Some(InboundMessage {
-            trigger_instructions,
+            trigger_instructions: trigger_instructions.map(SlackTrigger::Message),
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Slack,
             subject,
@@ -1311,6 +1283,7 @@ pub(crate) struct SlackReplier {
     reaction_available: AtomicBool,
     questions: Mutex<Tracked<question::State>>,
     added_reactions: Mutex<Tracked<()>>,
+    answers: Mutex<Tracked<Answer>>,
     progress_cooldown_until: Mutex<Option<Instant>>,
     bot_user: OnceLock<String>,
 }
@@ -1337,7 +1310,6 @@ impl TextPosts<'_> {
     ) -> Result<(), TransportError> {
         if !self.needs_split() {
             return self
-                .driver
                 .post_answer(
                     target,
                     &self.reply.text,
@@ -1361,7 +1333,6 @@ impl TextPosts<'_> {
                 None
             };
             let result = self
-                .driver
                 .post_answer(target, &part.text, footer, stop, confirmed)
                 .await;
             match result {
@@ -1430,6 +1401,7 @@ impl ChatDriver for SlackReplier {
             text,
             images,
             footer,
+            ..
         } = reply;
         super::hydration::validate_file_types(&images)?;
         let images = super::hydration::ImageQueue::new(images);
@@ -1971,7 +1943,14 @@ impl ProgressMessage for SlackReplier {
             "text": reply.text,
             "blocks": answer_blocks(&reply.text, reply.footer.as_ref(), footer_block_id)?,
         });
-        self.liveness_call("chat.update", &body).await.map(|_| ())
+        self.liveness_call("chat.update", &body).await?;
+        self.remember_answer(
+            channel_id,
+            &message.id,
+            &reply.text,
+            reply.slack_turn.as_ref(),
+        );
+        Ok(())
     }
 }
 
@@ -1988,7 +1967,7 @@ impl CancelButton for SlackReplier {
     }
 }
 
-impl SlackReplier {
+impl TextPosts<'_> {
     async fn post_answer(
         &self,
         target: &ReplyTarget,
@@ -2018,11 +1997,12 @@ impl SlackReplier {
             if stop.is_cancelled() {
                 return Err(TransportError::AnswerStopped { confirmed });
             }
-            self.http
-                .post(format!("{}/api/chat.postMessage", self.endpoint))
+            self.driver
+                .http
+                .post(format!("{}/api/chat.postMessage", self.driver.endpoint))
                 .header(
                     "authorization",
-                    format!("Bearer {}", self.bot_token.expose()),
+                    format!("Bearer {}", self.driver.bot_token.expose()),
                 )
                 .header("content-type", "application/json; charset=utf-8")
                 .body(encoded.clone())
@@ -2053,9 +2033,13 @@ impl SlackReplier {
         if response_channel != channel || !canonical_timestamp(timestamp) {
             return Err(TransportError::Response);
         }
+        self.driver
+            .remember_answer(channel, timestamp, text, self.reply.slack_turn.as_ref());
         Ok(())
     }
+}
 
+impl SlackReplier {
     async fn upload_attachments(
         &self,
         channel: String,
@@ -2360,27 +2344,47 @@ impl SlackReplier {
         *self.progress_cooldown_until.lock() = Some(Instant::now() + wait);
     }
 
+    async fn reaction_lookup(
+        &self,
+        method: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Value, TransportError> {
+        let request = self
+            .http
+            .get(format!("{}/api/{method}", self.endpoint))
+            .query(query);
+        self.liveness_request(request).await
+    }
+
     async fn liveness_call(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
-        if self.progress_cooldown().is_some() {
-            return Err(TransportError::Service {
-                code: "ratelimited".to_owned(),
-            });
-        }
         #[allow(
             clippy::map_err_ignore,
             reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
                       and serde_json::Number rejects non-finite floats"
         )]
         let encoded = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let response = self
+        let request = self
             .http
             .post(format!("{}/api/{method}", self.endpoint))
+            .header("content-type", "application/json; charset=utf-8")
+            .body(encoded);
+        self.liveness_request(request).await
+    }
+
+    async fn liveness_request(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Value, TransportError> {
+        if self.progress_cooldown().is_some() {
+            return Err(TransportError::Service {
+                code: "ratelimited".to_owned(),
+            });
+        }
+        let response = request
             .header(
                 "authorization",
                 format!("Bearer {}", self.bot_token.expose()),
             )
-            .header("content-type", "application/json; charset=utf-8")
-            .body(encoded)
             .timeout(LIVENESS_REQUEST_TIMEOUT)
             .send()
             .await
@@ -3864,6 +3868,7 @@ mod driver_tests {
             reaction_available: AtomicBool::new(true),
             questions: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             added_reactions: Mutex::new(Tracked::new(MAX_TRACKED_REACTIONS)),
+            answers: Mutex::new(Tracked::new(DEDUP_CAPACITY)),
             progress_cooldown_until: Mutex::new(None),
             bot_user: OnceLock::from(BOT_USER.to_owned()),
         }
