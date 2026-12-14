@@ -39,7 +39,7 @@ mod history;
 mod notice;
 mod question;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
-pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource};
+pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
 pub use question::Question;
 
 pub use crate::memory::{CapturedTurn, Item};
@@ -48,6 +48,7 @@ pub use crate::{
 };
 pub use history::{
     ConversationTurn, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS, History, HistoryLimits, RawAnswer,
+    ThreadRoot,
 };
 
 pub const SCRIPT_TOOL_NAME: &str = "bash";
@@ -435,7 +436,7 @@ pub enum DeclineOffer {
 pub struct SessionInputs<'a> {
     prompt: &'a str,
     live_note: Option<&'a str>,
-    recorded: Option<&'a str>,
+    recorded: Option<(&'a str, Option<&'a MemoryNotice>)>,
     system: Option<&'a str>,
     limits: PromptLimits,
     options: Option<&'a CompletionOptions>,
@@ -538,8 +539,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
-        self.recorded = Some(recorded);
+    pub const fn with_recorded_prompt(
+        mut self,
+        recorded: &'a str,
+        notice: Option<&'a MemoryNotice>,
+    ) -> Self {
+        self.recorded = Some((recorded, notice));
         self
     }
 
@@ -773,18 +778,17 @@ where
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
     };
-    let trailing = match (turn_notice, instruction) {
-        (Some(notice), Some(instruction)) => {
-            Some(Cow::Owned(format!("{}{instruction}", notice.text())))
-        }
-        (Some(notice), None) => Some(Cow::Borrowed(notice.text())),
+    let trailing = |text| match (text, instruction) {
+        (Some(notice), Some(instruction)) => Some(Cow::Owned(format!("{notice}{instruction}"))),
+        (Some(notice), None) => Some(Cow::Borrowed(notice)),
         (None, instruction) => instruction.map(Cow::Borrowed),
     };
-    let trailing = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(trailing.map(ModelMessage::system));
+    let live = trailing(turn_notice.map(MemoryNotice::text));
+    let live = if messages.is_empty() && memory_notice.is_none() {
+        messages.extend(live.map(ModelMessage::system));
         None
     } else {
-        trailing
+        live
     };
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
@@ -795,15 +799,30 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(trailing.as_deref().map(ModelMessage::system));
+    messages.extend(live.as_deref().map(ModelMessage::system));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
     });
 
     let mut record = match recorded {
-        Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
-        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
+        Some((recorded, notice)) => RecordBuilder::new(
+            notice.map(MemoryNotice::recorded_text),
+            recorded,
+            model.model_key(),
+            capture_cap,
+        ),
+        None => {
+            let kept = match turn_notice {
+                Some(notice)
+                    if live.is_some() && notice.recorded_text().len() != notice.text().len() =>
+                {
+                    trailing(Some(notice.recorded_text()))
+                }
+                Some(_) | None => live,
+            };
+            RecordBuilder::new(kept.as_deref(), prompt, model.model_key(), capture_cap)
+        }
     };
     let result = run_session(
         model,
@@ -2721,8 +2740,13 @@ mod tests {
     #[test]
     fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory() {
         let model = ScriptedModel::new([answer("one")]);
-        let notice =
-            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let notice = super::MemoryNotice::new(
+            &[super::MemoryFact::ThreadWithoutMemory(Some(
+                super::ThreadReader::Slack,
+            ))],
+            None,
+        )
+        .expect("notice");
         let (result, captured) = run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
@@ -2738,9 +2762,14 @@ mod tests {
         let request = model.first_request();
         assert_eq!(request[1].role(), "system");
         assert_eq!(request[1].content(), Some(expected.as_str()));
+        let kept = super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory(None)], None)
+            .expect("gap");
+        assert!(expected.contains("chat slack get last 20"));
+        let recorded = format!("{}{}", kept.text(), super::OPTIONAL_REPLY_INSTRUCTION);
+        assert!(!recorded.contains("chat slack get"));
         assert_eq!(
             captured.expect("the turn was captured").original[0],
-            Item::Instruction(Kept::new(&expected, usize::MAX))
+            Item::Instruction(Kept::new(&recorded, usize::MAX))
         );
     }
 
@@ -3115,7 +3144,7 @@ mod tests {
             &model,
             &RecordingRuntime::new(0),
             SessionInputs::new("msg1\n\n[note 1]", limits(1, 4))
-                .with_recorded_prompt("msg1")
+                .with_recorded_prompt("msg1", None)
                 .with_steering(&steer),
             &[],
         );

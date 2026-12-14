@@ -22,6 +22,24 @@ impl OmissionReason {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ThreadReader {
+    Slack,
+    Discord,
+}
+
+impl ThreadReader {
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Slack => "If earlier messages matter, run `chat slack get last 20`.\n",
+            Self::Discord => "If earlier messages matter, run `chat discord get last 20`.\n",
+        }
+    }
+}
+
+const MISSING_THREAD: &str =
+    "This message replies in a thread with earlier messages; none are in your memory.";
+
 #[derive(Debug)]
 pub enum MemoryFact {
     WindowOmission {
@@ -38,7 +56,8 @@ pub enum MemoryFact {
     },
     GrantBoundary,
     SlackGroupDm,
-    ThreadWithoutMemory,
+    ThreadWithoutMemory(Option<ThreadReader>),
+    ThreadWithPartialMemory(Option<ThreadReader>),
     RecallFailed {
         reason: &'static str,
     },
@@ -55,7 +74,8 @@ impl MemoryFact {
             Self::Replaced { .. } => "replaced",
             Self::GrantBoundary => "grant-boundary",
             Self::SlackGroupDm => "slack-group-dm",
-            Self::ThreadWithoutMemory => "thread-without-memory",
+            Self::ThreadWithoutMemory(_) => "thread-without-memory",
+            Self::ThreadWithPartialMemory(_) => "thread-with-partial-memory",
             Self::RecallFailed { .. } => "recall-failed",
             Self::Fidelity { .. } => "fidelity",
         }
@@ -64,6 +84,7 @@ impl MemoryFact {
 
 pub struct MemoryNotice {
     text: String,
+    recorded_len: usize,
     kinds: Vec<&'static str>,
     first_shown: Option<u64>,
     omitted: u64,
@@ -76,10 +97,12 @@ impl MemoryNotice {
         }
         let mut notice = Self {
             text: "[gateway: memory]\n".into(),
+            recorded_len: 0,
             kinds: Vec::new(),
             first_shown,
             omitted: 0,
         };
+        let mut reader = None;
         let mut omitted = Vec::new();
         let mut replaced = Vec::new();
         for fact in facts {
@@ -101,7 +124,14 @@ impl MemoryNotice {
                 }
                 MemoryFact::GrantBoundary => "Earlier turns were recorded under a different capability grant and are not shown.\n".into(),
                 MemoryFact::SlackGroupDm => "This conversation is a Slack group DM.\n".into(),
-                MemoryFact::ThreadWithoutMemory => "This message replies in a thread with earlier messages; none are in your memory.\n".into(),
+                MemoryFact::ThreadWithoutMemory(granted) => {
+                    reader = *granted;
+                    format!("{MISSING_THREAD}\n")
+                }
+                MemoryFact::ThreadWithPartialMemory(granted) => {
+                    reader = *granted;
+                    "Some earlier messages in this thread are missing from your memory.\n".into()
+                }
                 MemoryFact::RecallFailed { reason } => format!("Memory recall or projection failed this turn ({reason}).\n"),
                 MemoryFact::Fidelity { source } => match source {
                     ReplaySource::Journal => "Replayed turns keep the request, your replies and every tool call with its result; older turns may be summaries or envelopes, and reasoning replays only to the model that wrote it.\n",
@@ -149,6 +179,10 @@ impl MemoryNotice {
                 Self::ids(&ids)
             ));
         }
+        notice.recorded_len = notice.text.len();
+        if let Some(reader) = reader {
+            notice.text.push_str(reader.hint());
+        }
         if notice.text.len() > Self::MAX_BYTES {
             tracing::warn!(
                 event = "gateway_memory_notice_failed",
@@ -160,7 +194,7 @@ impl MemoryNotice {
         Some(notice)
     }
 
-    const MAX_BYTES: usize = 1536;
+    pub const MAX_BYTES: usize = 1536;
 
     fn ids(ids: &[String]) -> String {
         if ids.len() > 2 {
@@ -168,6 +202,14 @@ impl MemoryNotice {
         } else {
             ids.join(", ")
         }
+    }
+
+    pub fn records_missing_thread(instruction: &str) -> bool {
+        instruction.lines().any(|line| line == MISSING_THREAD)
+    }
+
+    pub(super) fn recorded_text(&self) -> &str {
+        &self.text[..self.recorded_len]
     }
 
     pub fn text(&self) -> &str {
@@ -199,7 +241,7 @@ mod tests {
                 },
             },
             MemoryFact::GrantBoundary,
-            MemoryFact::ThreadWithoutMemory,
+            MemoryFact::ThreadWithoutMemory(Some(ThreadReader::Discord)),
             MemoryFact::RecallFailed { reason: "corrupt" },
             MemoryFact::Fidelity {
                 source: ReplaySource::Journal,
@@ -243,7 +285,7 @@ mod tests {
                 },
             },
             MemoryFact::GrantBoundary,
-            MemoryFact::ThreadWithoutMemory,
+            MemoryFact::ThreadWithoutMemory(Some(ThreadReader::Discord)),
             MemoryFact::RecallFailed { reason: "corrupt" },
             MemoryFact::Fidelity {
                 source: ReplaySource::RoomJournal,

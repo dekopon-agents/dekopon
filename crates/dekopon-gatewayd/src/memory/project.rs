@@ -3,7 +3,7 @@ use std::{fs::File, num::NonZeroU8, sync::Arc};
 mod assets;
 mod object;
 
-use dekopon_agent::memory_tools::Rung;
+use dekopon_agent::{memory_tools::Rung, prompt::MemoryNotice};
 use dekopon_model::{
     body::OpaqueSource,
     model::{Backend, ModelKey, ModelMessage},
@@ -16,7 +16,7 @@ use crate::config::memory::JournalProjection;
 use super::{
     journal::{
         JournalError,
-        records::{Field, Head, NamedTool, Span, Unescaped, escaped_text},
+        records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
         tools::envelope,
     },
     record::{RecordId, Slot},
@@ -76,6 +76,60 @@ pub(crate) struct Projected {
     pub rungs: RungCounts,
     pub bytes: u64,
     pub assets: assets::Counts,
+}
+
+impl Projected {
+    pub(crate) fn remembers_root(&self, snapshot: &Snapshot, root: &str) -> bool {
+        let mut shown = snapshot
+            .records
+            .iter()
+            .zip(&self.prior)
+            .filter(|(_, prior)| prior.rung.is_some())
+            .map(|(head, _)| head);
+        let Some(first) = shown.next() else {
+            return false;
+        };
+        if first.header.room_message.is_some() {
+            return std::iter::once(first).chain(shown).any(|head| {
+                head.header
+                    .room_message
+                    .as_ref()
+                    .is_some_and(|message| message.message_id == root)
+            });
+        }
+        if first.header.id.0 != std::num::NonZeroU64::MIN {
+            return false;
+        }
+        // Outside Slack rooms only the gateway instruction records that the journal began mid-thread.
+        let Some(span) = first.header.spans.first() else {
+            return false;
+        };
+        match span.field {
+            Field::Instruction { .. } => {}
+            Field::User { .. } => return true,
+            Field::Steer { .. }
+            | Field::Assistant { .. }
+            | Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => return false,
+        }
+        match instruction_text(&snapshot.file, first, span, MemoryNotice::MAX_BYTES) {
+            Ok(text) => !MemoryNotice::records_missing_thread(&text),
+            Err(error) => {
+                tracing::warn!(
+                    event = "gateway_recall_failed",
+                    source = "thread-root",
+                    reason = error.label(),
+                    "gateway.recall.failed"
+                );
+                false
+            }
+        }
+    }
 }
 
 const EARLIER: &str = "[gateway: earlier conversation]";
@@ -253,11 +307,20 @@ fn replayed_text(field: &Field, model: &ModelKey) -> bool {
 }
 
 fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, JournalError> {
+    instruction_text(file, head, span, usize::MAX).map(ModelMessage::system)
+}
+
+fn instruction_text(
+    file: &File,
+    head: &Head,
+    span: &Span,
+    cap: usize,
+) -> Result<String, JournalError> {
     let offset = head
         .body_at
         .checked_add(span.rel_offset)
         .ok_or(JournalError::Corrupt)?;
-    whole(file, offset, span.len).map(ModelMessage::system)
+    escaped_text(file, offset, span.len, cap)
 }
 
 fn whole(file: &File, offset: u64, len: u64) -> Result<String, JournalError> {
