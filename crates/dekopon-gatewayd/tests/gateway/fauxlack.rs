@@ -413,6 +413,96 @@ async fn manifest_files_reach_the_model_and_an_authorized_image_reaches_the_comp
     let _directory = fixture.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_send_grant_explains_why_the_png_was_left_out() {
+    let _audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_with(
+        temporary(),
+        vec![
+            bash_tool_call("denied", "httpprobe asset-send chat-asset:1"),
+            final_answer("I can answer in text."),
+        ],
+        "plain",
+        false,
+        &Timing {
+            fauxlack: Some(chat.clone()),
+            fauxlack_servers: vec!["acme".into()],
+            asset_grant: Some(dekopon_capability::AssetConstraints::default()),
+            ..Timing::default()
+        },
+    )
+    .await;
+    let post = chat
+        .server("acme")
+        .user("ualice")
+        .post_with("dalice", "send chart", &["chart.png"])
+        .await
+        .unwrap();
+    assert!(
+        post.thread()
+            .next_from("udekopon", WAIT)
+            .await
+            .files
+            .is_empty()
+    );
+    let refusal = fixture.tool_result("denied");
+    assert!(
+        refusal.contains("asset.send is not granted") && refusal.contains("reply in text"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("queued"), "{refusal}");
+    let _directory = fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exhausted_send_leaves_the_png_for_the_next_reply() {
+    let _audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fill = (1..=10)
+        .map(|id| format!("httpprobe asset-send chat-asset:{id}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let send = "httpprobe asset-send chat-asset:11";
+    let fixture = boot_fauxlack(
+        &chat,
+        vec![
+            bash_tool_call("fill", &fill),
+            bash_tool_call("full", send),
+            final_answer("The chart will need another reply."),
+            bash_tool_call("retry", send),
+            final_answer("Here is the chart."),
+        ],
+        &["acme"],
+    )
+    .await;
+    let alice = chat.server("acme").user("ualice");
+    let mut files = vec!["notes.txt"; 10];
+    files.push("chart.png");
+    let post = alice
+        .post_with("dalice", "send the files", &files)
+        .await
+        .unwrap();
+    let first = post.thread().next_from("udekopon", WAIT).await;
+    assert_eq!(first.files.len(), 10, "{}", fixture.tool_result("fill"));
+    assert!(first.files.iter().all(|file| file.mime == "text/plain"));
+    let refusal = fixture.tool_result("full");
+    assert!(
+        refusal.contains("sends-exhausted") && refusal.contains("later reply"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("queued"), "{refusal}");
+    let next = alice.post("dalice", "send the chart now").await.unwrap();
+    let answer = next.thread().next_from("udekopon", WAIT).await;
+    assert_eq!(answer.files.len(), 1, "{}", fixture.tool_result("retry"));
+    assert_eq!(answer.files[0].mime, "image/png");
+    assert_eq!(
+        answer.files[0].bytes,
+        post.thread().transcript().messages[0].files[10].bytes
+    );
+    let _directory = fixture.shutdown().await;
+}
+
 fn config_problems(
     errors: &[dekopon_gatewayd::GatewaydError],
 ) -> Vec<&dekopon_gatewayd::ConfigProblem> {

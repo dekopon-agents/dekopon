@@ -153,13 +153,10 @@ fn chat_transport(message: &InboundMessage) -> bool {
 
 pub(super) fn steerable_chat(message: &InboundMessage) -> bool {
     chat_transport(message)
-        && !message.is_slack_group_dm()
         && match message.message_id {
             MessageId::Native(_) => true,
-            MessageId::Github(_)
-            | MessageId::Wake { .. }
-            | MessageId::Job { .. }
-            | MessageId::Follow(..) => false,
+            MessageId::Follow(..) => message.transport_kind == ChatTransportKind::Slack,
+            MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
         }
 }
 
@@ -207,11 +204,14 @@ impl SessionGate {
     }
 }
 
-pub(super) struct Authorized {
-    pub message: InboundMessage,
-    pub principal: Option<PrincipalId>,
-    pub join: Option<String>,
-    pub handle: Option<Handle>,
+pub(super) enum Authorized {
+    Request {
+        message: InboundMessage,
+        principal: Option<PrincipalId>,
+        join: Option<String>,
+        handle: Option<Handle>,
+    },
+    Preview(InboundMessage),
 }
 
 pub(super) struct Ready {
@@ -418,11 +418,7 @@ async fn authorize(
                     return Batch::Sealed(seal_locked(&entries, &inputs.key, &inputs.cancellation));
                 }
                 running.cancellation.rearm_model();
-                let messages = running
-                    .steers
-                    .drain(..)
-                    .map(Queued::into_message)
-                    .collect::<Vec<_>>();
+                let messages = running.steers.drain(..).collect::<Vec<_>>();
                 running.authorizing += messages.len();
                 messages
             }
@@ -436,7 +432,18 @@ async fn authorize(
         count: messages.len(),
     };
     let mut ready = Vec::new();
-    for message in messages {
+    for queued in messages {
+        let message = match queued {
+            Queued::Request(message) => message,
+            Queued::Enrichment(late) => {
+                if joined.contains(late.subject.name()) {
+                    ready.push(Authorized::Preview(late));
+                } else {
+                    late.unheld();
+                }
+                continue;
+            }
+        };
         let existing = table
             .lock()
             .entries
@@ -492,7 +499,7 @@ async fn authorize(
                 handle.is_none().then_some("participant-limit"),
             );
         }
-        ready.push(Authorized {
+        ready.push(Authorized::Request {
             message,
             principal,
             join,

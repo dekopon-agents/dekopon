@@ -15,15 +15,18 @@ async fn finish_run(task: tokio::task::JoinHandle<()>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn both_steering_flavors_consume_the_second_message_before_one_final_reply() {
-    for flavor in [Steering::Abort, Steering::Boundary] {
+    for (flavor, turns) in [
+        (Steering::Abort, vec![answer("final")]),
+        (
+            Steering::Boundary,
+            vec![answer("discarded draft"), answer("final")],
+        ),
+    ] {
         let (capture, _subscriber) = capture_spans();
         let directory = temporary();
         let (broker, mut observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let turns = match flavor {
-            Steering::Abort => vec![answer("final")],
-            Steering::Boundary => vec![answer("discarded draft"), answer("final")],
-        };
+
         let models = InterruptibleModel::new(turns);
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
         let driver = Arc::new(RecordingDriver::default());

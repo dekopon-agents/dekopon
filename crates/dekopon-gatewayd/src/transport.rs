@@ -52,7 +52,7 @@ pub(crate) struct InboundMessage {
     pub text: String,
     pub control_text: Option<String>,
     pub slack_private_follow: bool,
-    pub slack_room_text: Option<String>,
+    pub slack_room_text: Option<SlackRoomText>,
     pub trigger_instructions: Option<String>,
     pub assets: Vec<PendingAsset>,
     pub asset_overflow: bool,
@@ -68,11 +68,33 @@ pub(crate) struct InboundMessage {
     pub folded: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum SlackRoomText {
+    Authored(String),
+    WithPreview(String),
+}
+
+impl SlackRoomText {
+    pub(crate) fn authored(&self) -> &str {
+        match self {
+            Self::Authored(text) | Self::WithPreview(text) => text,
+        }
+    }
+}
+
 impl InboundMessage {
+    pub(crate) fn slack_authored(&self) -> Option<&str> {
+        self.slack_room_text.as_ref().map(SlackRoomText::authored)
+    }
+
     pub(crate) fn is_slack_group_dm(&self) -> bool {
         self.transport_kind == ChatTransportKind::Slack
             && self.conversation.kind
                 == dekopon_broker_protocol::ConversationKind::GroupDirectMessage
+    }
+
+    pub(crate) fn is_slack_room(&self) -> bool {
+        self.is_slack_group_dm() || self.slack_private_follow
     }
 
     pub(crate) fn control_text(&self) -> &str {
@@ -83,6 +105,9 @@ impl InboundMessage {
         let control = bound_inbound(&format!("{}\n{}", self.control_text(), late.control_text()));
         self.text = bound_inbound(&format!("{}\n{}", self.text, late.text));
         self.control_text = Some(control);
+        if let Some(SlackRoomText::Authored(text)) = &mut self.slack_room_text {
+            self.slack_room_text = Some(SlackRoomText::WithPreview(std::mem::take(text)));
+        }
         self.assets.extend(late.assets);
     }
 
@@ -897,8 +922,8 @@ pub enum TransportError {
     Request(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("chat service returned an error: {code}")]
     Service { code: String },
-    #[error("chat service media is {size} bytes, over the limit the gateway will read")]
-    AssetTooLarge { size: u64 },
+    #[error("chat service media is at least {size} bytes, over the {limit} byte download limit")]
+    AssetTooLarge { size: u64, limit: u64 },
     #[error("chat service media was refused: {cause:?}")]
     AssetRefused { cause: MediaRefusal },
     #[error(

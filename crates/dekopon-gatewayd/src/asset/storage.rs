@@ -298,12 +298,17 @@ impl Retention {
             asset.id = id, asset.bytes = bytes, asset.budget = self.budget, reason }, "gateway.asset.retention_miss");
     }
 
+    pub(super) fn size_limit(&self) -> usize {
+        self.budget
+            .min(dekopon_model::asset::MAX_STORED_ATTACHMENT_BYTES)
+    }
+
     pub(super) fn check_size(&self, id: u64, bytes: usize) -> Result<(), BlobError> {
         if self.budget == 0 {
             self.miss(id, bytes, "disabled");
             return Err(BlobError::Disabled);
         }
-        if bytes.max(1) > self.budget || bytes > dekopon_model::asset::MAX_STORED_ATTACHMENT_BYTES {
+        if bytes > self.size_limit() {
             self.miss(id, bytes, "oversized");
             return Err(BlobError::TooLarge);
         }

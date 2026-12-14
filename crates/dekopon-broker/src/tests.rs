@@ -1881,6 +1881,34 @@ fn a_host_redirect_refusal_records_no_provider_exit_code() {
 }
 
 #[test]
+fn asset_storage_exhaustion_and_oversized_inputs_have_distinct_remedies() {
+    let disk = BrokerHostError::AssetOverBudget;
+    assert_eq!(public_host_error(&disk), "over-budget");
+    assert_eq!(
+        provider_failure_detail(&disk),
+        Some(ProviderFailureDetail::new(
+            "asset-storage",
+            "The broker ran out of asset storage or byte budget. Try a smaller output or ask the operator to free space."
+        ))
+    );
+    let limit = dekopon_broker_protocol::MAX_DECODED_INPUT_BYTES as u64;
+    let size = limit + 1;
+    let input = BrokerHostError::AssetInput {
+        source: dekopon_broker_host::asset::AssetAdmissionError::TooLarge { size },
+    };
+    assert_eq!(public_host_error(&input), "invalid-input");
+    assert_eq!(
+        provider_failure_detail(&input),
+        Some(ProviderFailureDetail::new(
+            "asset-input",
+            &format!(
+                "asset input totals {size} decoded bytes, over the {limit} byte invocation limit. Pass fewer files at a time."
+            )
+        ))
+    );
+}
+
+#[test]
 fn terminal_redirect_refusal_keeps_its_safe_label_detail_and_exit_three() {
     let failure = BrokerHostError::HostCallRejected {
         provider: "gh".parse().unwrap(),

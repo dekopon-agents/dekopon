@@ -107,23 +107,23 @@ pub(crate) mod bindings {
     });
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HostCallRejection {
     Http(dekopon_http_host::PolicyViolation),
     MonotonicOverflow,
     RandomTooLarge,
     RandomEntropy,
-    AssetCallRejected,
+    AssetCallRejected(dekopon_provider_sdk::asset::AssetError),
 }
 
 impl HostCallRejection {
-    pub const fn label(self) -> &'static str {
+    pub const fn label(&self) -> &'static str {
         match self {
             Self::Http(violation) => violation.label(),
             Self::MonotonicOverflow => "monotonic-overflow",
             Self::RandomTooLarge => "random-too-large",
             Self::RandomEntropy => "random-entropy",
-            Self::AssetCallRejected => "asset-call-rejected",
+            Self::AssetCallRejected(_) => "asset-call-rejected",
         }
     }
 }
@@ -638,8 +638,10 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
     > {
         use bindings::dekopon::http1_1_0::client as wit;
         let Some(directory) = self.assets.directory()? else {
-            self.assets
-                .reject(bindings::dekopon::asset::asset::ErrorCode::Unconfigured);
+            self.assets.reject(
+                bindings::dekopon::asset::asset::ErrorCode::Unconfigured,
+                "configure assets.rootPath before streaming HTTP",
+            );
             return Ok(Err(wit::HttpError {
                 code: wit::ErrorCode::Internal,
                 message: "unconfigured: configure assets.rootPath before streaming HTTP".to_owned(),
@@ -685,11 +687,15 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
             Ok(response) => response,
             Err(error) => {
                 if self.http.client.asset_over_budget() {
-                    self.assets
-                        .reject(bindings::dekopon::asset::asset::ErrorCode::OverBudget);
+                    self.assets.reject(
+                        bindings::dekopon::asset::asset::ErrorCode::OverBudget,
+                        "broker asset disk capacity exhausted",
+                    );
                 } else if self.http.client.asset_spool_failed() {
-                    self.assets
-                        .reject(bindings::dekopon::asset::asset::ErrorCode::Io);
+                    self.assets.reject(
+                        bindings::dekopon::asset::asset::ErrorCode::Io,
+                        "could not store the streamed HTTP response",
+                    );
                 }
                 return Ok(Err(http::map_error(error)));
             }
@@ -711,7 +717,7 @@ impl bindings::dekopon::http1_1_0::client::Host for StoreState {
         {
             Ok(handle) => handle,
             Err(error) => {
-                self.assets.reject(error.code);
+                self.assets.reject(error.code, &error.message);
                 return Ok(Err(wit::HttpError {
                     code: wit::ErrorCode::Internal,
                     message: error.message,
@@ -1389,8 +1395,8 @@ impl BrokerWasmProvider {
         // A caught, typed disk failure stays terminal even if later guest work times out or is
         // refused; never infer exhaustion from cancellation itself.
         if matches!(
-            store.data().assets.violation(),
-            Some(bindings::dekopon::asset::asset::ErrorCode::OverBudget)
+            store.data().assets.violation().map(|failure| failure.code),
+            Some(dekopon_provider_sdk::asset::AssetErrorCode::OverBudget)
         ) {
             executed = Err(BrokerHostError::AssetOverBudget);
         }
@@ -1556,11 +1562,11 @@ impl BrokerWasmProvider {
                 reason: HostCallRejection::Http(reason),
             });
         }
-        if store.data().assets.violation().is_some() {
+        if let Some(failure) = store.data().assets.violation() {
             return Err(BrokerHostError::HostCallRejected {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
-                reason: HostCallRejection::AssetCallRejected,
+                reason: HostCallRejection::AssetCallRejected(failure.clone()),
             });
         }
         if let Some(reason) = store.data().storage.violation() {
@@ -1979,6 +1985,14 @@ impl BrokerProviderRegistry {
                 source: provider.source.clone(),
                 artifact_bytes: provider.artifact_bytes,
                 artifact_sha256: provider.artifact_sha256.clone(),
+                imports: provider
+                    .pre
+                    .instance_pre()
+                    .component()
+                    .component_type()
+                    .imports(&provider.runtime.engine)
+                    .map(|(name, _)| name.to_owned())
+                    .collect(),
                 manifest: provider.manifest.clone(),
             })
     }

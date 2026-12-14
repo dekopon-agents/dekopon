@@ -954,11 +954,13 @@ async fn a_route_without_limits_allows_thirty_minutes_per_turn() {
 }
 
 #[tokio::test]
-async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
+async fn steering_defaults_to_abort_and_each_mode_survives_route_binding() {
     let directory = temporary();
     for (value, expected) in [
         (None, crate::config::Steering::Abort),
+        (Some("abort"), crate::config::Steering::Abort),
         (Some("boundary"), crate::config::Steering::Boundary),
+        (Some("queue"), crate::config::Steering::Queue),
     ] {
         let mut document = document(directory.path());
         if let Some(value) = value {
@@ -975,7 +977,7 @@ async fn steering_defaults_to_abort_and_boundary_survives_route_binding() {
             expected
         );
     }
-    for value in ["Abort", "queue"] {
+    for value in ["Abort", "unknown"] {
         let mut document = document(directory.path());
         document["routes"][0]["steering"] = json!(value);
         assert!(matches!(
@@ -4636,6 +4638,21 @@ pub(super) async fn stub_with_host_actions(
     responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
     actions: &[&str],
 ) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
+    scripted_broker(directory, responses, actions, None).await
+}
+
+#[derive(Default)]
+struct HeldRun {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+async fn scripted_broker(
+    directory: &Path,
+    responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
+    actions: &[&str],
+    mut hold: Option<Arc<HeldRun>>,
+) -> (ResolvedBroker, mpsc::UnboundedReceiver<RequestEnvelope>) {
     let actions: Vec<String> = actions.iter().map(ToString::to_string).collect();
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind stub broker");
@@ -4654,6 +4671,12 @@ pub(super) async fn stub_with_host_actions(
             else {
                 return;
             };
+            if matches!(request.request, BrokerRequest::Run { .. })
+                && let Some(hold) = hold.take()
+            {
+                hold.reached.notify_one();
+                hold.release.notified().await;
+            }
             let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
                 if actions.iter().any(|action| action == invocation.capability.as_str()));
             let (mut response, descriptors) = if authorization {
@@ -12215,6 +12238,10 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
         .filter(|(role, _)| role == "user")
         .map(|(_, text)| text.clone())
         .collect::<String>();
+    assert!(
+        answered.contains("Slack added a link preview to the opening post (1700000000.000001)")
+    );
+    assert!(!answered.contains("sent while you were working"));
     assert_eq!(
         answered
             .matches("[quoted Slack forward — author: \"UBOT123\"; channel: \"d0123abc\"; time: \"1700000000.000100\"]\nthe original answer")
@@ -14220,6 +14247,15 @@ async fn a_slack_download_sends_the_bot_token_to_no_other_host() {
         .await
         .expect("the file host answers the first request");
     assert_eq!(direct, b"slack bytes");
+    assert!(matches!(
+        fetcher
+            .fetch(&source(format!("{}/f/F0123/shot.png", files.base)), 10)
+            .await,
+        Err(TransportError::AssetTooLarge {
+            size: 11,
+            limit: 10
+        })
+    ));
     let redirected = fetcher
         .fetch(
             &source(format!("{}/f/F0123/redirect.png", files.base)),
@@ -18518,12 +18554,12 @@ async fn a_whatsapp_pdf_fetch_refusal_tells_the_model_its_cause_and_sends_no_fil
         (
             "advertised",
             1,
-            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+            "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "streamed",
             2,
-            "chat-asset:1 is 100.0 MB which is over the 100.0 MB the gateway will read.",
+            "The gateway cannot read chat-asset:1. It is at least 104857601 bytes, over the 104857600 byte limit. Ask for a smaller copy or an extract from the original.",
         ),
         (
             "signature",

@@ -249,11 +249,14 @@ pub enum MediaSendRefusal {
         platform: &'static str,
         accepted: String,
     },
-    #[error("WhatsApp caps {media} at {megabytes} MB. Ask the user for a smaller copy of {asset}.")]
+    #[error(
+        "WhatsApp cannot send {asset} ({size} bytes). The limit for {media} is {limit} bytes. Ask for a smaller copy."
+    )]
     WhatsappSize {
         asset: AttachmentReference,
         media: &'static str,
-        megabytes: usize,
+        size: usize,
+        limit: usize,
     },
 }
 
@@ -263,8 +266,10 @@ pub type AttachmentPreflight = fn(AttachmentReference, &GeneratedImage) -> Resul
 pub enum SendRefusal {
     #[error("this reply already carries its limit of {limit} attachments")]
     Allowance { limit: u8 },
-    #[error("this reply's attachments would exceed {} MiB", bytes / (1024 * 1024))]
-    ByteBudget { bytes: usize },
+    #[error(
+        "this reply would carry {size} decoded bytes, over its {limit} byte attachment limit. Use the original to make a smaller copy for another reply."
+    )]
+    ByteBudget { size: usize, limit: usize },
     #[error("{0}")]
     Storage(BlobError),
     #[error(transparent)]
@@ -337,10 +342,13 @@ impl ReplyAttachments {
         verified?;
         let bytes = match self.limit.holding {
             Holding::OneAtATime => queued.bytes,
-            Holding::AllAtOnce { bytes } => decoded?
-                .checked_add(queued.bytes)
-                .filter(|total| *total <= bytes)
-                .ok_or(SendRefusal::ByteBudget { bytes })?,
+            Holding::AllAtOnce { bytes: limit } => {
+                let size = queued.bytes.saturating_add(decoded?);
+                if size > limit {
+                    return Err(SendRefusal::ByteBudget { size, limit });
+                }
+                size
+            }
         };
         queued.bytes = bytes;
         queued.ids.push(id);
@@ -453,12 +461,13 @@ pub enum ChatAssetRefusal {
     #[error("one invocation may reference at most {MAX_ASSET_DESCRIPTORS} distinct assets")]
     PerInvocationLimit,
     #[error(
-        "the assets exceed the {} MiB per-invocation decoded-byte budget",
-        MAX_INVOCATION_ASSET_BYTES / (1024 * 1024)
+        "the command inputs total {size} decoded bytes, over the {MAX_INVOCATION_ASSET_BYTES} byte limit. Pass fewer files at a time."
     )]
-    ByteBudget,
-    #[error("chat-asset:{asset} exceeds the {} MiB asset cap. Ask the user for a smaller file.", limit / (1024 * 1024))]
-    AssetTooLarge { asset: u64, limit: u64 },
+    ByteBudget { size: usize },
+    #[error(
+        "The gateway cannot read chat-asset:{asset}. It is at least {size} bytes, over the {limit} byte limit. Ask for a smaller copy or an extract from the original."
+    )]
+    AssetTooLarge { asset: u64, size: u64, limit: u64 },
     #[error("the attachment's bytes could not be read")]
     Unavailable,
     #[error("data URLs are refused; use chat-asset:<N> instead")]
@@ -475,7 +484,7 @@ impl ChatAssetRefusal {
             Self::UnknownAsset => "unknown-asset",
             Self::UnsupportedMedia => "unsupported-media",
             Self::PerInvocationLimit => "per-invocation-limit",
-            Self::ByteBudget => "byte-budget",
+            Self::ByteBudget { .. } => "byte-budget",
             Self::AssetTooLarge { .. } => "asset-too-large",
             Self::Unavailable => "unavailable",
             Self::DataUrl => "data-url",
@@ -585,10 +594,11 @@ impl ChatAssetInputs {
     }
 }
 fn input_total(total: usize, bytes: usize) -> Result<usize, ChatAssetRefusal> {
-    total
-        .checked_add(bytes)
-        .filter(|total| *total <= MAX_INVOCATION_ASSET_BYTES)
-        .ok_or(ChatAssetRefusal::ByteBudget)
+    let size = total.saturating_add(bytes);
+    if size > MAX_INVOCATION_ASSET_BYTES {
+        return Err(ChatAssetRefusal::ByteBudget { size });
+    }
+    Ok(size)
 }
 
 pub fn run_arguments(
@@ -845,11 +855,13 @@ mod tests {
         );
         assert_eq!(
             input_total(MAX_INVOCATION_ASSET_BYTES, 1),
-            Err(ChatAssetRefusal::ByteBudget)
+            Err(ChatAssetRefusal::ByteBudget {
+                size: MAX_INVOCATION_ASSET_BYTES + 1
+            })
         );
         assert_eq!(
             input_total(usize::MAX, 1),
-            Err(ChatAssetRefusal::ByteBudget)
+            Err(ChatAssetRefusal::ByteBudget { size: usize::MAX })
         );
     }
 
@@ -990,7 +1002,10 @@ mod tests {
         assert_eq!(queue.admit(1, six()), Ok(1));
         assert_eq!(
             queue.admit(2, six()),
-            Err(SendRefusal::ByteBudget { bytes: 10 })
+            Err(SendRefusal::ByteBudget {
+                size: 12,
+                limit: 10
+            })
         );
         assert_eq!(queue.take().len(), 1);
         assert_eq!(

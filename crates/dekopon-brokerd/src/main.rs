@@ -208,6 +208,9 @@ enum ProviderCommand {
         /// Refuse any resolution change and materialize only the existing lock.
         #[arg(long)]
         locked: bool,
+        /// Accept the exact provider update identified by a previous access refusal.
+        #[arg(long, value_name = "SHA256", conflicts_with = "locked")]
+        accept_access_change: Option<String>,
     },
     /// Show locked references and local verification state without network access.
     List,
@@ -596,9 +599,14 @@ async fn execute_provider(provider: ProviderArgs) -> Result<(), AppError> {
     .await
     .map_err(AppError::Provider)?;
     match provider.command {
-        ProviderCommand::Sync { locked } => {
+        ProviderCommand::Sync {
+            locked,
+            accept_access_change,
+        } => {
             let report = if locked {
                 manager.sync_locked().await
+            } else if let Some(approval) = accept_access_change {
+                manager.sync_accepting(&approval).await
             } else {
                 manager.sync().await
             }
@@ -1238,6 +1246,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_access_approval_is_only_for_resolving_sync() {
+        let approval = format!("sha256:{}", "a".repeat(64));
+        let refusal = dekopon_brokerd::ProviderManagerError::AccessChanged {
+            changes: vec!["example adds host import dekopon:spawn/run@0.1.0".to_owned()],
+            approval: approval.clone(),
+        };
+        let message = dekopon_core::error_chain(&super::AppError::Provider(refusal));
+        let (_, flags) = message.rsplit_once("rerun provider sync with ").unwrap();
+        let mut args = vec!["dekopon-brokerd", "provider", "sync"];
+        args.extend(flags.split_whitespace());
+        let cli = Cli::try_parse_from(&args).unwrap();
+        let Some(Command::Provider(provider)) = cli.command else {
+            panic!("provider command");
+        };
+        assert!(matches!(
+            provider.command,
+            ProviderCommand::Sync { accept_access_change: Some(value), .. } if value == approval
+        ));
+        args.push("--locked");
+        assert_eq!(
+            Cli::try_parse_from(args).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
     fn provider_mode_is_independent_of_daemon_configuration() {
         let cli = Cli::try_parse_from([
             "dekopon-brokerd",
@@ -1261,7 +1295,7 @@ mod tests {
         assert_eq!(provider.output, OutputFormat::Json);
         assert!(matches!(
             provider.command,
-            ProviderCommand::Sync { locked: true }
+            ProviderCommand::Sync { locked: true, .. }
         ));
 
         let list = Cli::try_parse_from([

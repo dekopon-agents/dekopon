@@ -85,6 +85,7 @@ pub(crate) enum Steering {
     #[default]
     Abort,
     Boundary,
+    Queue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
