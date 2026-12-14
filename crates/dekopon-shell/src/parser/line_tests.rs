@@ -86,27 +86,103 @@ fn a_backtick_after_completed_here_documents_is_refused_on_its_own_line() {
     );
 }
 
-const ELEMENT: Refusal = Refusal::ElementAssignment;
+const LIST: Refusal = Refusal::ListToElement;
 
-const ARRAY: Refusal = Refusal::ArrayLiteral;
-
-const FORMS: [(&str, Refusal); 9] = [
-    ("a[0]=x", ELEMENT),
-    ("a[$i]=x", ELEMENT),
-    ("a[0]+=x", ELEMENT),
-    ("a[1<<2]=x", ELEMENT),
-    ("arr=(x)", ARRAY),
-    ("arr+=(x)", ARRAY),
-    ("arr+=()", ARRAY),
-    ("a[0]=()", ELEMENT),
-    ("a[0]+=()", ELEMENT),
+const FORMS: [&str; 7] = [
+    "a[0]=x",
+    "a[$i]=x",
+    "a[0]+=x",
+    "a[1<<2]=x",
+    "arr=(x)",
+    "arr+=(x)",
+    "arr+=()",
 ];
 
+fn assert_array_assignment(script: &str) {
+    assert!(
+        matches!(
+            first_assignment(script).value,
+            crate::ast::Assigned::Element { .. } | crate::ast::Assigned::List(_)
+        ),
+        "{script:?}"
+    );
+}
+
+fn assert_element(script: &str) {
+    assert!(
+        matches!(
+            first_assignment(script).value,
+            crate::ast::Assigned::Element { .. }
+        ),
+        "{script:?}"
+    );
+}
+
+fn assert_lexical(script: &str, refusal: LexError) {
+    assert_eq!(
+        parse(script).expect_err("script is refused"),
+        ParseError::lexical(1, refusal),
+        "{script:?}"
+    );
+}
+
 #[test]
-fn element_and_compound_assignments_are_refused_as_such() {
-    for (form, refusal) in FORMS {
-        assert_refusal_line(&format!("\n{form}; echo done"), 2, refusal);
+fn element_and_compound_assignments_parse_as_such() {
+    for form in FORMS {
+        assert_array_assignment(&format!("\n{form}; echo done"));
     }
+    for form in ["a[0]=()", "a[0]+=()", "a[0]=(x)"] {
+        assert_refusal_line(&format!("\n{form}; echo done"), 2, LIST);
+    }
+}
+
+#[test]
+fn compound_assignments_hold_words_and_keyed_items_to_the_closing_paren() {
+    let assignment = first_assignment("a=(x \"y z\" # comment )\n[2]=$v [k]+=w\n)");
+    let crate::ast::Assigned::List(items) = assignment.value else {
+        panic!("{assignment:?}");
+    };
+    use crate::ast::ListItem::{Keyed, Plain};
+    assert!(
+        matches!(
+            items.as_slice(),
+            [
+                Plain(_),
+                Plain(_),
+                Keyed { append: false, .. },
+                Keyed { append: true, .. }
+            ]
+        ),
+        "{items:?}"
+    );
+    for (script, line, found) in [
+        ("a=(x", 1, None),
+        ("a=(x | y)", 1, Some(TokenKind::Pipe)),
+        ("a=(x\n(y))", 2, Some(TokenKind::LeftParen)),
+        ("a=(x; y)", 1, Some(TokenKind::Semicolon)),
+    ] {
+        assert_refusal_line(
+            script,
+            line,
+            Refusal::UnclosedList {
+                name: "a".to_owned(),
+                found: super::Found(found),
+            },
+        );
+    }
+}
+
+#[test]
+fn array_assignments_before_a_command_are_refused() {
+    for script in [
+        "x=(a) cmd",
+        "a[0]=x cmd",
+        "y=1 a[0]=x cmd",
+        "a+=() cmd >buf",
+    ] {
+        assert_refusal_line(script, 1, Refusal::ArrayBeforeCommand);
+    }
+    assert_array_assignment("a=(x) >buf");
 }
 
 #[test]
@@ -130,7 +206,6 @@ fn a_subscript_is_read_whole_before_any_operator_quote_or_comment() {
         "x>&y",
         "x&>&y",
         "{x}",
-        "<(x)",
         "x #y",
         "\"]\"",
         "'['",
@@ -143,12 +218,16 @@ fn a_subscript_is_read_whole_before_any_operator_quote_or_comment() {
         "$(echo x # ]\n)",
         "$(cat <<E\n]\nE\n)",
     ] {
-        assert_refusal_line(&format!("\na[{subscript}]=x; echo done"), 2, ELEMENT);
+        let script = format!("\na[{subscript}]=x; echo done");
+        let program = parse(&script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
+        assert_eq!(program.statements.len(), 2, "{script:?}");
+        assert_element(&script);
     }
+    assert_refusal_line("\na[<(x)]=x; echo done", 2, Refusal::ProcessSubstitution);
 }
 
 #[test]
-fn element_and_compound_assignments_are_refused_wherever_a_command_may_assign() {
+fn element_and_compound_assignments_parse_wherever_a_command_may_assign() {
     for (before, after, line) in [
         ("f() {\n", "\n}", 2),
         ("x=$(", ")", 1),
@@ -164,8 +243,12 @@ fn element_and_compound_assignments_are_refused_wherever_a_command_may_assign() 
         ("{ ", "; }", 1),
         ("true && ", "", 1),
     ] {
-        for (form, refusal) in FORMS {
-            assert_refusal_line(&format!("{before}{form}{after}"), line, refusal);
+        for form in FORMS {
+            let script = format!("{before}{form}{after}");
+            parse(&script).expect(&script);
+        }
+        for form in ["a[0]=()", "a[0]+=()"] {
+            assert_refusal_line(&format!("{before}{form}{after}"), line, LIST);
         }
     }
 }
@@ -185,24 +268,21 @@ fn first_assignment(script: &str) -> crate::ast::Assignment {
 fn line_continuations_inside_a_name_or_operator_are_joined_first() {
     let append = crate::ast::Assignment {
         name: "out".to_owned(),
-        value: crate::ast::Word {
+        value: crate::ast::Assigned::Word(crate::ast::Word {
             parts: vec![crate::ast::WordPart::Literal("x".to_owned())],
-        },
+        }),
         append: true,
     };
     for script in ["out+\\\n=x", "ou\\\nt+=x"] {
         assert_eq!(first_assignment(script), append, "{script:?}");
     }
-    for (form, refusal) in [
-        ("a[0]\\\n=x", ELEMENT),
-        ("a[0]+\\\n=x", ELEMENT),
-        ("a\\\n[0]=x", ELEMENT),
-        ("a[0]\\\n=()", ELEMENT),
-        ("arr+\\\n=()", ARRAY),
-        ("arr=\\\n(x)", ARRAY),
-    ] {
-        assert_refusal_line(form, 1, refusal);
+    for form in ["a[0]\\\n=x", "a[0]+\\\n=x", "a\\\n[0]=x"] {
+        assert_element(form);
     }
+    for form in ["arr+\\\n=()", "arr=\\\n(x)"] {
+        assert_array_assignment(form);
+    }
+    assert_refusal_line("a[0]\\\n=()", 1, LIST);
 }
 
 fn wrap(shape: &str, innermost: &str, depth: usize) -> String {
@@ -238,23 +318,24 @@ fn a_long_assignment_name_is_read_in_one_pass() {
 }
 
 #[test]
-fn a_subscripts_expansions_are_checked_only_when_it_is_not_assigned() {
-    for script in ["a[$((1<<2))]=x", "a[${i:-1<<2}]=x", "a[\"$((1<<2))\"]+=x"] {
-        assert_refusal_line(script, 1, ELEMENT);
-    }
-    for script in ["a[$((1<<2))] x", "a[\"$((1<<2))\"] x"] {
+fn a_subscripts_expansions_are_checked_whether_or_not_it_is_assigned() {
+    for script in [
+        "a[$((1<<2))]=x",
+        "a[\"$((1<<2))\"]+=x",
+        "a[$((1<<2))] x",
+        "a[\"$((1<<2))\"] x",
+    ] {
         assert_refusal_line(script, 1, Refusal::ArithmeticBitwise);
     }
-    assert_eq!(
-        parse("a[${i:-1<<2}] x").expect_err("an ordinary word's expansion is checked"),
-        ParseError::lexical(
-            1,
+    for script in ["a[${i:-1<<2}]=x", "a[${i:-1<<2}] x"] {
+        assert_lexical(
+            script,
             LexError::OperatorInParameter {
                 operator: Some(TokenKind::Less),
                 character: '<',
-            }
-        )
-    );
+            },
+        );
+    }
 }
 
 #[test]
@@ -264,7 +345,13 @@ fn a_subscripts_nested_expressions_never_open_a_here_document() {
         "a[${i[n << \"$(echo 0 # )\n)\"]}]=x",
         "a[${x:-<<E}]=x",
     ] {
-        assert_refusal_line(script, 1, ELEMENT);
+        assert_lexical(
+            script,
+            LexError::OperatorInParameter {
+                operator: Some(TokenKind::Less),
+                character: '<',
+            },
+        );
     }
     for script in [
         "a[${i:-n << \"$(if true)\"}]=x",
@@ -276,13 +363,20 @@ fn a_subscripts_nested_expressions_never_open_a_here_document() {
 
 #[test]
 fn an_unsupported_modifier_is_read_from_its_first_character() {
-    for script in [
-        "a[${i:\"0\"}]=x",
-        "a[\"${i:\"0\"}\"]=x",
-        "a[${i:}]=x",
-        "a[${i^\"]\"}]=x",
+    for (script, colon, other) in [
+        ("a[${i:\"0\"}]=x", true, '"'),
+        ("a[\"${i:\"0\"}\"]=x", true, '"'),
+        ("a[${i:}]=x", true, '}'),
+        ("a[${i^\"]\"}]=x", false, '^'),
     ] {
-        assert_refusal_line(script, 1, ELEMENT);
+        assert_lexical(
+            script,
+            LexError::UnsupportedParameter {
+                name: "i".to_owned(),
+                colon,
+                other,
+            },
+        );
     }
     assert_refusal_line("a[${i:$(if true)}]=x", 1, MISSING_THEN);
     assert_eq!(
@@ -306,17 +400,23 @@ fn a_subscripts_refused_constructs_end_where_their_own_grammar_ends_them() {
         "a[${x:-`echo }`}]=x",
         "a[${i[`echo ]`]}]=x",
         "a[$(( `echo )` ))]=x",
-        "a[$[ \"]\" ]]=x",
-        "a[${x:-$[}]}]=x",
-        "a[$(( \"${x:-\"}\"}\" ))]=x",
-        "a[$(($'\\''))]=x",
-        "a[<(echo ])]=x",
-        "a[x>(echo ])]=x",
-        "a[<<<(echo ])]=x",
-        "a[<<(:)]=x",
-        "a[><(:)]=x",
     ] {
-        assert_refusal_line(script, 1, ELEMENT);
+        assert_lexical(script, LexError::Backtick);
+    }
+    for script in ["a[$[ \"]\" ]]=x", "a[${x:-$[}]}]=x"] {
+        assert_lexical(script, LexError::BracketArithmetic);
+    }
+    assert_refusal_line(
+        "a[$(( \"${x:-\"}\"}\" ))]=x",
+        1,
+        Refusal::ArithmeticCharacter { character: '"' },
+    );
+    assert_refusal_line("a[$(($'\\''))]=x", 1, Refusal::ExpectedArithmeticVariable);
+    for script in ["a[<(echo ])]=x", "a[x>(echo ])]=x", "a[<<<(echo ])]=x"] {
+        assert_refusal_line(script, 1, Refusal::ProcessSubstitution);
+    }
+    for script in ["a[<<(:)]=x", "a[><(:)]=x"] {
+        assert_element(script);
     }
     assert_refusal_line("a[<(if true)]=x", 1, MISSING_THEN);
     assert_refusal_line("a[<(:)] x", 1, Refusal::ProcessSubstitution);
@@ -333,17 +433,16 @@ fn a_line_continuation_keeps_angle_brackets_paired() {
     for pair in ["<<", "<>", "><", ">>"] {
         let (first, second) = pair.split_at(1);
         for joined in ["\\\n", "\\\n\\\n"] {
-            let script = format!("a[{first}{joined}{second}(if true)]=x");
-            assert_refusal_line(&script, 1, ELEMENT);
+            assert_element(&format!("a[{first}{joined}{second}(if true)]=x"));
         }
-        assert_refusal_line(&format!("a[[{first}\\\n{second}(if true)]]=x"), 1, ELEMENT);
+        assert_element(&format!("a[[{first}\\\n{second}(if true)]]=x"));
         assert_refusal_line(
             &format!("a[{first}\\\n{second}(echo ])]=x"),
             2,
             Refusal::UnexpectedRightParen,
         );
     }
-    assert_refusal_line("a[<\\\n<\\\n<\\\n<(if true)]=x", 1, ELEMENT);
+    assert_element("a[<\\\n<\\\n<\\\n<(if true)]=x");
     for script in [
         "a[<\\\n<\\\n<(if true)]=x",
         "a[<\\\n<<(if true)]=x",
@@ -368,7 +467,7 @@ fn bracket_arithmetic_reads_angle_brackets_as_expression_text() {
         "a[$[ ${x[<(if true)]} ]]=x",
         "a[$[ ${x:-${y:-<(if true)}} ]]=x",
     ] {
-        assert_refusal_line(script, 1, ELEMENT);
+        assert_lexical(script, LexError::BracketArithmetic);
     }
     for script in [
         "a[$[ \"${x:-<(if true)}\" ]]=x",
@@ -411,18 +510,30 @@ fn a_process_substitution_in_a_parameter_is_parsed_as_a_nested_command() {
     ] {
         assert_refusal_line(script, 1, MISSING_THEN);
     }
-    for script in [
-        "a[${x:-<(echo })]}]=x",
-        "a[${x:-<(echo # '\n)}]=x",
-        "a[${x:-<<(if true)}]=x",
-        "a[${x:-&>>(if true)}]=x",
-        "a[${x:->>>>(if true)}]=x",
-        "a[${x:->|(if true)}]=x",
-        "a[${x:-<\\\n<(if true)}]=x",
-        "a[${x:-\"<(if true)\"}]=x",
-    ] {
-        assert_refusal_line(script, 1, ELEMENT);
+    for script in ["a[${x:-<(echo })]}]=x", "a[${x:-<(echo # '\n)}]=x"] {
+        assert_refusal_line(script, 1, Refusal::ProcessSubstitution);
     }
+    let less = Some(TokenKind::Less);
+    let more = Some(TokenKind::Redirect {
+        source: crate::ast::Stream::Stdout,
+        append: false,
+    });
+    for (script, operator, character) in [
+        ("a[${x:-<<(if true)}]=x", less.clone(), '<'),
+        ("a[${x:-&>>(if true)}]=x", Some(TokenKind::Ampersand), '&'),
+        ("a[${x:->>>>(if true)}]=x", more.clone(), '>'),
+        ("a[${x:->|(if true)}]=x", more, '>'),
+        ("a[${x:-<\\\n<(if true)}]=x", less, '<'),
+    ] {
+        assert_lexical(
+            script,
+            LexError::OperatorInParameter {
+                operator,
+                character,
+            },
+        );
+    }
+    assert_element("a[${x:-\"<(if true)\"}]=x");
     for script in ["echo ${x:-<(if true)}", "echo ${x[>(if true)]}"] {
         assert_refusal_line(script, 1, Refusal::ProcessSubstitution);
     }
@@ -484,9 +595,17 @@ fn a_subscript_reads_each_character_a_bounded_number_of_times() {
         format!("a[${{x:-{}}}]=x", "<\\\n".repeat(2_000)),
         format!("a[${{x:-{less}{more}}}]=x"),
     ] {
-        match parse(&script) {
-            Ok(_) => {}
-            Err(error) => assert_eq!(error, ParseError::refused(1, ELEMENT)),
+        if let Err(error) = parse(&script) {
+            assert!(
+                matches!(
+                    error,
+                    ParseError::Lex {
+                        refusal: LexError::OperatorInParameter { .. },
+                        ..
+                    }
+                ),
+                "{error}"
+            );
         }
         assert_one_pass(&script);
     }
@@ -494,12 +613,12 @@ fn a_subscript_reads_each_character_a_bounded_number_of_times() {
 
 #[test]
 fn a_subscripts_nested_expansions_keep_their_own_quotes_newlines_and_substitutions() {
+    assert_lexical("a[${i[0\n+0]}]=x", LexError::MultipleIndexExpressions);
     for script in [
-        "a[${i[0\n+0]}]=x",
         "a[$(( $(echo 0 # )\n) + 1 ))]=x",
         "a[\"$(( $(echo 0 # )\n) + 1 ))\"]+=x",
     ] {
-        assert_refusal_line(script, 1, ELEMENT);
+        assert_refusal_line(script, 1, Refusal::ExpectedArithmeticVariable);
     }
     assert_refusal_line("a[${i[$(if true)]}]=x", 1, MISSING_THEN);
 }
@@ -518,7 +637,7 @@ fn brackets_outside_assignment_position_keep_their_meaning() {
     ] {
         parse(script).unwrap_or_else(|error| panic!("{script:?}: {error}"));
     }
-    assert_refusal_line("case x in\na[) a[0]=x;; esac", 2, ELEMENT);
+    parse("case x in\na[) a[0]=x;; esac").expect("an element assignment in a case body");
     assert_eq!(
         parse("echo a[1<<2]=x").expect_err("an argument's `<<` opens a here-document"),
         ParseError::lexical(

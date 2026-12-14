@@ -1224,7 +1224,7 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
 }
 
 #[tokio::test]
-async fn summaries_refuse_unknown_and_proxy_only_models_and_parts_past_a_rung() {
+async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"journal": {"path": "journal"}, "assets": {"path": "assets"}});
@@ -1244,20 +1244,10 @@ async fn summaries_refuse_unknown_and_proxy_only_models_and_parts_past_a_rung() 
         .as_array_mut()
         .expect("models fixture")
         .push(json!({
-            "name": "proxy-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
+            "name": "direct-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
             "apiKeyEnv": "ANTHROPIC_API_KEY"
         }));
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("proxy-claude");
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("proxy-only model");
-    assert!(reports(
-        &error,
-        |problem| matches!(problem, ConfigProblem::MemoryPolicy {
-        problem: crate::config::memory::PolicyProblem::ProxyOnlyModel(model), ..
-    } if model == "proxy-claude")
-    ));
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("local-qwen");
+    input["routes"][0]["memory"]["summaries"]["model"] = json!("direct-claude");
     assert!(
         load(directory.path(), &input).await.is_ok(),
         "known direct model resolves"
@@ -8476,18 +8466,20 @@ fn listings(count: usize, capabilities: &[&str]) -> Vec<ResponseEnvelope> {
         .collect()
 }
 
+fn principal_listing(principal: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("cli-probe.upper")],
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+        Some(principal.parse().expect("valid principal fixture")),
+    )
+}
+
 fn principal_listings(principals: &[&str]) -> Vec<ResponseEnvelope> {
     principals
         .iter()
-        .map(|principal| {
-            ResponseEnvelope::chat_capabilities(
-                vec![capability("cli-probe.upper")],
-                Vec::new(),
-                BTreeMap::new(),
-                None,
-                Some(principal.parse().expect("valid principal fixture")),
-            )
-        })
+        .map(|principal| principal_listing(principal))
         .collect()
 }
 
@@ -8869,16 +8861,24 @@ async fn two_senders_in_one_conversation_never_see_each_others_history() {
 async fn a_channel_replays_attributed_turns_across_authenticated_participants() {
     const OTHER_SUBJECT: &str = "drn:tel:number::16035550100";
     let directory = temporary();
-    let (broker, mut observed) =
-        stub_broker(directory.path(), principal_listings(&["xavier", "simon"])).await;
-    let models = ModelScript::new([answer("The deploy failed."), answer("It was the database.")]);
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            principal_listing("alice").with_github_login(Some(
+                dekopon_core::github::GithubLogin::new("alice-dev").unwrap(),
+            )),
+            principal_listing("bob"),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("One open PR."), answer("What is your GitHub login?")]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
     let route = persistent_route(model_config(), window());
 
     for inbound in [
-        in_channel(message_from(SUBJECT, "what broke?")),
-        in_channel(message_from(OTHER_SUBJECT, "and which part?")),
+        in_channel(message_from(SUBJECT, "show my PRs")),
+        in_channel(message_from(OTHER_SUBJECT, "and my issues?")),
     ] {
         run_session(
             Arc::clone(&runner),
@@ -8889,8 +8889,8 @@ async fn a_channel_replays_attributed_turns_across_authenticated_participants() 
         .await;
     }
 
-    let first = "[gateway: authenticated participant: xavier]\nwhat broke?";
-    let second = "[gateway: authenticated participant: simon]\nand which part?";
+    let first = "[gateway: authenticated participant: alice, GitHub login: alice-dev]\nshow my PRs";
+    let second = "[gateway: authenticated participant: bob]\nand my issues?";
     assert_eq!(
         models.prompt(0),
         transcript(&[("system", &expected_instructions()), ("user", first)]),
@@ -8902,7 +8902,7 @@ async fn a_channel_replays_attributed_turns_across_authenticated_participants() 
             ("system", &expected_instructions()),
             ("system", FIDELITY_NOTICE),
             ("user", first),
-            ("assistant", "The deploy failed."),
+            ("assistant", "One open PR."),
             ("user", second),
         ]),
         "the next participant receives the attributed replay and is attributed independently"
@@ -11259,6 +11259,70 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
 }
 
 #[tokio::test]
+async fn slack_receipts_share_the_first_read_per_socket_and_keep_retries_per_envelope() {
+    use opentelemetry::{Value as Attribute, trace::TracerProvider as _};
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("slack-ingress-test")))
+        .set_default();
+    let envelope = |ts| events_envelope(ts, direct_message("u9xyz", ts, "hello"));
+    let mut retried = envelope("1700000000.000002");
+    retried["retry_attempt"] = json!(2);
+    retried["retry_reason"] = json!("timeout");
+    let first = spawn_socket_mock(vec![envelope("1700000000.000001"), retried]);
+    let mut fresh = envelope("1700000000.000003");
+    fresh["retry_attempt"] = json!(0);
+    let second = spawn_socket_mock(vec![fresh]);
+    let http = spawn_http_mock(slack_handler(vec![first.url, second.url]));
+    let mut transport = slack(&http.base);
+    transport.connect().await.unwrap();
+    let now = || crate::store::millis(SystemTime::now());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let before = now();
+    drop(next_message(&mut transport).await);
+    let first_read = before..=now();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    drop(next_message(&mut transport).await);
+    transport.reconnect().await.unwrap();
+    let before = now();
+    drop(next_message(&mut transport).await);
+    let next_read = before..=now();
+    provider.shutdown().unwrap();
+
+    let spans = exported.0.lock();
+    let receipts: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "transport.receive")
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    let field = |index: usize, key: &str| {
+        receipts[index]
+            .attributes
+            .iter()
+            .find(|attr| attr.key.as_str() == key)
+            .map(|attr| &attr.value)
+    };
+    let first_ms = |index| match field(index, "slack.connection.first_envelope_unix_ms") {
+        Some(Attribute::I64(ms)) => u64::try_from(*ms).unwrap(),
+        value => panic!("expected a numeric first receipt time, got {value:?}"),
+    };
+    assert!(first_read.contains(&first_ms(0)));
+    assert_eq!(first_ms(1), first_ms(0));
+    assert!(next_read.contains(&first_ms(2)));
+    assert_eq!(field(0, "slack.retry_attempt"), None);
+    assert_eq!(field(0, "slack.retry_reason"), None);
+    assert_eq!(field(1, "slack.retry_attempt"), Some(&Attribute::I64(2)));
+    assert_eq!(
+        field(1, "slack.retry_reason"),
+        Some(&Attribute::from("timeout"))
+    );
+    assert_eq!(field(2, "slack.retry_attempt"), Some(&Attribute::I64(0)));
+    assert_eq!(field(2, "slack.retry_reason"), None);
+}
+
+#[tokio::test]
 async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::prelude::*;
@@ -11319,23 +11383,18 @@ async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lacks_scope() {
-    use dekopon_test_support::Record;
-
     const FIRST: &str = "1700000000.000001";
     const SECOND: &str = "1700000000.000002";
     const LOOKUP: &str = "/api/conversations.info?channel=";
+    let mut addressed = channel_message("u9xyz", SECOND, None, "<@u0botbot> second question");
+    addressed["channel"] = json!("c0789abc");
+    addressed.as_object_mut().unwrap().remove("channel_type");
     let mut unaddressed = channel_message("u9xyz", "1700000000.000003", None, "just chatting");
     unaddressed["channel"] = json!("c0456def");
     unaddressed.as_object_mut().unwrap().remove("channel_type");
     let socket = spawn_socket_mock(vec![
-        events_envelope(
-            "first",
-            app_mention("u9xyz", FIRST, None, "<@u0botbot> first question"),
-        ),
-        events_envelope(
-            "second",
-            app_mention("u9xyz", SECOND, None, "<@u0botbot> second question"),
-        ),
+        events_envelope("first", app_mention("u9xyz", FIRST, None, "first question")),
+        events_envelope("second", addressed),
         events_envelope("unaddressed", unaddressed),
         events_envelope(
             "dm",
@@ -11344,7 +11403,9 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
     ]);
     let handler = slack_handler(vec![socket.url.clone()]);
     let http = spawn_http_mock(move |path, body| {
-        if path.starts_with(LOOKUP) {
+        if path == "/api/conversations.info?channel=c0123abc" {
+            json!({"ok": false, "error": "missing_scope", "needed": "channels:read"})
+        } else if path.starts_with(LOOKUP) {
             json!({"ok": false, "error": "missing_scope"})
         } else {
             handler(path, body)
@@ -11395,21 +11456,60 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
         lookups(),
         [
             "/api/conversations.info?channel=c0123abc",
-            "/api/conversations.info?channel=c0123abc",
+            "/api/conversations.info?channel=c0789abc",
             "/api/conversations.info?channel=c0456def"
         ],
     );
+
+    assert_slack_lookup_drops(&capture, transport.name(), FIRST, SECOND);
+
+    let replies = http
+        .calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["channel"], "d0123abc");
+    assert_eq!(replies[0]["text"], "Direct answer.");
+}
+
+fn assert_slack_lookup_drops(
+    capture: &dekopon_test_support::CaptureLayer,
+    transport: &str,
+    first_ts: &str,
+    second_ts: &str,
+) {
+    use dekopon_test_support::Record;
 
     let unresolved = capture.events_where(
         "dekopon_gatewayd::transport::slack",
         &[("event", "gateway_conversation_unresolved")],
     );
-    assert_eq!(unresolved.len(), 3);
-    assert!(
-        unresolved
-            .iter()
-            .all(|entry| entry.field("cause") == Some("response"))
+    let [first, second, chatter] = unresolved.as_slice() else {
+        panic!("expected one drop per unresolved message: {unresolved:?}");
+    };
+    for (record, channel, ts) in [
+        (first, "c0123abc", first_ts),
+        (second, "c0789abc", second_ts),
+    ] {
+        assert!(matches!(record, Record::Event { level: "WARN", .. }));
+        assert_eq!(record.field("transport"), Some(transport));
+        assert_eq!(record.field("conversation.container"), Some(TEAM));
+        assert_eq!(record.field("conversation.id"), Some(channel));
+        assert_eq!(record.field("message.id"), Some(ts));
+        assert_eq!(record.field("cause"), Some("response"));
+        assert_eq!(record.field("slack.error"), Some("missing_scope"));
+    }
+    assert_eq!(first.field("slack.needed"), Some("channels:read"));
+    assert_eq!(first.field("hint"), None);
+    assert_eq!(second.field("slack.needed"), None);
+    assert_eq!(
+        second.field("hint"),
+        Some("For private channels, check the groups:read bot scope")
     );
+    assert!(matches!(chatter, Record::Event { level: "DEBUG", .. }));
+    assert_eq!(chatter.field("cause"), Some("response"));
     assert_eq!(
         capture
             .records()
@@ -11426,16 +11526,6 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
             .count(),
         3,
     );
-
-    let replies = http
-        .calls()
-        .into_iter()
-        .filter(|(path, _)| path == "/api/chat.postMessage")
-        .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
-        .collect::<Vec<_>>();
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0]["channel"], "d0123abc");
-    assert_eq!(replies[0]["text"], "Direct answer.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -19862,8 +19952,10 @@ async fn a_delivery_notice_survives_full_multibyte_input_and_shared_attribution_
 }
 
 mod agent_spawn;
+mod anthropic;
 #[path = "tests/attribution.rs"]
 mod attribution;
+mod bedrock;
 #[path = "tests/durable_store.rs"]
 mod durable_store;
 mod github_burst;
@@ -21229,6 +21321,45 @@ async fn a_message_steered_into_a_turn_is_not_replayed_by_the_next_mention() {
             ("user", "[gateway: chat history, from U2]\nunaddressed"),
             ("user", "[gateway: authenticated participant: xavier]\nnext"),
         ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_messages_and_platform_history_keep_each_authors_github_login() {
+    use dekopon_core::github::GithubLogin;
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            principal_listing("alice")
+                .with_github_login(Some(GithubLogin::new("alice-dev").unwrap())),
+            principal_listing("bob").with_github_login(Some(GithubLogin::new("bob-dev").unwrap())),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([answer("ok")]);
+    let driver = HistoryDriver::new(Ok(vec![
+        past("t1", "U7", "drn:tel:number::16035550100", "hi"),
+        past("t2", "U1", SUBJECT, "mine"),
+    ]));
+    let mut asking = mention("t3", "my PRs?");
+    asking.conversation.kind = ConversationKind::DirectMessage;
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        persistent_route(model_config(), recall_window(RecallSource::Platform)),
+        asking,
+        driver,
+    )
+    .await;
+    let prompt = models.prompt(0);
+    assert_eq!(
+        prompt[2].1,
+        "[gateway: chat history, from bob, GitHub login: bob-dev]\nhi\n\
+        [gateway: chat history, from alice, GitHub login: alice-dev]\nmine"
+    );
+    assert_eq!(
+        prompt.last().unwrap().1,
+        "[gateway: authenticated participant: alice, GitHub login: alice-dev]\nmy PRs?"
     );
 }
 

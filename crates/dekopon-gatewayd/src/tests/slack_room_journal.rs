@@ -99,7 +99,7 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
     const LINK: &str = "<https://example.slack.com/archives/C0123ABC/p1700000000000100>";
     const MARKER: &str = "[gateway: Slack supplied a link preview]";
     const QUOTE: &str = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]";
-    for steps in [2, 1] {
+    for steps in [3, 2] {
         let directory = temporary();
         let journal = temporary();
         let (broker, _) = stub_broker(
@@ -107,10 +107,19 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             vec![
                 mapped("alice", "cli-probe.upper"),
                 mapped("bob", "cli-probe.reverse"),
+                mapped("alice", "cli-probe.upper"),
             ],
         )
         .await;
-        let models = InterruptibleModel::new([answer("draft"), answer("done"), answer("next")]);
+        let models = InterruptibleModel::at_request(
+            [
+                reasoned_tool_step(),
+                answer("draft"),
+                answer("done"),
+                answer("next"),
+            ],
+            2,
+        );
         let runner = journaled_runner(
             broker.clone(),
             Arc::new(Arc::clone(&models)),
@@ -135,7 +144,7 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         models.release();
         task.await.unwrap();
         assert!(runner.gate.enrich(Box::new(late)).is_err());
-        let sent = steps == 2;
+        let sent = steps == 3;
         assert_eq!(models.requests(), steps as usize);
         assert_eq!(
             joined(&models.prompt(models.requests() - 1)).contains(QUOTE),
@@ -154,13 +163,18 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
         assert!(post.contains(LINK));
         assert_eq!(post.contains(MARKER), sent, "{post}");
         assert!(!body.to_string().contains("PRIVATE-TITLE"));
+        assert_eq!(body.to_string().contains("private-reasoning-0"), !sent);
         drop(runner);
-        let restarted = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let restarted = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
         run_session(
             restarted,
-            route,
+            route.clone(),
             said("u2", "1700000000.000002", ROOT, "How did you know?"),
-            driver,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
         let replay = joined(&models.prompt(steps as usize));
@@ -171,6 +185,16 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
             "{replay}"
         );
         assert!(!replay.contains("PRIVATE-TITLE") && !replay.contains("quoted Slack forward"));
+        let server = LoopbackServer::once(&router_answer());
+        run_session(
+            journaled_runner(broker, automatic_router(&server), journal.path()),
+            route,
+            said("u1", "1700000000.000003", ROOT, "Continue"),
+            driver,
+        )
+        .await;
+        let requests = wire_requests(server);
+        assert_eq!(reasoning_steps(&requests[0]), usize::from(!sent));
     }
 }
 
@@ -182,13 +206,16 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
 async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     let directory = temporary();
     let journal = temporary();
+    let alice = mapped("alice", "cli-probe.upper").with_github_login(Some(
+        dekopon_core::github::GithubLogin::new("alice-dev").unwrap(),
+    ));
     let (broker, mut observed) = stub_broker(
         directory.path(),
         vec![
-            mapped("alice", "cli-probe.upper"),
+            alice.clone(),
             mapped("bob", "cli-probe.reverse"),
             ResponseEnvelope::session_refused(&SessionRefusal::UnmappedSubject),
-            mapped("alice", "cli-probe.upper"),
+            alice,
             mapped("carol", "cli-probe.count"),
         ],
     )
@@ -312,7 +339,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        prompt.contains("[gateway: authenticated participant: alice]\nfirst room message"),
+        prompt.contains("[gateway: authenticated participant: alice, GitHub login: alice-dev]\nfirst room message"),
         "{prompt}"
     );
     assert!(
@@ -403,7 +430,9 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
         restarted.journal.as_ref().unwrap(),
         stem,
         Admission {
-            audience: Audience::SlackRoom,
+            audience: Audience::SlackRoom(crate::memory::record::GrantDigest::of(&granted(&[
+                "cli-probe.count",
+            ]))),
             horizon_ms: 0,
             sealed_at_ms: None,
         },
@@ -1812,16 +1841,10 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     }
 }
 
+const ROUTER_MODEL: &str = "anthropic/test";
+
 fn router_answer() -> Vec<u8> {
-    let body = concat!(
-        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
-        "data: [DONE]\n\n"
-    );
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
+    router_response(json!({"content":"done"}), "stop")
 }
 
 fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
@@ -1833,7 +1856,7 @@ fn automatic_router(server: &LoopbackServer) -> Arc<dyn ModelFactory> {
         },
     };
     let client = OpenRouterClient::new(
-        "anthropic/test",
+        ROUTER_MODEL,
         "synthetic-key".into(),
         Duration::from_secs(5),
         Settings {
@@ -2136,9 +2159,13 @@ async fn a_group_dm_turn_reports_its_notice_kinds_in_fact_order() {
 }
 
 fn router_step(delta: serde_json::Value) -> Vec<u8> {
+    router_response(delta, "tool_calls")
+}
+
+fn router_response(delta: serde_json::Value, finish_reason: &str) -> Vec<u8> {
     let body = format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]})
+        json!({"model": ROUTER_MODEL, "choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]})
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2153,39 +2180,103 @@ fn router_call(id: &str, name: &str, command: &str) -> serde_json::Value {
     }})
 }
 
+fn reasoned_tool_step() -> AssistantTurn {
+    let server = LoopbackServer::once(&router_step(json!({
+        "tool_calls": [router_call("call-0", "bash", "printf ran")],
+        "reasoning_details": [{"index":0,"type":"reasoning.encrypted","id":"r0",
+            "format":"opaque","data":"private-reasoning-0"}]
+    })));
+    let model = automatic_router(&server)
+        .build_bound(
+            &Arc::new(model_config()),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+        )
+        .unwrap();
+    let turn = tokio::task::block_in_place(|| {
+        model
+            .complete(&[], &[], &CompletionOptions::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap()
+    });
+    server.join();
+    turn
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_turn_keeps_each_tool_batch_across_restart() {
-    let requests = shared_tool_batches(false).await;
-    assert_each_turn_starts_with_the_last(&requests[4..]);
+    for room in [SharedTurn::GroupDm, SharedTurn::PrivateThread] {
+        let requests = shared_tool_batches(room).await;
+        assert_each_turn_starts_with_the_last(&requests[4..6]);
+        assert_eq!(reasoning_steps(&requests[7]), 4);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_removed() {
-    let requests = shared_tool_batches(true).await;
-    // The third batch is the first with private content. Earlier messages must still match.
+    let requests = shared_tool_batches(SharedTurn::Draft).await;
     let first_changed = requests[4]
         .messages
         .iter()
         .zip(&requests[5].messages)
         .position(|(live, replay)| live.get() != replay.get());
     assert_eq!(first_changed, Some(requests[2].messages.len()));
-    for private in ["unsent-draft", "private-reasoning"] {
+    assert_eq!(reasoning_steps(&requests[5]), 3);
+    assert!(
+        requests[4]
+            .messages
+            .iter()
+            .any(|m| m.get().contains("unsent-draft"))
+    );
+    for request in &requests[5..] {
         assert!(
-            requests[4]
+            !request
                 .messages
                 .iter()
-                .any(|m| m.get().contains(private))
-        );
-        assert!(
-            !requests[5]
-                .messages
-                .iter()
-                .any(|m| m.get().contains(private))
+                .any(|m| m.get().contains("unsent-draft"))
         );
     }
 }
 
-async fn shared_tool_batches(private: bool) -> Vec<WireRequest> {
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_slack_forward_omits_reasoning_for_the_whole_turn() {
+    let authored = shared_tool_batches(SharedTurn::GroupDm).await;
+    assert_eq!(reasoning_steps(&authored[5]), 4);
+    let requests = shared_tool_batches(SharedTurn::Forward).await;
+    assert!(
+        requests[4]
+            .messages
+            .iter()
+            .any(|m| m.get().contains("PRIVATE-TITLE"))
+    );
+    for request in &requests[5..] {
+        assert_eq!(reasoning_steps(request), 0);
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.get().contains("PRIVATE-TITLE"))
+        );
+    }
+}
+
+fn reasoning_steps(request: &WireRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .filter(|m| m.get().contains("private-reasoning-"))
+        .count()
+}
+
+enum SharedTurn {
+    GroupDm,
+    PrivateThread,
+    Draft,
+    Forward,
+}
+
+async fn shared_tool_batches(turn: SharedTurn) -> Vec<WireRequest> {
     let directory = temporary();
     let journal = temporary();
     let batches = [7, 9, 1, 1];
@@ -2198,27 +2289,60 @@ async fn shared_tool_batches(private: bool) -> Vec<WireRequest> {
                 call
             })
             .collect::<Vec<_>>();
-        let mut delta = json!({"tool_calls": calls});
-        if private && step == 2 {
+        let mut delta = json!({
+            "tool_calls": calls,
+            "reasoning_details": [{"index":0,"type":"reasoning.encrypted","id":format!("r{step}"),
+                "format":"opaque","data":format!("private-reasoning-{step}")}]
+        });
+        if matches!(turn, SharedTurn::Draft) && step == 2 {
             delta["content"] = json!("unsent-draft");
-            delta["reasoning_details"] = json!([{"index":0,"type":"reasoning.encrypted","id":"r0","format":"opaque","data":"private-reasoning"}]);
         }
         router_step(delta)
     });
-    let server = LoopbackServer::sequence(steps.chain([router_answer(), router_answer()]));
+    let server = LoopbackServer::sequence(steps.chain(std::iter::repeat_n(router_answer(), 4)));
     let (broker, _) = stub_broker(
         directory.path(),
-        (0..2).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.reverse"),
+            mapped("carol", "cli-probe.upper"),
+        ],
     )
     .await;
     let mut route = level_route(MemoryLevel::Thread);
     route.limits.max_steps = 6;
     route.limits.max_capability_calls = 40;
     let root = "1700000000.000001";
-    for (id, text) in [(root, "Review"), ("1700000000.000002", "Follow up")] {
-        let mut inbound = room_message("u1", id, root, text);
+    let mut first = room_message("u1", root, root, "Review");
+    if matches!(turn, SharedTurn::Forward) {
+        first.absorb(said(
+            "u1",
+            root,
+            root,
+            "[quoted Slack forward]\nPRIVATE-TITLE",
+        ));
+    }
+    if matches!(turn, SharedTurn::PrivateThread) {
+        route.follow = true;
+        route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    }
+    let mut messages = [
+        first,
+        room_message("u1", "1700000000.000002", root, "Follow up"),
+        room_message("u2", "1700000000.000003", root, "Different grant"),
+        room_message("u3", "1700000000.000004", root, "Same grant"),
+    ];
+    for inbound in &mut messages {
+        if matches!(turn, SharedTurn::PrivateThread) {
+            inbound.conversation.kind = ConversationKind::Thread;
+            inbound.slack_private_follow = true;
+        }
         inbound.assets.clear();
         inbound.addressed = Some(true);
+    }
+    let stem = room_stem(&route, &messages[0], Some(root));
+    for inbound in messages {
         run_session(
             journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
             route.clone(),
@@ -2228,32 +2352,49 @@ async fn shared_tool_batches(private: bool) -> Vec<WireRequest> {
         .await;
     }
     let requests = wire_requests(server);
-    assert_eq!(requests.len(), 6);
-    let message = room_message("u1", root, root, "Review");
-    let stem = room_stem(&route, &message, Some(root));
+    assert_eq!(requests.len(), 8);
+    assert_eq!(reasoning_steps(&requests[4]), batches.len());
     let rows = journal_records(&journal.path().join(stem).with_extension("jsonl"));
-    assert_eq!(rows.len(), 2);
-    let stored = &rows[0].1;
-    let counts = stored
+    assert_eq!(rows.len(), 4);
+    let counts = rows[0]
+        .1
         .as_array()
         .unwrap()
-        .split(|item| item == "step")
-        .map(|step| {
-            step.iter()
-                .filter(|item| item.get("exchange").is_some())
-                .count()
-        })
+        .split(|item| item.get("exchange").is_none())
+        .filter(|step| !step.is_empty())
+        .map(<[_]>::len)
         .collect::<Vec<_>>();
     assert_eq!(counts, batches);
-    assert!(!stored.to_string().contains("private-reasoning"));
-    assert!(!stored.to_string().contains("unsent-draft"));
-    let replayed = requests[5]
-        .messages
-        .iter()
-        .map(|message| serde_json::from_str::<Value>(message.get()).unwrap())
-        .filter_map(|message| message["tool_calls"].as_array().map(Vec::len))
-        .collect::<Vec<_>>();
-    assert_eq!(replayed, batches);
+    let stored = rows[0].1.to_string();
+    assert!(!stored.contains("unsent-draft"));
+    assert!(!stored.contains("PRIVATE-TITLE"));
+    match turn {
+        SharedTurn::Forward => assert!(!stored.contains("private-reasoning-")),
+        SharedTurn::Draft => assert!(!stored.contains("private-reasoning-2")),
+        SharedTurn::GroupDm | SharedTurn::PrivateThread => {
+            assert!(stored.contains("private-reasoning-0"))
+        }
+    }
+    assert_eq!(reasoning_steps(&requests[6]), 0);
+    for request in &requests[5..] {
+        let replayed = request
+            .messages
+            .iter()
+            .map(|message| serde_json::from_str::<Value>(message.get()).unwrap())
+            .filter_map(|message| message["tool_calls"].as_array().map(Vec::len))
+            .collect::<Vec<_>>();
+        assert_eq!(replayed, batches);
+        assert!(request.messages.iter().any(|m| m.get().contains("Review")));
+        assert!(request.messages.iter().any(|m| m.get().contains("done")));
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|m| m.get().contains("[exit code: 0]"))
+                .count(),
+            batches.iter().sum::<usize>()
+        );
+    }
     requests
 }
 

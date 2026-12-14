@@ -191,7 +191,7 @@ impl SessionGate {
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.running()
                     {
-                        running.queue_request(queued.message);
+                        running.queue_request(queued.message, queued.admitted_at);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }
@@ -213,7 +213,7 @@ impl SessionGate {
 pub(super) enum Authorized {
     Request {
         message: InboundMessage,
-        principal: Option<PrincipalId>,
+        participant: Option<SessionParticipant>,
         join: Option<String>,
         handle: Option<Handle>,
     },
@@ -440,7 +440,7 @@ async fn authorize(
     let mut ready = Vec::new();
     for queued in messages {
         let message = match queued {
-            Queued::Request(message) => message,
+            Queued::Request(message, _) => message,
             Queued::Enrichment(late) => {
                 if joined.contains(late.subject.name()) {
                     ready.push(Authorized::Preview(late));
@@ -460,7 +460,7 @@ async fn authorize(
             Some(existing) => existing,
             None => {
                 let leg = match open(inputs, &message).await {
-                    Ok(leg) if !leg.granted().is_empty() && leg.principal().is_some() => leg,
+                    Ok(leg) if !leg.granted().is_empty() && leg.participant().is_some() => leg,
                     Ok(_) => {
                         participant_admission(&message, "unauthorized", Some("empty-grant"));
                         continue;
@@ -492,7 +492,7 @@ async fn authorize(
         if inputs.cancellation.is_cancelled() {
             return Batch::Sealed(Seal::Stopped);
         }
-        let principal = leg.principal().cloned();
+        let participant = leg.participant().cloned();
         let join = if joined.insert(message.subject.name().clone()) {
             Some(join_line(&leg))
         } else {
@@ -507,7 +507,7 @@ async fn authorize(
         }
         ready.push(Authorized::Request {
             message,
-            principal,
+            participant,
             join,
             handle,
         });
@@ -607,8 +607,7 @@ fn refusal_reason(error: &SessionError) -> &'static str {
         | SessionError::TransportId(_)
         | SessionError::Model(_)
         | SessionError::ModelCredential(_)
-        | SessionError::Prompt(_)
-        | SessionError::ProxyOnlyModel { .. } => error.category(),
+        | SessionError::Prompt(_) => error.category(),
     }
 }
 

@@ -1,0 +1,42 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: /home/you/.local/run/dekopon/broker.sock
+secretMapPath: secret-map.yaml
+policiesPath: policies.cedar
+strict: true
+providers:
+  - ../providers/http-probe-provider.wasm
+
+identities:
+  - uid: 501
+    principal: dekopon-gatewayd
+    actor: { type: service, principal: dekopon-gatewayd }
+    attestor:
+      namespaces: ["drn:slack:user:t0123abcd:*"]
+principals:
+  alice:
+    subjects: [drn:slack:user:t0123abcd:u0123abcd]
+
+capabilities:
+  http-probe:
+    defaultSecretUse: { drn: "drn:secret:slack/team", sink: httpBearer }
+    capabilities:
+      http-probe.fetch:
+        constraints:
+          timeoutMs: 10000
+          http:
+            allowedHosts: [slack.com]
+            allowedMethods: [GET]
+            maxRequests: 1
+            maxRequestBytes: 16384
+            maxResponseBytes: 2097152
+            requestTemplates:
+              - method: GET
+                path: /api/conversations.replies
+                query:
+                  pinned: { channel: conversation.id, ts: conversation.thread }
+                  allowed: [limit, cursor]
+
+agents:
+  archivist:
+    secrets:
+      "drn:secret:slack/team": "drn:secret:slack/archive"
