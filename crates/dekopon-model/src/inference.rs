@@ -110,6 +110,25 @@ const RETRY_BUDGET: Duration = Duration::from_secs(80);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(300);
 
 impl InferenceError {
+    pub fn allows_failover(&self) -> bool {
+        match self {
+            Self::DeadlineExceeded => true,
+            Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
+                if context.status == Some(402) =>
+            {
+                self.kind() != InferenceErrorKind::Declined
+            }
+            Self::Provider(_) | Self::RateLimited(_) | Self::Transport(_) | Self::Protocol(_) => {
+                retry_delay(self, StreamEnd::Read(None)).is_some()
+            }
+            Self::InvalidRequest(_)
+            | Self::Attachment(_)
+            | Self::Authentication(_)
+            | Self::Cancelled
+            | Self::OverBudget(_) => false,
+        }
+    }
+
     pub fn long_retry_after(&self) -> Option<Duration> {
         retry_delay(self, StreamEnd::Read(None)).filter(|delay| *delay > MAX_RETRY_WAIT)
     }

@@ -1,0 +1,172 @@
+use super::{ModelConfig, SessionError, SharedModel};
+use crate::config::FailoverSticky;
+use dekopon_model::{
+    TurnEvent,
+    error::{InferenceError, RequestError},
+    model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage, ModelTool},
+};
+use parking_lot::Mutex;
+use std::{collections::HashMap, ops::ControlFlow, sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+#[derive(Debug)]
+pub(crate) struct Failover {
+    pub(crate) steps: Vec<Arc<ModelConfig>>,
+    sticky: Option<FailoverSticky>,
+    capacity: usize,
+    conversations: Mutex<HashMap<String, Choice>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Choice {
+    step: usize,
+    touched: Instant,
+}
+
+impl Failover {
+    pub(crate) fn new(
+        steps: Vec<Arc<ModelConfig>>,
+        sticky: Option<FailoverSticky>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            steps,
+            sticky,
+            capacity,
+            conversations: Mutex::default(),
+        }
+    }
+
+    pub(super) fn start(&self, key: &str, window: Option<Duration>) -> usize {
+        let timeout = match self.sticky {
+            Some(FailoverSticky::Conversation) => window,
+            Some(FailoverSticky::Idle(timeout)) => Some(timeout),
+            None => return 0,
+        };
+        let mut choices = self.conversations.lock();
+        let Some(choice) = choices.get_mut(key) else {
+            return 0;
+        };
+        let now = Instant::now();
+        if timeout.is_some_and(|limit| now.duration_since(choice.touched) >= limit) {
+            choices.remove(key);
+            return 0;
+        }
+        choice.touched = now;
+        choice.step
+    }
+
+    pub(super) fn remember(&self, key: String, step: usize) {
+        let mut choices = self.conversations.lock();
+        if choices.len() >= self.capacity
+            && !choices.contains_key(&key)
+            && let Some(oldest) = choices
+                .iter()
+                .min_by_key(|(_, choice)| choice.touched)
+                .map(|(key, _)| key.clone())
+        {
+            choices.remove(&oldest);
+        }
+        choices.insert(
+            key,
+            Choice {
+                step,
+                touched: Instant::now(),
+            },
+        );
+    }
+
+    pub(super) fn notice(&self, step: usize) -> Option<String> {
+        let from = self.steps.get(step.checked_sub(1)?)?;
+        let to = self.steps.get(step)?;
+        Some(format!(
+            "[gateway: {}]",
+            crate::progress::switch(to.vendor_model(), from.vendor_model())
+        ))
+    }
+}
+
+type Bind<'a> = dyn Fn(&Arc<ModelConfig>) -> Result<SharedModel, SessionError> + Sync + 'a;
+
+pub(super) struct Model<'a> {
+    pub chain: &'a Failover,
+    pub current: Mutex<Active>,
+    pub bind: &'a Bind<'a>,
+    pub cancel: &'a tokio::sync::watch::Receiver<bool>,
+    pub progress: &'a crate::progress::ProgressAdapter,
+}
+
+#[derive(Clone)]
+pub(super) struct Active {
+    pub step: usize,
+    pub client: SharedModel,
+}
+
+impl ChatModel for Model<'_> {
+    fn model_key(&self) -> ModelKey {
+        self.current.lock().client.model_key()
+    }
+
+    fn complete(
+        &self,
+        messages: &[ModelMessage],
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        let mut active = self.current.lock().clone();
+        loop {
+            let mut emitted = false;
+            let result = active
+                .client
+                .complete(messages, tools, options, &mut |event| {
+                    if let TurnEvent::TextDelta(_) = &event {
+                        emitted = true;
+                    }
+                    on_event(event)
+                });
+            let error = match result {
+                Err(error) if !emitted && error.allows_failover() => error,
+                other => return other,
+            };
+            let step = active.step + 1;
+            let Some(next) = self.chain.steps.get(step) else {
+                return Err(error);
+            };
+            let from = active.client.model_key();
+            tracing::warn!(
+                model.from = from.upstream(),
+                model.to = next.vendor_model(),
+                error.type = error.kind().as_str(),
+                %error,
+                "gateway.model.failover"
+            );
+            if *self.cancel.borrow() || on_event(TurnEvent::RetryAnswered).is_break() {
+                return Err(InferenceError::Cancelled);
+            }
+            let client = (self.bind)(next).map_err(|error| match error {
+                SessionError::Model(source) => source,
+                SessionError::BrokerClient(_)
+                | SessionError::BrokerLeg(_)
+                | SessionError::TransportId(_)
+                | SessionError::ModelCredential(_)
+                | SessionError::Prompt(_)
+                | SessionError::ProxyOnlyModel { .. } => {
+                    tracing::error!(
+                        error = %dekopon_core::error_chain(&error),
+                        category = error.category(),
+                        "gateway.model.bind.failed"
+                    );
+                    RequestError::Unavailable {
+                        model: next.name().to_owned(),
+                    }
+                    .into()
+                }
+            })?;
+            self.progress
+                .switched(from.upstream(), client.model_key().upstream());
+            active = Active { step, client };
+            *self.current.lock() = active.clone();
+        }
+    }
+}

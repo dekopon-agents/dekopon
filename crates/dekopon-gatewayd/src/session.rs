@@ -78,6 +78,8 @@ use crate::{
     wake::{Anchor, SessionWakes},
 };
 
+mod failover;
+pub(crate) use failover::Failover;
 mod participants;
 mod slack_history;
 pub(crate) mod thread_assets;
@@ -2393,6 +2395,7 @@ impl From<MessageOutcome> for Ended {
 }
 
 struct Turn {
+    step: usize,
     outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
     captured: Option<dekopon_agent::prompt::CapturedTurn>,
     request: Option<String>,
@@ -2409,6 +2412,7 @@ impl Turn {
         request: String,
     ) -> Self {
         Self {
+            step: 0,
             outcome,
             captured: None,
             request: Some(request),
@@ -3182,7 +3186,12 @@ async fn session_turn(
 
     let memory_surface = leg.chat_memory_surface().cloned();
     let chat_claim = chat_claim(route, message).ok();
-    let model_config = Arc::clone(&route.model);
+    let memory_stem = journal_key.journal_stem();
+    let chain = route.failover.clone();
+    let start = chain.as_ref().map_or(0, |chain| {
+        chain.start(&memory_stem, window.map(|window| window.idle_timeout))
+    });
+    let model_config = Arc::clone(route.models().get(start).unwrap_or(&route.model));
     let models = Arc::clone(&runner.models);
     let limits = route.limits;
     let assets_note = match &message.reply {
@@ -3205,7 +3214,11 @@ async fn session_turn(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let images_supported = route.model.accepts_images();
+    let images_supported = route
+        .models()
+        .iter()
+        .skip(start)
+        .all(|model| model.accepts_images());
     *publication = room
         .is_none()
         .then(|| runner.assets.publication(&asset_access))
@@ -3277,10 +3290,16 @@ async fn session_turn(
     let text = participants::with_handle(text, asker_handle);
     let text = participants::with_join(text, asker_join.as_deref());
     let text = format!("{text}\n\n{time_reference}");
-    let pause = recalled_journal
+    let mut pause = recalled_journal
         .as_ref()
         .filter(|_| message.message_id.native_id().is_some())
         .and_then(|snapshot| thread_pause_note(now, snapshot));
+    if let Some(notice) = chain.as_ref().and_then(|chain| chain.notice(start)) {
+        pause = Some(match pause {
+            Some(pause) => format!("{pause}\n{notice}"),
+            None => notice,
+        });
+    }
     let as_sent = registered.inventory.is_empty()
         && match window.map(|window| window.recall) {
             Some(RecallSource::Journal) => room_message
@@ -3628,7 +3647,6 @@ async fn session_turn(
         .as_ref()
         .filter(|_| window.is_some())
         .cloned();
-    let memory_stem = journal_key.journal_stem();
     let memory_seal = sealed.map(|seal| seal.at);
     let journal_age = runner
         .journal
@@ -3647,6 +3665,7 @@ async fn session_turn(
     let model_runtime = tokio::runtime::Handle::current();
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
+    let adapter = Arc::clone(&sink);
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
     let runner_asset_counts = runner
         .summaries
@@ -3664,8 +3683,13 @@ async fn session_turn(
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
-            let model = match models.client_bound(&model_config, model_runtime, model_cancel) {
-                Ok(model) => ChatProviderGovernor::wrap(model, &metering, &agent_id, &model_config),
+            let bind = |config: &Arc<ModelConfig>| {
+                models
+                    .client_bound(config, model_runtime.clone(), model_cancel.clone())
+                    .map(|model| ChatProviderGovernor::wrap(model, &metering, &agent_id, config))
+            };
+            let model = match bind(&model_config) {
+                Ok(model) => model,
                 Err(error) => return Turn::unstarted(Err(error), recorded.unwrap_or(text)),
             };
             let model_key = model.model_key();
@@ -3932,7 +3956,21 @@ async fn session_turn(
             if let Some(wakes) = wakes.as_ref() {
                 inputs = inputs.with_authorized_wakes(wakes);
             }
-            let (outcome, captured) = run_prompt_session(model.as_ref(), &runtime, inputs, &prior);
+            let failover = chain.as_ref().map(|chain| failover::Model {
+                chain,
+                current: Mutex::new(failover::Active {
+                    step: start,
+                    client: Arc::clone(&model),
+                }),
+                bind: &bind,
+                cancel: &model_cancel,
+                progress: &adapter,
+            });
+            let client = failover
+                .as_ref()
+                .map_or(model.as_ref(), |model| model as &dyn ChatModel);
+            let (outcome, captured) = run_prompt_session(client, &runtime, inputs, &prior);
+            let step = failover.map_or(0, |model| model.current.into_inner().step);
             let outcome = outcome.map_err(SessionError::from);
             let images = if outcome.is_ok() {
                 session_attachments.take()
@@ -3940,6 +3978,7 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
+                step,
                 outcome,
                 captured,
                 request: None,
@@ -3964,6 +4003,7 @@ async fn session_turn(
         release_thread_ownership(runner, message).await;
     }
     let Turn {
+        step,
         outcome,
         captured,
         request,
@@ -4052,6 +4092,13 @@ async fn session_turn(
         progress.seal();
         None
     };
+    if !cancelled
+        && outcome.is_ok()
+        && step != 0
+        && let Some(chain) = &route.failover
+    {
+        chain.remember(journal_key.journal_stem(), step);
+    }
     let kept_stop = window.is_some()
         && !shared_room
         && match stopped_by {

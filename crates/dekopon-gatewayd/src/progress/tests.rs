@@ -2753,6 +2753,23 @@ async fn local_image_answers_fall_back_once_while_text_finalizes_in_place() {
 }
 
 #[test]
+fn a_switch_names_the_answering_model_and_children_and_keeps_the_attempted_models_in_progress() {
+    let (adapter, mut events, _) = note_adapter();
+    adapter.child_answered("child");
+    adapter.switched("model-a", "model-b");
+    adapter.child_answered("model-b");
+    adapter.emit(finished());
+    assert_eq!(
+        adapter.take_footer().unwrap().line(),
+        "model-b (switched from model-a) + child · 1 step · 1 s"
+    );
+    let ProgressEvent::Finished { models, .. } = events.try_recv().unwrap().event else {
+        panic!("expected the completed turn")
+    };
+    assert_eq!(models, ["model-a", "model-b", "child"]);
+}
+
+#[test]
 fn a_finished_footer_survives_a_full_progress_queue() {
     let (adapter, _events, counters) = note_adapter();
     for _ in 0..EVENT_QUEUE {

@@ -100,6 +100,8 @@ impl InferenceError {
 
 #[derive(Debug, Error)]
 pub enum RequestError {
+    #[error("could not prepare model {model:?}")]
+    Unavailable { model: String },
     #[error("invalid model CA bundle")]
     InvalidCaBundle,
     #[error("generation override requires http://127.0.0.1 or http://[::1]")]
