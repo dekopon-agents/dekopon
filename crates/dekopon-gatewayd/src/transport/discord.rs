@@ -8,13 +8,9 @@ use async_trait::async_trait;
 use dekopon_agent::{CancelVia, CommandWord, ToolOutcome};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
-use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
+use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use tokio::{
-    net::TcpStream,
-    sync::Mutex,
-    time::{Instant, timeout},
-};
+use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
@@ -39,6 +35,8 @@ const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
 const CHANNEL_SHAPE_CAPACITY: usize = 512;
 const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const CHANNEL_LOOKUP_BUDGET: Duration = Duration::from_secs(6);
+const MAX_WAITING_MESSAGES: usize = 32;
 const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
 const MAX_MESSAGE_CHARS: usize = 2_000;
@@ -46,7 +44,7 @@ const IDENTIFY_INTERVAL: Duration = Duration::from_secs(5);
 const REST_TIMEOUT: Duration = Duration::from_secs(30);
 const LIVENESS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(8);
-const MAX_LIVENESS_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_REST_COOLDOWN: Duration = Duration::from_secs(300);
 const MIN_EDIT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_DESCRIPTION: usize = 4_096;
 const ANSWER_COLOR: u32 = 0xf28c28;
@@ -65,6 +63,7 @@ const FATAL_GATEWAY_CLOSE_CODES: [u16; 5] = [4004, 4010, 4011, 4012, 4013];
 const DISALLOWED_INTENTS_CLOSE_CODE: u16 = 4014;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type ChannelLookup = BoxFuture<'static, (String, Option<ChannelShape>)>;
 
 pub(crate) struct DiscordTransport {
     name: String,
@@ -85,6 +84,8 @@ pub(crate) struct DiscordTransport {
     last_identify: Option<Instant>,
     message_content: MessageContent,
     channels: Lookups<ChannelShape>,
+    resolving: FuturesUnordered<ChannelLookup>,
+    waiting: HashMap<String, Vec<(String, DiscordMessage)>>,
     bot_roles: Lookups<BotRole>,
     pending: VecDeque<TransportEvent>,
     native: bool,
@@ -118,6 +119,17 @@ enum PumpResult {
     Event(TransportEvent),
 }
 
+struct DiscordMessage {
+    user_id: String,
+    channel_id: String,
+    message_id: String,
+    text: String,
+    assets: Vec<PendingAsset>,
+    asset_overflow: bool,
+    addressed: bool,
+    received: Span,
+}
+
 impl DiscordTransport {
     pub(crate) fn new(
         name: String,
@@ -138,9 +150,7 @@ impl DiscordTransport {
                 token: Redacted::new(token),
                 http,
                 production,
-                rest_lock: Mutex::new(()),
                 rest_cooldown_until: parking_lot::Mutex::new(None),
-                liveness_cooldown_until: parking_lot::Mutex::new(None),
                 bot_user: OnceLock::new(),
             }),
             gateway_url: None,
@@ -156,6 +166,8 @@ impl DiscordTransport {
             last_identify: None,
             message_content,
             channels: Lookups::new(CHANNEL_SHAPE_CAPACITY),
+            resolving: FuturesUnordered::new(),
+            waiting: HashMap::new(),
             bot_roles: Lookups::new(GUILD_ROLE_CAPACITY),
             pending: VecDeque::new(),
             native: liveness.mode == LivenessMode::Native,
@@ -225,7 +237,9 @@ impl DiscordTransport {
         self.heartbeat_acked = true;
 
         loop {
-            let frame = self.read_payload().await?;
+            let Some(frame) = self.read_payload().await? else {
+                continue;
+            };
             if frame["op"].as_u64() == Some(10) {
                 self.configure_heartbeat(&frame["d"])?;
                 break;
@@ -321,12 +335,18 @@ impl DiscordTransport {
         Ok(())
     }
 
-    async fn read_payload(&mut self) -> Result<Value, TransportError> {
+    async fn read_payload(&mut self) -> Result<Option<Value>, TransportError> {
         loop {
             let frame = if let Some(deadline) = self.next_heartbeat {
                 let result = {
                     let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
-                    tokio::time::timeout_at(deadline, socket.next()).await
+                    tokio::select! {
+                        result = tokio::time::timeout_at(deadline, socket.next()) => result,
+                        Some((channel, shape)) = self.resolving.next() => {
+                            self.finish_lookup(channel, shape)?;
+                            return Ok(None);
+                        }
+                    }
                 };
                 match result {
                     Ok(frame) => frame,
@@ -352,6 +372,7 @@ impl DiscordTransport {
             match frame {
                 Some(Ok(Message::Text(text))) => {
                     return serde_json::from_str::<Value>(&text)
+                        .map(Some)
                         .map_err(TransportError::MalformedResponse);
                 }
                 Some(Ok(Message::Ping(payload))) => {
@@ -390,7 +411,9 @@ impl DiscordTransport {
     }
 
     async fn pump(&mut self) -> Result<PumpResult, TransportError> {
-        let frame = self.read_payload().await?;
+        let Some(frame) = self.read_payload().await? else {
+            return Ok(PumpResult::Idle);
+        };
         match frame["op"].as_u64().ok_or(TransportError::Response)? {
             0 => {
                 if let Some(sequence) = frame["s"].as_u64() {
@@ -434,8 +457,6 @@ impl DiscordTransport {
                             .await?;
                         Ok(match routed {
                             Some(message) => {
-                                received
-                                    .record("message.id", message.message_id.to_string().as_str());
                                 PumpResult::Event(TransportEvent::Message(Box::new(message)))
                             }
                             None => PumpResult::Idle,
@@ -631,6 +652,18 @@ impl DiscordTransport {
                     .iter()
                     .any(|mention| mention["id"].as_str() == self.identity.user_id.as_deref())
             });
+        let incoming = DiscordMessage {
+            user_id: user_id.to_owned(),
+            channel_id: channel_id.to_owned(),
+            message_id: message_id.to_owned(),
+            text,
+            assets,
+            asset_overflow: message["attachments"]
+                .as_array()
+                .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
+            addressed,
+            received: received.clone(),
+        };
         let conversation = match (direct, guild) {
             (true, _) => Conversation {
                 kind: ConversationKind::DirectMessage,
@@ -639,175 +672,145 @@ impl DiscordTransport {
                 thread: None,
             },
             (false, Some(guild)) => {
-                let Some(shape) = self.channel_shape(channel_id).await else {
-                    self.dropped(received, DropReason::ConversationUnresolved, origin);
+                let Some(shape) = self.channels.get(channel_id) else {
+                    self.defer(guild, incoming);
                     return Ok(None);
                 };
-                match shape {
-                    ChannelShape::Channel => Conversation {
-                        kind: ConversationKind::Channel,
-                        container: Some(guild.to_owned()),
-                        id: channel_id.to_owned(),
-                        thread: None,
-                    },
-                    ChannelShape::Thread { parent } => Conversation {
-                        kind: ConversationKind::Thread,
-                        container: Some(guild.to_owned()),
-                        id: parent,
-                        thread: Some(channel_id.to_owned()),
-                    },
-                }
+                shape.conversation(guild.to_owned(), channel_id)
             }
             (false, None) => {
                 self.dropped(received, DropReason::ConversationUnresolved, origin);
                 return Ok(None);
             }
         };
-        record_conversation(received, &conversation);
+        self.place(incoming, conversation).map(Some)
+    }
+
+    fn defer(&mut self, guild: &str, message: DiscordMessage) {
+        if self.waiting.values().map(Vec::len).sum::<usize>() >= MAX_WAITING_MESSAGES {
+            tracing::debug!(
+                event = "gateway_conversation_unresolved",
+                cause = "queue-full",
+                "gateway.conversation.unresolved"
+            );
+            self.dropped(
+                &message.received,
+                DropReason::ConversationUnresolved,
+                Some((&message.user_id, &message.channel_id)),
+            );
+            return;
+        }
+        let waiting = self.waiting.entry(message.channel_id.clone()).or_default();
+        if waiting.is_empty() {
+            let driver = Arc::clone(&self.driver);
+            let channel = message.channel_id.clone();
+            let name = self.name.clone();
+            let deadline = Instant::now() + CHANNEL_LOOKUP_BUDGET;
+            let lookup = async move {
+                let resolve = driver.channel_shape(&channel, &name);
+                let shape = match tokio::time::timeout_at(deadline, resolve).await {
+                    Ok(shape) => shape,
+                    Err(_) => {
+                        tracing::debug!(
+                            event = "gateway_conversation_unresolved",
+                            transport = %name,
+                            cause = "timeout",
+                            "gateway.conversation.unresolved"
+                        );
+                        None
+                    }
+                };
+                (channel, shape)
+            };
+            self.resolving
+                .push(Box::pin(lookup.instrument(message.received.clone())));
+        }
+        waiting.push((guild.to_owned(), message));
+    }
+
+    fn finish_lookup(
+        &mut self,
+        channel: String,
+        shape: Option<ChannelShape>,
+    ) -> Result<(), TransportError> {
+        let Some(waiting) = self.waiting.remove(&channel) else {
+            return Ok(());
+        };
+        if let Some(shape) = &shape {
+            self.channels.insert(channel.clone(), shape.clone());
+        }
+        for (guild, message) in waiting {
+            let _entered = message.received.clone().entered();
+            if let Some(shape) = &shape {
+                let inbound = self.place(message, shape.conversation(guild, &channel))?;
+                self.pending
+                    .push_back(TransportEvent::Message(Box::new(inbound)));
+            } else {
+                self.dropped(
+                    &message.received,
+                    DropReason::ConversationUnresolved,
+                    Some((&message.user_id, &channel)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn place(
+        &self,
+        message: DiscordMessage,
+        conversation: Conversation,
+    ) -> Result<InboundMessage, TransportError> {
+        let DiscordMessage {
+            user_id,
+            channel_id,
+            message_id,
+            text,
+            assets,
+            asset_overflow,
+            addressed,
+            received,
+        } = message;
+        record_conversation(&received, &conversation);
+        received.record("message.id", message_id.as_str());
         // The conversation id is minted once here and carried onto the button rather than
         // re-derived, because a thread's channel id differs from its keyed parent-thread identity.
         let conversation_id = conversation.key();
-
-        Ok(Some(InboundMessage {
+        let direct = conversation.kind == ConversationKind::DirectMessage;
+        Ok(InboundMessage {
             control_text: None,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,
             transport: self.name.clone(),
             transport_kind: ChatTransportKind::Discord,
-            subject: Subject::discord_user(user_id)
+            subject: Subject::discord_user(&user_id)
                 .and_then(AttestedSubject::one)
                 .map_err(TransportError::Subject)?,
             conversation,
-            message_id: MessageId::Native(message_id.to_owned()),
+            message_id: MessageId::Native(message_id.clone()),
             text,
             assets,
             addressed: Some(addressed),
             thread_continuation: None,
             reply: ReplyTarget::Discord {
-                channel_id: channel_id.to_owned(),
-                reply_to: (!direct).then(|| message_id.to_owned()),
+                channel_id: channel_id.clone(),
+                reply_to: (!direct).then(|| message_id.clone()),
             },
-            liveness: self.native.then(|| LivenessTarget::Discord {
-                channel_id: channel_id.to_owned(),
-                message_id: message_id.to_owned(),
+            liveness: self.native.then_some(LivenessTarget::Discord {
+                channel_id,
+                message_id,
                 conversation_id,
             }),
-            receive_span: received.clone(),
-            received_at: tokio::time::Instant::now(),
+            receive_span: received,
+            received_at: Instant::now(),
             native_group: None,
             constituents: Vec::new(),
             folded: Vec::new(),
             tracking: Default::default(),
-            asset_overflow: message["attachments"]
-                .as_array()
-                .is_some_and(|files| files.len() > MAX_ATTACHMENTS),
+            asset_overflow,
             input_refusal: None,
-        }))
-    }
-
-    async fn lookup(&self, path: &str, event: &'static str) -> Option<Value> {
-        if self.driver.rest_cooldown().is_some() {
-            tracing::debug!(
-                event = event,
-                transport = %self.name,
-                cause = "rest-cooldown",
-                "gateway.discord.lookup.failed"
-            );
-            return None;
-        }
-        let response = timeout(
-            LOOKUP_TIMEOUT,
-            self.http
-                .get(format!("{}/api/v{API_VERSION}/{path}", self.endpoint))
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("Bot {}", self.token.expose()),
-                )
-                .send(),
-        )
-        .await;
-        let bytes = match response {
-            Ok(Ok(response)) if response.status().is_success() => response.bytes().await,
-            Ok(Ok(response)) => {
-                tracing::debug!(
-                    event = event,
-                    transport = %self.name,
-                    cause = "status",
-                    status = response.status().as_u16(),
-                    "gateway.discord.lookup.failed"
-                );
-                return None;
-            }
-            Ok(Err(source)) => {
-                tracing::debug!(
-                    event = event,
-                    transport = %self.name,
-                    cause = "request",
-                    cause_type = %source,
-                    "gateway.discord.lookup.failed"
-                );
-                return None;
-            }
-            Err(_elapsed) => {
-                tracing::debug!(
-                    event = event,
-                    transport = %self.name,
-                    cause = "timeout",
-                    "gateway.discord.lookup.failed"
-                );
-                return None;
-            }
-        };
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(source) => {
-                tracing::debug!(
-                    event = event,
-                    transport = %self.name,
-                    cause = "body",
-                    cause_type = %source,
-                    "gateway.discord.lookup.failed"
-                );
-                return None;
-            }
-        };
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(body) => Some(body),
-            Err(source) => {
-                tracing::debug!(
-                    event = event,
-                    transport = %self.name,
-                    cause = "body",
-                    cause_type = %source,
-                    "gateway.discord.lookup.failed"
-                );
-                None
-            }
-        }
-    }
-
-    async fn channel_shape(&mut self, channel_id: &str) -> Option<ChannelShape> {
-        if let Some(shape) = self.channels.get(channel_id) {
-            return Some(shape);
-        }
-        let body = self
-            .lookup(
-                &format!("channels/{channel_id}"),
-                "gateway_conversation_unresolved",
-            )
-            .await?;
-        let Some(shape) = ChannelShape::of(&body) else {
-            tracing::debug!(
-                event = "gateway_conversation_unresolved",
-                transport = %self.name,
-                cause = "channel-type",
-                "gateway.conversation.unresolved"
-            );
-            return None;
-        };
-        self.channels.insert(channel_id.to_owned(), shape.clone());
-        Some(shape)
+        })
     }
 
     async fn role_mention(&mut self, guild: Option<&str>, mentioned: &[Value]) -> Option<String> {
@@ -827,11 +830,15 @@ impl DiscordTransport {
         }
         let bot = self.identity.user_id.as_deref()?;
         let body = self
+            .driver
             .lookup(
                 &format!("guilds/{guild_id}/roles"),
+                &self.name,
                 "gateway_role_unresolved",
+                LOOKUP_TIMEOUT,
             )
-            .await?;
+            .await
+            .ok()?;
         let Some(role) = BotRole::of(&body, bot) else {
             tracing::debug!(
                 event = "gateway_role_unresolved",
@@ -1017,6 +1024,23 @@ enum ChannelShape {
 }
 
 impl ChannelShape {
+    fn conversation(&self, guild: String, channel: &str) -> Conversation {
+        let (kind, id, thread) = match self {
+            Self::Channel => (ConversationKind::Channel, channel.to_owned(), None),
+            Self::Thread { parent } => (
+                ConversationKind::Thread,
+                parent.clone(),
+                Some(channel.to_owned()),
+            ),
+        };
+        Conversation {
+            kind,
+            container: Some(guild),
+            id,
+            thread,
+        }
+    }
+
     fn of(channel: &Value) -> Option<Self> {
         match channel["type"].as_u64()? {
             0 | 2 | 5 => Some(Self::Channel),
@@ -1084,14 +1108,17 @@ impl<V: Clone> Lookups<V> {
     }
 }
 
+enum LookupFailure {
+    Transient,
+    Permanent,
+}
+
 pub(crate) struct DiscordDriver {
     endpoint: String,
     token: Redacted<String>,
     http: reqwest::Client,
     production: bool,
-    rest_lock: Mutex<()>,
     rest_cooldown_until: parking_lot::Mutex<Option<Instant>>,
-    liveness_cooldown_until: parking_lot::Mutex<Option<Instant>>,
     bot_user: OnceLock<String>,
 }
 
@@ -1255,15 +1282,7 @@ impl DiscordDriver {
             )
             .await?;
         if response.status().as_u16() == 429 {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?;
-            let body = serde_json::from_slice::<Value>(&bytes)
-                .map_err(TransportError::MalformedResponse)?;
-            if let Some(retry) = retry_after_from_body(&body, MAX_RATE_LIMIT_WAIT) {
-                self.publish_rest_cooldown(retry.wait);
-            }
+            self.rate_limit(response).await?;
             return Err(TransportError::Service {
                 code: "http-429".to_owned(),
             });
@@ -1333,7 +1352,7 @@ impl TypingLease for DiscordDriver {
 
     async fn renew(&self, target: &LivenessTarget) -> Result<(), TransportError> {
         let (channel_id, _, _) = discord_coordinates(target)?;
-        if self.cooling_down() {
+        if self.rest_cooldown().is_some() {
             return Ok(());
         }
         self.liveness_empty(self.http.post(format!(
@@ -1519,17 +1538,114 @@ impl CancelButton for DiscordDriver {
 }
 
 impl DiscordDriver {
-    fn cooling_down(&self) -> bool {
-        self.liveness_cooldown_until
-            .lock()
-            .is_some_and(|until| until > Instant::now())
+    async fn channel_shape(&self, channel: &str, transport: &str) -> Option<ChannelShape> {
+        let path = format!("channels/{channel}");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            while let Some(wait) = self.rest_cooldown() {
+                tokio::time::sleep(wait).await;
+            }
+            let timeout = if attempt == 0 {
+                LOOKUP_TIMEOUT
+            } else {
+                CHANNEL_LOOKUP_BUDGET
+            };
+            match self
+                .lookup(&path, transport, "gateway_conversation_unresolved", timeout)
+                .await
+            {
+                Ok(body) => {
+                    let shape = ChannelShape::of(&body);
+                    if shape.is_none() {
+                        tracing::debug!(
+                            event = "gateway_conversation_unresolved",
+                            transport,
+                            cause = "channel-type",
+                            "gateway.conversation.unresolved"
+                        );
+                    }
+                    return shape;
+                }
+                Err(LookupFailure::Permanent) => return None,
+                Err(LookupFailure::Transient) => {}
+            }
+        }
+        None
+    }
+
+    async fn lookup(
+        &self,
+        path: &str,
+        transport: &str,
+        event: &'static str,
+        timeout: Duration,
+    ) -> Result<Value, LookupFailure> {
+        if self.rest_cooldown().is_some() {
+            tracing::debug!(
+                event,
+                transport,
+                cause = "rest-cooldown",
+                "gateway.discord.lookup.failed"
+            );
+            return Err(LookupFailure::Transient);
+        }
+        let response = self
+            .http
+            .get(format!("{}/api/v{API_VERSION}/{path}", self.endpoint))
+            .header("authorization", format!("Bot {}", self.token.expose()))
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|source| {
+                tracing::debug!(
+                    event, transport, cause = "request", cause_type = %source,
+                    "gateway.discord.lookup.failed"
+                );
+                LookupFailure::Transient
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return decode(response).await.map_err(|source| {
+                tracing::debug!(
+                    event, transport, cause = "body", cause_type = %dekopon_core::error_chain(&source),
+                    "gateway.discord.lookup.failed"
+                );
+                LookupFailure::Transient
+            });
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && let Err(source) = self.rate_limit(response).await
+        {
+            tracing::debug!(
+                event, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
+                "gateway.discord.lookup.failed"
+            );
+            return Err(LookupFailure::Transient);
+        }
+        tracing::debug!(
+            event,
+            transport,
+            cause = "status",
+            status = status.as_u16(),
+            "gateway.discord.lookup.failed"
+        );
+        if status.is_server_error()
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        {
+            Err(LookupFailure::Transient)
+        } else {
+            Err(LookupFailure::Permanent)
+        }
     }
 
     async fn liveness_send(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, TransportError> {
-        if self.cooling_down() {
+        if self.rest_cooldown().is_some() {
             return Err(TransportError::Service {
                 code: "liveness-cooldown".to_owned(),
             });
@@ -1541,21 +1657,10 @@ impl DiscordDriver {
             .await
             .map_err(|source| TransportError::Request(Box::new(source)))?;
         if response.status().as_u16() == 429 {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?;
-            let body = serde_json::from_slice::<Value>(&bytes)
-                .map_err(TransportError::MalformedResponse)?;
-            let retry = retry_after_from_body(&body, MAX_LIVENESS_COOLDOWN)
-                .ok_or(TransportError::Response)?;
-            *self.liveness_cooldown_until.lock() = Some(Instant::now() + retry.wait);
+            self.rate_limit(response).await?;
             return Err(TransportError::Service {
                 code: "http-429".to_owned(),
             });
-        }
-        if response.status().is_success() {
-            *self.liveness_cooldown_until.lock() = None;
         }
         Ok(response)
     }
@@ -1676,20 +1781,12 @@ impl DiscordDriver {
         loop {
             let response = self.post_message(&url, &encoded).await?;
             if response.status().as_u16() == 429 {
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|source| TransportError::Request(Box::new(source)))?;
-                let body = serde_json::from_slice::<Value>(&bytes)
-                    .map_err(TransportError::MalformedResponse)?;
-                let retry = retry_after_from_body(&body, MAX_RATE_LIMIT_WAIT)
-                    .ok_or(TransportError::Response)?;
-                if retried || retry.capped {
+                let wait = self.rate_limit(response).await?;
+                if retried || wait > MAX_RATE_LIMIT_WAIT {
                     return Err(TransportError::Service {
                         code: "http-429".to_owned(),
                     });
                 }
-                self.publish_rest_cooldown(retry.wait);
                 retried = true;
                 continue;
             }
@@ -1761,20 +1858,12 @@ impl DiscordDriver {
                 )
                 .await?;
             if response.status().as_u16() == 429 {
-                let response_bytes = response
-                    .bytes()
-                    .await
-                    .map_err(|source| TransportError::Request(Box::new(source)))?;
-                let body = serde_json::from_slice::<Value>(&response_bytes)
-                    .map_err(TransportError::MalformedResponse)?;
-                let retry = retry_after_from_body(&body, MAX_RATE_LIMIT_WAIT)
-                    .ok_or(TransportError::Response)?;
-                if retried || retry.capped {
+                let wait = self.rate_limit(response).await?;
+                if retried || wait > MAX_RATE_LIMIT_WAIT {
                     return Err(TransportError::Service {
                         code: "http-429".to_owned(),
                     });
                 }
-                self.publish_rest_cooldown(retry.wait);
                 retried = true;
                 continue;
             }
@@ -1820,22 +1909,41 @@ impl DiscordDriver {
             let Some(wait) = self.rest_cooldown() else {
                 break;
             };
+            if wait > MAX_RATE_LIMIT_WAIT {
+                break;
+            }
             tokio::time::sleep(wait).await;
         }
-        let _guard = self.rest_lock.lock().await;
+        if self.rest_cooldown().is_some() {
+            return Err(TransportError::Service {
+                code: "rest-cooldown".to_owned(),
+            });
+        }
         request
             .send()
             .await
             .map_err(|source| TransportError::Request(Box::new(source)))
     }
 
-    fn publish_rest_cooldown(&self, wait: Duration) {
-        *self.rest_cooldown_until.lock() = Some(Instant::now() + wait);
+    async fn rate_limit(&self, response: reqwest::Response) -> Result<Duration, TransportError> {
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        let body =
+            serde_json::from_slice::<Value>(&bytes).map_err(TransportError::MalformedResponse)?;
+        let retry =
+            retry_after_from_body(&body, MAX_REST_COOLDOWN).ok_or(TransportError::Response)?;
+        let mut until = self.rest_cooldown_until.lock();
+        *until = (*until).max(Some(Instant::now() + retry.wait));
+        Ok(retry.wait)
     }
 
     fn rest_cooldown(&self) -> Option<Duration> {
         let until = (*self.rest_cooldown_until.lock())?;
-        until.checked_duration_since(Instant::now())
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|wait| !wait.is_zero())
     }
 
     fn allows_asset_url(&self, raw: &str) -> bool {
@@ -1927,18 +2035,22 @@ impl DiscordDriver {
         if !is_snowflake(channel_id) || !is_snowflake(message_id) || !is_snowflake(attachment_id) {
             return Err(TransportError::Response);
         }
-        let response = {
-            let _guard = self.rest_lock.lock().await;
-            self.http
-                .get(format!(
-                    "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{message_id}",
-                    self.endpoint
-                ))
-                .header("authorization", format!("Bot {}", self.token.expose()))
-                .send()
-                .await
-                .map_err(|source| TransportError::Request(Box::new(source)))?
-        };
+        let response = self
+            .http
+            .get(format!(
+                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{message_id}",
+                self.endpoint
+            ))
+            .header("authorization", format!("Bot {}", self.token.expose()))
+            .send()
+            .await
+            .map_err(|source| TransportError::Request(Box::new(source)))?;
+        if response.status().as_u16() == 429 {
+            self.rate_limit(response).await?;
+            return Err(TransportError::Service {
+                code: "http-429".to_owned(),
+            });
+        }
         let body = decode(response).await?;
         let url = body["attachments"]
             .as_array()
@@ -2353,7 +2465,6 @@ mod unit_tests {
     use serde_json::{Value, json};
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
-        sync::Mutex,
         time::Instant,
     };
     use tracing::Instrument as _;
@@ -2482,9 +2593,7 @@ mod unit_tests {
             token: Redacted::new("bot-secret".to_owned()),
             http: client().expect("the shared client builds"),
             production: false,
-            rest_lock: Mutex::new(()),
             rest_cooldown_until: parking_lot::Mutex::new(None),
-            liveness_cooldown_until: parking_lot::Mutex::new(None),
             bot_user: std::sync::OnceLock::from(BOT_USER.to_owned()),
         }
     }
@@ -2912,6 +3021,258 @@ mod unit_tests {
             format!("…{}end", "語".repeat(317))
         );
         assert_eq!(requests[1].body["embeds"][0]["description"], answer);
+    }
+
+    async fn request(
+        listener: &tokio::net::TcpListener,
+        path: &str,
+    ) -> (tokio::net::TcpStream, String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (actual, _, body) = crate::tests::read_http_request_parts(&mut stream)
+            .await
+            .unwrap();
+        assert_eq!(actual, format!("/api/v10/channels/{path}"));
+        (stream, body)
+    }
+
+    async fn respond(mut stream: tokio::net::TcpStream, status: u16, body: Value) {
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_channel_retry_keeps_heartbeats_and_cached_replies_moving() {
+        use crate::transport::{ChatTransport as _, TransportEvent};
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::{
+            MaybeTlsStream, WebSocketStream,
+            tungstenite::{Message, protocol::Role},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut transport = transport("dev");
+        transport.endpoint = format!("http://{address}");
+        transport.driver = Arc::new(driver(&transport.endpoint));
+        transport
+            .channels
+            .insert("300".into(), ChannelShape::Channel);
+        let client = tokio::net::TcpStream::connect(address).await.unwrap();
+        transport.socket = Some(
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None)
+                .await,
+        );
+        transport
+            .configure_heartbeat(&json!({"heartbeat_interval":60000}))
+            .unwrap();
+        transport.next_heartbeat = Some(Instant::now() + Duration::from_secs(60));
+        let (server, _) = listener.accept().await.unwrap();
+        let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let gateway = async {
+            for id in ["201", "200", "202"] {
+                let TransportEvent::Message(inbound) = transport.next().await.unwrap() else {
+                    panic!("expected a message")
+                };
+                assert_eq!(inbound.message_id.native_id(), Some(id));
+                transport
+                    .driver
+                    .reply(&inbound.reply, OutboundReply::text("answer"))
+                    .await
+                    .unwrap();
+            }
+        };
+        let discord = async {
+            let dispatch = |id: &str, channel: &str| {
+                let data = message(json!({"guild_id":"400", "id":id, "channel_id":channel}));
+                let sequence = id.parse::<u64>().unwrap();
+                let frame = json!({"op":0, "t":"MESSAGE_CREATE", "s":sequence, "d":data});
+                Message::text(frame.to_string())
+            };
+            let answer = async |channel: &str, id: &str| {
+                let (post, body) = request(&listener, &format!("{channel}/messages")).await;
+                let body: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(body["message_reference"]["message_id"], id);
+                respond(post, 200, json!({"id":"500", "channel_id":channel})).await;
+            };
+            peer.send(dispatch("200", "100")).await.unwrap();
+            let (first, _) = request(&listener, "100").await;
+            peer.send(Message::text(r#"{"op":1}"#)).await.unwrap();
+            let heartbeat = peer.next().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(heartbeat.to_text().unwrap()).unwrap(),
+                json!({"op":1,"d":200})
+            );
+            peer.send(Message::text(r#"{"op":11}"#)).await.unwrap();
+            peer.send(dispatch("201", "300")).await.unwrap();
+            peer.send(dispatch("202", "100")).await.unwrap();
+            answer("300", "201").await;
+            respond(first, 503, json!({})).await;
+            let (retry, _) = request(&listener, "100").await;
+            respond(retry, 200, json!({"type":0})).await;
+            answer("100", "200").await;
+            answer("100", "202").await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(gateway, discord)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_channel_body_and_a_rate_limit_can_both_be_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = driver(&format!("http://{}", listener.local_addr().unwrap()));
+        let discord = async {
+            let (mut stalled, _) = request(&listener, "100").await;
+            stalled
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            let (second, _) = request(&listener, "100").await;
+            let earliest_retry = Instant::now() + Duration::from_secs(1);
+            respond(second, 429, json!({"retry_after":1})).await;
+            let (third, _) = request(&listener, "100").await;
+            assert!(Instant::now() >= earliest_retry);
+            respond(third, 200, json!({"type":11, "parent_id":"50"})).await;
+        };
+        let (shape, ()) = tokio::time::timeout(super::CHANNEL_LOOKUP_BUDGET, async {
+            tokio::join!(driver.channel_shape("100", "dev"), discord)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            shape,
+            Some(ChannelShape::Thread {
+                parent: "50".into()
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cooldown_longer_than_the_lookup_budget_releases_the_queue() {
+        let mut transport = transport("dev");
+        *transport.driver.rest_cooldown_until.lock() =
+            Some(Instant::now() + Duration::from_secs(30));
+        for id in 1..=super::MAX_WAITING_MESSAGES + 1 {
+            transport
+                .routable(
+                    &message(json!({"id": id.to_string(), "guild_id":"400"})),
+                    &tracing::Span::none(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(transport.waiting["100"].len(), super::MAX_WAITING_MESSAGES);
+        assert_eq!(transport.resolving.len(), 1);
+        let (channel, shape) = futures_util::StreamExt::next(&mut transport.resolving)
+            .await
+            .unwrap();
+        assert!(shape.is_none());
+        assert!(transport.driver.rest_cooldown().is_some());
+        transport.finish_lookup(channel, shape).unwrap();
+        assert!(transport.waiting.is_empty());
+        assert!(transport.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_final_429_still_blocks_sends_and_a_shorter_limit_cannot_clear_it() {
+        let (endpoint, server) = loopback(vec![
+            (429, json!({"retry_after":0}).to_string()),
+            (429, json!({"retry_after":60}).to_string()),
+            (429, json!({"retry_after":1}).to_string()),
+        ]);
+        let driver = driver(&endpoint);
+        let post = driver.create_message("100", &json!({})).await;
+        assert!(matches!(post, Err(TransportError::Service { code }) if code == "http-429"));
+        let until = driver
+            .rest_cooldown_until
+            .lock()
+            .expect("the final limit is shared");
+        let refresh = driver.refresh_asset_url("300", "200", "400").await;
+        assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
+        assert_eq!(*driver.rest_cooldown_until.lock(), Some(until));
+        let other = driver.create_message("300", &json!({})).await;
+        assert!(matches!(other, Err(TransportError::Service { code }) if code == "rest-cooldown"));
+        let edit = driver
+            .progress()
+            .unwrap()
+            .finalize(&progress_message(), &OutboundReply::text("answer"))
+            .await;
+        assert!(
+            matches!(edit, Err(TransportError::Service { code }) if code == "liveness-cooldown")
+        );
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_does_not_block_other_channels() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let driver = driver(&endpoint);
+        let target = |channel: &str| ReplyTarget::Discord {
+            channel_id: channel.into(),
+            reply_to: None,
+        };
+        let image = || GeneratedImage::from_png(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap();
+        let slow = target("100");
+        let upload = driver.reply(&slow, OutboundReply::with_images("photo", vec![image()]));
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let other = async {
+            wait.await.unwrap();
+            driver
+                .reply(&target("300"), OutboundReply::text("answer"))
+                .await
+                .unwrap();
+            driver
+                .recent(&direct_conversation(), None, Some("200"), 10)
+                .await
+                .unwrap();
+            driver.refresh_asset_url("300", "200", "400").await.unwrap();
+            driver
+                .reply(
+                    &target("300"),
+                    OutboundReply::with_images("other", vec![image()]),
+                )
+                .await
+                .unwrap();
+        };
+        let discord = async {
+            let (held, body) = request(&listener, "100/messages").await;
+            assert!(body.contains("asset-1.png"));
+            started.send(()).unwrap();
+            let (post, body) = request(&listener, "300/messages").await;
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["content"],
+                "answer"
+            );
+            respond(post, 200, json!({"id":"500","channel_id":"300"})).await;
+            let (history, _) = request(&listener, "300/messages?before=200&limit=10").await;
+            respond(history, 200, json!([])).await;
+            let (refresh, _) = request(&listener, "300/messages/200").await;
+            respond(
+                refresh,
+                200,
+                json!({"attachments":[{"id":"400","url":format!("{endpoint}/fresh")}]}),
+            )
+            .await;
+            let (second, body) = request(&listener, "300/messages").await;
+            assert!(body.contains("asset-1.png"));
+            for (stream, channel) in [(second, "300"), (held, "100")] {
+                respond(stream, 200, json!({"id":"501","channel_id":channel, "attachments":[{"id":"400","filename":"asset-1.png"}]})).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(upload, other, discord)
+        })
+        .await
+        .unwrap()
+        .0
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3395,6 +3756,11 @@ mod unit_tests {
             routed.is_none(),
             "a guild message was placed without a lookup"
         );
+        let (channel, shape) = futures_util::StreamExt::next(&mut transport.resolving)
+            .await
+            .unwrap();
+        assert!(shape.is_none());
+        transport.finish_lookup(channel, shape).unwrap();
         drop(span);
         assert_reason(&capture, "conversation-unresolved");
 
