@@ -23,7 +23,7 @@ use dekopon_broker_protocol::{
     Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy, Conversation,
     ConversationKind, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY,
     ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
-    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionRefusal,
+    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionParticipant, SessionRefusal,
 };
 use dekopon_core::OffloadTrace;
 use dekopon_core::{AttestedSubject, PrincipalId, Subject, offload};
@@ -1571,15 +1571,15 @@ struct Delta {
 }
 
 struct Names {
-    principals: HashMap<Subject, PrincipalId>,
+    participants: HashMap<Subject, SessionParticipant>,
     shared: bool,
 }
 
 impl Names {
     // Authors come from the chat service, not the broker, so the label does not claim authentication.
     fn label(&self, message: &PastMessage) -> String {
-        match (self.principals.get(&message.subject), self.shared) {
-            (Some(principal), _) => format!("[gateway: chat history, from {principal}]"),
+        match (self.participants.get(&message.subject), self.shared) {
+            (Some(speaker), _) => participant_label("chat history, from", speaker),
             (None, true) => "[gateway: chat history, from unmapped participant]".to_owned(),
             (None, false) => format!("[gateway: chat history, from {}]", message.author),
         }
@@ -1591,7 +1591,7 @@ struct Recall<'a> {
     route: &'a BoundRoute,
     message: &'a InboundMessage,
     driver: &'a dyn ChatDriver,
-    sender: Option<&'a PrincipalId>,
+    sender: Option<&'a SessionParticipant>,
     sealed_at: Option<SystemTime>,
 }
 
@@ -1769,9 +1769,9 @@ impl Recall<'_> {
     }
 
     async fn names(&self, messages: &[PastMessage], deadline: tokio::time::Instant) -> Names {
-        let mut principals = HashMap::new();
+        let mut participants = HashMap::new();
         if let Some(sender) = self.sender {
-            principals.insert(self.message.subject.name().clone(), sender.clone());
+            participants.insert(self.message.subject.name().clone(), sender.clone());
         }
         let claims = messages
             .iter()
@@ -1791,19 +1791,22 @@ impl Recall<'_> {
             let lookups = futures_util::stream::iter(claims)
                 .map(|claim| async move {
                     let subject = claim.subjects.name().clone();
-                    let principal = match client.session_surface(Some(claim)).await {
-                        Ok(surface) => surface.principal,
+                    let participant = match client.session_surface(Some(claim)).await {
+                        Ok(surface) => surface.participant,
                         Err(ClientError::SessionRefused(SessionRefusal::AgentDenied {
                             principal,
-                        })) => Some(principal),
+                        })) => Some(SessionParticipant {
+                            principal,
+                            github_login: None,
+                        }),
                         Err(_) => return None,
                     };
-                    Some((subject, principal))
+                    Some((subject, participant))
                 })
                 .buffer_unordered(PRINCIPAL_LOOKUPS_IN_FLIGHT)
                 .for_each(|named| {
-                    if let Some((subject, Some(principal))) = named {
-                        principals.insert(subject, principal);
+                    if let Some((subject, Some(participant))) = named {
+                        participants.insert(subject, participant);
                     }
                     std::future::ready(())
                 });
@@ -1812,7 +1815,7 @@ impl Recall<'_> {
                 .unwrap_or_default();
         }
         Names {
-            principals,
+            participants,
             shared: self.message.conversation.kind != ConversationKind::DirectMessage,
         }
     }
@@ -1941,15 +1944,26 @@ fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn attribution_header(principal: Option<&PrincipalId>) -> String {
-    match principal {
-        Some(principal) => format!("[gateway: authenticated participant: {principal}]\n"),
+fn participant_label(source: &str, speaker: &SessionParticipant) -> String {
+    let principal = &speaker.principal;
+    match &speaker.github_login {
+        Some(login) => format!("[gateway: {source} {principal}, GitHub login: {login}]"),
+        None => format!("[gateway: {source} {principal}]"),
+    }
+}
+
+fn attribution_header(participant: Option<&SessionParticipant>) -> String {
+    match participant {
+        Some(speaker) => format!(
+            "{}\n",
+            participant_label("authenticated participant:", speaker)
+        ),
         None => "[gateway: unmapped participant]\n".to_owned(),
     }
 }
 
-fn attributed_prompt(principal: Option<&PrincipalId>, text: &str) -> String {
-    bound_inbound(&format!("{}{text}", attribution_header(principal)))
+fn attributed_prompt(participant: Option<&SessionParticipant>, text: &str) -> String {
+    bound_inbound(&format!("{}{text}", attribution_header(participant)))
 }
 
 #[derive(Clone, Copy)]
@@ -1961,7 +1975,7 @@ enum InventoryPath {
 
 struct PromptFrame<'a> {
     inventory: Option<&'a Mutex<asset::InventoryUsage>>,
-    principal: Option<&'a PrincipalId>,
+    participant: Option<&'a SessionParticipant>,
     delivery: Option<&'a str>,
     stop: Option<&'a str>,
 }
@@ -1981,7 +1995,7 @@ impl PromptFrame<'_> {
         let budget = crate::transport::MAX_INBOUND_TEXT_BYTES
             .saturating_sub(text.len())
             .saturating_sub(separator.len())
-            .saturating_sub(attribution_header(self.principal).len())
+            .saturating_sub(attribution_header(self.participant).len())
             .saturating_sub(notice_bytes);
         let note = asset::reference_note(registered, images_supported, reader, budget);
         if let Some(inventory) = self.inventory {
@@ -2021,7 +2035,7 @@ impl PromptFrame<'_> {
             },
             InventoryPath::Follow | InventoryPath::Steer => text,
         };
-        attributed_prompt(self.principal, &text)
+        attributed_prompt(self.participant, &text)
     }
 }
 
@@ -2434,7 +2448,7 @@ struct SessionSteers {
     text_reader: asset::TextReader,
     delivery_notice: Option<&'static str>,
     stop_notice: Option<String>,
-    principal: Option<PrincipalId>,
+    participant: Option<SessionParticipant>,
     participants: Option<participants::Drain>,
     received_at: tokio::time::Instant,
     inventory: Arc<Mutex<asset::InventoryUsage>>,
@@ -2479,7 +2493,7 @@ impl SessionSteers {
         self.stage_participants(steers.into_iter().map(|queued| match queued {
             Queued::Request(message) => participants::Authorized::Request {
                 message,
-                principal: self.principal.clone(),
+                participant: self.participant.clone(),
                 join: None,
                 handle: None,
             },
@@ -2496,10 +2510,10 @@ impl SessionSteers {
             .map(|steer| match steer {
                 participants::Authorized::Request {
                     message,
-                    principal,
+                    participant,
                     join,
                     handle,
-                } => self.stage_request(message, principal.as_ref(), join.as_deref(), handle),
+                } => self.stage_request(message, participant.as_ref(), join.as_deref(), handle),
                 participants::Authorized::Preview(late) => self.stage_preview(late),
             })
             .collect()
@@ -2528,7 +2542,7 @@ impl SessionSteers {
         let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
-            principal: None,
+            participant: None,
             delivery: None,
             stop: None,
         }
@@ -2550,7 +2564,7 @@ impl SessionSteers {
     fn stage_request(
         &self,
         mut steer: InboundMessage,
-        principal: Option<&PrincipalId>,
+        participant: Option<&SessionParticipant>,
         join: Option<&str>,
         handle: Option<participants::Handle>,
     ) -> Steer {
@@ -2583,7 +2597,7 @@ impl SessionSteers {
         let recorded = bound_inbound(&format!("{text}{}", asset::arrival_markers(&registered)));
         let prompt = PromptFrame {
             inventory: Some(&self.inventory),
-            principal,
+            participant,
             delivery: self.delivery_notice,
             stop: self.stop_notice.as_deref(),
         }
@@ -2596,7 +2610,7 @@ impl SessionSteers {
         );
         let prompt = participants::with_handle(prompt, handle);
         let prompt = participants::with_join(prompt, join);
-        let recorded = participants::with_handle(attributed_prompt(principal, &recorded), handle);
+        let recorded = participants::with_handle(attributed_prompt(participant, &recorded), handle);
         let room_text = steer
             .message_id
             .native_id()
@@ -2605,7 +2619,10 @@ impl SessionSteers {
                 if room.preview_visible(&prompt) {
                     self.taken.lock().previews.stage(id);
                 }
-                (id.to_owned(), attributed_prompt(principal, room.authored()))
+                (
+                    id.to_owned(),
+                    attributed_prompt(participant, room.authored()),
+                )
             });
         self.raw_texts.lock().push(TakenSteer {
             room_text,
@@ -2846,7 +2863,10 @@ async fn session_turn(
                             route,
                             &key,
                             message,
-                            Some(&principal),
+                            Some(&SessionParticipant {
+                                principal,
+                                github_login: None,
+                            }),
                         )
                         .await;
                     }
@@ -2998,13 +3018,13 @@ async fn session_turn(
     // Removing the entry, not just refusing further calls, matters because a revoked subject's
     // exchange left resident for its idle timeout would hold exactly the text the revocation was
     // about.
-    if shared_room && leg.principal().is_none() {
+    if shared_room && leg.participant().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
         return MessageOutcome::Unauthorized.into();
     }
     if granted.is_empty() {
         if shared_room {
-            slack_history::record_refusal(runner, route, &key, message, leg.principal()).await;
+            slack_history::record_refusal(runner, route, &key, message, leg.participant()).await;
         }
         revoke_thread_ownership(runner, message).await;
         if space_grants.is_none() {
@@ -3049,8 +3069,9 @@ async fn session_turn(
     // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
     // one.
     claim_thread_ownership(runner, route, message).await;
-    let principal = leg.principal().cloned();
-    let personalization = personal_settings(runner, route, message, principal.as_ref()).await;
+    let participant = leg.participant().cloned();
+    let principal = participant.as_ref().map(|speaker| &speaker.principal);
+    let personalization = personal_settings(runner, route, message, principal).await;
     let authored_instructions = match personalization.applied_prompt(route.private_prompt_overrides)
     {
         Some("") => None,
@@ -3094,7 +3115,7 @@ async fn session_turn(
         MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..) => {
             WakeReasonView::Chat {
                 transport_kind: message.transport_kind,
-                principal: principal.clone(),
+                principal: principal.cloned(),
                 admission,
                 steers: 0,
             }
@@ -3108,7 +3129,7 @@ async fn session_turn(
             scheduled_by: if is_space_wake {
                 None
             } else {
-                principal.clone()
+                principal.cloned()
             },
         },
         MessageId::Job { id, .. } => WakeReasonView::Job { job: *id },
@@ -3118,7 +3139,7 @@ async fn session_turn(
         route,
         message,
         driver: driver.as_ref(),
-        sender: principal.as_ref(),
+        sender: participant.as_ref(),
         sealed_at: sealed.map(|seal| seal.at),
     };
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
@@ -3340,7 +3361,7 @@ async fn session_turn(
     let inventory = Arc::new(Mutex::new(asset::InventoryUsage::default()));
     let text = PromptFrame {
         inventory: Some(&inventory),
-        principal: principal.as_ref(),
+        participant: participant.as_ref(),
         delivery: delivery_notice,
         stop: stop_notice.as_deref(),
     }
@@ -3384,11 +3405,11 @@ async fn session_turn(
             Some(note) => bound_inbound(&format!("{note}\n{text}")),
             None => text,
         };
-        participants::with_handle(attributed_prompt(principal.as_ref(), &text), asker_handle)
+        participants::with_handle(attributed_prompt(participant.as_ref(), &text), asker_handle)
     };
     let recorded = (!as_sent).then(|| {
         if is_follow {
-            attributed_prompt(principal.as_ref(), &recorded)
+            attributed_prompt(participant.as_ref(), &recorded)
         } else {
             frame(recorded)
         }
@@ -3400,7 +3421,7 @@ async fn session_turn(
         tokio::runtime::Handle::current(),
         images_supported,
     )
-    .requested_by(principal.clone());
+    .requested_by(principal.cloned());
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
@@ -3414,7 +3435,7 @@ async fn session_turn(
         text_reader,
         delivery_notice,
         stop_notice,
-        principal: principal.clone(),
+        participant: participant.clone(),
         participants: participant_drain,
         received_at: message.received_at,
         raw_texts: Mutex::new(Vec::new()),
@@ -3682,7 +3703,7 @@ async fn session_turn(
     let leg = Arc::new(leg);
     let notes = (message.conversation.kind == ConversationKind::DirectMessage
         && message.message_id.native_id().is_some()
-        && leg.principal().is_some()
+        && leg.participant().is_some()
         && leg.has_command_word("turso"))
     .then(|| ShellRuntime {
         invoker: Arc::clone(&leg),
@@ -3788,7 +3809,7 @@ async fn session_turn(
         let text = if as_sent {
             text.clone()
         } else {
-            attributed_prompt(principal.as_ref(), authored)
+            attributed_prompt(participant.as_ref(), authored)
         };
         (source, text)
     });
@@ -4151,7 +4172,7 @@ async fn session_turn(
                         &progress,
                         StoppedTurn {
                             by,
-                            principal: principal.as_ref(),
+                            participant: participant.as_ref(),
                             seal_key: &seal_key,
                             deferred,
                         },
@@ -4186,7 +4207,7 @@ async fn session_turn(
                 slack_history::Room {
                     key: &key,
                     message,
-                    principal: principal.as_ref(),
+                    participant: participant.as_ref(),
                 },
                 &mut deferred,
                 &slack_history::Previews::default(),
@@ -4343,7 +4364,7 @@ async fn session_turn(
             &progress,
             StoppedTurn {
                 by,
-                principal: principal.as_ref(),
+                participant: participant.as_ref(),
                 seal_key: &seal_key,
                 deferred,
             },
@@ -4573,7 +4594,7 @@ async fn session_turn(
         slack_history::Room {
             key: &key,
             message,
-            principal: principal.as_ref(),
+            participant: participant.as_ref(),
         },
         &mut deferred,
         &previews,
@@ -4948,7 +4969,7 @@ async fn deliver_stop(
 
 struct StoppedTurn<'a> {
     by: CancelSource,
-    principal: Option<&'a PrincipalId>,
+    participant: Option<&'a SessionParticipant>,
     seal_key: &'a ConversationKey,
     deferred: Deferred,
 }
@@ -4963,7 +4984,7 @@ async fn stopped(
 ) -> MessageOutcome {
     let StoppedTurn {
         by,
-        principal,
+        participant,
         seal_key,
         mut deferred,
     } = turn;
@@ -4973,7 +4994,7 @@ async fn stopped(
         slack_history::Room {
             key,
             message,
-            principal,
+            participant,
         },
         &mut deferred,
         &slack_history::Previews::default(),
@@ -5821,7 +5842,10 @@ mod inventory_prompt_tests {
 
     fn check(path: InventoryPath, empty: bool) {
         let registered = registered();
-        let principal = "mapped-participant-with-a-longer-name".parse().unwrap();
+        let participant = SessionParticipant {
+            principal: "mapped-participant-with-a-longer-name".parse().unwrap(),
+            github_login: None,
+        };
         let delivery = "[gateway: a previous asset send did not complete. Sent flags remain set; no automatic retry was made.]";
         let stop = StopCause::MaxSteps.notice();
         let text = if empty {
@@ -5837,7 +5861,7 @@ mod inventory_prompt_tests {
         };
         let prompt = PromptFrame {
             inventory: None,
-            principal: Some(&principal),
+            participant: Some(&participant),
             delivery: Some(delivery),
             stop: Some(&stop),
         }
@@ -5877,17 +5901,20 @@ mod inventory_prompt_tests {
     fn a_message_near_the_limit_keeps_arrivals_in_a_shrunken_note() {
         let mut registered = registered();
         registered.arrived = vec![200];
-        let principal = "mapped-participant".parse().unwrap();
+        let participant = SessionParticipant {
+            principal: "mapped-participant".parse().unwrap(),
+            github_login: Some(dekopon_core::github::GithubLogin::new("alice-dev").unwrap()),
+        };
         let expected_note = "\n  chat-asset:200 — file-200.png (image/png, 1 KB) — attached to this message\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
         let text = "x".repeat(
             MAX_INBOUND_TEXT_BYTES
-                - attribution_header(Some(&principal)).len()
+                - attribution_header(Some(&participant)).len()
                 - 2
                 - expected_note.len(),
         );
         let prompt = PromptFrame {
             inventory: None,
-            principal: Some(&principal),
+            participant: Some(&participant),
             delivery: None,
             stop: None,
         }
@@ -5902,7 +5929,7 @@ mod inventory_prompt_tests {
             prompt,
             format!(
                 "{}{}\n\n{expected_note}",
-                attribution_header(Some(&principal)),
+                attribution_header(Some(&participant)),
                 text
             )
         );

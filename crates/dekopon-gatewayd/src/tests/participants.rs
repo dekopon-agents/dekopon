@@ -122,7 +122,12 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![listing("asker", true), listing("ana", true)],
+        vec![
+            listing("asker", true),
+            listing("ana", true).with_github_login(Some(
+                dekopon_core::github::GithubLogin::new("ana-dev").unwrap(),
+            )),
+        ],
     )
     .await;
     let models = InterruptibleModel::new([answer("draft"), answer("final")]);
@@ -181,7 +186,9 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         .iter()
         .filter(|(role, text)| {
             role == "user"
-                && text.starts_with("[gateway: authenticated participant: ana, handle p2]\n")
+                && text.starts_with(
+                    "[gateway: authenticated participant: ana, GitHub login: ana-dev, handle p2]\n",
+                )
         })
         .map(|(_, text)| text)
         .collect::<Vec<_>>();
@@ -195,10 +202,9 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     assert!(ana[0].contains("channel-downscoped capabilities: cli-probe: read"));
     assert!(ana[0].contains("Ana's request"));
     assert!(ana[1].contains("Ana's followup"));
-    assert!(
-        ana.iter()
-            .all(|text| text.starts_with("[gateway: authenticated participant: ana, handle p2]\n"))
-    );
+    assert!(prompt.iter().any(|(role, text)| role == "user"
+        && text.starts_with("[gateway: authenticated participant: asker, handle p1]\n")
+        && text.contains("asker request")));
     let requests = std::iter::from_fn(|| observed.try_recv().ok()).collect::<Vec<_>>();
     assert_eq!(requests.len(), 2);
     for (request, index) in requests.iter().zip([9, 8]) {
