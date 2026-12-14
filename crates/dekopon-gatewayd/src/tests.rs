@@ -15971,6 +15971,104 @@ async fn telegram_first_part_refusals_keep_a_bounded_reason_for_text_and_media()
 }
 
 #[tokio::test]
+async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
+    let mut leaks = Vec::new();
+    for ending in ["\n", "\r\n"] {
+        let http = spawn_http_mock(|path, body| {
+            let request: Value = serde_json::from_str(body).unwrap();
+            if request["text"].as_str().unwrap().len() == 4096 {
+                return json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}});
+            }
+            let echo = path
+                .strip_prefix("/bot")
+                .unwrap()
+                .strip_suffix("/sendMessage")
+                .unwrap();
+            assert!(echo == "12345:test-token");
+            json!({"ok":false,"error_code":400,
+                "description":format!("Bad Request: message thread not found {echo}")})
+        });
+        let driver = crate::transport::telegram::TelegramTransport::new(
+            "tg".into(),
+            http.base.clone(),
+            credential_value("BOT", format!("12345:test-token{ending}")).unwrap(),
+            liveness_settings(LivenessMode::Off),
+        )
+        .unwrap()
+        .driver();
+        let mut notice = message("hello");
+        notice.reply = ReplyTarget::Telegram {
+            chat_id: -1001,
+            reply_to: None,
+            message_thread_id: None,
+        };
+        for (length, event, category) in [
+            (10, "gateway_reply_refused", None),
+            (4100, "gateway_reply_failed", Some("partial-delivery")),
+        ] {
+            let (capture, _guard) = capture_spans();
+            crate::session::answer_outside_session(&driver, &notice, &"x".repeat(length)).await;
+            let events = capture.events_where("dekopon_gatewayd", &[("event", event)]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].field("category"), category);
+            assert!(
+                events[0]
+                    .field("reason")
+                    .unwrap()
+                    .contains("message thread not found")
+            );
+            if capture.events_text().contains("test-token") {
+                leaks.push((ending, event));
+            }
+        }
+        assert_eq!(http.calls().len(), 3);
+    }
+    assert!(leaks.is_empty(), "{leaks:?}");
+}
+
+#[tokio::test]
+async fn telegram_refusal_logs_omit_an_answer_quoted_without_its_footer() {
+    let cause = "not enough rights to send text messages to the chat";
+    let http = spawn_http_mock(move |path, _| {
+        let echo = if path.ends_with("/sendPhoto") {
+            "'private answer' and 'private footer'"
+        } else {
+            "'private answer'"
+        };
+        json!({"ok":false,"error_code":400,
+            "description":format!("Bad Request: {cause} {echo}")})
+    });
+    let target = ReplyTarget::Telegram {
+        chat_id: -1001,
+        reply_to: None,
+        message_thread_id: None,
+    };
+    let driver = telegram(&http.base).driver();
+    let (capture, _guard) = capture_spans();
+    for reply in [
+        OutboundReply::text("private answer"),
+        OutboundReply::with_images("private answer", generated_images(1)),
+    ] {
+        let reply = reply.with_footer(Some(crate::progress::Footer::Custom(
+            "private footer".into(),
+        )));
+        driver.reply(&target, reply).await.expect_err("refused");
+    }
+    let calls = http.calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].1.contains(r"private answer\n\nprivate footer"));
+    assert!(calls[1].1.contains("private answer\n\nprivate footer"));
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert!(event.field("reason").unwrap().contains(cause));
+    }
+    let log = capture.events_text();
+    assert!(!log.contains("private answer"));
+    assert!(!log.contains("private footer"));
+}
+
+#[tokio::test]
 async fn telegram_logs_the_refusal_of_a_partial_notice_outside_a_session() {
     let calls = AtomicUsize::new(0);
     let http = spawn_http_mock(move |_, _| {

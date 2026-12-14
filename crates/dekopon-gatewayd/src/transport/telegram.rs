@@ -83,9 +83,10 @@ impl TelegramTransport {
     pub(crate) fn new(
         name: String,
         endpoint: String,
-        token: String,
+        mut token: String,
         liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
+        token.truncate(token.trim_end().len());
         let http = credential_client(POLL_TIMEOUT)
             .build()
             .map_err(|source| TransportError::Request(Box::new(source)))?;
@@ -1111,7 +1112,7 @@ impl TelegramDriver {
             body["message_thread_id"] = json!(message_thread_id);
         }
         let payload = axum::body::Bytes::from(body.to_string());
-        self.send_part(chat_id, message_thread_id, Some(&text), || {
+        self.send_part(chat_id, message_thread_id, Some((&text, footer)), || {
             Ok(self
                 .http
                 .post(self.url("sendMessage"))
@@ -1131,9 +1132,8 @@ impl TelegramDriver {
         (kind, image): (TelegramMedia, super::hydration::HydratedImage),
     ) -> Result<(), TransportError> {
         let bytes = axum::body::Bytes::from(image.bytes);
-        let text = caption.map(|(text, _)| text);
         let result = self
-            .send_part(chat_id, message_thread_id, text, || {
+            .send_part(chat_id, message_thread_id, caption, || {
                 let part =
                     reqwest::multipart::Part::stream_with_length(bytes.clone(), bytes.len() as u64)
                         .file_name(image.filename.clone())
@@ -1168,7 +1168,7 @@ impl TelegramDriver {
         &self,
         chat_id: i64,
         message_thread_id: Option<i64>,
-        text: Option<&str>,
+        text: Option<(&str, Option<&crate::progress::Footer>)>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
         let mut retry = RateLimitRetry::Once;
@@ -1219,7 +1219,7 @@ impl TelegramDriver {
 fn refusal_reason(
     description: &str,
     token: &Redacted<String>,
-    text: Option<&str>,
+    text: Option<(&str, Option<&crate::progress::Footer>)>,
 ) -> super::ReplyReason {
     let before_payload = |value: &str| {
         let mut value = super::redact_description(value, token);
@@ -1231,10 +1231,21 @@ fn refusal_reason(
         value
     };
     let mut reason = before_payload(description);
-    if let Some(text) = text {
-        let echo = before_payload(text);
-        if !echo.is_empty() {
-            reason = reason.replace(&echo, "[REDACTED]");
+    if let Some((text, footer)) = text {
+        let mut echoes = match footer {
+            Some(footer) => {
+                let line = footer.line();
+                [text, text.strip_suffix(line).unwrap_or_default(), line]
+            }
+            None => [text, "", ""],
+        }
+        .map(before_payload);
+        echoes.sort_unstable_by_key(|echo| std::cmp::Reverse(echo.len()));
+        for echo in echoes {
+            let echo = echo.trim();
+            if !echo.is_empty() {
+                reason = reason.replace(echo, "[REDACTED]");
+            }
         }
     }
     let safe = reason
