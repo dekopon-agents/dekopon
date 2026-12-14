@@ -11259,6 +11259,70 @@ fn slack_handler(sockets: Vec<String>) -> impl Fn(&str, &str) -> Value + Send + 
 }
 
 #[tokio::test]
+async fn slack_receipts_share_the_first_read_per_socket_and_keep_retries_per_envelope() {
+    use opentelemetry::{Value as Attribute, trace::TracerProvider as _};
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("slack-ingress-test")))
+        .set_default();
+    let envelope = |ts| events_envelope(ts, direct_message("u9xyz", ts, "hello"));
+    let mut retried = envelope("1700000000.000002");
+    retried["retry_attempt"] = json!(2);
+    retried["retry_reason"] = json!("timeout");
+    let first = spawn_socket_mock(vec![envelope("1700000000.000001"), retried]);
+    let mut fresh = envelope("1700000000.000003");
+    fresh["retry_attempt"] = json!(0);
+    let second = spawn_socket_mock(vec![fresh]);
+    let http = spawn_http_mock(slack_handler(vec![first.url, second.url]));
+    let mut transport = slack(&http.base);
+    transport.connect().await.unwrap();
+    let now = || crate::store::millis(SystemTime::now());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let before = now();
+    drop(next_message(&mut transport).await);
+    let first_read = before..=now();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    drop(next_message(&mut transport).await);
+    transport.reconnect().await.unwrap();
+    let before = now();
+    drop(next_message(&mut transport).await);
+    let next_read = before..=now();
+    provider.shutdown().unwrap();
+
+    let spans = exported.0.lock();
+    let receipts: Vec<_> = spans
+        .iter()
+        .filter(|span| span.name == "transport.receive")
+        .collect();
+    assert_eq!(receipts.len(), 3);
+    let field = |index: usize, key: &str| {
+        receipts[index]
+            .attributes
+            .iter()
+            .find(|attr| attr.key.as_str() == key)
+            .map(|attr| &attr.value)
+    };
+    let first_ms = |index| match field(index, "slack.connection.first_envelope_unix_ms") {
+        Some(Attribute::I64(ms)) => u64::try_from(*ms).unwrap(),
+        value => panic!("expected a numeric first receipt time, got {value:?}"),
+    };
+    assert!(first_read.contains(&first_ms(0)));
+    assert_eq!(first_ms(1), first_ms(0));
+    assert!(next_read.contains(&first_ms(2)));
+    assert_eq!(field(0, "slack.retry_attempt"), None);
+    assert_eq!(field(0, "slack.retry_reason"), None);
+    assert_eq!(field(1, "slack.retry_attempt"), Some(&Attribute::I64(2)));
+    assert_eq!(
+        field(1, "slack.retry_reason"),
+        Some(&Attribute::from("timeout"))
+    );
+    assert_eq!(field(2, "slack.retry_attempt"), Some(&Attribute::I64(0)));
+    assert_eq!(field(2, "slack.retry_reason"), None);
+}
+
+#[tokio::test]
 async fn duplicate_slack_envelopes_keep_one_sender_trace_and_route_one_message() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::prelude::*;
