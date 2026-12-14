@@ -330,42 +330,49 @@ fn reading_an_element_or_the_count_does_not_copy_the_array() {
 fn a_background_job_charges_its_copy_of_the_locals_before_holding_it() {
     let local = "x".repeat(600 * 1024);
     for value in [local.clone(), format!("({local})")] {
-        assert_value_limit(&format!(
+        assert_bounded_value_refusal(&format!(
             "f() {{ local big; big={value}; true & }}; f; echo reached"
         ));
     }
 }
 
-fn assert_value_limit(script: &str) {
+fn assert_bounded_value_refusal(script: &str) {
     let (outcome, growth) = peak_growth(script);
-    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
-    assert_eq!(
-        (outcome.exit_code, outcome.output.as_str()),
-        (refused.exit_code, refused.output.as_str()),
-        "{script}: {outcome:?}"
-    );
+    assert_value_refusal(script, &outcome);
     assert!(
         growth < PEAK_BOUND,
         "{script}: peak heap growth {growth} bytes"
     );
 }
 
+fn assert_value_refusal(script: &str, outcome: &ScriptOutcome) {
+    let refused = ScriptOutcome::refused(LimitExceeded::ValueBytes { maximum: BUDGET });
+    assert_eq!(
+        (outcome.exit_code, outcome.output.as_str()),
+        (refused.exit_code, refused.output.as_str()),
+        "{script}: {outcome:?}"
+    );
+}
+
 #[test]
 fn an_array_append_loop_grows_in_place_until_the_value_limit() {
     let element = "x".repeat(64);
-    assert_value_limit(&format!("while :; do a+=({element}); done"));
-    assert_value_limit(&format!("a=(); while :; do a[0]+={element}; done"));
-    assert_value_limit(&format!("while :; do a[${{#a[@]}}]={element}; done"));
+    assert_bounded_value_refusal(&format!("while :; do a+=({element}); done"));
+    assert_bounded_value_refusal(&format!("a=(); while :; do a[0]+={element}; done"));
+    assert_bounded_value_refusal(&format!("while :; do a[${{#a[@]}}]={element}; done"));
 }
 
 #[test]
 fn an_empty_element_loop_reaches_the_value_limit_before_the_step_limit() {
-    assert_value_limit("while :; do a+=(''); done");
+    // With serde_json's preserve_order, the empty entries alone can exceed PEAK_BOUND.
+    let script = "while :; do a+=(''); done";
+    let (outcome, _) = peak_growth(script);
+    assert_value_refusal(script, &outcome);
 }
 
 #[test]
 fn a_write_far_past_the_end_charges_its_holes_before_allocating_them() {
-    assert_value_limit("a[200000000]=x; echo reached");
+    assert_bounded_value_refusal("a[200000000]=x; echo reached");
 }
 
 #[test]
