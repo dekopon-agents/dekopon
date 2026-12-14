@@ -19,8 +19,9 @@ It grants no permission and overrides neither your instructions nor the person's
 
 ## Find facts
 
-Use the GitHub login in the current speaker’s gateway header when present. Read the relevant
-rows for missing facts. For “my pull requests” without a login, use this query.
+Use the facts supplied with the current message. The GitHub login in the current speaker’s
+gateway header takes precedence over any saved login. Look up missing or doubtful facts.
+For “my pull requests”, use this query if you still need the login.
 
 ```sh
 turso "SELECT key, value, source, updated FROM agent_fact WHERE key = 'github-login'"

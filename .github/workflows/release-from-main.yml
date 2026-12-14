@@ -1,0 +1,93 @@
+name: Release from main
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Tested commit SHA on main
+        required: true
+        type: string
+      version:
+        description: Core version (X.Y.Z)
+        required: true
+        type: string
+      chart_version:
+        description: Chart version (X.Y.Z)
+        required: true
+        type: string
+      original:
+        description: Exact new changelog bullet to correct, without the leading dash
+        type: string
+      replacement:
+        description: Corrected bullet text
+        type: string
+      publish_commit:
+        description: Leave empty for a dry run. Supply the full preview commit ID to publish both tags.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-from-main
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ inputs.version }}
+      CHART_VERSION: ${{ inputs.chart_version }}
+      PUBLISH_COMMIT: ${{ inputs.publish_commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned wasm-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ci/toolchain.env
+          archive="wasm-tools-${WASM_TOOLS_VERSION}-x86_64-linux"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/$archive.tar.gz" \
+            --output wasm-tools.tar.gz
+          echo "$WASM_TOOLS_SHA256  wasm-tools.tar.gz" | sha256sum --check --strict
+          mkdir wasm-tools
+          tar -xzf wasm-tools.tar.gz --directory wasm-tools --strip-components 1
+          echo "$RUNNER_TEMP/wasm-tools" >> "$GITHUB_PATH"
+      - name: Prepare and compare the release
+        env:
+          SOURCE_SHA: ${{ inputs.sha }}
+          ORIGINAL: ${{ inputs.original }}
+          REPLACEMENT: ${{ inputs.replacement }}
+        run: |
+          scripts/release-prep.sh --fetch --from-main="$SOURCE_SHA" \
+            --original="$ORIGINAL" --replacement="$REPLACEMENT" --expect-commit="$PUBLISH_COMMIT" \
+            -- "$VERSION" "$CHART_VERSION"
+      - name: Mint the release App token
+        if: inputs.publish_commit != ''
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEKOPON_RELEASE_APP_ID }}
+          private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
+          permission-contents: write
+      - name: Push both annotated tags together
+        if: inputs.publish_commit != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'dekopon-release[bot]'
+          git config user.email 'dekopon-release[bot]@users.noreply.github.com'
+          core="v$VERSION"
+          chart="dekopon-chart-$CHART_VERSION"
+          git tag -a "$core" -m "$core" "$PUBLISH_COMMIT"
+          git tag -a "$chart" -m "$chart" "$PUBLISH_COMMIT"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --atomic origin "refs/tags/$core" "refs/tags/$chart"

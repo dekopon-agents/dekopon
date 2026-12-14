@@ -2444,6 +2444,7 @@ fn the_http_calls_digest_is_the_digest_of_the_calls() {
         upstream_request_id: None,
         vm_session: None,
         credential_injected: false,
+        usage: None,
     };
     let digest = super::http_calls_digest(&[call(200)]);
     assert!(digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64);

@@ -8,6 +8,7 @@ use std::{
 
 use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent, progress::FOLLOW_ACTIVITY_DELAY};
 use dekopon_model::ModelText;
+use futures_util::future::BoxFuture;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     time::Instant,
@@ -27,7 +28,7 @@ use crate::{
     session::SessionCancellation,
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ReplyTarget, Status,
-        StreamedText, TransportError,
+        StreamedText, TransportError, slack::plan::Plan,
     },
 };
 
@@ -234,6 +235,7 @@ impl ProgressPolicy {
         let Some(sender) = self.terminal.take() else {
             return Delivery::NotDelivered;
         };
+        self.seal();
         let (done, wait) = oneshot::channel();
         let delivered = if sender.send(TerminalRequest { terminal, done }).is_ok() {
             wait.await.unwrap_or(Delivery::NotDelivered)
@@ -321,6 +323,7 @@ struct Breakers {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Line {
+    Plan,
     Status,
     KeepAlive,
 }
@@ -515,6 +518,12 @@ impl Pending {
     }
 }
 
+enum Reaction {
+    Idle,
+    Adding(BoxFuture<'static, Option<Result<(), &'static str>>>),
+    Finished(Result<(), &'static str>),
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the existing renderer independently tracks each native surface's attempted writes"
@@ -537,6 +546,7 @@ struct Live {
     retry_until: Option<Instant>,
     retry_refresh: Deadline,
     message: Option<MessageRef>,
+    plan: Option<Plan>,
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
@@ -556,7 +566,7 @@ struct Live {
     status_attempted: bool,
     status_active: bool,
     status_text: StatusTextState,
-    reaction_attempted: bool,
+    reaction: Reaction,
     sent: Option<String>,
 }
 
@@ -585,6 +595,7 @@ impl Live {
             retry_until: None,
             retry_refresh: Deadline(None),
             message: None,
+            plan: None,
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
@@ -615,7 +626,7 @@ impl Live {
             status_attempted: false,
             status_active: false,
             status_text: StatusTextState::Waiting,
-            reaction_attempted: false,
+            reaction: Reaction::Idle,
             sent: None,
         }
     }
@@ -631,8 +642,9 @@ impl Live {
     fn writes_progress(&self) -> bool {
         self.native()
             && !self.streams()
-            && ((self.state.note.is_some()
-                && (!self.settings.status_text || self.detail == ProgressDetail::Off))
+            && (self.plan.is_some()
+                || (self.state.note.is_some()
+                    && (!self.settings.status_text || self.detail == ProgressDetail::Off))
                 || (self.detail != ProgressDetail::Off
                     && match self.settings.progress {
                         ProgressSurface::Off => false,
@@ -718,6 +730,21 @@ impl Live {
             }
             ProgressEvent::Attachment { .. } => self.render(Line::Status, false).await,
             ProgressEvent::Note { text, eta } => {
+                if let Some(plan) = &mut self.plan {
+                    if plan.advance(&text) {
+                        self.render(Line::Plan, true).await;
+                    }
+                    return;
+                }
+                if self.native()
+                    && self.driver.slack().is_some()
+                    && let Some(plan) = Plan::start(&text)
+                {
+                    self.state.note = None;
+                    self.plan = Some(plan);
+                    self.render(Line::Plan, true).await;
+                    return;
+                }
                 if note_generation != self.counters.note_generation.load(Ordering::Acquire) {
                     return;
                 }
@@ -730,6 +757,7 @@ impl Live {
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::Steered { .. } => {
+                self.finish_plan().await;
                 self.clear_retry();
                 self.state.note = None;
                 self.render(Line::Status, false).await;
@@ -746,10 +774,18 @@ impl Live {
         if !self.native() || !self.coordination.running() {
             return;
         }
-        let auto = self.settings.progress == ProgressSurface::Auto;
         if self.settings.working == WorkingReaction::On {
-            self.open_reaction().await;
+            let reaction = self.open_reaction();
+            let (outcome, ()) = tokio::join!(biased; reaction, self.open_status_and_typing());
+            self.observe_reaction(outcome);
+        } else {
+            self.open_status_and_typing().await;
+            self.fallback_reaction().await;
         }
+    }
+
+    async fn open_status_and_typing(&mut self) {
+        let auto = self.settings.progress == ProgressSurface::Auto;
         if !auto && self.settings.typing == IndicatorSurface::Auto {
             self.renew_typing().await;
         }
@@ -757,25 +793,54 @@ impl Live {
         if auto && self.settings.typing == IndicatorSurface::Auto && !self.status_active {
             self.renew_typing().await;
         }
+    }
+
+    async fn fallback_reaction(&mut self) {
+        match self.reaction {
+            Reaction::Idle => {}
+            Reaction::Adding(_) | Reaction::Finished(_) => return,
+        }
         if self.settings.working == WorkingReaction::Auto && !self.indicator_active {
-            self.open_reaction().await;
+            let outcome = self.open_reaction().await;
+            self.observe_reaction(outcome);
         }
     }
 
-    async fn open_reaction(&mut self) {
-        if self.settings.working == WorkingReaction::Off || self.reaction_attempted {
-            return;
-        }
-        let Some(target) = self.target.clone() else {
-            return;
-        };
+    fn open_reaction(&self) -> impl Future<Output = Reaction> + use<> {
         let driver = Arc::clone(&self.driver);
-        if let Some(reaction) = driver.reaction() {
-            self.reaction_attempted = true;
-            let outcome = bounded(reaction.set(&target, true)).await;
-            self.indicator_active |= outcome.is_ok();
-            self.observe(outcome, "reaction");
+        let target = self.target.clone();
+        let coordination = Arc::clone(&self.coordination);
+        let cancellation = self.cancellation.clone();
+        async move {
+            let Some(target) = target else {
+                return Reaction::Idle;
+            };
+            let mut call = Box::pin(async move {
+                let reaction = driver.reaction()?;
+                Some(bounded(reaction.set(&target, true)).await)
+            });
+            let changed = coordination.changed.notified();
+            if !coordination.running() {
+                return Reaction::Idle;
+            }
+            tokio::select! {
+                biased;
+                outcome = &mut call => outcome.map_or(Reaction::Idle, Reaction::Finished),
+                () = changed => Reaction::Adding(call),
+                () = cancellation.cancelled() => Reaction::Adding(call),
+            }
         }
+    }
+
+    fn observe_reaction(&mut self, reaction: Reaction) {
+        match reaction {
+            Reaction::Finished(outcome) => {
+                self.indicator_active |= outcome.is_ok();
+                self.observe(outcome, "reaction");
+            }
+            Reaction::Idle | Reaction::Adding(_) => {}
+        }
+        self.reaction = reaction;
     }
 
     async fn on_text(&mut self) {
@@ -837,9 +902,7 @@ impl Live {
         self.observe(outcome, "typing");
         if !self.breakers.typing.allows() {
             self.indicator_active = self.status_active;
-            if self.settings.working == WorkingReaction::Auto && !self.indicator_active {
-                self.open_reaction().await;
-            }
+            self.fallback_reaction().await;
         }
         if self.breakers.typing.allows() {
             self.typing.arm(Instant::now(), typing.renew_every(), ());
@@ -871,15 +934,20 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
-        if !self.coordination.running() {
+        if !self.coordination.running() || (self.plan.is_some() && line != Line::Plan) {
             return;
         }
         match self.activity {
             Activity::AfterToolOr(_) | Activity::OnAcceptance => return,
-            Activity::NoteOnly if self.state.note.is_none() && self.message.is_none() => return,
+            Activity::NoteOnly
+                if self.plan.is_none() && self.state.note.is_none() && self.message.is_none() =>
+            {
+                return;
+            }
             Activity::Open | Activity::NoteOnly => {}
         }
         if self.counters.session_renewal.is_some()
+            && self.plan.is_none()
             && self.state.note.is_none()
             && self.retry_until.is_none()
         {
@@ -905,7 +973,6 @@ impl Live {
         };
         if self.status_text != StatusTextState::Waiting && status_text.is_none() {
             self.clear_status_text().await;
-            return;
         }
         if !self.writes_progress() && status_text.is_none() {
             return;
@@ -1037,6 +1104,9 @@ impl Live {
     }
 
     fn line(&self, line: Line) -> ProgressText {
+        if let Some(plan) = &self.plan {
+            return ProgressText::from(plan.clone());
+        }
         if let Some(deadline) = self.retry_until {
             return ProgressText::retrying(deadline.saturating_duration_since(Instant::now()));
         }
@@ -1051,7 +1121,7 @@ impl Live {
         match line {
             Line::KeepAlive => templates.keep_alive(self.detail, &self.state),
             Line::Status if self.state.word.is_some() => templates.tool(self.detail, &self.state),
-            Line::Status => templates.working(self.detail, &self.state),
+            Line::Status | Line::Plan => templates.working(self.detail, &self.state),
         }
     }
 
@@ -1128,6 +1198,7 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.coordination.seal();
+        self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
@@ -1449,7 +1520,7 @@ impl Live {
     }
 
     async fn deliver_images(
-        &self,
+        &mut self,
         thread: &ReplyTarget,
         images: Vec<dekopon_agent::attachment::GeneratedImage>,
     ) -> Delivery {
@@ -1495,7 +1566,41 @@ impl Live {
         Delivery::of(driver.reply(&self.reply, reply).await)
     }
 
+    fn drain_plan(&mut self, events: &mut mpsc::Receiver<QueuedEvent>) {
+        let Some(plan) = &mut self.plan else { return };
+        // The terminal request can overtake the last authorized step in the progress queue.
+        events.close();
+        while let Ok(queued) = events.try_recv() {
+            if let ProgressEvent::Note { text, .. } = queued.event {
+                plan.advance(&text);
+            } else if matches!(queued.event, ProgressEvent::Steered { .. }) {
+                break;
+            }
+        }
+    }
+
+    async fn finish_plan(&mut self) {
+        let Some(mut plan) = self.plan.take() else {
+            return;
+        };
+        self.edit.clear();
+        let (Some(message), Some(progress)) = (self.message.as_ref(), self.driver.progress())
+        else {
+            return;
+        };
+        plan.stop();
+        let text = ProgressText::from(plan);
+        let outcome = bounded(progress.edit(message, &text, false)).await;
+        self.observe(outcome, "plan-finish");
+        if outcome.is_ok() {
+            self.message = None;
+        } else {
+            self.discard().await;
+        }
+    }
+
     async fn cleanup(&mut self) {
+        self.finish_plan().await;
         self.state.note = None;
         self.clear_status_text().await;
         if !self.streaming {
@@ -1514,9 +1619,18 @@ impl Live {
             let outcome = bounded(status.set(&target, Status::Idle)).await;
             self.observe(outcome, "status");
         }
-        if self.reaction_attempted
-            && let Some(reaction) = driver.reaction()
-        {
+        match &mut self.reaction {
+            Reaction::Idle => return,
+            Reaction::Adding(call) => {
+                if let Some(outcome) = call.await {
+                    self.observe(outcome, "reaction");
+                } else {
+                    return;
+                }
+            }
+            Reaction::Finished(_) => {}
+        }
+        if let Some(reaction) = driver.reaction() {
             let outcome = bounded(reaction.set(&target, false)).await;
             self.observe(outcome, "reaction");
         }
@@ -1717,12 +1831,14 @@ async fn run_live(
             biased;
             request = &mut terminal => {
                 let Ok(request) = request else { break };
+                surface.drain_plan(&mut events);
                 let delivered = surface.terminal(request.terminal).await;
                 acknowledge(request.done, delivered);
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
+                surface.drain_plan(&mut events);
                 let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
@@ -1761,6 +1877,7 @@ async fn run_live(
             surface.render(Line::Status, false).await;
         }
     }
+    surface.drain_plan(&mut events);
     surface.cleanup().await;
     coordination.finish();
 }

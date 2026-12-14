@@ -28,6 +28,9 @@ use std::{
     time::Instant,
 };
 
+mod access;
+pub use access::{SessionAccess, ToolAccess};
+pub use dekopon_policy::{Access, ChatPartition, RequestError, Unknown};
 mod continuity;
 mod egress;
 
@@ -1332,11 +1335,14 @@ impl AttestorGrant {
 
     #[must_use]
     pub fn permits(&self, subjects: &AttestedSubject) -> bool {
-        subjects.forms().all(|subject| {
-            self.namespaces
-                .as_ref()
-                .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
-        })
+        subjects.forms().all(|subject| self.covers(subject))
+    }
+
+    #[must_use]
+    pub fn covers(&self, subject: &Subject) -> bool {
+        self.namespaces
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope.covers(subject)))
     }
 }
 
@@ -1426,21 +1432,44 @@ impl Default for BrokerLimits {
     }
 }
 
-fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
-    match scope.conversation.kind {
+impl ConstraintSet {
+    fn policy_target(&self, capability: &CapabilityId) -> PolicyTarget {
+        PolicyTarget::Capability {
+            capability: capability.clone(),
+            provider: self.provider.clone(),
+            effect: self.effect,
+            risk: self.risk,
+        }
+    }
+
+    fn available_in(&self, context: &AuthenticatedContext) -> bool {
+        self.route.is_generic()
+            && storage_scope_permits(context, self)
+            && (self.constraints.storage.is_none() || context.chat_scope().is_some())
+            && render_chat_slots(self.constraints.http.as_ref(), context.chat_scope()).is_ok()
+            && probe_permits(context, self.effect)
+    }
+}
+
+fn space_kind(transport: ChatTransportKind, conversation: ConversationKind) -> Option<SubjectKind> {
+    match conversation {
         ConversationKind::Channel | ConversationKind::Thread => {}
-        ConversationKind::GroupDirectMessage if scope.kind == ChatTransportKind::Slack => {}
+        ConversationKind::GroupDirectMessage if transport == ChatTransportKind::Slack => {}
         ConversationKind::DirectMessage | ConversationKind::GroupDirectMessage => return None,
     }
-    let kind = match scope.kind {
-        ChatTransportKind::Fauxlack => SubjectKind::FauxlackChannel,
-        ChatTransportKind::Slack => SubjectKind::SlackChannel,
-        ChatTransportKind::Discord => SubjectKind::DiscordChannel,
+    match transport {
+        ChatTransportKind::Fauxlack => Some(SubjectKind::FauxlackChannel),
+        ChatTransportKind::Slack => Some(SubjectKind::SlackChannel),
+        ChatTransportKind::Discord => Some(SubjectKind::DiscordChannel),
         ChatTransportKind::Telegram
         | ChatTransportKind::Whatsapp
         | ChatTransportKind::Github
-        | ChatTransportKind::Local => return None,
-    };
+        | ChatTransportKind::Local => None,
+    }
+}
+
+fn space_subject(scope: &ChatScopeClaim) -> Option<Subject> {
+    let kind = space_kind(scope.kind, scope.conversation.kind)?;
     let container = scope.conversation.container.as_deref()?;
     Subject::new(kind, container, &scope.conversation.id).ok()
 }
@@ -2298,12 +2327,7 @@ impl Broker {
     ) -> EvaluatedDecision {
         let request = PolicyRequest {
             principal: context.principal().clone(),
-            target: PolicyTarget::Capability {
-                capability: capability.clone(),
-                provider: set.provider.clone(),
-                effect: set.effect,
-                risk: set.risk,
-            },
+            target: set.policy_target(capability),
             context: policy_context(context),
         };
         Self::evaluate(
@@ -2464,12 +2488,7 @@ impl Broker {
         self.constraints
             .iter()
             .filter(|(capability, set)| {
-                set.route.is_generic()
-                    && storage_scope_permits(context, set)
-                    && (set.constraints.storage.is_none() || context.chat_scope().is_some())
-                    && render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
-                        .is_ok()
-                    && probe_permits(context, set.effect)
+                set.available_in(context)
                     && self
                         .authorize_capability(context, capability, set, None)
                         .allowed
@@ -3237,7 +3256,7 @@ impl Broker {
         self.chat_memory_words().iter().any(|value| value == word)
     }
 
-    fn memory_surface(
+    fn configured_memory(
         &self,
         context: &AuthenticatedContext,
         agent: &AgentId,
@@ -3246,6 +3265,18 @@ impl Broker {
         if !config.enabled_for(agent) || context.chat_scope().is_none() {
             return None;
         }
+        Some(ChatMemorySurface {
+            max_lookback_turns: config.max_lookback_turns,
+            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
+        })
+    }
+
+    fn memory_surface(
+        &self,
+        context: &AuthenticatedContext,
+        agent: &AgentId,
+    ) -> Option<ChatMemorySurface> {
+        let surface = self.configured_memory(context, agent)?;
         for route in CapabilityRoute::CHAT_MEMORY {
             let (capability, set) = self.constraints.routed(route)?;
             if !self
@@ -3255,10 +3286,7 @@ impl Broker {
                 return None;
             }
         }
-        Some(ChatMemorySurface {
-            max_lookback_turns: config.max_lookback_turns,
-            prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
-        })
+        Some(surface)
     }
 
     fn available_capability(&self, capability: &CapabilityId) -> Option<AvailableCapability> {
@@ -5264,6 +5292,11 @@ fn emit_audit_event(event: &AuditEvent) {
     }
 }
 
+fn usage_count(mut values: impl Iterator<Item = u64>) -> Option<u64> {
+    let first = values.next()?;
+    values.try_fold(first, u64::checked_add)
+}
+
 fn emit_audit_event_record(event: &AuditEvent) {
     match event {
         AuditEvent::Decision {
@@ -5361,45 +5394,57 @@ fn emit_audit_event_record(event: &AuditEvent) {
             http_calls,
             storage_scope_commitment,
             storage,
-        } => tracing::info!(
-            target: "dekopon_broker::audit",
-            {
-                audit.event = "broker.execution",
-                invocation.id = %invocation,
-                capability.id = %capability,
-                decision.id = decision_id.as_str(),
-                principal = principal.as_ref().map(ToString::to_string),
-                actor.kind = actor.as_ref().map(actor_kind),
-                actor.id = actor.as_ref().map(actor_id),
-                via = via.as_ref().map(ToString::to_string),
-                subject = attested_subject.as_ref().map(ToString::to_string),
-                provider = provider.as_ref().map(ToString::to_string),
-                authorized.by = authorized_by.as_ref().map(ToString::to_string),
-                policy.ids = joined(policy_ids),
-                policy.digest = policy_digest.as_deref(),
-                provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
-                secret = secret.as_ref().map(ToString::to_string),
-                secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                effect = ?effect,
-                risk = ?risk,
-                outcome = ?outcome,
-                process.exit.code = exit_status.map(std::num::NonZeroU8::get),
-                duration_ms = duration_ms,
-                error = error.as_deref(),
-                error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
-                error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
-                http.calls = rendered(http_calls),
-                vm.session = http_calls
-                    .iter()
-                    .find_map(|call| call.vm_session.as_ref())
-                    .map(dekopon_core::VmSession::as_str),
-                storage.scope_commitment = storage_scope_commitment
-                    .as_ref()
-                    .map(StorageScopeCommitment::as_str),
-                storage.evidence = storage.as_ref().and_then(rendered),
-            },
-            "broker.execution"
-        ),
+        } => {
+            let receipts = || http_calls.iter().filter_map(|call| call.usage.as_ref());
+            let estimated_cost = receipts()
+                .filter_map(|usage| usage.estimated_cost_usd.as_ref()?.as_f64())
+                .reduce(|a, b| a + b)
+                .filter(|sum| sum.is_finite());
+            tracing::info!(
+                target: "dekopon_broker::audit",
+                {
+                    audit.event = "broker.execution",
+                    invocation.id = %invocation,
+                    capability.id = %capability,
+                    decision.id = decision_id.as_str(),
+                    principal = principal.as_ref().map(ToString::to_string),
+                    actor.kind = actor.as_ref().map(actor_kind),
+                    actor.id = actor.as_ref().map(actor_id),
+                    via = via.as_ref().map(ToString::to_string),
+                    subject = attested_subject.as_ref().map(ToString::to_string),
+                    provider = provider.as_ref().map(ToString::to_string),
+                    authorized.by = authorized_by.as_ref().map(ToString::to_string),
+                    policy.ids = joined(policy_ids),
+                    policy.digest = policy_digest.as_deref(),
+                    provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
+                    secret = secret.as_ref().map(ToString::to_string),
+                    secret.sink = secret_sink.as_ref().map(ToString::to_string),
+                    effect = ?effect,
+                    risk = ?risk,
+                    outcome = ?outcome,
+                    process.exit.code = exit_status.map(std::num::NonZeroU8::get),
+                    duration_ms = duration_ms,
+                    error = error.as_deref(),
+                    error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
+                    error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
+                    http.calls = rendered(http_calls),
+                    usage.result_count = usage_count(receipts().filter_map(|usage| usage.result_count)),
+                    usage.estimated_cost_usd = estimated_cost,
+                    usage.input_tokens = usage_count(receipts().filter_map(|usage| usage.input_tokens)),
+                    usage.output_tokens = usage_count(receipts().filter_map(|usage| usage.output_tokens)),
+                    usage.total_tokens = usage_count(receipts().filter_map(|usage| usage.total_tokens)),
+                    vm.session = http_calls
+                        .iter()
+                        .find_map(|call| call.vm_session.as_ref())
+                        .map(dekopon_core::VmSession::as_str),
+                    storage.scope_commitment = storage_scope_commitment
+                        .as_ref()
+                        .map(StorageScopeCommitment::as_str),
+                    storage.evidence = storage.as_ref().and_then(rendered),
+                },
+                "broker.execution"
+            );
+        }
     }
 }
 

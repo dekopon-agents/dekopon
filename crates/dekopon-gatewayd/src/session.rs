@@ -77,6 +77,7 @@ use crate::{
 
 mod failover;
 pub(crate) use failover::Failover;
+mod learned;
 mod participants;
 mod slack_history;
 pub(crate) mod thread_assets;
@@ -3253,7 +3254,7 @@ async fn session_turn(
         | crate::transport::ReplyTarget::WhatsApp { .. } => Some(RESTRICTED_REPLY_ASSETS_NOTE),
         _ => None,
     };
-    let instructions = [
+    let mut instructions = [
         authored_instructions,
         memory_surface
             .as_ref()
@@ -3493,6 +3494,15 @@ async fn session_turn(
     } else {
         Visibility::Normal
     };
+    if settings.mode == crate::config::LivenessMode::Native
+        && driver.slack().is_some()
+        && message.liveness.is_some()
+        && leg.is_granted("gateway-actions.progress")
+        && leg.has_command_word("chat-progress")
+    {
+        instructions.push_str("\n\n");
+        instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
+    }
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3658,6 +3668,24 @@ async fn session_turn(
         leg
     };
     let leg = Arc::new(leg);
+    let notes = (message.conversation.kind == ConversationKind::DirectMessage
+        && message.message_id.native_id().is_some()
+        && leg.participant().is_some()
+        && leg.has_command_word("turso"))
+    .then(|| ShellRuntime {
+        invoker: Arc::clone(&leg),
+        limits: ShellLimits {
+            timeout: shell.timeout.min(PLATFORM_RECALL_TIMEOUT).min(
+                route
+                    .max_duration
+                    .map_or(Duration::MAX, |duration| duration / 4),
+            ),
+            max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
+            ..shell
+        },
+        calls: calls.clone(),
+        threads: runner.shell_threads.clone(),
+    });
     let participant_table = mapped_participants.then(|| {
         Arc::new(Mutex::new(participants::Table::new(
             message.subject.name().clone(),
@@ -3967,6 +3995,10 @@ async fn session_turn(
                         "gateway.memory.notice"
                     );
                 });
+            }
+            let mut text = text;
+            if let Some(notes) = notes {
+                learned::append(&mut text, &skills, &notes);
             }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_live_note(pause.as_deref())

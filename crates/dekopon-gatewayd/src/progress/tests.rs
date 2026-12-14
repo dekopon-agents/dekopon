@@ -87,6 +87,7 @@ struct Recorder {
     stall_progress: AtomicU32,
     stall_finalize: AtomicU32,
     stall_status: AtomicU32,
+    stall_reaction: AtomicU32,
     stall_reply: AtomicU32,
     slow_post: AtomicU32,
     post_attempts: AtomicU32,
@@ -246,6 +247,7 @@ impl StatusText for Surfaces {
 impl InboundReaction for Surfaces {
     async fn set(&self, _target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
         self.recorder.push(Call::Reaction(present));
+        self.recorder.stalled(&self.recorder.stall_reaction).await;
         Ok(())
     }
 }
@@ -648,7 +650,7 @@ fn recorded_delta() -> ModelText {
     dekopon_test_support::scripted_text(&events)
 }
 
-async fn note_event(text: &str, eta: Option<Duration>) -> ProgressEvent {
+pub(crate) async fn note_event(text: &str, eta: Option<Duration>) -> ProgressEvent {
     producer_events(text, eta, None).await.pop().unwrap()
 }
 
@@ -757,7 +759,7 @@ async fn a_note_masks_tool_events_until_the_next_model_turn() {
 
 #[tokio::test]
 async fn a_later_note_replaces_the_line_and_steering_clears_it() {
-    let first = note_event("first", None).await;
+    let first = note_event("plan: Read | Write", None).await;
     let second = note_event("second", None).await;
     tokio::time::pause();
     let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
@@ -766,9 +768,9 @@ async fn a_later_note_replaces_the_line_and_steering_clears_it() {
     settle().await;
     harness.sink.emit(second);
     settle().await;
-    assert_eq!(harness.recorder.texts(), ["first…"]);
+    assert_eq!(harness.recorder.texts(), ["plan: Read | Write…"]);
     advance(Duration::from_secs(4)).await;
-    assert_eq!(harness.recorder.texts(), ["first…", "second…"]);
+    assert_eq!(harness.recorder.texts(), ["plan: Read | Write…", "second…"]);
     harness.sink.emit(ProgressEvent::Steered { turn: 1 });
     settle().await;
     advance(Duration::from_secs(4)).await;
@@ -1509,6 +1511,63 @@ async fn a_one_turn_answer_posts_no_progress_message() {
             .contains(&Call::Reply("done".to_owned())),
         "with no surface to finalize, the answer is a plain reply: {:?}",
         harness.recorder.calls()
+    );
+}
+
+async fn pending_reaction() -> Harness {
+    let harness = start(
+        Offers {
+            status: false,
+            ..Offers::default()
+        },
+        ProgressDetail::Plain,
+        additive(liveness(false)),
+    );
+    harness.recorder.stall_reaction.store(1, Ordering::Relaxed);
+    harness.sink.emit(started());
+    settle().await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [Call::Reaction(true), Call::Typing]
+    );
+    harness
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_reaction_does_not_hold_up_a_stop() {
+    let mut harness = pending_reaction().await;
+    assert!(harness.cancellation.cancel(CancelSource::Operator));
+    settle().await;
+    assert_eq!(
+        harness.recorder.writes(),
+        [Call::Reply(STOPPED_REPLY.to_owned())]
+    );
+    advance(CALL_DEADLINE).await;
+    assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
+    assert_eq!(
+        harness.recorder.calls().last(),
+        Some(&Call::Reaction(false))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_reaction_does_not_hold_up_typing_or_the_answer() {
+    let mut harness = pending_reaction().await;
+    let delivery = harness
+        .policy
+        .terminal(Terminal::Answered(OutboundReply::text("done")));
+    tokio::pin!(delivery);
+    tokio::select! {
+        biased;
+        result = &mut delivery => panic!("cleanup overtook the pending reaction: {result:?}"),
+        () = settle() => {}
+    }
+    assert_eq!(harness.recorder.writes(), [Call::Reply("done".to_owned())]);
+    advance(CALL_DEADLINE).await;
+    assert!(delivery.await.accepted());
+    assert_eq!(
+        harness.recorder.calls().last(),
+        Some(&Call::Reaction(false))
     );
 }
 

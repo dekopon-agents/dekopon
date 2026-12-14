@@ -1,0 +1,339 @@
+use super::*;
+use dekopon_broker_protocol::{Arg, BrokerResponse, ChatTransportKind, RunOutcome};
+use dekopon_test_support::BrokerFixture;
+use rusqlite::Connection;
+use std::io::Write as _;
+
+fn learned_skills() -> Arc<[dekopon_config::Skill]> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/catalog/skills");
+    ["learned-facts", "learned-skills"]
+        .map(|name| dekopon_config::load_skill(root.join(name)).unwrap())
+        .into()
+}
+
+fn query(database: &Connection, sql: &str, mut stdout: fs::File) -> rusqlite::Result<()> {
+    let mut statement = database.prepare(sql)?;
+    let columns = statement.column_count();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        for index in 0..columns {
+            write!(stdout, "{}\t", row.get::<_, String>(index)?).unwrap();
+        }
+        writeln!(stdout).unwrap();
+    }
+    Ok(())
+}
+
+fn listing(name: &str) -> ResponseEnvelope {
+    ResponseEnvelope::chat_capabilities(
+        vec![capability("turso.exec")],
+        vec!["turso".to_owned()],
+        BTreeMap::new(),
+        None,
+        Some(name.parse().unwrap()),
+    )
+}
+
+fn databases(directory: &Path, schema: &'static str) -> BrokerFixture {
+    let mut instances = HashMap::new();
+    BrokerFixture::scripted(directory, move |request, mut descriptors| {
+        if let BrokerRequest::Capabilities {
+            attestation: Some(claim),
+        } = &request.request
+        {
+            let name = if claim.subjects.name() == &subject() {
+                "alice"
+            } else {
+                "bob"
+            };
+            return Some((listing(name), vec![]));
+        }
+        let BrokerRequest::Run {
+            attestation: Some(claim),
+            word,
+            argv,
+            ..
+        } = &request.request
+        else {
+            panic!("expected an attested command")
+        };
+        assert_eq!(word, "turso");
+        assert_eq!(claim.agent.as_str(), "reviewer");
+        assert_eq!(
+            claim.scope.as_ref().unwrap().conversation.kind,
+            ConversationKind::DirectMessage
+        );
+        let [Arg::Text(sql)] = argv.as_slice() else {
+            panic!("one SQL argument")
+        };
+        let db = instances
+            .entry(claim.subjects.name().clone())
+            .or_insert_with(|| {
+                let db = Connection::open_in_memory().unwrap();
+                db.execute_batch(schema).unwrap();
+                db
+            });
+        let result = match query(db, sql, descriptors.pop().unwrap().into()) {
+            Ok(()) => record_success(),
+            Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
+        };
+        let response = ResponseEnvelope {
+            api_version: request.api_version,
+            response: BrokerResponse::Ran {
+                outcome: RunOutcome::Invoked {
+                    capability: "turso.exec".parse().unwrap(),
+                    input: json!({"sql":sql}),
+                    secret_use: None,
+                    result,
+                    attached: vec![],
+                    removed: vec![],
+                    sent: vec![],
+                },
+            },
+        };
+        Some((response, vec![]))
+    })
+}
+
+fn endpoint(broker: &BrokerFixture) -> ResolvedBroker {
+    ResolvedBroker {
+        socket_path: broker.socket().to_owned(),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_dm_gets_only_its_senders_facts_and_procedure_index() {
+    let dir = temporary();
+    let mut broker = databases(
+        dir.path(),
+        "CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);
+         CREATE TABLE agent_skill(name TEXT PRIMARY KEY, description TEXT, body TEXT);",
+    );
+    let models = ModelScript::new([
+        script_call(
+            r#"turso "INSERT INTO agent_fact VALUES ('github-login','octo-example','asked',CURRENT_TIMESTAMP)"
+                       turso "INSERT INTO agent_skill VALUES ('weekly-release','Use when drafting releases','Sort fixes first')""#,
+        ),
+        answer("saved"),
+        script_call(r#"turso "SELECT body FROM agent_skill WHERE name = 'weekly-release'""#),
+        answer("drafted"),
+        answer("another person"),
+        answer("group"),
+    ]);
+    let runner = runner(endpoint(&broker), Arc::clone(&models), 4);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    let mut another = message("my pull requests");
+    another.subject =
+        dekopon_core::AttestedSubject::one(Subject::whatsapp_number("15550100200").unwrap())
+            .unwrap();
+    let mut group = message("release notes");
+    group.conversation.kind = ConversationKind::GroupDirectMessage;
+    for (index, mut inbound) in [
+        message("remember this"),
+        message("draft my release notes"),
+        another,
+        group,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        inbound.conversation.id = format!("chat-{index}");
+        let expected = inbound.conversation.clone();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        let requests = broker.recorded();
+        assert_eq!(requests.len(), 1 + [4, 3, 2, 0][index]);
+        for request in &requests[1..] {
+            let BrokerRequest::Run {
+                attestation: Some(claim),
+                ..
+            } = &request.request
+            else {
+                panic!("expected an attested command")
+            };
+            assert_eq!(claim.scope.as_ref().unwrap().conversation, expected);
+        }
+    }
+    assert_eq!(
+        driver.replies(),
+        ["saved", "drafted", "another person", "group"]
+    );
+    let initial = models.prompt(2);
+    let (role, current) = initial.last().unwrap();
+    assert_eq!(role, "user");
+    for text in [
+        "github-login",
+        "octo-example",
+        "weekly-release",
+        "Use when drafting releases",
+        "grant no authority",
+    ] {
+        assert!(current.contains(text), "{initial:?}");
+    }
+    assert!(
+        !initial
+            .iter()
+            .any(|(_, text)| text.contains("Sort fixes first"))
+    );
+    assert!(tool_message(&models, 3).contains("Sort fixes first"));
+    for index in [4, 5] {
+        assert!(
+            models
+                .prompt(index)
+                .iter()
+                .all(|(_, text)| !text.contains("octo-example")
+                    && !text.contains("weekly-release")
+                    && !text.contains("Use when drafting releases"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
+    let (capture, _guard) = capture_spans();
+    let dir = temporary();
+    let broker = databases(
+        dir.path(),
+        "CREATE TABLE agent_skill(name TEXT, description TEXT, body TEXT);
+         INSERT INTO agent_skill VALUES ('weekly-release','Draft the notes','Sort fixes first');",
+    );
+    let models = ModelScript::new([answer("ready")]);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner(endpoint(&broker), Arc::clone(&models), 4),
+        route,
+        message("hello"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["ready"]);
+    let prompt = models.prompt(0);
+    let current = &prompt.last().unwrap().1;
+    assert!(current.contains("Draft the notes"));
+    assert!(!current.contains("no such table"));
+    let records = capture.records();
+    let failure = records
+        .iter()
+        .find(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
+        .unwrap();
+    assert_eq!(failure.field("skill"), Some("learned-facts"));
+    assert_eq!(failure.field("exit_code"), Some("1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_refreshes_old_facts_without_changing_the_previous_request() {
+    let dir = temporary();
+    let journal = temporary();
+    let mut broker = databases(
+        dir.path(),
+        "CREATE TABLE agent_fact(key TEXT, value TEXT, source TEXT, updated TEXT);
+         INSERT INTO agent_fact VALUES ('github-login','old-login','asked',CURRENT_TIMESTAMP);",
+    );
+    let vendor = vendor(vec![
+        router_call(
+            "save",
+            r#"turso "UPDATE agent_fact SET value = 'new-login'""#,
+        ),
+        router_answer("saved"),
+        router_answer("second"),
+        router_answer("third"),
+    ])
+    .await;
+    let mut window = recall_window(RecallSource::Journal);
+    window.limits.max_turns = 1;
+    let mut route = router_route(window);
+    route.skills = Arc::from(&learned_skills()[..1]);
+    let driver = Arc::new(RecordingDriver::default());
+    for index in 0..3 {
+        let runner = journaled_runner(
+            endpoint(&broker),
+            Arc::new(Router::new(&vendor)),
+            journal.path(),
+        );
+        let mut inbound = message(&format!("question {index}"));
+        inbound.transport_kind = ChatTransportKind::Whatsapp;
+        inbound.conversation.id = "15550100100".to_owned();
+        inbound.subject = dekopon_core::AttestedSubject::one(
+            Subject::whatsapp_number(&inbound.conversation.id).unwrap(),
+        )
+        .unwrap();
+        inbound.conversation.container = Some("123:456".to_owned());
+        inbound.message_id = MessageId::Native(format!("wamid.{index}"));
+        inbound.reply = ReplyTarget::WhatsApp {
+            recipient: inbound.conversation.id.clone(),
+        };
+        run_session(
+            runner,
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["saved", "second", "third"]);
+    assert_eq!(
+        broker.recorded().len(),
+        7,
+        "three listings, three fact reads and one update"
+    );
+    let bodies = vendor.bodies.lock();
+    let before = bodies[1]["messages"].as_array().unwrap();
+    let after = bodies[2]["messages"].as_array().unwrap();
+    assert!(bodies[0]["messages"].to_string().contains("old-login"));
+    assert!(after.starts_with(before), "{after:?} vs {before:?}");
+    assert!(
+        after.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("new-login")
+    );
+    let latest = bodies[3]["messages"].to_string();
+    assert!(!latest.contains("question 0"));
+    assert!(latest.contains("question 1"));
+    assert!(
+        bodies[3]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("new-login")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_reading_notes_prevents_inference() {
+    let dir = temporary();
+    let hold = Arc::new(HeldRun::default());
+    let (broker, _observed) = scripted_broker(
+        dir.path(),
+        vec![
+            (listing("alice"), vec![]),
+            (ResponseEnvelope::error("failed", "stopped"), vec![]),
+        ],
+        &[],
+        Some(Arc::clone(&hold)),
+    )
+    .await;
+    let models = ModelScript::forbidden();
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let turn = stop_first_turn(&runner, &route, message("hello"), async {
+        tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
+            .await
+            .unwrap();
+    })
+    .await;
+    turn.await.unwrap();
+    hold.release.notify_one();
+    assert_eq!(models.requests(), 0);
+}
