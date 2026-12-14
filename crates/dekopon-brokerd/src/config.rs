@@ -18,7 +18,7 @@ use dekopon_broker_protocol::{
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId,
     PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, SecretDrn, Subject,
-    fragments::{self, FragmentError, MergeRules},
+    fragments::{self, FragmentError, MergeRules, Selection},
     offload,
     projection::{Projection, ProjectionError},
     read_trusted_file,
@@ -712,7 +712,10 @@ pub async fn load_in(
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
     let path = absolute(path.as_ref())?;
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-        return load_directory(path, expected_uid, mode).await;
+        let projection = Projection::is_root(&path)
+            .then(|| resolve_directory_projection(&path, expected_uid))
+            .transpose()?;
+        return load_directory(path, projection, expected_uid, mode).await;
     }
     let bytes = read_config_source(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
     let config = yaml::from_slice::<BrokerdConfig>(&bytes)
@@ -751,31 +754,51 @@ const MERGE_RULES: MergeRules = MergeRules {
 const FRAGMENT_EXTENSION: &str = "yaml";
 const POLICY_EXTENSION: &str = "cedar";
 
+fn resolve_directory_projection(
+    root: &Path,
+    expected_uid: u32,
+) -> Result<Projection, ProjectionError> {
+    #[cfg(test)]
+    if crate::tests::READ_ONLY_MOUNT.with_borrow(|mount| mount.as_deref() == Some(root)) {
+        return Projection::verify_root(root, expected_uid, true);
+    }
+    Projection::resolve_root(root, expected_uid)
+}
+
 #[allow(
     clippy::map_err_ignore,
     reason = "the policy file's FromUtf8Error would carry its offending bytes back into a log line; PolicyNotUtf8 names the file and deliberately stops there"
 )]
 async fn load_directory(
     directory: PathBuf,
+    projection: Option<Projection>,
     expected_uid: u32,
     mode: LoadMode<'_>,
 ) -> Result<(ResolvedConfig, Option<ConfigError>), ConfigError> {
-    let [fragments, policy_files]: [Vec<PathBuf>; 2] = fragments::scan_recognised(
-        &directory,
-        expected_uid,
-        &[FRAGMENT_EXTENSION, POLICY_EXTENSION],
-    )?
-    .try_into()
-    .expect("one group per requested extension");
+    let (source, owner, selection) = match &projection {
+        Some(mount) => (mount.target(), mount.owner(), Selection::VisibleMatching),
+        None => (directory.as_path(), expected_uid, Selection::Strict),
+    };
+    let [fragments, policy_files] = fragments::scan_entries(
+        source,
+        owner,
+        [FRAGMENT_EXTENSION, POLICY_EXTENSION],
+        selection,
+    )?;
+    if projection.is_some()
+        && fragments.contains(&source.join("peers@chart.yaml"))
+        && fragments.contains(&source.join("peers.yaml"))
+    {
+        return Err(ConfigError::PeersCollision);
+    }
     let first = fragments
         .first()
-        .cloned()
-        .ok_or_else(|| ConfigError::EmptyConfigDirectory {
-            path: directory.clone(),
-        })?;
+        .and_then(|path| path.file_name())
+        .map(|name| directory.join(name))
+        .ok_or(ConfigError::EmptyConfigDirectory { path: directory })?;
     let mut parsed = Vec::with_capacity(fragments.len());
     for path in fragments {
-        let bytes = read_owner_only(&path, expected_uid, HARD_MAX_CONFIG_BYTES).await?;
+        let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
         let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
             Ok(mapping) => mapping,
             Err(YamlError::Expansion { budget }) => {
@@ -816,7 +839,7 @@ async fn load_directory(
     resolved.snapshot = snapshot;
     let mut policies = String::new();
     for path in policy_files {
-        let bytes = read_owner_only(&path, expected_uid, HARD_MAX_POLICY_BYTES).await?;
+        let bytes = read_owner_only(&path, owner, HARD_MAX_POLICY_BYTES).await?;
         let text = String::from_utf8(bytes).map_err(|_| ConfigError::PolicyNotUtf8 { path })?;
         policies.push_str(&text);
         policies.push('\n');
@@ -826,6 +849,9 @@ async fn load_directory(
                 maximum: HARD_MAX_POLICY_BYTES,
             });
         }
+    }
+    if let Some(mount) = projection {
+        mount.confirm()?;
     }
     resolved.policies = policies;
     resolved
@@ -1629,6 +1655,10 @@ pub enum ConfigError {
         "a configuration directory holds its policies as *.cedar files; policiesPath is not allowed there"
     )]
     PoliciesPathInDirectory,
+    #[error(
+        "peers.yaml collides with the chart-rendered identities. Rename it or set broker.configDirectory.peers=false"
+    )]
+    PeersCollision,
     #[error("configuration directory {path} holds no *.yaml fragment")]
     EmptyConfigDirectory { path: PathBuf },
     #[error(
@@ -1796,6 +1826,47 @@ mod decode_diagnostic_tests {
             owner_only(&directory.path().join(name), contents);
         }
         refusal(directory.path()).await
+    }
+
+    #[tokio::test]
+    async fn a_directory_switch_during_a_fragment_read_refuses_the_generation() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path();
+        let uid = crate::current_uid();
+        let first = directory.join("..first");
+        fs::create_dir(&first).unwrap();
+        owner_only(
+            &first.join("broker.yaml"),
+            "apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: ../broker.sock
+providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}",
+        );
+        owner_only(
+            &first.join("policy.cedar"),
+            "forbid(principal, action, resource);",
+        );
+        symlink("..first", directory.join("..data")).unwrap();
+        let projection = Projection::verify_root(directory, uid, true).unwrap();
+        fs::create_dir(directory.join("..next")).unwrap();
+        symlink("..next", directory.join("..data_tmp")).unwrap();
+        fs::rename(directory.join("..data_tmp"), directory.join("..data")).unwrap();
+        let error = load_directory(
+            directory.to_path_buf(),
+            Some(projection),
+            uid,
+            LoadMode::Check,
+        )
+        .await
+        .expect_err("generation changed after resolution");
+        assert!(
+            matches!(
+                error,
+                ConfigError::Projection(ProjectionError::Switched { .. })
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
