@@ -55,6 +55,10 @@ fn ids(available: &[Rung]) -> String {
 
 #[derive(Debug, Error)]
 pub enum MemoryRefusal {
+    #[error(
+        "recordId must be a number. `memory recent` returns string IDs for a separate store. Use the number N from [memory #N …] in the conversation history."
+    )]
+    RecordNumberRequired,
     #[error("record unavailable: expired, evicted or unknown")]
     RecordUnknown,
     #[error("record unavailable: expired or changed grant")]
@@ -178,10 +182,17 @@ where
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RecordArgument {
+    Number(u64),
+    Text(String),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RecordArguments {
     #[serde(default, deserialize_with = "present")]
-    record_id: Option<u64>,
+    record_id: Option<RecordArgument>,
     #[serde(default, deserialize_with = "present")]
     asset: Option<AssetNumber>,
     representation_id: String,
@@ -192,7 +203,7 @@ struct RecordArguments {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ClearArguments {
     #[serde(default, deserialize_with = "present")]
-    record_id: Option<u64>,
+    record_id: Option<RecordArgument>,
     #[serde(default, deserialize_with = "present")]
     asset: Option<AssetNumber>,
 }
@@ -200,6 +211,14 @@ pub enum Dispatched {
     NotMemory,
     Served,
     Refused,
+}
+
+fn refuse_record_id(messages: &mut Vec<ModelMessage>, call: &ModelToolCall) -> Dispatched {
+    messages.push(ModelMessage::tool(
+        call.id.clone(),
+        MemoryRefusal::RecordNumberRequired.to_string(),
+    ));
+    Dispatched::Refused
 }
 
 pub fn dispatch(
@@ -216,7 +235,12 @@ pub fn dispatch(
                         tool: name.to_owned(),
                         source,
                     })?;
-                let target = Target::parse(memory.attachment_targets(), args.record_id, args.asset)
+                let record = match args.record_id {
+                    Some(RecordArgument::Number(id)) => Some(id),
+                    Some(RecordArgument::Text(_id)) => return Ok(refuse_record_id(messages, call)),
+                    None => None,
+                };
+                let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .and_then(|target| target.ok_or(TargetError::ExactlyOne))
                     .map_err(|source| PromptError::InvalidArguments {
                         tool: name.to_owned(),
@@ -236,7 +260,12 @@ pub fn dispatch(
                             source,
                         }
                     })?;
-                let target = Target::parse(memory.attachment_targets(), args.record_id, args.asset)
+                let record = match args.record_id {
+                    Some(RecordArgument::Number(id)) => Some(id),
+                    Some(RecordArgument::Text(_id)) => return Ok(refuse_record_id(messages, call)),
+                    None => None,
+                };
+                let target = Target::parse(memory.attachment_targets(), record, args.asset)
                     .map_err(|source| PromptError::InvalidArguments {
                         tool: name.to_owned(),
                         source: serde_json::Error::custom(source),

@@ -247,7 +247,7 @@ async fn bedrock_replays_journaled_tool_input_as_an_object_after_restart() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let server = LoopbackServer::once(&answer_stream());
     let (config, models) = configured(&server, Some("AWS_BEARER_TOKEN_BEDROCK"));
-    let route = persistent_route(config, recall_window(RecallSource::Journal));
+    let route = persistent_route(config, window());
     let driver = Arc::new(RecordingDriver::default());
     let script = ModelScript::new([script_call("printf journal-output"), answer("saved")]);
     run_session(

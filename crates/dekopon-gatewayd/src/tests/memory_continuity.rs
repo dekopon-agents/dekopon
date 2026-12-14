@@ -64,7 +64,7 @@ async fn recent(
     let models = ModelScript::new([script_call("smokerecent"), answer("Checked")]);
     run_settled(
         journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), journal),
-        persistent_route(model_config(), recall_window(RecallSource::Journal)),
+        persistent_route(model_config(), window()),
         inbound(kind, timestamp, "Check durable memory"),
         Arc::new(RecordingDriver::default()),
     )
@@ -118,7 +118,7 @@ async fn one_policy_controls_journal_replay_record_reads_and_durable_memory_acro
                         Arc::new(Arc::clone(&models)),
                         journal.path(),
                     ),
-                    persistent_route(model_config(), recall_window(RecallSource::Journal)),
+                    persistent_route(model_config(), window()),
                     inbound(kind, turn * 2, &request),
                     Arc::clone(&driver) as Arc<dyn ChatDriver>,
                 )

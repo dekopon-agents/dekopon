@@ -2578,7 +2578,7 @@ pub(crate) mod retention_tests {
 
     #[tokio::test(start_paused = true)]
     async fn asset_kind_agrees_with_the_allowlist() {
-        use crate::memory::journal::{Entry, Keep, records::tests::journal};
+        use crate::memory::journal::{Entry, records::tests::journal};
         use dekopon_agent::prompt::{PromptLimits, SessionInputs, run_prompt_session};
         use dekopon_core::asset::AssetKind::{
             self, Audio, BinaryDocument, Image, Other, TextDocument, Video,
@@ -2654,7 +2654,7 @@ pub(crate) mod retention_tests {
                     at: SystemTime::now(),
                     grant: &test_grant(),
                     captured: &crate::tests::captured("files", None),
-                    keep: Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[registered.arrived],
@@ -3714,7 +3714,6 @@ pub(crate) mod retention_tests {
                 max_turns: 8,
                 max_bytes: 65536,
             },
-            recall: crate::config::RecallSource::Journal,
             forget_after: Duration::from_secs(3600),
         }
     }
@@ -3738,7 +3737,7 @@ pub(crate) mod retention_tests {
                     at,
                     grant: &grant,
                     captured: &crate::tests::captured("file", Some("seen")),
-                    keep: crate::memory::journal::Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -3923,7 +3922,7 @@ pub(crate) mod retention_tests {
                     at: SystemTime::now(),
                     grant: &test_grant(),
                     captured: &crate::tests::captured("file", Some("seen")),
-                    keep: crate::memory::journal::Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],

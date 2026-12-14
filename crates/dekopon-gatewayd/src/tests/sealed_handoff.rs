@@ -335,7 +335,7 @@ impl ChatModel for HeldFirstHandle {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_id_of_a_taken_folded_steer_is_consumed_and_never_replayed() {
+async fn a_folded_steer_appears_once_in_resident_history() {
     for steering in [Steering::Abort, Steering::Boundary] {
         let directory = temporary();
         let (broker, _asked) = naming_broker(directory.path(), &[(SUBJECT, "xavier")]).await;
@@ -344,14 +344,9 @@ async fn every_id_of_a_taken_folded_steer_is_consumed_and_never_replayed() {
             held: BlockedModel::new("held"),
             script: Arc::clone(&script),
         });
-        let driver = HistoryDriver::new(Ok(vec![
-            past("t2", "U1", SUBJECT, "lead"),
-            past("t3", "U1", SUBJECT, "folded in"),
-            past("t4", "U2", "drn:tel:number::16035550102", "unaddressed"),
-        ]));
+        let driver = Arc::new(RecordingDriver::default());
         let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 4);
-        resident_since(&runner, "t1");
-        let mut route = persistent_route(model_config(), recall_window(RecallSource::Platform));
+        let mut route = persistent_route(model_config(), window());
         route.steering = steering;
         let run = |inbound| {
             run_session(
@@ -362,25 +357,24 @@ async fn every_id_of_a_taken_folded_steer_is_consumed_and_never_replayed() {
             )
         };
 
-        let first = tokio::spawn(run(mention("t1", "first")));
+        let first = tokio::spawn(run(native(SUBJECT, "t1", "first")));
         models.held.wait_until_entered().await;
         run(InboundMessage {
             folded: vec!["t3".to_owned()],
-            ..mention("t2", "lead\n\nfolded in")
+            ..native(SUBJECT, "t2", "lead\n\nfolded in")
         })
         .await;
         models.held.release();
         first.await.expect("the first turn finishes");
-        run(mention("t5", "next")).await;
+        run(native(SUBJECT, "t5", "next")).await;
 
         let prompt = script.prompt(script.requests() - 1);
-        assert_eq!(
-            prompt[prompt.len() - 2..],
-            transcript(&[
-                ("user", "[gateway: chat history, from U2]\nunaddressed"),
-                ("user", "[gateway: authenticated participant: xavier]\nnext"),
-            ]),
-            "{steering:?}"
-        );
+        let text = prompt
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.matches("folded in").count(), 1, "{steering:?}");
+        assert!(text.ends_with("next"), "{steering:?}");
     }
 }

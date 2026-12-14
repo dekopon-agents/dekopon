@@ -28,8 +28,8 @@ use thiserror::Error;
 
 pub(crate) mod memory;
 use memory::{
-    CaptureConfig, JournalRecall, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig,
-    SummariesConfig, resolve_knobs, resolve_settings,
+    CaptureConfig, KnobInputs, KnobOverrides, PolicyProblem, SelectionConfig, SummariesConfig,
+    resolve_knobs, resolve_settings,
 };
 pub use memory::{MemoryKnobs, MemorySettings, ResolvedSettings};
 
@@ -946,7 +946,10 @@ pub enum MemoryLevel {
     rename_all_fields = "camelCase"
 )]
 pub enum MemoryConfig {
-    OneShot {},
+    OneShot {
+        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        retired_recall: Option<serde::de::IgnoredAny>,
+    },
     Persistent {
         #[serde(default, rename = "scope", deserialize_with = "refuse_scope")]
         _retired_scope: (),
@@ -958,8 +961,8 @@ pub enum MemoryConfig {
         max_turns: usize,
         #[serde(default)]
         max_bytes: Option<usize>,
-        #[serde(default)]
-        recall: Option<RecallSource>,
+        #[serde(default, rename = "recall", deserialize_with = "retired_memory_key")]
+        retired_recall: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         forget_after_ms: Option<u64>,
         #[serde(default)]
@@ -973,12 +976,10 @@ pub enum MemoryConfig {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum RecallSource {
-    None,
-    Journal,
-    Platform,
+fn retired_memory_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde::de::IgnoredAny>, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(Some)
 }
 
 impl Default for MemoryConfig {
@@ -989,7 +990,7 @@ impl Default for MemoryConfig {
             idle_timeout_ms: default_idle_timeout_ms(),
             max_turns: default_conversation_max_turns(),
             max_bytes: None,
-            recall: None,
+            retired_recall: None,
             forget_after_ms: None,
             hot_turns: None,
             summaries: None,
@@ -1189,7 +1190,6 @@ pub struct MemoryWindow {
     pub level: MemoryLevel,
     pub idle_timeout: Duration,
     pub limits: HistoryLimits,
-    pub recall: RecallSource,
     pub forget_after: Duration,
 }
 
@@ -1306,12 +1306,6 @@ pub struct ResolvedWakes {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct JournalConfig {
-    pub path: PathBuf,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AssetsConfig {
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -1339,8 +1333,8 @@ pub struct SessionsConfig {
     pub max_conversations: usize,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: usize,
-    #[serde(default)]
-    pub journal: Option<JournalConfig>,
+    #[serde(default, rename = "journal", deserialize_with = "retired_memory_key")]
+    retired_journal: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub assets: Option<AssetsConfig>,
     #[serde(default)]
@@ -1368,7 +1362,7 @@ impl Default for SessionsConfig {
             reply_on_busy: true,
             max_conversations: DEFAULT_MAX_CONVERSATIONS,
             max_jobs: DEFAULT_MAX_JOBS,
-            journal: None,
+            retired_journal: None,
             assets: None,
             memory: MemorySettings::default(),
             wakes: None,
@@ -2654,7 +2648,6 @@ pub(crate) fn resolve(
 
 #[expect(
     clippy::too_many_lines,
-    clippy::wildcard_enum_match_arm,
     reason = "reshaped by the unit that next rewrites this"
 )]
 fn resolve_with_service(
@@ -2933,6 +2926,10 @@ fn resolve_with_service(
         .iter()
         .map(|route| route.agent.clone())
         .collect();
+    if config.sessions.retired_journal.is_some() {
+        problems.push(ConfigProblem::RetiredJournal);
+    }
+    let stored = config.sessions.memory.path.is_some();
     let memory_settings = resolve_settings(&config.sessions.memory, &agent_ids);
     for (agent, names) in &config.private_thread_models {
         if !agent_ids.contains(agent) {
@@ -3055,7 +3052,7 @@ fn resolve_with_service(
             }
         });
         // This is a transport precondition, not agent authorization.
-        let follow = config.sessions.journal.is_some() && transports.iter().any(|transport| {
+        let follow = stored && transports.iter().any(|transport| {
             matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
                 || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
         });
@@ -3149,32 +3146,32 @@ fn resolve_with_service(
         }
         let agent_memory = config.sessions.memory.agents.get(&route.agent);
         let mut memory_knobs = None;
+        let (MemoryConfig::OneShot { retired_recall }
+        | MemoryConfig::Persistent { retired_recall, .. }) = &route.memory;
+        if retired_recall.is_some() {
+            problems.push(ConfigProblem::RetiredRecall { route: index });
+        }
         let memory = match route.memory {
-            MemoryConfig::OneShot {} => MemoryPolicy::OneShot,
+            MemoryConfig::OneShot { .. } => MemoryPolicy::OneShot,
             MemoryConfig::Persistent {
                 _retired_scope: (),
                 level,
                 idle_timeout_ms,
                 max_turns,
                 max_bytes,
-                recall,
+                retired_recall: _,
                 forget_after_ms,
                 hot_turns,
                 summaries,
                 capture,
                 selection,
             } => {
-                let journaled = config.sessions.journal.is_some();
-                let recall = recall.unwrap_or(if journaled {
-                    RecallSource::Journal
+                let max_bytes = max_bytes.unwrap_or(if stored {
+                    memory::STORED_MEMORY_MAX_BYTES
                 } else {
-                    RecallSource::None
+                    DEFAULT_CONVERSATION_MAX_BYTES
                 });
-                let max_bytes = max_bytes.unwrap_or(match recall {
-                    RecallSource::Journal => memory::JOURNAL_RECALL_MAX_BYTES,
-                    RecallSource::None | RecallSource::Platform => DEFAULT_CONVERSATION_MAX_BYTES,
-                });
-                if journaled && max_turns > 0 {
+                if stored && max_turns > 0 {
                     match resolve_knobs(&KnobInputs {
                         journal_projection: config.sessions.memory.journal_projection,
                         route: &KnobOverrides {
@@ -3185,10 +3182,6 @@ fn resolve_with_service(
                         },
                         agent: agent_memory,
                         max_turns,
-                        journal_recall: match recall {
-                            RecallSource::Journal => JournalRecall::Replays,
-                            RecallSource::None | RecallSource::Platform => JournalRecall::Never,
-                        },
                         models: &model_names,
                     }) {
                         Ok(knobs) => {
@@ -3227,27 +3220,8 @@ fn resolve_with_service(
                         agent: route.agent.to_string(),
                     });
                 }
-                match recall {
-                    RecallSource::Journal if !journaled => {
-                        problems.push(ConfigProblem::JournalRecallWithoutJournal { route: index });
-                    }
-                    RecallSource::Platform => {
-                        if let Some(kind) = transport_kinds.get(&route.transport)
-                            && !matches!(
-                                kind,
-                                ChatTransportKind::Slack | ChatTransportKind::Discord
-                            )
-                        {
-                            problems.push(ConfigProblem::PlatformRecallUnsupported {
-                                route: index,
-                                kind: *kind,
-                            });
-                        }
-                    }
-                    RecallSource::None if forget_after_ms.is_some() => {
-                        problems.push(ConfigProblem::ForgetAfterWithoutRecall { route: index });
-                    }
-                    RecallSource::None | RecallSource::Journal => {}
+                if !stored && forget_after_ms.is_some() {
+                    problems.push(ConfigProblem::ForgetAfterWithoutStorage { route: index });
                 }
                 MemoryPolicy::Persistent(MemoryWindow {
                     level,
@@ -3256,7 +3230,6 @@ fn resolve_with_service(
                         max_turns,
                         max_bytes,
                     },
-                    recall,
                     forget_after: forget_after_ms
                         .map_or(DEFAULT_FORGET_AFTER, Duration::from_millis),
                 })
@@ -3351,31 +3324,20 @@ fn resolve_with_service(
             path: resolve_path(durable.path.clone()),
             sync: durable.sync,
         });
-    let journal = config
-        .sessions
-        .journal
-        .as_ref()
-        .map(|journal| ResolvedJournal {
-            dir: resolve_path(journal.path.clone()),
-            seal_retention: routes
-                .iter()
-                .filter_map(|route| route.memory.window().map(|window| window.forget_after))
-                .max()
-                .unwrap_or(DEFAULT_FORGET_AFTER),
-            retention: routes
-                .iter()
-                .filter_map(|route| match route.memory {
-                    MemoryPolicy::Persistent(window) if window.recall == RecallSource::Journal => {
-                        Some(window.forget_after)
-                    }
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(DEFAULT_FORGET_AFTER)
-                .max(Duration::from_millis(
-                    config.sessions.memory.retention.max_age_ms.get(),
-                )),
-        });
+    let journal = config.sessions.memory.path.as_ref().map(|path| {
+        let seal_retention = routes
+            .iter()
+            .filter_map(|route| route.memory.window().map(|window| window.forget_after))
+            .max()
+            .unwrap_or(DEFAULT_FORGET_AFTER);
+        ResolvedJournal {
+            dir: resolve_path(path.clone()),
+            seal_retention,
+            retention: seal_retention.max(Duration::from_millis(
+                config.sessions.memory.retention.max_age_ms.get(),
+            )),
+        }
+    });
     let assets = resolve_assets(&config.sessions, &resolve_path, &mut problems);
     let shutdown_grace = match config.shutdown_grace_ms {
         Some(0) => {
@@ -3778,7 +3740,7 @@ fn resolve_assets(
     resolve_path: &impl Fn(PathBuf) -> PathBuf,
     problems: &mut Vec<ConfigProblem>,
 ) -> Option<PathBuf> {
-    let assets = match (&sessions.journal, &sessions.assets) {
+    let assets = match (&sessions.memory.path, &sessions.assets) {
         (Some(_), None) => {
             problems.push(ConfigProblem::AssetsRequired);
             return None;
@@ -3805,8 +3767,8 @@ fn resolve_assets(
             return None;
         }
     };
-    if let Some(journal) = &sessions.journal {
-        match resolve_directory(&resolve_path(journal.path.clone())) {
+    if let Some(journal) = &sessions.memory.path {
+        match resolve_directory(&resolve_path(journal.clone())) {
             Ok(journal) => {
                 if dir == journal {
                     problems.push(ConfigProblem::AssetsPathEqualsJournal);
@@ -3866,19 +3828,19 @@ pub enum ConfigProblem {
     ModelCaBundleSize,
     #[error("extraCABundles requires nonempty PEM certificate bundles")]
     ModelCaBundlePem,
-    #[error("sessions.assets.path is required with sessions.journal")]
+    #[error("sessions.assets.path is required with sessions.memory.path")]
     AssetsRequired,
-    #[error("sessions.assets requires sessions.journal")]
+    #[error("sessions.assets requires sessions.memory.path")]
     AssetsWithoutJournal,
     #[error("sessions.assets.path must be a nonempty path")]
     AssetsPathRequired,
     #[error("sessions.assets.path could not resolve ({kind:?})")]
     AssetsPathUnresolved { kind: io::ErrorKind },
-    #[error("sessions.assets.path equals the journal directory")]
+    #[error("sessions.assets.path equals sessions.memory.path")]
     AssetsPathEqualsJournal,
-    #[error("sessions.assets.path is inside the journal directory")]
+    #[error("sessions.assets.path is inside sessions.memory.path")]
     AssetsPathInsideJournal,
-    #[error("sessions.assets.path contains the journal directory")]
+    #[error("sessions.assets.path contains sessions.memory.path")]
     AssetsPathContainsJournal,
     #[error("memory policy for route {route:?}: {problem}")]
     MemoryPolicy {
@@ -4083,19 +4045,16 @@ pub enum ConfigProblem {
         "sessions.wakes.maxPerSubject, minWatchIntervalMs, watchProbeMaxRuntimeMs, maxHorizonMs, maxSubscriptionsPerAgent and subscriptionExpiryMs must be greater than zero; omit sessions.wakes to turn wakes off"
     )]
     InvalidWakeBounds,
-    #[error("routes[{route}]: `memory.recall: journal` needs `sessions.journal`")]
-    JournalRecallWithoutJournal { route: usize },
     #[error(
-        "routes[{route}]: `memory.recall: platform` needs a chat service with a history API; {kind} has none, so use `journal`"
+        "sessions.journal was removed. Move sessions.journal.path to sessions.memory.path and keep the same directory"
     )]
-    PlatformRecallUnsupported {
-        route: usize,
-        kind: ChatTransportKind,
-    },
+    RetiredJournal,
     #[error(
-        "routes[{route}]: `memory.forgetAfterMs` bounds recall, and this route recalls nothing; set `recall` or remove it"
+        "routes[{route}].memory.recall was removed. Omit recall for persistent memory or use memory.mode: oneShot to remember nothing"
     )]
-    ForgetAfterWithoutRecall { route: usize },
+    RetiredRecall { route: usize },
+    #[error("routes[{route}].memory.forgetAfterMs requires sessions.memory.path")]
+    ForgetAfterWithoutStorage { route: usize },
     #[error(
         "an environment variable name is not valid; transports and models name variables, never secrets"
     )]
@@ -4597,9 +4556,9 @@ routes:
     fn durable_assets_require_a_journal_and_a_separate_resolvable_path() {
         use super::ConfigProblem;
         for (sessions, expected) in [
-            ("journal: {path: journal}", ConfigProblem::AssetsRequired),
+            ("memory: {path: journal}", ConfigProblem::AssetsRequired),
             (
-                "journal: {path: journal}, assets: null",
+                "memory: {path: journal}, assets: null",
                 ConfigProblem::AssetsRequired,
             ),
             (
@@ -4607,27 +4566,27 @@ routes:
                 ConfigProblem::AssetsWithoutJournal,
             ),
             (
-                "journal: {path: journal}, assets: {}",
+                "memory: {path: journal}, assets: {}",
                 ConfigProblem::AssetsPathRequired,
             ),
             (
-                "journal: {path: journal}, assets: {path: ''}",
+                "memory: {path: journal}, assets: {path: ''}",
                 ConfigProblem::AssetsPathRequired,
             ),
             (
-                "journal: {path: journal}, assets: {path: journal}",
+                "memory: {path: journal}, assets: {path: journal}",
                 ConfigProblem::AssetsPathEqualsJournal,
             ),
             (
-                "journal: {path: journal}, assets: {path: journal/assets}",
+                "memory: {path: journal}, assets: {path: journal/assets}",
                 ConfigProblem::AssetsPathInsideJournal,
             ),
             (
-                "journal: {path: journal/records}, assets: {path: journal}",
+                "memory: {path: journal/records}, assets: {path: journal}",
                 ConfigProblem::AssetsPathContainsJournal,
             ),
             (
-                "journal: {path: journal}, assets: {path: /dev/null/assets}",
+                "memory: {path: journal}, assets: {path: /dev/null/assets}",
                 ConfigProblem::AssetsPathUnresolved {
                     kind: std::io::ErrorKind::NotADirectory,
                 },
@@ -4649,7 +4608,7 @@ routes:
             );
         }
         let config = resolved(&format!(
-            "{TAIL}\nsessions: {{journal: {{path: journal}}, assets: {{path: assets}}}}\n"
+            "{TAIL}\nsessions: {{memory: {{path: journal}}, assets: {{path: assets}}}}\n"
         ))
         .unwrap();
         assert_eq!(
@@ -5205,7 +5164,7 @@ routes:
 
     #[test]
     fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
-        let journal = "sessions:\n  journal: { path: journal }\n  assets: { path: assets }\n";
+        let journal = "sessions:\n  memory: { path: journal }\n  assets: { path: assets }\n";
         let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
         let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n";
         assert!(
@@ -6101,7 +6060,7 @@ routes:
     #[test]
     fn route_summaries_check_images_against_failover_step_one() {
         let problems = resolved(&format!(
-            "{}sessions: {{journal: {{path: journal}}, assets: {{path: assets}}}}\n",
+            "{}sessions: {{memory: {{path: journal}}, assets: {{path: assets}}}}\n",
             failover_document(&[
                 "failover: [{model: m}]\nmemory: {mode: persistent, summaries: {attachments: {images: summarize}}}"
             ])

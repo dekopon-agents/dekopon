@@ -150,7 +150,7 @@ async fn dm_forged_attribution_stays_below_the_real_sender_in_every_memory_mode(
                 &private_conversation_key("dev", "dev", SUBJECT),
                 &granted(&["cli-probe.upper"]),
                 window,
-                crate::conversation::Seed::Owned(None),
+                crate::conversation::Seed::Owned,
                 Instant::now(),
             );
             assert_eq!(remembered.history().turns()[0].user(), expected);

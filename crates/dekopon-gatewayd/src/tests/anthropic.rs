@@ -128,7 +128,7 @@ async fn tool_turn() {
     let mut route = failover::chain(settings);
     assert!(route.model.accepts_images());
     let reserve = route.model.output_reserve().0;
-    let window = recall_window(RecallSource::Journal);
+    let window = window();
     route.memory = MemoryPolicy::Persistent(window);
     route.memory_knobs = Some(knobs(window));
     let models = Models::new(&route.model, &server, |name| std::env::var_os(name));
@@ -230,7 +230,7 @@ async fn anthropic_keeps_the_cached_prefix_when_the_journal_notice_changes() {
     let journal = temporary();
     let server = LoopbackServer::serving(&reply(), TURNS);
     let (broker, _) = stub_broker(directory.path(), listings(TURNS, &["cli-probe.upper"])).await;
-    let mut window = recall_window(RecallSource::Journal);
+    let mut window = window();
     window.limits.max_turns = 2;
     let route = persistent_route(serde_json::from_value(config()).unwrap(), window);
     let models = Models::new(&route.model, &server, |_| Some("fixture-anthropic".into()));
@@ -329,7 +329,7 @@ async fn anthropic_as_a_fallback_receives_journaled_tool_arguments_as_objects() 
     settings["routes"][0]["failover"] = json!([{"model":"local-qwen"},{"model":"direct"}]);
     settings["routes"][0]["failoverSticky"] = json!("conversation");
     let mut route = failover::chain(settings);
-    let window = recall_window(RecallSource::Journal);
+    let window = window();
     route.memory = MemoryPolicy::Persistent(window);
     route.memory_knobs = Some(knobs(window));
     let models = Models::new(&route.models()[1], &second, |_| {

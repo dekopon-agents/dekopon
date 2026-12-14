@@ -194,71 +194,18 @@ impl Window {
 
 pub(crate) enum Seed {
     Journal,
-    Owned(Option<History>),
+    Owned,
 }
 
 pub(crate) enum Commit {
-    Journal {
-        prior: Vec<PriorRecord>,
-    },
-    Owned {
-        recalled: Option<ConversationTurn>,
-        turn: ConversationTurn,
-    },
+    Journal { prior: Vec<PriorRecord> },
+    Owned(ConversationTurn),
 }
 
 struct Conversation {
     window: Window,
     cache_key: String,
     touched: Instant,
-    watermark: Option<Watermark>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Watermark {
-    pub after: String,
-    pub taken: Vec<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct TakenIn {
-    pub newest: Option<String>,
-    pub steers: Vec<String>,
-}
-
-impl TakenIn {
-    fn advance(self, watermark: Option<Watermark>) -> Option<Watermark> {
-        let mut watermark = match (self.newest, watermark) {
-            (Some(after), Some(mut watermark)) => {
-                if later(&after, &watermark.after) {
-                    watermark.after = after;
-                }
-                watermark
-            }
-            (Some(after), None) => Watermark {
-                after,
-                taken: Vec::new(),
-            },
-            (None, Some(watermark)) => watermark,
-            (None, None) => return None,
-        };
-        watermark.taken.extend(self.steers);
-        let Watermark { after, taken } = &mut watermark;
-        taken.retain(|id| later(id, after));
-        Some(watermark)
-    }
-}
-
-// Slack timestamps and Discord snowflakes are both fixed-alphabet numerals, so a longer id is newer.
-fn later(id: &str, than: &str) -> bool {
-    (id.len(), id) > (than.len(), than)
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Residency {
-    Cold,
-    Resident,
-    Since(Watermark),
 }
 
 struct Slot {
@@ -330,7 +277,6 @@ impl ConversationLease<'_> {
         mut self,
         window: MemoryWindow,
         commit: Commit,
-        taken: TakenIn,
         declared_cache_key: &str,
         now: Instant,
     ) -> bool {
@@ -348,34 +294,26 @@ impl ConversationLease<'_> {
             let conversation = slot.live.get_or_insert_with(|| Conversation {
                 window: match commit {
                     Commit::Journal { .. } => Window::Journal { prior: Vec::new() },
-                    Commit::Owned { .. } => Window::Owned(History::new(window.limits)),
+                    Commit::Owned(_) => Window::Owned(History::new(window.limits)),
                 },
                 cache_key: declared_cache_key.to_owned(),
                 touched: now,
-                watermark: None,
             });
             match (commit, &mut conversation.window) {
                 (Commit::Journal { prior }, Window::Journal { prior: kept }) => *kept = prior,
-                (Commit::Owned { recalled, turn }, Window::Owned(history)) => {
-                    if let Some(recalled) = recalled {
-                        history.record(recalled);
-                    }
+                (Commit::Owned(turn), Window::Owned(history)) => {
                     history.record(turn);
                 }
                 (Commit::Journal { prior }, kept @ Window::Owned(_)) => {
                     *kept = Window::Journal { prior };
                 }
-                (Commit::Owned { recalled, turn }, kept @ Window::Journal { .. }) => {
+                (Commit::Owned(turn), kept @ Window::Journal { .. }) => {
                     let mut history = History::new(window.limits);
-                    if let Some(recalled) = recalled {
-                        history.record(recalled);
-                    }
                     history.record(turn);
                     *kept = Window::Owned(history);
                 }
             }
             conversation.touched = now;
-            conversation.watermark = taken.advance(conversation.watermark.take());
             self.store.enforce_ceiling(&mut state);
         }
         self.active = false;
@@ -468,29 +406,6 @@ impl ConversationStore {
             .for_route(&route.agent, &route.transport, route.route_index)
     }
 
-    pub fn resident(
-        &self,
-        key: &ConversationKey,
-        granted: &[String],
-        window: MemoryWindow,
-        now: Instant,
-    ) -> Residency {
-        let state = self.state.lock();
-        let live = state
-            .slots
-            .get(key)
-            .filter(|slot| slot.granted == granted)
-            .and_then(|slot| slot.live.as_ref())
-            .filter(|conversation| !expired(conversation, window.idle_timeout, now));
-        match live {
-            None => Residency::Cold,
-            Some(conversation) => conversation
-                .watermark
-                .clone()
-                .map_or(Residency::Resident, Residency::Since),
-        }
-    }
-
     #[cfg(test)]
     pub fn begin(
         &self,
@@ -540,12 +455,9 @@ impl ConversationStore {
             evicted(reason);
         }
 
-        let (recalled, empty) = match seed {
-            Seed::Journal => (None, Window::Journal { prior: Vec::new() }),
-            Seed::Owned(history) => (
-                history.filter(|history| !history.is_empty()),
-                Window::Owned(History::new(window.limits)),
-            ),
+        let empty = match seed {
+            Seed::Journal => Window::Journal { prior: Vec::new() },
+            Seed::Owned => Window::Owned(History::new(window.limits)),
         };
         let created = !state.slots.contains_key(key);
         let StoreState {
@@ -586,17 +498,6 @@ impl ConversationStore {
             .pending
             .checked_add(1)
             .expect("pending conversations are bounded by session admission");
-        let adopted = slot.live.is_none() && recalled.is_some();
-        if slot.live.is_none()
-            && let Some(history) = recalled
-        {
-            slot.live = Some(Conversation {
-                window: Window::Owned(history),
-                cache_key: cache_key.clone(),
-                touched: now,
-                watermark: None,
-            });
-        }
         let (window_seed, cache_key) = slot.live.as_ref().map_or_else(
             || (empty, cache_key.clone()),
             |conversation| (conversation.window.clone(), conversation.cache_key.clone()),
@@ -617,7 +518,7 @@ impl ConversationStore {
                 AssetAccess::persistent(key.clone(), slot.generation, Arc::clone(&slot.asset_fence))
             }
         };
-        let seeded = ConversationSeed {
+        ConversationSeed {
             created,
             window: window_seed,
             cache_key,
@@ -629,11 +530,7 @@ impl ConversationStore {
                 granted: granted.to_vec(),
                 active: true,
             },
-        };
-        if adopted {
-            self.enforce_ceiling(&mut state);
         }
-        seeded
     }
 
     pub fn remove(&self, key: &ConversationKey, reason: EvictionReason) -> bool {
@@ -777,7 +674,7 @@ mod space_tests {
 
     #[test]
     fn every_room_participant_in_a_thread_sends_the_rooms_cache_key() {
-        use crate::config::{MemoryLevel, MemoryWindow, RecallSource};
+        use crate::config::{MemoryLevel, MemoryWindow};
         use dekopon_core::Subject;
         let agent: dekopon_core::AgentId = "reviewer".parse().unwrap();
         let secret = CacheKeySecret::from_bytes([7; 32]);
@@ -789,7 +686,6 @@ mod space_tests {
                 max_turns: 12,
                 max_bytes: 64 * 1024,
             },
-            recall: RecallSource::None,
             forget_after: Duration::from_secs(3600),
         };
         let now = Instant::now();
