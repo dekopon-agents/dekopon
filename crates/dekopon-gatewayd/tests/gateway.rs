@@ -851,6 +851,7 @@ fn configure_gateway_actions(
         actions.extend([
             "schedule-wake",
             "watch",
+            "repeat",
             "schedule-digest",
             "list-wakes",
             "cancel-wake",

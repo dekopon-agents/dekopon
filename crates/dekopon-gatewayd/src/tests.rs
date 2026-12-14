@@ -4600,6 +4600,7 @@ pub(super) const FIXTURE_JOB_ACTIONS: &[&str] = &[
 pub(super) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.schedule-wake",
     "gateway-actions.watch",
+    "gateway-actions.repeat",
     "gateway-actions.schedule-digest",
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",

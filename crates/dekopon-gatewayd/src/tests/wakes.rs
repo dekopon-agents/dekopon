@@ -1026,3 +1026,429 @@ fn a_pre_drn_legacy_wake_line_refuses_conversion_naming_the_line() {
         assert_eq!(fs::read_to_string(&path).expect("store text"), text);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_quietly() {
+    let directory = temporary();
+    let (broker, mut observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            probe_listing(),
+            probe_listing(),
+            probe_listing(),
+            upper_proposal("details"),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            probe_listing(),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        wake_call(&json!({
+            "action": "repeat", "note": "check the build", "everySeconds": 60,
+            "script": "if [ -z \"$PREV\" ]; then echo build-1; exit 1; fi; echo \"$PREV\"",
+        })),
+        answer("watching"),
+        script_call("probe upper --text details"),
+        decline_reply(),
+        answer("second finding"),
+    ]);
+    let driver = Arc::new(RecordingDriver::default());
+    let store = wake_store(directory.path());
+    run_session(
+        runner_with_wakes(broker.clone(), Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("keep checking"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert!(tool_message(&models, 1).contains("repeats every 60 seconds until cancelled"));
+    let id = store.list(anchor().subject(), SystemTime::now())[0].id;
+    drop(store);
+    let mut now = SystemTime::now() + Duration::from_secs(7200);
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (exit, output, hit) in [
+        (0, "build-1", Some(2)),
+        (0, "build-1", None),
+        (0, "  \n", None),
+        (1, "", None),
+        (1, "build-2", None),
+        (0, "build-2", Some(4)),
+    ] {
+        let store = wake_store(directory.path());
+        let mut due = store.take_due(now).unwrap();
+        assert!(due.fired.is_empty());
+        let tick = due.ticks.pop().expect("the repeat survived restart");
+        assert_eq!(tick.id(), id);
+        let verdict = if hit.is_some() {
+            tick.run(&NoProviders, &shell)
+        } else {
+            Verdict::from(outcome(exit, output, false))
+        };
+        let result = tick.resolve(&store, verdict, now).unwrap();
+        if let Some(request) = hit {
+            let Resolved::Fired(delivery) = result else {
+                panic!("missing hit")
+            };
+            assert!(
+                store
+                    .take_due(now + Duration::from_secs(600))
+                    .unwrap()
+                    .ticks
+                    .is_empty()
+            );
+            crate::session::run_session_resolving(
+                runner_with_wakes(broker.clone(), Arc::clone(&models), &store),
+                journal_route(),
+                delivery.fired.into_inbound(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+                (String::new(), None, Some(delivery.ticket)),
+                |_, queued| Some((queued.clone(), String::new())),
+            )
+            .await;
+            let (_, prompt) = models.prompt(request).pop().unwrap();
+            assert!(
+                prompt.contains("check the build") && prompt.contains(output.trim()),
+                "{prompt}"
+            );
+        } else {
+            assert!(
+                matches!(result, Resolved::Rearmed),
+                "unexpected wake for {output:?}"
+            );
+        }
+        now += Duration::from_secs(61);
+    }
+    assert_eq!(models.requests(), 5);
+    assert_eq!(driver.replies(), ["watching", "second finding"]);
+    assert!(tool_message(&models, 3).ends_with("[exit code: 0]"));
+    let mut reads = 0;
+    let mut starts = Vec::new();
+    while let Ok(request) = observed.try_recv() {
+        if let BrokerRequest::Run { word, .. } = request.request {
+            assert_eq!(word, "probe");
+            reads += 1;
+        } else if let BrokerRequest::Capabilities {
+            attestation: Some(claim),
+        } = request.request
+        {
+            starts.push(claim.scope.unwrap().trigger);
+        }
+    }
+    assert_eq!(reads, 1);
+    assert_eq!(
+        starts,
+        [
+            Trigger::Message,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Wake
+        ]
+    );
+    let store = wake_store(directory.path());
+    let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+    store.cancel_for(&anchor(), None, id).unwrap();
+    assert!(matches!(
+        tick.resolve(
+            &store,
+            Verdict::Fire {
+                output: "late".into()
+            },
+            now
+        )
+        .unwrap(),
+        Resolved::Gone
+    ));
+    drop(store);
+    assert!(wake_store(directory.path()).next_at().is_none());
+}
+
+#[test]
+fn a_repeat_wakes_again_for_the_same_finding_only_after_it_clears() {
+    use crate::wake::DeliveryDisposition;
+    let directory = temporary();
+    let mut now = SystemTime::now();
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let probe = Probe::baseline("echo red".into(), &NoProviders, &shell).unwrap();
+    wake_store(directory.path())
+        .register(
+            anchor(),
+            "report regressions".into(),
+            now,
+            Schedule::Repeat {
+                every_seconds: 60.try_into().unwrap(),
+                probe: Some(probe),
+            },
+        )
+        .unwrap();
+    for (exit, output, expected) in [
+        (0, "red", None),
+        (0, "another failure", Some("another failure")),
+        (0, "red", Some("red")),
+        (0, "red", None),
+        (1, "green", None),
+        (1, "green", None),
+        (0, "red", Some("red")),
+        (0, "red", None),
+        (0, "  \n", None),
+        (0, "red", Some("red")),
+    ] {
+        now += Duration::from_secs(61);
+        let store = wake_store(directory.path());
+        let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+        let verdict = Verdict::from(outcome(exit, output, false));
+        match (tick.resolve(&store, verdict, now).unwrap(), expected) {
+            (Resolved::Rearmed, None) => {}
+            (Resolved::Fired(delivery), Some(finding)) => {
+                assert_eq!(
+                    delivery.fired.into_inbound().text.lines().last(),
+                    Some(finding)
+                );
+                delivery
+                    .ticket
+                    .settle(DeliveryDisposition::Handled)
+                    .unwrap();
+            }
+            _ => panic!(
+                "unexpected result for exit {exit} and output {output:?}, expected {expected:?}"
+            ),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_permission_alone_refuses_repeats_and_preserves_the_watch_horizon() {
+    let directory = temporary();
+    let (broker, mut observed) = host_action_responses(
+        directory.path(),
+        vec![probe_listing(), probe_listing()],
+        &[dekopon_agent::wake::WATCH_CAPABILITY],
+    )
+    .await;
+    let store = wake_store(directory.path());
+    let models = ModelScript::new([
+        wake_call(
+            &json!({"action":"repeat", "note":"again", "everySeconds":60, "script":"exit 1"}),
+        ),
+        wake_call(
+            &json!({"action":"watch", "note":"too long", "everySeconds":60, "script":"exit 1", "forSeconds":3601}),
+        ),
+        wake_call(
+            &json!({"action":"watch", "note":"once", "everySeconds":60, "script":"exit 1", "forSeconds":3600}),
+        ),
+        answer("watching once"),
+    ]);
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("watch"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        tool_message(&models, 1),
+        "That wake action is not authorized."
+    );
+    assert_eq!(
+        tool_message(&models, 2),
+        format!(
+            "Not done: {}.",
+            WakeRefusal::Horizon {
+                maximum: store.bounds().max_horizon
+            }
+        )
+    );
+    assert!(tool_message(&models, 3).starts_with("Watching."));
+    assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+    let rows = stored_wakes(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["kind"]["type"], "watch");
+}
+
+#[test]
+fn repeats_require_durable_storage_and_respect_the_minimum_interval_and_whatsapp_window() {
+    let directory = temporary();
+    let mut bounds = wake_store(directory.path()).bounds();
+    bounds.min_interval = Duration::from_secs(60);
+    let store = restored_wakes(directory.path(), bounds);
+    let schedule = |store: &WakeStore, anchor, seconds: u32| {
+        store.register(
+            anchor,
+            "remind me".into(),
+            SystemTime::now(),
+            Schedule::Repeat {
+                every_seconds: seconds.try_into().unwrap(),
+                probe: None,
+            },
+        )
+    };
+    let memory = Anchor::from_inbound(&slack_message("reminder"), &wake_route()).unwrap();
+    assert_eq!(
+        schedule(&store, memory, 60),
+        Err(WakeRefusal::JournalRequired)
+    );
+    assert_eq!(
+        schedule(&WakeStore::in_memory(bounds), anchor(), 60),
+        Err(WakeRefusal::JournalRequired)
+    );
+    assert_eq!(
+        schedule(&store, anchor(), 59),
+        Err(WakeRefusal::Interval {
+            minimum: bounds.min_interval
+        })
+    );
+    let mut message = slack_message("reminder");
+    message.transport_kind = dekopon_broker_protocol::ChatTransportKind::Whatsapp;
+    let whatsapp = Anchor::from_inbound(&message, &journal_route()).unwrap();
+    assert_eq!(
+        schedule(&store, whatsapp, 60),
+        Err(WakeRefusal::WhatsAppWindow)
+    );
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn a_space_reminder_survives_long_downtime_and_retries_only_the_pending_delivery() {
+    use crate::wake::DeliveryDisposition;
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let space = subscriptions::subscription_anchor();
+    let now = SystemTime::now();
+    let every = Duration::from_secs(60);
+    let id = store
+        .register(
+            space.clone(),
+            "stretch".into(),
+            now - Duration::from_secs(31 * 86400),
+            Schedule::Repeat {
+                every_seconds: 60.try_into().unwrap(),
+                probe: None,
+            },
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let store = wake_store(directory.path());
+    let mut at = now;
+    for disposition in [
+        DeliveryDisposition::Rejected,
+        DeliveryDisposition::Handled,
+        DeliveryDisposition::Handled,
+    ] {
+        let due = store.take_due(at).unwrap();
+        assert!(due.ticks.is_empty());
+        assert_eq!(due.fired.len(), 1);
+        let delivery = due.fired.into_iter().next().unwrap();
+        let inbound = delivery.fired.into_inbound();
+        assert_eq!(inbound.subject.name(), space.subject());
+        assert!(inbound.text.contains("stretch"));
+        assert_eq!(inbound.message_id.trigger(), Trigger::Wake);
+        delivery.ticket.settle(disposition).unwrap();
+        at = store.next_at().unwrap();
+        assert!(
+            store
+                .take_due(at - Duration::from_secs(1))
+                .unwrap()
+                .fired
+                .is_empty()
+        );
+    }
+    assert_eq!(at, now + every * 2);
+    store.cancel_for(&space, Some(&space), id).unwrap();
+    assert!(store.next_at().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_space_repeat_requires_a_report_then_keeps_checking() {
+    use crate::wake::{DeliveryDisposition, WakeOrigin};
+    let directory = temporary();
+    let (broker, mut observed) = host_stub_broker(
+        directory.path(),
+        vec![ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            vec![],
+            BTreeMap::new(),
+            None,
+            Some("channel-space".parse().unwrap()),
+        )],
+    )
+    .await;
+    let store = wake_store(directory.path());
+    let space = subscriptions::subscription_anchor();
+    let mut now = SystemTime::now();
+    let id = store
+        .register(
+            space.clone(),
+            "watch builds".into(),
+            now,
+            Schedule::Repeat {
+                every_seconds: 60.try_into().unwrap(),
+                probe: Some(Probe::scripted_for_test("echo recovered")),
+            },
+        )
+        .unwrap()
+        .id;
+    now += Duration::from_secs(60);
+    let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+    let failure = || Verdict::from(outcome(2, "read failed", false));
+    let Resolved::Fired(delivery) = tick.resolve(&store, failure(), now).unwrap() else {
+        panic!("a broken repeat needs a report");
+    };
+    drop(delivery);
+    drop(store);
+    let store = wake_store(directory.path());
+    let mut replay = store.take_due(now + Duration::from_secs(60)).unwrap();
+    assert!(replay.ticks.is_empty());
+    let delivery = replay.fired.pop().expect("the failure survived restart");
+    let inbound = delivery.fired.into_inbound();
+    assert_eq!(
+        inbound.message_id.wake_origin(),
+        Some(&WakeOrigin::Scheduled)
+    );
+    assert!(inbound.text.contains("exit 2") && inbound.text.contains("read failed"));
+    let mut bound = wake_route();
+    bound.transport = inbound.transport.clone();
+    let driver = Arc::new(RecordingDriver::default());
+    bound.follow = true;
+    let models = ModelScript::new([decline_reply(), answer("The build check failed.")]);
+    run_session(
+        runner(broker, models, 4),
+        bound,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["The build check failed."]);
+    assert_eq!(triggers(&mut observed), [Trigger::Wake]);
+    delivery
+        .ticket
+        .settle(DeliveryDisposition::Handled)
+        .unwrap();
+    now += Duration::from_secs(60);
+    let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+    assert!(matches!(
+        tick.resolve(&store, failure(), now).unwrap(),
+        Resolved::Rearmed
+    ));
+    now += Duration::from_secs(60);
+    let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let verdict = tick.run(&NoProviders, &shell);
+    let Resolved::Fired(hit) = tick.resolve(&store, verdict, now).unwrap() else {
+        panic!("next finding")
+    };
+    let inbound = hit.fired.into_inbound();
+    assert_eq!(inbound.message_id.wake_origin(), Some(&WakeOrigin::Repeat));
+    assert_eq!(inbound.subject.name(), space.subject());
+    assert!(inbound.text.contains("recovered"));
+    hit.ticket.settle(DeliveryDisposition::Handled).unwrap();
+    store.cancel_for(&space, Some(&space), id).unwrap();
+}
