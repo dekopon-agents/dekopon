@@ -88,22 +88,18 @@ pub(crate) const DEFAULT_STRANGER_REPLY: &str =
 pub(crate) const UNAUTHORIZED_REPLY: &str =
     "You don't have access to this agent. Rules are rules, and I don't write them.";
 pub(crate) const BUSY_REPLY: &str = "Hands full with another request. Try me again in a moment.";
-pub(crate) const FAILURE_REPLY: &str = "Something went wrong on my end and I couldn't finish this one. Anything I already did was not undone.";
+pub(crate) const FAILURE_REPLY: &str = "Stopped: something broke on my side, not yours. Try once more. If it happens again, tell my operator. Anything I already did was not undone.";
 pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost track of how it ended. Check what changed before you ask again, so nothing happens twice.";
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
-pub(crate) const WALL_CLOCK_REPLY: &str =
-    "Time's up: this session hit its time limit. Anything I already did was not undone.";
-pub(crate) const MODEL_DEADLINE_REPLY: &str =
-    "Stopped: the model took too long to answer. Anything I already did was not undone.";
-pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. Try again in a few minutes. Anything I already did was not undone.";
-pub(crate) const MODEL_DECLINED_REPLY: &str =
-    "Stopped: the model provider declined this request. Anything I already did was not undone.";
+pub(crate) const WALL_CLOCK_REPLY: &str = "Stopped: this hit its time limit. Start a new conversation with a smaller ask. Anything I already did was not undone.";
+pub(crate) const MODEL_PROVIDER_REPLY: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
+pub(crate) const MODEL_DEADLINE_REPLY: &str = "Stopped: the model took too long to answer. That's on the provider's side. Try again, or ask for a smaller piece. Anything I already did was not undone.";
+pub(crate) const MODEL_RATE_LIMITED_REPLY: &str = "Stopped: the model provider is rate-limiting me. That's not something you did. Try again in a few minutes. Anything I already did was not undone.";
+pub(crate) const MODEL_DECLINED_REPLY: &str = "Stopped: the model provider's own rules turned this request down, so trying the same words again won't help. Rewording it might. Anything I already did was not undone.";
 pub(crate) const MODEL_AUTHENTICATION_REPLY: &str = "Stopped: my model credentials didn't work, and trying again won't help until my operator fixes them. Anything I already did was not undone.";
-pub(crate) const EMPTY_ANSWER_REPLY: &str =
-    "Stopped: the model came back with nothing. Anything I already did was not undone.";
-pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Anything I already did was not undone.";
-pub(crate) const SESSION_TASK_REPLY: &str =
-    "Stopped: I lost track of this session on my side. Anything I already did was not undone.";
+pub(crate) const EMPTY_ANSWER_REPLY: &str = "Stopped: the model came back with nothing. That's not something you did. Ask again. Anything I already did was not undone.";
+pub(crate) const MAX_STEPS_REPLY: &str = "Stopped: this needed more steps than I get per message. Ask me to carry on, or split it up. Anything I already did was not undone.";
+pub(crate) const SESSION_TASK_REPLY: &str = "Stopped: I lost track of this session on my side. That's not something you did. Ask again. Anything I already did was not undone.";
 pub(crate) const SEALED_THREAD_REPLY: &str = "This thread ran out of time earlier and is closed now. Start a new one, and keep the ask smaller.";
 pub(crate) const EMPTY_REPLY: &str = "(Nothing to add in words.)";
 
@@ -4264,10 +4260,10 @@ async fn session_turn(
             );
             let terminal = match error {
                 SessionError::Model(InferenceError::OverBudget(_)) => {
-                    Terminal::Failed(bound_outbound(liveness.templates.failed()))
+                    Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY)))
                 }
                 SessionError::Model(error) | SessionError::Prompt(PromptError::Model(error)) => {
-                    let cause = StopCause::Model(error.kind(), error.long_retry_after());
+                    let cause = StopCause::model(error);
                     if room_follow {
                         Terminal::Failed(follow_failure(&cause.line(&liveness.templates)))
                     } else if is_follow {
@@ -4320,7 +4316,7 @@ async fn session_turn(
                     | PromptError::InvalidSuggestion { .. }
                     | PromptError::InvalidWake { .. }
                     | PromptError::UnreportedCapabilityWork,
-                ) => Terminal::Failed(bound_outbound(liveness.templates.failed())),
+                ) => Terminal::Failed(bound_outbound(liveness.templates.failed_or(FAILURE_REPLY))),
             };
             (terminal, MessageOutcome::Failed, None)
         }

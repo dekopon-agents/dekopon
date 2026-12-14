@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::config::TemplateOverrides;
+use crate::{config::TemplateOverrides, session::STOPPED_REPLY};
 
 const MAX_WORD_CHARS: usize = 32;
 const WORD_MARKER: char = '…';
@@ -145,15 +145,11 @@ pub(crate) struct Templates {
     note: String,
     note_eta: String,
     stopped: String,
-    failed: String,
+    failed: Option<String>,
 }
 
 impl Templates {
-    pub(crate) fn resolve(
-        overrides: &TemplateOverrides,
-        stopped_default: &str,
-        failed_default: &str,
-    ) -> (Self, Vec<TemplateProblem>) {
+    pub(crate) fn resolve(overrides: &TemplateOverrides) -> (Self, Vec<TemplateProblem>) {
         let mut problems = Vec::new();
         let templates = Self {
             working: checked(
@@ -189,15 +185,13 @@ impl Templates {
             stopped: checked(
                 TemplateField::Stopped,
                 overrides.stopped.as_deref(),
-                stopped_default,
+                STOPPED_REPLY,
                 &mut problems,
             ),
-            failed: checked(
-                TemplateField::Failed,
-                overrides.failed.as_deref(),
-                failed_default,
-                &mut problems,
-            ),
+            failed: overrides.failed.as_ref().map(|text| {
+                problems.extend(unrenderable(TemplateField::Failed, text));
+                text.clone()
+            }),
         };
         (templates, problems)
     }
@@ -226,8 +220,8 @@ impl Templates {
         &self.stopped
     }
 
-    pub(crate) fn failed(&self) -> &str {
-        &self.failed
+    pub(crate) fn failed_or(&self, default: &'static str) -> &str {
+        self.failed.as_deref().unwrap_or(default)
     }
 
     fn render(&self, template: &str, detail: ProgressDetail, state: &RenderState) -> ProgressText {

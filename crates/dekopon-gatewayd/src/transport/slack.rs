@@ -3742,11 +3742,7 @@ mod driver_tests {
     }
 
     fn rendered() -> (ProgressText, ProgressText) {
-        let (templates, problems) = Templates::resolve(
-            &TemplateOverrides::default(),
-            "Stopped.",
-            "Something went wrong; nothing was changed.",
-        );
+        let (templates, problems) = Templates::resolve(&TemplateOverrides::default());
         assert!(
             problems.is_empty(),
             "the sentences this daemon ships render: {problems:?}"
@@ -4185,8 +4181,7 @@ mod driver_tests {
             session::SessionCancellation,
             transport::ReplyTarget,
         };
-        let (templates, problems) =
-            Templates::resolve(&TemplateOverrides::default(), "Stopped.", "Failed.");
+        let (templates, problems) = Templates::resolve(&TemplateOverrides::default());
         assert!(problems.is_empty());
         let liveness = Arc::new(ResolvedLiveness {
             settings: LivenessSettings {

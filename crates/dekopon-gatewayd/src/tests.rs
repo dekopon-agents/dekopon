@@ -8219,6 +8219,24 @@ async fn an_unreachable_broker_fails_the_session_without_reaching_a_model() {
     assert_eq!(models.requests(), 0);
 }
 
+fn failure_route(model: ModelConfig, failed: Option<String>) -> crate::routes::BoundRoute {
+    let (templates, problems) =
+        crate::progress::Templates::resolve(&crate::config::TemplateOverrides {
+            failed,
+            ..Default::default()
+        });
+    assert!(problems.is_empty());
+    let mut route = route(model);
+    route.indicators.insert(
+        ConversationKind::DirectMessage,
+        Arc::new(ResolvedLiveness {
+            templates,
+            ..ResolvedLiveness::default()
+        }),
+    );
+    route
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oversized_failure_template_is_bounded_before_delivery() {
     let directory = temporary();
@@ -8227,22 +8245,9 @@ async fn an_oversized_failure_template_is_bounded_before_delivery() {
     let models = ModelScript::new([]);
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, models, 4);
-    let (templates, problems) = crate::progress::Templates::resolve(
-        &crate::config::TemplateOverrides {
-            failed: Some("x".repeat(MAX_OUTBOUND_TEXT_BYTES * 2)),
-            ..Default::default()
-        },
-        crate::session::STOPPED_REPLY,
-        FAILURE_REPLY,
-    );
-    assert!(problems.is_empty());
-    let mut route = route(model_config());
-    route.indicators.insert(
-        ConversationKind::DirectMessage,
-        Arc::new(ResolvedLiveness {
-            templates,
-            ..ResolvedLiveness::default()
-        }),
+    let route = failure_route(
+        model_config(),
+        Some("x".repeat(MAX_OUTBOUND_TEXT_BYTES * 2)),
     );
 
     run_session(
@@ -23201,6 +23206,51 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
     assert!(!text.contains("gateway_session_refused"), "{text}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn exhausted_provider_and_connection_retries_explain_the_stop_in_chat() {
+    const UNAVAILABLE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const PROVIDER: &str = "Stopped: the model provider is having trouble and I couldn't get an answer out of it. That's on their side, not yours. Try again in a few minutes. Anything I already did was not undone.";
+    for (response, failed, expected) in [
+        (UNAVAILABLE, None, PROVIDER),
+        ("", None, PROVIDER),
+        (UNAVAILABLE, Some("Custom failure."), "Custom failure."),
+        ("", Some(FAILURE_REPLY), FAILURE_REPLY),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&calls);
+        let base = serve_http(move |path, _, _| {
+            assert_eq!(path, "/v1/chat/completions");
+            recorded.fetch_add(1, Ordering::Relaxed);
+            response.as_bytes().to_vec()
+        });
+        let model = serde_json::from_value(json!({
+            "kind": "openaiCompatible", "name": "local", "model": "fixture",
+            "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 30_000
+        }))
+        .unwrap();
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let route = failure_route(model, failed.map(str::to_owned));
+        let mut session = std::pin::pin!(run_session(
+            runner_with(
+                broker,
+                Arc::new(crate::session::ConfiguredModels::default()),
+                4,
+            ),
+            route,
+            message("answer the question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        while futures_util::poll!(&mut session).is_pending() {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3, "{response:?}");
+        assert_eq!(driver.replies(), [expected], "{response:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
     use dekopon_model::error::{ProtocolFailure, ProviderFailure, RateLimitError};
@@ -23230,7 +23280,7 @@ async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
         assert_eq!(
             driver.replies(),
             [format!(
-                "I stopped because the model provider asked me to wait about {minutes} minutes before retrying. Anything I already did was not undone."
+                "Stopped: the model provider told me to wait about {minutes} minutes, so I'm not going to keep you hanging. Ask again after that. Anything I already did was not undone."
             )]
         );
     }
@@ -23240,8 +23290,7 @@ async fn a_long_provider_wait_replaces_generic_retry_advice_in_chat() {
 async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
     const FLAGGED: &str =
         "Invalid prompt: your prompt was flagged as potentially violating our usage policy";
-    const DECLINED: &str =
-        "Stopped: the model provider declined this request. Anything I already did was not undone.";
+    const DECLINED: &str = "Stopped: the model provider's own rules turned this request down, so trying the same words again won't help. Rewording it might. Anything I already did was not undone.";
     for (status, body, expected) in [
         (
             400,
@@ -23257,7 +23306,7 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
         (
             400,
             json!({"error":{"message":format!("Unknown parameter: {FLAGGED}")}}),
-            FAILURE_REPLY,
+            "Stopped: something broke on my side, not yours. Try once more. If it happens again, tell my operator. Anything I already did was not undone.",
         ),
         (
             200,

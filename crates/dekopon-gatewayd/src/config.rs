@@ -35,7 +35,7 @@ pub use memory::{MemoryKnobs, MemorySettings, ResolvedSettings};
 
 use crate::{
     progress::{KeepAlive, ProgressDetail, Templates},
-    session::{DEFAULT_STRANGER_REPLY, FAILURE_REPLY, STOPPED_REPLY},
+    session::DEFAULT_STRANGER_REPLY,
 };
 
 pub const CONFIG_API_VERSION: &str = "dekopon.dev/gatewayd/v1alpha1";
@@ -340,8 +340,7 @@ fn keep_alive_from(config: &KeepAliveConfig) -> KeepAlive {
 
 impl Default for ResolvedLiveness {
     fn default() -> Self {
-        let (templates, _) =
-            Templates::resolve(&TemplateOverrides::default(), STOPPED_REPLY, FAILURE_REPLY);
+        let (templates, _) = Templates::resolve(&TemplateOverrides::default());
         Self {
             settings: LivenessSettings::default(),
             keep_alive: KeepAlive::default(),
@@ -3515,8 +3514,7 @@ fn resolve_liveness(
             transport: transport.name().to_owned(), route: index,
         });
     }
-    let (templates, template_problems) =
-        Templates::resolve(&templates, STOPPED_REPLY, FAILURE_REPLY);
+    let (templates, template_problems) = Templates::resolve(&templates);
     for problem in template_problems {
         if !problems.iter().any(|existing| matches!(existing, ConfigProblem::InvalidLivenessTemplate { route, field, placeholder, .. } if *route == index && *field == problem.field.key() && *placeholder == problem.placeholder)) {
             problems.push(ConfigProblem::InvalidLivenessTemplate {
@@ -5472,8 +5470,11 @@ routes:
         assert!(!liveness.settings.stream && !liveness.settings.cancel_button);
         assert_eq!(liveness.keep_alive, KeepAlive::default());
         assert_eq!(liveness.keep_alive.max, DEFAULT_KEEP_ALIVE_MAX);
-        assert_eq!(liveness.templates.stopped(), super::STOPPED_REPLY);
-        assert_eq!(liveness.templates.failed(), super::FAILURE_REPLY);
+        assert_eq!(liveness.templates.stopped(), crate::session::STOPPED_REPLY);
+        assert_eq!(
+            liveness.templates.failed_or(crate::session::FAILURE_REPLY),
+            crate::session::FAILURE_REPLY
+        );
     }
 
     #[test]
