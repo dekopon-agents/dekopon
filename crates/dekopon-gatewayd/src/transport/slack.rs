@@ -5933,7 +5933,7 @@ mod driver_tests {
                     store.assets_for(&key, ingress.assets.clone(), std::time::Instant::now());
                 let note = crate::asset::reference_note(
                     &registered,
-                    true,
+                    crate::asset::NativeInputs::ALL,
                     crate::asset::TextReader::AssetCat,
                     crate::transport::MAX_INBOUND_TEXT_BYTES,
                 )

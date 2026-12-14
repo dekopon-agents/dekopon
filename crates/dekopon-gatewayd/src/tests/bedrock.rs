@@ -88,15 +88,19 @@ fn configured_bedrock_agent_uses_a_tool_and_settles_both_calls_with_either_auth_
     }
 }
 
+fn bedrock_config(variable: Option<&str>) -> ModelConfig {
+    serde_json::from_value(json!({
+        "name":"direct", "kind":"bedrock", "model":"demo.v1:0", "region":"us-west-2",
+        "timeoutMs":10000, "classes":["reasoning"], "apiKeyEnv":variable
+    }))
+    .unwrap()
+}
+
 fn configured(
     server: &LoopbackServer,
     variable: Option<&str>,
 ) -> (ModelConfig, Arc<task_time::WireModels>) {
-    let config: ModelConfig = serde_json::from_value(json!({
-        "name":"direct", "kind":"bedrock", "model":"demo.v1:0", "region":"us-west-2",
-        "timeoutMs":10000, "classes":["reasoning"], "apiKeyEnv":variable
-    }))
-    .unwrap();
+    let config = bedrock_config(variable);
     let built = ConfiguredModels::default()
         .construct_with(&config, |key| {
             assert_eq!(key, "AWS_BEARER_TOKEN_BEDROCK");
@@ -130,31 +134,35 @@ fn answer_stream() -> Vec<u8> {
     ])
 }
 
+fn tool_stream(id: &str, name: &str, input: Value) -> Vec<u8> {
+    let input = input.to_string();
+    response(&[
+        ("messageStart", json!({"role":"assistant"})),
+        (
+            "contentBlockStart",
+            json!({"contentBlockIndex":0,"start":{"toolUse":{"name":name,"toolUseId":id}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":&input[..5]}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":&input[5..]}}}),
+        ),
+        ("contentBlockStop", json!({"contentBlockIndex":0})),
+        ("messageStop", json!({"stopReason":"tool_use"})),
+        (
+            "metadata",
+            json!({"usage":{"inputTokens":71,"outputTokens":17,"totalTokens":88}}),
+        ),
+    ])
+}
+
 async fn tool_turn(variable: Option<&str>) {
     let command = r#"printf 'tool-output-%s' "$AWS_BEARER_TOKEN_BEDROCK$AWS_SECRET_ACCESS_KEY$AWS_ACCESS_KEY_ID$AWS_SESSION_TOKEN""#;
-    let input = json!({"command":command}).to_string();
     let server = LoopbackServer::sequence([
-        response(&[
-            ("messageStart", json!({"role":"assistant"})),
-            (
-                "contentBlockStart",
-                json!({"contentBlockIndex":0,"start":{"toolUse":{"name":"bash","toolUseId":"call_1"}}}),
-            ),
-            (
-                "contentBlockDelta",
-                json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":&input[..5]}}}),
-            ),
-            (
-                "contentBlockDelta",
-                json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":&input[5..]}}}),
-            ),
-            ("contentBlockStop", json!({"contentBlockIndex":0})),
-            ("messageStop", json!({"stopReason":"tool_use"})),
-            (
-                "metadata",
-                json!({"usage":{"inputTokens":71,"outputTokens":17,"totalTokens":88}}),
-            ),
-        ]),
+        tool_stream("call_1", "bash", json!({"command":command})),
         answer_stream(),
     ]);
     let (config, models) = configured(&server, variable);
@@ -284,4 +292,148 @@ async fn bedrock_replays_journaled_tool_input_as_an_object_after_restart() {
             .is_some_and(|text| text.contains("journal-output"))
     }));
     server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bedrock_refuses_a_pdf_but_reads_csv_and_passes_the_pdf_to_a_command() {
+    let server = LoopbackServer::sequence([
+        tool_stream("pdf", "fetch_chat_asset", json!({"id":1})),
+        tool_stream("csv", "fetch_chat_asset", json!({"id":2})),
+        tool_stream("read", "bash", json!({"command":"python chat-asset:1"})),
+        answer_stream(),
+    ]);
+    let (config, models) = configured(&server, Some("AWS_BEARER_TOKEN_BEDROCK"));
+    let directory = temporary();
+    let (broker, mut observed) =
+        lost_task::cold_asset_broker(directory.path(), lost_task::python_responses(), |inputs| {
+            let [pdf, _stdout] = inputs.try_into().unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut fs::File::from(pdf), &mut bytes).unwrap();
+            assert_eq!(bytes, b"%PDF-1.4 report-bytes");
+        })
+        .await;
+    let mut runner = runner_with(broker, models, 4);
+    Arc::get_mut(&mut runner)
+        .unwrap()
+        .asset_fetchers
+        .insert("dev".into(), Arc::new(memory::ChatFiles));
+    let mut inbound = message("Read these files");
+    inbound.assets = vec![
+        pending("report.pdf", "application/pdf", 21),
+        pending("data.csv", "text/csv", 17),
+        pending("contract.doc", "application/msword", 50),
+    ];
+    let driver = Arc::new(RecordingDriver::default());
+    run_session(
+        runner,
+        route(config),
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["Tool finished."]);
+    assert!(matches!(
+        observed.recv().await.unwrap().request,
+        BrokerRequest::Capabilities { .. }
+    ));
+    let BrokerRequest::Run { word, assets, .. } = observed.recv().await.unwrap().request else {
+        panic!("expected a command with the PDF")
+    };
+    assert_eq!(word, "python");
+    assert_eq!(assets[0].id, 1);
+    let requests = server.recorded();
+    assert_eq!(requests.len(), 4);
+    let messages = |index: usize| {
+        let body = std::str::from_utf8(&requests[index])
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1;
+        let mut payload: Value = serde_json::from_str(body).unwrap();
+        payload["messages"].take()
+    };
+    let first = messages(0);
+    let inventory = first[0]["content"][0]["text"].as_str().unwrap();
+    for name in ["report.pdf", "contract.doc"] {
+        assert!(
+            inventory.lines().any(|line| {
+                line.contains(name) && line.contains("model cannot be shown documents")
+            }),
+            "{inventory}"
+        );
+    }
+    let last = messages(3);
+    for index in 1..=3 {
+        let prompt = messages(index).to_string();
+        assert!(!prompt.contains("follows in the next message"));
+        assert!(!prompt.contains("[report.pdf (application/pdf)"));
+    }
+    let results: Vec<_> = last
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .filter_map(|block| block.get("toolResult"))
+        .collect();
+    assert_eq!(
+        results[0]["content"][0]["text"],
+        "chat-asset:1 cannot be opened: this agent's model cannot be shown documents."
+    );
+    assert_eq!(results[1]["content"][0]["text"], "item,price\npear,2");
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_openai_route_shows_the_pdf_unless_bedrock_can_take_over() {
+    for fallback in [false, true] {
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let models = ModelScript::new([fetch_asset_call(1), answer("done")]);
+        let mut runner = runner(broker, Arc::clone(&models), 4);
+        Arc::get_mut(&mut runner)
+            .unwrap()
+            .asset_fetchers
+            .insert("dev".into(), Arc::new(memory::ChatFiles));
+        let mut route = persistent_route(model_config(), window());
+        if fallback {
+            route.failover = Some(Arc::new(crate::session::Failover::new(
+                vec![Arc::clone(&route.model), Arc::new(bedrock_config(None))],
+                None,
+                1,
+            )));
+        }
+        let mut inbound = message("Read the PDF");
+        inbound.assets = vec![pending("report.pdf", "application/pdf", 21)];
+        run_session(
+            Arc::clone(&runner),
+            route,
+            inbound,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        if fallback {
+            let prompt = models.prompt(0);
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(_, text)| text.contains("cannot be shown documents"))
+            );
+            assert!(
+                prompt
+                    .iter()
+                    .all(|(_, text)| !text.contains("Call fetch_chat_asset"))
+            );
+            assert!(tool_message(&models, 1).contains("cannot be shown documents"));
+            assert!(model_files(&models, 1).is_empty());
+        } else {
+            assert_eq!(
+                model_files(&models, 1),
+                [(
+                    "report.pdf".into(),
+                    "application/pdf".into(),
+                    b"%PDF-1.4 report-bytes".to_vec()
+                )]
+            );
+        }
+    }
 }

@@ -701,7 +701,7 @@ mod tests {
             ),
             None,
             tokio::runtime::Handle::current(),
-            true,
+            crate::asset::NativeInputs::ALL,
         ));
         let inputs = Inputs {
             broker: resolved(&broker),

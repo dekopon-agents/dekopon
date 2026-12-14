@@ -822,6 +822,16 @@ impl ModelConfig {
         }
     }
 
+    pub(crate) fn accepts_binary_documents(&self) -> bool {
+        match self {
+            Self::Bedrock { .. } => false,
+            Self::OpenaiCompatible { .. }
+            | Self::ChatgptSubscription { .. }
+            | Self::Openrouter { .. }
+            | Self::Anthropic { .. } => true,
+        }
+    }
+
     #[must_use]
     pub fn classes(&self) -> &[String] {
         match self {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    asset::{MemoryAssets, retention_tests},
+    asset::{MemoryAssets, NativeInputs, retention_tests},
     memory::{
         engine::tests::{assets::World, live_resources},
         journal::{
@@ -15,7 +15,7 @@ use dekopon_agent::memory_tools::{MemoryRefusal, MemoryTools as _, Target};
 use dekopon_model::model::CompletionOptions;
 use std::ops::ControlFlow;
 
-fn project_world(world: &World, prior: &[PriorRecord], images: bool) -> Projected {
+fn project_world(world: &World, prior: &[PriorRecord], native_inputs: NativeInputs) -> Projected {
     let snapshot = world.snapshot();
     project(&ProjectionInput {
         thread_reader: None,
@@ -30,13 +30,13 @@ fn project_world(world: &World, prior: &[PriorRecord], images: bool) -> Projecte
         assets: Some(MemoryAssets {
             store: &world.store,
             access: &world.access,
-            images_supported: images,
+            native_inputs,
         }),
     })
     .unwrap()
 }
 
-fn memory_tools(world: &World, images: bool) -> JournalMemoryTools<'_> {
+fn memory_tools(world: &World, native_inputs: NativeInputs) -> JournalMemoryTools<'_> {
     JournalMemoryTools::new(
         &world.journal,
         world.stem.clone(),
@@ -49,12 +49,12 @@ fn memory_tools(world: &World, images: bool) -> JournalMemoryTools<'_> {
     .with_assets(MemoryAssets {
         store: &world.store,
         access: &world.access,
-        images_supported: images,
+        native_inputs,
     })
 }
 
 fn pin(world: &World, header: &Header, index: usize, rung: &str) {
-    let tools = memory_tools(world, true);
+    let tools = memory_tools(world, NativeInputs::ALL);
     tools
         .set_pin(Target::Asset(header.arrived[index].number), rung)
         .unwrap();
@@ -114,11 +114,11 @@ async fn an_asset_summary_replays_to_every_participant_of_a_space() {
     let header = world.arrive(&["image/jpeg"], Some(b"jpeg pixels"), 1);
     world.generate(&header, 0, "caption").await;
     world.arrive(&[], None, 1);
-    let a = project_world(&world, &[], true);
+    let a = project_world(&world, &[], NativeInputs::ALL);
     assert!(a.repacked);
     assert_eq!(a.assets.rungs.summary, 1);
     let prior = a.prior.clone();
-    let b = project_world(&world, &prior, true);
+    let b = project_world(&world, &prior, NativeInputs::ALL);
     let request_a = request(&world, a).await;
     let request_b = request(&world, b).await;
     assert_eq!(request_a, request_b);
@@ -149,7 +149,7 @@ async fn an_asset_summary_replays_to_every_participant_of_a_space() {
     }
     let dm = world.direct();
     dm.arrive(&[], None, 1);
-    let dm_request = request(&dm, project_world(&dm, &[], true)).await;
+    let dm_request = request(&dm, project_world(&dm, &[], NativeInputs::ALL)).await;
     assert!(
         !dm_request["messages"]
             .as_array()
@@ -187,13 +187,20 @@ async fn a_native_pin_steps_down_when_the_reply_model_cannot_see_images() {
     let header = world.arrive(&["image/png"], Some(b"pixels"), 1);
     world.generate(&header, 0, "caption").await;
     pin(&world, &header, 0, "native");
-    let first = project_world(&world, &[], true);
+    let first = project_world(&world, &[], NativeInputs::ALL);
     assert_eq!(first.assets.rungs.native, 1);
-    let down = project_world(&world, &first.prior, false);
+    let down = project_world(
+        &world,
+        &first.prior,
+        NativeInputs {
+            images: false,
+            documents: true,
+        },
+    );
     assert_eq!(down.assets.rungs.summary, 1);
     assert_eq!(down.assets.native_unshowable, 1);
     assert_eq!(down.prior[0].assets[0].pin, Some(Rung::Native));
-    let restored = project_world(&world, &down.prior, true);
+    let restored = project_world(&world, &down.prior, NativeInputs::ALL);
     assert_eq!(restored.assets.rungs.native, 1);
     let down_request = request(&world, down).await;
     assert!(
@@ -220,7 +227,13 @@ async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
     for index in 0..2 {
         world.generate(&header, index, "caption").await;
     }
-    let tools = memory_tools(&world, false);
+    let tools = memory_tools(
+        &world,
+        NativeInputs {
+            images: false,
+            documents: true,
+        },
+    );
     for asset in &header.arrived {
         assert!(
             matches!(tools.set_pin(Target::Asset(asset.number), "native"), Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata])
@@ -235,7 +248,7 @@ async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
             matches!(tools.read(Target::Asset(asset.number), "native", None), Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata])
         );
     }
-    let tools = memory_tools(&world, true);
+    let tools = memory_tools(&world, NativeInputs::ALL);
     assert!(matches!(
         tools.set_pin(Target::Asset(header.arrived[1].number), "native"),
         Err(MemoryRefusal::RepresentationUnavailable { .. })
@@ -248,12 +261,12 @@ async fn an_evicted_native_pin_keeps_its_summary_without_a_download() {
     let header = world.arrive(&["image/png"], Some(b"pixels"), 1);
     world.generate(&header, 0, "caption").await;
     pin(&world, &header, 0, "native");
-    let first = project_world(&world, &[], true);
+    let first = project_world(&world, &[], NativeInputs::ALL);
     let prior = first.prior.clone();
     drop(first);
     retention_tests::reclaim(&world.store, &world.access, header.arrived[0].number.get());
     let _permits = retention_tests::hold_downloads(&world.store).await;
-    let projected = project_world(&world, &prior, true);
+    let projected = project_world(&world, &prior, NativeInputs::ALL);
     assert_eq!(projected.assets.native_unresident, 1);
     assert_eq!(projected.assets.rungs.summary, 1);
     assert_eq!(projected.assets.native_bytes, 0);
@@ -271,7 +284,7 @@ async fn an_evicted_native_pin_keeps_its_summary_without_a_download() {
 async fn clearing_all_pins_covers_each_record_and_asset_subject() {
     let world = World::new();
     let header = world.arrive(&["image/png", "application/pdf"], Some(b"resident"), 1);
-    let tools = memory_tools(&world, true);
+    let tools = memory_tools(&world, NativeInputs::ALL);
     tools
         .set_pin(Target::Record(header.id.0.get()), "native")
         .unwrap();
@@ -317,7 +330,7 @@ async fn a_native_attachment_follows_its_summarized_record_envelope() {
         pin(&world, header, 0, "native");
     }
     world.arrive(&[], None, 1);
-    let projected = project_world(&world, &[], true);
+    let projected = project_world(&world, &[], NativeInputs::ALL);
     assert_eq!(projected.rungs.summary, 2);
     assert_eq!(projected.assets.rungs.native, 2);
     let body = request(&world, projected).await;
@@ -391,7 +404,7 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
     let baseline = request(&world, project_off(&[])).await;
     world.generate(&header, 0, "caption").await;
     pin(&world, &header, 0, "native");
-    let enabled = project_world(&world, &[], true);
+    let enabled = project_world(&world, &[], NativeInputs::ALL);
     assert_eq!(enabled.assets.rungs.native, 1);
     let prior = enabled.prior.clone();
     drop(enabled);
@@ -422,6 +435,37 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
     assert_eq!(projected.assets.rungs, RungCounts::default());
     assert!(projected.prior[0].assets.is_empty());
     assert_eq!(request(&world, projected).await, baseline);
-    let restored = project_world(&world, &[], true);
+    let restored = project_world(&world, &[], NativeInputs::ALL);
+    assert_eq!(restored.assets.rungs.native, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_text_only_route_cannot_pin_or_replay_a_native_pdf() {
+    let world = World::new();
+    let header = world.arrive(&["application/pdf"], Some(b"%PDF-1.4 report"), 1);
+    world.generate(&header, 0, "description").await;
+    pin(&world, &header, 0, "native");
+    let first = project_world(&world, &[], NativeInputs::ALL);
+    assert_eq!(first.assets.rungs.native, 1);
+    let text_only = NativeInputs {
+        images: false,
+        documents: false,
+    };
+    let tools = memory_tools(&world, text_only);
+    let target = Target::Asset(header.arrived[0].number);
+    assert!(matches!(
+        tools.set_pin(target, "native"),
+        Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata]
+    ));
+    let down = project_world(&world, &first.prior, text_only);
+    assert_eq!(down.assets.native_unshowable, 1);
+    assert_eq!(down.assets.rungs.summary, 1);
+    assert_eq!(down.assets.native_bytes, 0);
+    assert!(
+        down.messages
+            .iter()
+            .all(|message| message.parts().is_none())
+    );
+    let restored = project_world(&world, &down.prior, NativeInputs::ALL);
     assert_eq!(restored.assets.rungs.native, 1);
 }

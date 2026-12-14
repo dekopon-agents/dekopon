@@ -1927,7 +1927,7 @@ impl PromptFrame<'_> {
         &self,
         text: &str,
         registered: &asset::Registered,
-        images_supported: bool,
+        native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         notice_bytes: usize,
     ) -> String {
@@ -1939,7 +1939,7 @@ impl PromptFrame<'_> {
             .saturating_sub(separator.len())
             .saturating_sub(attribution_header(self.participant).len())
             .saturating_sub(notice_bytes);
-        let note = asset::reference_note(registered, images_supported, reader, budget);
+        let note = asset::reference_note(registered, native_inputs, reader, budget);
         if let Some(inventory) = self.inventory {
             inventory.lock().note(&note, registered);
         }
@@ -1956,13 +1956,13 @@ impl PromptFrame<'_> {
         &self,
         text: &str,
         registered: &asset::Registered,
-        images_supported: bool,
+        native_inputs: asset::NativeInputs,
         reader: asset::TextReader,
         path: InventoryPath,
     ) -> String {
         let reserved = self.delivery.map_or(0, |notice| notice.len() + 1)
             + self.stop.map_or(0, |notice| notice.len() + 1);
-        let text = self.inventory_prompt(text, registered, images_supported, reader, reserved);
+        let text = self.inventory_prompt(text, registered, native_inputs, reader, reserved);
         let text = match path {
             InventoryPath::Turn | InventoryPath::Follow => match self.stop {
                 Some(notice) => bound_inbound(&format!("{notice}\n{text}")),
@@ -2392,7 +2392,7 @@ struct SessionSteers {
     cancellation: SessionCancellation,
     store: Arc<AssetStore>,
     access: AssetAccess,
-    images_supported: bool,
+    native_inputs: asset::NativeInputs,
     text_reader: asset::TextReader,
     delivery_notice: Option<&'static str>,
     stop_notice: Option<String>,
@@ -2494,13 +2494,7 @@ impl SessionSteers {
             delivery: None,
             stop: None,
         }
-        .inventory_prompt(
-            &text,
-            &registered,
-            self.images_supported,
-            self.text_reader,
-            0,
-        );
+        .inventory_prompt(&text, &registered, self.native_inputs, self.text_reader, 0);
         self.raw_texts.lock().push(TakenSteer {
             room_text: None,
             text: late.text,
@@ -2551,7 +2545,7 @@ impl SessionSteers {
         .inventory(
             &text,
             &registered,
-            self.images_supported,
+            self.native_inputs,
             self.text_reader,
             InventoryPath::Steer,
         );
@@ -3230,7 +3224,12 @@ async fn session_turn(
     .collect::<Vec<_>>()
     .join("\n\n");
     let mut remaining_models = candidates.iter().skip(start);
-    let images_supported = remaining_models.clone().all(|model| model.accepts_images());
+    let native_inputs = asset::NativeInputs {
+        images: remaining_models.clone().all(|model| model.accepts_images()),
+        documents: remaining_models
+            .clone()
+            .all(|model| model.accepts_binary_documents()),
+    };
     let needs_tool_objects = remaining_models.any(|model| match model.as_ref() {
         ModelConfig::Anthropic { .. } | ModelConfig::Bedrock { .. } => true,
         ModelConfig::ChatgptSubscription { .. }
@@ -3300,7 +3299,7 @@ async fn session_turn(
     .inventory(
         &message.text,
         &registered,
-        images_supported,
+        native_inputs,
         text_reader,
         if is_follow {
             InventoryPath::Follow
@@ -3350,7 +3349,7 @@ async fn session_turn(
         asset_access.clone(),
         runner.asset_fetchers.get(&message.transport).cloned(),
         tokio::runtime::Handle::current(),
-        images_supported,
+        native_inputs,
     )
     .requested_by(principal.cloned());
     assets.inventory = Arc::clone(&inventory);
@@ -3363,7 +3362,7 @@ async fn session_turn(
         cancellation: cancellation.clone(),
         store: Arc::clone(&runner.assets),
         access: asset_access,
-        images_supported,
+        native_inputs,
         text_reader,
         delivery_notice,
         stop_notice,
@@ -5901,7 +5900,13 @@ mod inventory_prompt_tests {
             delivery: Some(delivery),
             stop: Some(&stop),
         }
-        .inventory(&text, &registered, true, asset::TextReader::AssetCat, path);
+        .inventory(
+            &text,
+            &registered,
+            asset::NativeInputs::ALL,
+            asset::TextReader::AssetCat,
+            path,
+        );
         assert_eq!(bound_inbound(&prompt), prompt);
         assert!(prompt.len() <= MAX_INBOUND_TEXT_BYTES);
         assert!(!prompt.contains("[message truncated by the gateway]"));
@@ -5957,7 +5962,7 @@ mod inventory_prompt_tests {
         .inventory(
             &text,
             &registered,
-            true,
+            asset::NativeInputs::ALL,
             asset::TextReader::AssetCat,
             InventoryPath::Turn,
         );
