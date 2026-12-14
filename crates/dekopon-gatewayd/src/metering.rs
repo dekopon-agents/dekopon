@@ -462,6 +462,7 @@ impl ChatProviderGovernor {
             effort: match model {
                 ModelConfig::Openrouter { reasoning, .. } => reasoning.as_ref().map(|r| r.effort),
                 ModelConfig::OpenaiCompatible { .. }
+                | ModelConfig::Bedrock { .. }
                 | ModelConfig::ChatgptSubscription { .. }
                 | ModelConfig::Anthropic { .. } => None,
             },
