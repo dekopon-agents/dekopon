@@ -2045,6 +2045,29 @@ fn only_a_permit_naming_a_capability_or_its_group_or_any_action_reaches_it() {
 }
 
 #[test]
+fn only_name_forms_can_match_a_github_subject_pattern() {
+    for pattern in [
+        "drn:github:repo-id::4*",
+        "drn:github:user-id::*",
+        "drn:github:repo-id::42",
+    ] {
+        let text = subject_policy(&format!(r#"context.subject like "{pattern}""#));
+        assert!(matches!(
+            PolicyEngine::new(&text, &world()),
+            Err(PolicyBuildError::IdFormSubject { policy, value })
+                if policy == "subject-fence" && value == pattern
+        ));
+    }
+    for condition in [
+        r#"context.subject like "drn:slack:*:t045p84s5:*""#,
+        r#"context.subject like "drn:github:repo:owner:*""#,
+        r#"context.agent like "drn:github:repo-id::4*""#,
+    ] {
+        PolicyEngine::new(&subject_policy(condition), &world()).expect("valid pattern");
+    }
+}
+
+#[test]
 fn an_id_form_compared_with_context_subject_is_refused_at_load() {
     for condition in [
         r#"context.subject == "drn:github:repo-id::42""#,

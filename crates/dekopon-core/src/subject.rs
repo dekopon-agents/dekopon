@@ -530,6 +530,16 @@ pub struct SubjectScope {
 
 impl SubjectScope {
     #[must_use]
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    #[must_use]
     pub fn covers(&self, subject: &Subject) -> bool {
         self.namespace == subject.namespace()
             && self.kind.is_none_or(|kind| kind == subject.kind)

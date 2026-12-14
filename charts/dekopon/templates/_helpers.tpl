@@ -287,6 +287,22 @@ logic.
 {{- if and .Values.configCheck.broker.configMap .Values.broker.configDirectory.configMap .Values.broker.configDirectory.peers -}}true{{- end -}}
 {{- end -}}
 
+{{- define "dekopon.brokerDirectoryVolume" -}}
+projected:
+  defaultMode: 292
+  sources:
+    - configMap:
+        name: {{ .source | quote }}
+{{- if .peers }}
+    - configMap:
+        name: {{ .name }}
+        items:
+          - key: peers.yaml
+            {{- /* ConfigMap keys cannot contain @, so kubelet cannot overwrite an authored peer file. */}}
+            path: peers@chart.yaml
+{{- end }}
+{{- end -}}
+
 {{- define "dekopon.peersFragment" -}}
 {{- $uid := .Values.podSecurityContext.runAsUser | int -}}
 apiVersion: dekopon.dev/brokerd/v1alpha1
@@ -862,7 +878,7 @@ broker that lands mid-invocation. */}}
 {{- fail (printf "providerStorage.rootPath must not contain . or .. segments, got %q" $storagePath) -}}
 {{- end -}}
 {{- end -}}
-{{- $ownedMounts := dict "brokerAssets.rootPath" (clean .Values.brokerAssets.rootPath) "paths.gatewayConfigDir" (clean .Values.paths.gatewayConfigDir) "paths.configDir" (clean .Values.paths.configDir) "paths.runtimeDir" (clean .Values.paths.runtimeDir) "paths.stateDir" (clean .Values.paths.stateDir) "paths.catalogDir" (clean .Values.paths.catalogDir) "temporary directory" "/tmp" "projected configuration source" "/dekopon-source" "broker configuration directory source" "/dekopon-broker-d-source" "packaged default providers" "/opt/dekopon/providers" "packaged optional providers" "/opt/dekopon/optional-providers" "packaged executables" "/usr/local/bin" "packaged documentation" "/usr/share/doc/dekopon" -}}
+{{- $ownedMounts := dict "brokerAssets.rootPath" (clean .Values.brokerAssets.rootPath) "paths.gatewayConfigDir" (clean .Values.paths.gatewayConfigDir) "paths.configDir" (clean .Values.paths.configDir) "paths.runtimeDir" (clean .Values.paths.runtimeDir) "paths.stateDir" (clean .Values.paths.stateDir) "paths.catalogDir" (clean .Values.paths.catalogDir) "temporary directory" "/tmp" "projected configuration source" "/dekopon-source" "packaged default providers" "/opt/dekopon/providers" "packaged optional providers" "/opt/dekopon/optional-providers" "packaged executables" "/usr/local/bin" "packaged documentation" "/usr/share/doc/dekopon" -}}
 {{- $_ := set $ownedMounts "paths.skillsDir" (clean .Values.paths.skillsDir) -}}
 {{- range $ownedName, $ownedPath := $ownedMounts -}}
 {{- if or (eq (clean $storagePath) $ownedPath) (hasPrefix (printf "%s/" (clean $storagePath)) $ownedPath) (hasPrefix (printf "%s/" $ownedPath) (clean $storagePath)) -}}
@@ -872,7 +888,7 @@ broker that lands mid-invocation. */}}
 {{- end -}}
 
 {{- range $pathName, $path := $chartPaths -}}
-{{- range $ownedName, $ownedPath := dict "temporary directory" "/tmp" "projected configuration source" "/dekopon-source" "broker configuration directory source" "/dekopon-broker-d-source" "packaged default providers" "/opt/dekopon/providers" "packaged optional providers" "/opt/dekopon/optional-providers" "packaged executables" "/usr/local/bin" "packaged documentation" "/usr/share/doc/dekopon" -}}
+{{- range $ownedName, $ownedPath := dict "temporary directory" "/tmp" "projected configuration source" "/dekopon-source" "packaged default providers" "/opt/dekopon/providers" "packaged optional providers" "/opt/dekopon/optional-providers" "packaged executables" "/usr/local/bin" "packaged documentation" "/usr/share/doc/dekopon" -}}
 {{- if or (eq (clean $path) $ownedPath) (hasPrefix (printf "%s/" (clean $path)) $ownedPath) (hasPrefix (printf "%s/" $ownedPath) (clean $path)) -}}
 {{- fail (printf "%s (%s) must not overlap chart/image-owned %s (%s)" $pathName $path $ownedName $ownedPath) -}}
 {{- end -}}
@@ -932,6 +948,11 @@ Arguments: dict "ctx" $ "sidecar" bool
     - name: config
       mountPath: {{ $.Values.paths.configDir }}
       readOnly: true
+{{- if $.Values.broker.configDirectory.configMap }}
+    - name: broker-config-directory
+      mountPath: {{ $.Values.paths.configDir }}/broker.d
+      readOnly: true
+{{- end }}
 {{- if include "dekopon.brokerProjectedFiles" $ }}
     - name: {{ include "dekopon.unusedVolumeName" (dict "ctx" $ "base" "broker-config-projection") }}
       mountPath: {{ $.Values.paths.configDir }}/.@live

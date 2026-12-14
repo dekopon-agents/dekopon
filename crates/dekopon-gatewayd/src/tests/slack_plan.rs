@@ -1,0 +1,309 @@
+use super::*;
+use crate::{
+    progress::{
+        ProgressAdapter, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility,
+        note_event,
+    },
+    session::SessionCancellation,
+};
+use dekopon_agent::{CancelSource, ProgressEvent, ProgressSink};
+use tokio::sync::Notify;
+
+const ROOT: &str = "1700000000.000001";
+const POST: &str = "1700000000.000100";
+const START: &str = "plan: Read | Compare | Write";
+const ANSWER: &str = "Here is the result.\n\nThe two versions agree.";
+
+fn inbound() -> InboundMessage {
+    let mut inbound = owned_slack_message("Compare the versions", false);
+    inbound.liveness = Some(LivenessTarget::Slack {
+        channel_id: inbound.conversation.id.clone(),
+        thread_ts: ROOT.into(),
+        message_ts: "1700000000.000002".into(),
+        initiator_user_id: "u9xyz".into(),
+        conversation_id: inbound.conversation.key(),
+    });
+    inbound
+}
+
+fn chat_calls(http: &HttpMock) -> Vec<(String, Value)> {
+    http.calls()
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("/api/chat."))
+        .map(|(path, body)| (path, serde_json::from_str(&body).unwrap()))
+        .collect()
+}
+
+fn assert_plan(body: &Value, states: [&str; 3]) {
+    assert_eq!(body["channel"], "c0123abc");
+    assert_eq!(body["blocks"][0]["type"], "plan");
+    assert_eq!(
+        body["blocks"][0]["tasks"],
+        json!([
+            {"task_id":"1","title":"Read","status":states[0]},
+            {"task_id":"2","title":"Compare","status":states[1]},
+            {"task_id":"3","title":"Write","status":states[2]},
+        ])
+    );
+}
+
+async fn shown(signal: &Notify) {
+    tokio::time::timeout(Duration::from_secs(10), signal.notified())
+        .await
+        .expect("Slack received a plan");
+}
+
+struct Fixture {
+    http: HttpMock,
+    policy: ProgressPolicy,
+    sink: Arc<ProgressAdapter>,
+    signal: Arc<Notify>,
+    cancellation: SessionCancellation,
+}
+
+impl Fixture {
+    fn start(experience: SlackExperience) -> Self {
+        let signal = Arc::new(Notify::new());
+        let observed = Arc::clone(&signal);
+        let http = spawn_http_mock(move |path, _| {
+            if path.starts_with("/api/chat.") {
+                observed.notify_one();
+            }
+            json!({"ok":true, "channel":"c0123abc", "ts":POST})
+        });
+        let message = inbound();
+        let cancellation = SessionCancellation::new();
+        let (policy, sink) = ProgressPolicy::start(ProgressInputs {
+            driver: slack_with(&http.base, experience, LivenessConfig::default()).driver(),
+            target: message.liveness,
+            reply: message.reply,
+            transport: message.transport,
+            detail: ProgressDetail::Plain,
+            settings: LivenessSettings {
+                mode: LivenessMode::Native,
+                cancel_button: experience == SlackExperience::Classic,
+                status_text: experience == SlackExperience::Agent,
+                ..Default::default()
+            },
+            keep_alive: KeepAlive::default(),
+            liveness: Arc::default(),
+            cancellation: cancellation.clone(),
+            max_duration: None,
+            visibility: Visibility::Normal,
+        });
+        sink.emit(ProgressEvent::Started {
+            agent: "tester".into(),
+            max_steps: 8,
+        });
+        Self {
+            http,
+            policy,
+            sink,
+            signal,
+            cancellation,
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
+    let Fixture {
+        http,
+        mut policy,
+        sink,
+        signal,
+        ..
+    } = Fixture::start(SlackExperience::Classic);
+    for (turn, note) in [(2, START), (3, "plan: 2"), (4, "plan: 3")] {
+        sink.emit(note_event(note, None).await);
+        sink.emit(ProgressEvent::ModelTurn { turn, of: 8 });
+        shown(&signal).await;
+    }
+    sink.emit(note_event("plan: done", None).await);
+    assert!(
+        policy
+            .terminal(Terminal::Answered(OutboundReply::text(ANSWER)))
+            .await
+            .accepted()
+    );
+    assert_eq!(policy.accepted_text().as_deref(), Some(ANSWER));
+    let calls = chat_calls(&http);
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert_eq!(calls[0].0, "/api/chat.postMessage");
+    assert_eq!(calls[0].1["thread_ts"], ROOT);
+    for (path, body) in &calls[1..4] {
+        assert_eq!(path, "/api/chat.update");
+        assert_eq!(body["ts"], POST);
+    }
+    for (_, body) in &calls[..3] {
+        assert_eq!(body["blocks"][1]["elements"][0]["text"]["text"], "Stop");
+    }
+    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
+    assert_plan(&calls[1].1, ["complete", "in_progress", "pending"]);
+    assert_plan(&calls[2].1, ["complete", "complete", "in_progress"]);
+    assert_plan(&calls[3].1, ["complete"; 3]);
+    assert_eq!(calls[3].1["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(calls[4].0, "/api/chat.postMessage");
+    assert_eq!(calls[4].1["text"], ANSWER);
+    assert_eq!(calls[4].1["thread_ts"], ROOT);
+}
+
+#[tokio::test]
+async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
+    for ending in [
+        None,
+        Some(Terminal::Stopped(StopCause::MaxSteps)),
+        Some(Terminal::Failed("Could not continue.".to_owned())),
+    ] {
+        let Fixture {
+            http,
+            mut policy,
+            sink,
+            signal,
+            cancellation,
+        } = Fixture::start(SlackExperience::Agent);
+        sink.emit(note_event(START, None).await);
+        shown(&signal).await;
+        for note in ["plan: 2", "plan: 2", "plan: done"] {
+            sink.emit(note_event(note, None).await);
+        }
+        if let Some(terminal) = ending {
+            assert!(policy.terminal(terminal).await.accepted());
+        } else {
+            assert!(cancellation.cancel(CancelSource::User {
+                via: CancelVia::NativeStop
+            }));
+            shown(&signal).await;
+            policy.terminal(Terminal::Silent).await;
+        }
+        let calls = chat_calls(&http);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[1].0, "/api/chat.update");
+        assert_eq!(calls[1].1["ts"], POST);
+        assert_eq!(calls[1].1["blocks"][0]["title"], "Plan stopped");
+        assert_plan(&calls[1].1, ["complete", "error", "pending"]);
+        assert_eq!(calls[2].0, "/api/chat.postMessage");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_slack_plan_does_not_interrupt_the_script_or_answer() {
+    let directory = temporary();
+    let (broker, _requests) = stub_broker(
+        directory.path(),
+        vec![
+            ResponseEnvelope::capabilities(
+                vec![capability("gateway-actions.progress")],
+                vec!["chat-progress".into()],
+                BTreeMap::new(),
+            ),
+            ResponseEnvelope::command_run(
+                serde_json::from_value(json!({
+                    "outcome": "proposed",
+                    "capability": "gateway-actions.progress",
+                    "input": {"text": START}
+                }))
+                .unwrap(),
+            ),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+        ],
+    )
+    .await;
+    let model = InterruptibleModel::at_request(
+        [
+            script_call(&format!("chat-progress '{START}'; printf continued")),
+            answer(ANSWER),
+        ],
+        2,
+    );
+    let signal = Arc::new(Notify::new());
+    let observed = Arc::clone(&signal);
+    let http = spawn_http_mock(move |path, body| {
+        if path == "/api/chat.postMessage"
+            && serde_json::from_str::<Value>(body).unwrap()["blocks"][0]["type"] == "plan"
+        {
+            observed.notify_one();
+            return json!({"ok":false, "error":"invalid_blocks"});
+        }
+        json!({"ok":true, "channel":"c0123abc", "ts":POST})
+    });
+    let transport = slack_with(
+        &http.base,
+        SlackExperience::Agent,
+        LivenessConfig::default(),
+    );
+    let session = tokio::spawn(run_session(
+        runner_with(broker, Arc::new(Arc::clone(&model)), 4),
+        route(model_config()),
+        inbound(),
+        transport.driver(),
+    ));
+    model.wait_until_entered().await;
+    assert!(
+        model
+            .prompt(1)
+            .iter()
+            .any(|(role, text)| role == "tool" && text.contains("continued"))
+    );
+    shown(&signal).await;
+    model.release();
+    session.await.unwrap();
+    let calls = chat_calls(&http);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_plan(&calls[0].1, ["in_progress", "pending", "pending"]);
+    assert_eq!(calls[1].0, "/api/chat.postMessage");
+    assert_eq!(calls[1].1["text"], ANSWER);
+}
+
+#[tokio::test]
+async fn abandoning_a_slack_plan_stops_it_without_posting_an_answer() {
+    let fixture = Fixture::start(SlackExperience::Classic);
+    fixture.sink.emit(note_event(START, None).await);
+    shown(&fixture.signal).await;
+    drop(fixture.policy);
+    shown(&fixture.signal).await;
+    let calls = chat_calls(&fixture.http);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0, "/api/chat.update");
+    assert_eq!(calls[1].1["ts"], POST);
+    assert_plan(&calls[1].1, ["error", "pending", "pending"]);
+    assert_eq!(calls[1].1["blocks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_slack_answers_skip_the_plan_and_only_granted_agents_learn_the_commands() {
+    for (grant, offered) in [("probe.upper", false), ("gateway-actions.progress", true)] {
+        let directory = temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![capability(grant)],
+            vec!["chat-progress".into()],
+            BTreeMap::new(),
+        );
+        let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
+        let model = ModelScript::new([answer("Yes.")]);
+        let http = spawn_http_mock(|_, _| json!({"ok":true,"channel":"c0123abc","ts":POST}));
+        let transport = slack_with(
+            &http.base,
+            SlackExperience::Agent,
+            LivenessConfig::default(),
+        );
+        run_session(
+            runner(broker, Arc::clone(&model), 4),
+            route(model_config()),
+            inbound(),
+            transport.driver(),
+        )
+        .await;
+        assert_eq!(
+            model
+                .prompt(0)
+                .iter()
+                .any(|(_, text)| text.contains("chat-progress 'plan: done'")),
+            offered
+        );
+        let calls = chat_calls(&http);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["blocks"][0]["type"], "markdown");
+        assert_eq!(calls[0].1["text"], "Yes.");
+    }
+}

@@ -280,8 +280,9 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
             assert!(
                 inbound
                     .trigger_instructions
-                    .as_deref()
+                    .as_ref()
                     .unwrap()
+                    .instructions()
                     .contains("Review the linked PR.")
             );
             assert!(
@@ -398,7 +399,9 @@ fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
         let gate = SessionGate::new(1);
         let route = persistent_route(model_config(), window());
         let mut first = owned_slack_message(PR, false);
-        first.trigger_instructions = Some("trigger".to_owned());
+        first.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
+            "trigger".to_owned(),
+        ));
         let key = (first.transport.clone(), first.conversation.key());
         let Admit::Admitted(admission, _, _) = gate.admit(&route, first, Dispositions::new(vec![]))
         else {

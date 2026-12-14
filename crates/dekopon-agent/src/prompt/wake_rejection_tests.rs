@@ -28,7 +28,7 @@ impl WakeRegistrar for PendingWake {
     fn schedule(&self, request: WakeRequest) -> Result<WakeSummary, WakeRefusal> {
         let (note, after) = match request {
             WakeRequest::Once { note, after } => (note, after),
-            WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
+            WakeRequest::Repeat { .. } | WakeRequest::Watch { .. } | WakeRequest::Digest { .. } => {
                 panic!("only a one-shot wake should reach the registrar");
             }
         };

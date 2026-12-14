@@ -567,6 +567,221 @@ fn scripted_response_headers_match_native_and_typed_component() {
     assert_eq!(real.http_calls[0].authority, authority);
 }
 
+fn page_reader() -> tempfile::NamedTempFile {
+    let manifest = json!({
+        "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
+        "description":"Read three pages", "commandWords":["httpprobe"],
+        "capabilities":[{"id":"http-probe.fetch","description":"Read pages",
+            "effect":"read-only","risk":"Low","inputSchema":{"type":"object"}}]
+    })
+    .to_string();
+    let uri = "https://fixture.test/prefix/items?page=1";
+    let bytes = wat::parse_str(format!(r#"(component
+        (import "dekopon:http/client@1.1.0" (instance $http
+            (type $h (record (field "name" string) (field "value" (list u8))))
+            (export "header" (type $header (eq $h)))
+            (type $req (record (field "method" string) (field "uri" string) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "request" (type $request (eq $req)))
+            (type $res (record (field "status" u16) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "response" (type $response (eq $res)))
+            (type $codes (enum "invalid-method" "invalid-uri" "invalid-header" "request-too-large" "denied" "host-call-limit" "dns" "connect" "tls" "timeout" "protocol" "response-too-large" "internal"))
+            (export "error-code" (type $code (eq $codes)))
+            (type $err (record (field "code" $code) (field "message" string)))
+            (export "http-error" (type $error (eq $err)))
+            (export "send" (func (param "request" $request) (result (result $response (error $error)))))
+        ))
+        (core module $mem (memory (export "memory") 2)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 65536))
+        (core instance $mem (instantiate $mem))
+        (alias core export $mem "memory" (core memory $memory))
+        (alias core export $mem "realloc" (core func $realloc))
+        (core func $send (canon lower (func $http "send") (memory $memory) (realloc $realloc)))
+        (core module $reader
+            (import "mem" "memory" (memory 2))
+            (import "host" "send" (func $send (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+            (data (i32.const 128) "GET")
+            (data (i32.const 256) "{uri}")
+            (data (i32.const 1024) "{manifest}")
+            (func (export "describe") (result i32)
+                i32.const 0 i32.const 1024 i32.store
+                i32.const 4 i32.const {manifest_len} i32.store i32.const 0)
+            (func (export "run-command") (param i32 i32 i32) (result i32) unreachable)
+            (func $page (param $digit i32) (param $status i32)
+                i32.const {digit} local.get $digit i32.store8
+                i32.const 128 i32.const 3 i32.const 256 i32.const {uri_len}
+                i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
+                i32.const 32 i32.load8_u if unreachable end
+                i32.const 36 i32.load16_u local.get $status i32.ne if unreachable end)
+            (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+                i32.const 49 i32.const 201 call $page
+                i32.const 50 i32.const 202 call $page
+                i32.const 51 i32.const 203 call $page
+                i32.const 16))
+        (core instance $reader (instantiate $reader (with "mem" (instance $mem))
+            (with "host" (instance (export "send" (func $send))))))
+        (func (export "describe") (result string) (canon lift (core func $reader "describe") (memory $memory)))
+        (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+            (canon lift (core func $reader "run-command") (memory $memory) (realloc $realloc)))
+        (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+            (canon lift (core func $reader "invoke") (memory $memory) (realloc $realloc)))
+    )"#,
+        manifest_len = manifest.len(), manifest = manifest.replace('"', "\\\""),
+        digit = 256 + uri.len() - 1, uri_len = uri.len(),
+    )).unwrap();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    file
+}
+
+fn page(number: u16) -> (Request, Response) {
+    (
+        Request::new("GET", format!("/prefix/items?page={number}")).unwrap(),
+        Response {
+            status: 200 + number,
+            headers: vec![],
+            body: vec![],
+        },
+    )
+}
+
+#[test]
+fn component_reads_three_pages_with_distinct_replies_in_order() {
+    let component = page_reader();
+    let run =
+        Harness::<RawHttp>::get(component.path()).http_sequence("fixture.test", (1..=3).map(page));
+    let requests = run.requests();
+    let output = run.call("http-probe.fetch", json!({})).unwrap();
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let seen = requests();
+    assert_eq!(seen.len(), 3);
+    for (index, request) in seen.iter().enumerate() {
+        assert_eq!(
+            request.sent.uri,
+            format!("https://fixture.test/prefix/items?page={}", index + 1)
+        );
+        assert!(request.guest.headers.is_empty());
+    }
+}
+
+#[test]
+fn ordered_exchanges_name_the_first_missing_extra_or_changed_request() {
+    use dekopon_provider_sdk_testkit::HttpMismatch;
+    let component = page_reader();
+    let call = |script| {
+        Harness::<RawHttp>::get(component.path())
+            .http_sequence("fixture.test", script)
+            .call("http-probe.fetch", json!({}))
+            .unwrap_err()
+    };
+    assert!(matches!(
+        call(vec![page(1), page(2), page(3), page(4)]),
+        HarnessError::HttpExchange {
+            step: 4,
+            problem: HttpMismatch::Missing,
+            failure: None
+        }
+    ));
+    assert!(matches!(
+        call(vec![page(1), page(2)]),
+        HarnessError::HttpExchange {
+            step: 3,
+            problem: HttpMismatch::Extra,
+            failure: Some(_)
+        }
+    ));
+    assert!(matches!(
+        call(vec![]),
+        HarnessError::HttpExchange {
+            step: 1,
+            problem: HttpMismatch::Extra,
+            failure: Some(_)
+        }
+    ));
+    for changed in [
+        page(3).0,
+        Request::new("POST", "/prefix/items?page=2").unwrap(),
+        page(2)
+            .0
+            .with_header(Header::text("accept", "text/plain").unwrap()),
+        page(2).0.with_body(b"unexpected"),
+    ] {
+        assert!(matches!(
+            call(vec![page(1), (changed, page(2).1), page(3)]),
+            HarnessError::HttpExchange {
+                step: 2,
+                problem: HttpMismatch::Changed,
+                failure: None
+            }
+        ));
+    }
+}
+
+#[test]
+fn ordered_exchanges_keep_requests_when_the_component_fails() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/providers/http-probe-provider.wasm");
+    let mut read = page(1);
+    read.1
+        .headers
+        .push(Header::text("etag", "current").unwrap());
+    let write = (
+        Request::new("POST", "/prefix/items?page=1")
+            .unwrap()
+            .with_header(Header::text("if-match", "current").unwrap())
+            .with_body(b"{}"),
+        page(2).1,
+    );
+    let input = json!({"uri":"https://fixture.test/prefix/items?page=1"});
+    let output = Harness::<RawHttp>::get(&path)
+        .http_sequence("fixture.test", [read.clone(), write])
+        .call("http-probe.conditional-write", input.clone())
+        .unwrap();
+    assert_eq!(
+        component_stdout(output),
+        json!({"observedEtag":"current","readStatus":201,"writeStatus":202})
+    );
+    let run = Harness::<RawHttp>::get(&path).http_sequence("fixture.test", [read]);
+    let requests = run.requests();
+    let mut stale = input;
+    stale["expectedEtag"] = json!("stale");
+    let output = run.call("http-probe.conditional-write", stale).unwrap();
+    assert_ne!(output.status, 0);
+    let seen = requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].sent.uri, "https://fixture.test/prefix/items?page=1");
+    assert!(seen[0].guest.headers.is_empty());
+}
+
+#[test]
+fn ordered_exchanges_keep_the_request_and_host_error_on_an_oversized_reply() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/providers/http-probe-provider.wasm");
+    let mut read = page(1);
+    read.1.body = vec![0; 65_537];
+    let run = Harness::<RawHttp>::get(path).http_sequence("fixture.test", [read]);
+    let requests = run.requests();
+    let uri = "https://fixture.test/prefix/items?page=1";
+    let error = run
+        .call("http-probe.fetch", json!({"uri": uri}))
+        .unwrap_err();
+    let HarnessError::Invocation(failure) = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert!(matches!(
+        *failure.error,
+        dekopon_broker_host::BrokerHostError::HostCallRejected {
+            reason: dekopon_broker_host::HostCallRejection::Http(
+                dekopon_http_host::PolicyViolation::ByteLimit(_)
+            ),
+            ..
+        }
+    ));
+    let seen = requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].sent.uri, uri);
+    assert!(seen[0].guest.headers.is_empty());
+}
+
 #[test]
 fn a_templated_read_sends_the_attested_slot_and_without_it_never_leaves_the_host() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -914,7 +1129,7 @@ fn streamed_http_without_assets_still_refuses_before_dispatch() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -937,7 +1152,7 @@ fn asset_storage_does_not_grant_attachment() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -1060,7 +1275,7 @@ fn input_asset_bytes_and_references_do_not_leak_between_calls() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));
@@ -1130,7 +1345,7 @@ fn input_images_do_not_grant_output_attachment() {
     assert!(matches!(
         *failure.error,
         dekopon_broker_host::BrokerHostError::HostCallRejected {
-            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected,
+            reason: dekopon_broker_host::HostCallRejection::AssetCallRejected(_),
             ..
         }
     ));

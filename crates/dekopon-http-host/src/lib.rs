@@ -13,12 +13,14 @@ mod signed_download;
 mod stream;
 #[cfg(feature = "native-test")]
 pub mod test_transport;
+mod usage;
 mod vm_exec_stdin;
 pub use dekopon_core::HttpErrorCode as ErrorCode;
 pub use signed_download::{Coverage, DownloadError, DownloadResponse, Window};
 pub use stream::{
     CHUNK_BYTES, FilePart, Part, Representation, StreamedRequest, StreamedResponse, read_decoded,
 };
+pub use usage::{HttpUsage, UsageFormat};
 
 use std::{
     borrow::Cow,
@@ -982,6 +984,8 @@ pub struct HttpCallEvidence {
     pub vm_session: Option<dekopon_core::VmSession>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub credential_injected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<HttpUsage>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1046,6 +1050,7 @@ pub struct BufferedHttpClient {
     asset_over_budget: bool,
     asset_spool_failed: bool,
     evidence: Vec<HttpCallEvidence>,
+    usage_format: Option<UsageFormat>,
     egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
     pinned_client: Option<PinnedClient>,
@@ -1157,6 +1162,7 @@ impl BufferedHttpClient {
             asset_over_budget: false,
             asset_spool_failed: false,
             evidence: Vec::new(),
+            usage_format: None,
             egress_returns: Vec::new(),
             resolved: HashMap::new(),
             pinned_client: None,
@@ -1184,6 +1190,10 @@ impl BufferedHttpClient {
     pub fn with_request_authorizer(mut self, authorizer: RequestAuthorizer) -> Self {
         self.request_authorizer = Some(authorizer);
         self
+    }
+
+    pub fn set_usage_format(&mut self, format: UsageFormat) {
+        self.usage_format = Some(format);
     }
 
     pub fn asset_over_budget(&self) -> bool {
@@ -1404,6 +1414,7 @@ impl BufferedHttpClient {
             upstream_request_id: None,
             vm_session: None,
             credential_injected: false,
+            usage: None,
         });
         if let Some(header) = credential_header {
             prepared.headers.insert(AUTHORIZATION, header?);
@@ -1470,6 +1481,14 @@ impl BufferedHttpClient {
             .is_some_and(|credential| credential.echoes_credential(&response))
         {
             return Err(stream::echoed());
+        }
+        match metadata {
+            ResponseMetadata::Ordinary => {
+                self.evidence[evidence_index].usage = self.usage_format.and_then(|format| {
+                    format.read(serde_json::Deserializer::from_slice(&response.body))
+                });
+            }
+            ResponseMetadata::SignedDownload => {}
         }
         if let Some(stdin) = self
             .credential

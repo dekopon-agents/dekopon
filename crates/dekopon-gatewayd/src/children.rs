@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use dekopon_agent::{
-    BrokerLeg, ProgressEvent, ProgressNote, ShellRuntime,
+    BrokerLeg, ShellRuntime,
     prompt::{PromptError, PromptLimits, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::BrokerClient;
@@ -181,10 +181,7 @@ impl Children {
         let prompt = prompt(task);
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
-            progress.emit(ProgressEvent::Note {
-                text: ProgressNote::working(config.name()),
-                eta: None,
-            });
+            progress.child_started(config.name());
         }
         let (answer, upstream) = ticket
             .spawn(Work::Turn, move || {
@@ -224,6 +221,7 @@ const fn served(config: &ModelConfig) -> bool {
     match config {
         ModelConfig::OpenaiCompatible { .. }
         | ModelConfig::ChatgptSubscription { .. }
+        | ModelConfig::Bedrock { .. }
         | ModelConfig::Openrouter { .. } => true,
         ModelConfig::Anthropic { .. } => false,
     }

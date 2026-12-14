@@ -2,8 +2,7 @@ use super::*;
 use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
-    (message.is_slack_group_dm() || independent_follow_thread(route, message))
-        && journal_recall(route)
+    message.is_slack_room() && journal_recall(route)
 }
 
 fn journal_recall(route: &BoundRoute) -> bool {
@@ -18,8 +17,7 @@ fn journal_recall(route: &BoundRoute) -> bool {
 
 fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
     !deferred.follows.is_empty()
-        && !message.is_slack_group_dm()
-        && !independent_follow_thread(route, message)
+        && !message.is_slack_room()
         && message.slack_room_text.is_some()
         && journal_recall(route)
 }
@@ -57,53 +55,97 @@ pub(super) async fn record_refusal(
     route: &BoundRoute,
     key: &ConversationKey,
     message: &InboundMessage,
-    principal: Option<&PrincipalId>,
+    participant: Option<&SessionParticipant>,
 ) {
     let room = Room {
         key,
         message,
-        principal,
+        participant,
     };
-    record_message(runner, route, room, "", None).await;
+    record_message(runner, route, room, &Previews::default(), None).await;
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Room<'a> {
     pub(super) key: &'a ConversationKey,
     pub(super) message: &'a InboundMessage,
-    pub(super) principal: Option<&'a PrincipalId>,
+    pub(super) participant: Option<&'a SessionParticipant>,
 }
 
-pub(super) fn retain_authored(
-    captured: &mut CapturedTurn,
-    text: Kept,
-    mut steers: impl Iterator<Item = Option<Kept>>,
-) {
-    let mut text = Some(text);
-    captured.original.retain_mut(|item| {
-        match item {
-            Item::User(_) => {
-                let Some(authored) = text.take() else {
-                    return false;
-                };
-                *item = Item::User(authored);
-            }
-            Item::Steer(_) => {
-                let Some(Some(authored)) = steers.next() else {
-                    return false;
-                };
-                *item = Item::Steer(authored);
-            }
-            Item::Asset(_) => return false,
-            Item::Instruction(_)
-            | Item::Assistant(_)
-            | Item::Exchange(_)
-            | Item::Reasoning(_)
-            | Item::Step => {}
+#[derive(Default)]
+pub(super) struct Previews {
+    staged: Vec<String>,
+    sent: BTreeSet<String>,
+}
+
+impl Previews {
+    pub(super) fn for_post(message: &InboundMessage, prompt: &str) -> Self {
+        let mut previews = Self::default();
+        if let Some(id) = message.message_id.native_id()
+            && message
+                .slack_room_text
+                .as_ref()
+                .is_some_and(|room| room.preview_visible(prompt))
+        {
+            previews.stage(id);
         }
-        true
-    });
-    retain_completed_work(captured);
+        previews
+    }
+
+    pub(super) fn stage(&mut self, id: &str) {
+        self.staged.push(id.to_owned());
+    }
+
+    pub(super) fn sent(&mut self) {
+        self.sent.extend(self.staged.drain(..));
+    }
+
+    pub(super) fn any_sent(&self) -> bool {
+        !self.sent.is_empty()
+    }
+
+    fn keep(&self, id: &str, mut text: String, cap: usize) -> Kept {
+        if self.sent.contains(id) {
+            text.insert_str(0, "[gateway: Slack supplied a link preview]\n");
+        }
+        Kept::new(&text, cap)
+    }
+
+    pub(super) fn retain_authored(
+        &self,
+        captured: &mut CapturedTurn,
+        id: &str,
+        text: String,
+        cap: usize,
+        steers: &mut [TakenSteer],
+    ) {
+        let mut text = Some(self.keep(id, text, cap));
+        let mut steers = steers.iter_mut();
+        captured.original.retain_mut(|item| {
+            match item {
+                Item::User(_) => {
+                    let Some(authored) = text.take() else {
+                        return false;
+                    };
+                    *item = Item::User(authored);
+                }
+                Item::Steer(_) => {
+                    let Some((id, text)) = steers.next().and_then(|steer| steer.room_text.take())
+                    else {
+                        return false;
+                    };
+                    *item = Item::Steer(self.keep(&id, text, cap));
+                }
+                Item::Asset(_) => return false,
+                Item::Instruction(_)
+                | Item::Assistant(_)
+                | Item::Exchange(_)
+                | Item::Reasoning(_)
+                | Item::Step => {}
+            }
+            true
+        });
+    }
 }
 
 pub(super) async fn keep_reply(
@@ -111,11 +153,12 @@ pub(super) async fn keep_reply(
     route: &BoundRoute,
     room: Room<'_>,
     deferred: &mut Deferred,
-    reply: Option<String>,
+    previews: &Previews,
+    reply: Option<&str>,
 ) {
-    if opens_private_room(route, room.message, deferred) && room.principal.is_some() {
+    if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
         // A follow this turn started makes the thread a room, whose journal never saw this turn.
-        record_message(runner, route, room, "", reply.as_deref()).await;
+        record_message(runner, route, room, previews, reply).await;
         return;
     }
     let Some(reply) = reply else {
@@ -129,10 +172,10 @@ pub(super) async fn keep_reply(
         }) => {
             captured
                 .original
-                .push(Item::Assistant(Kept::new(&reply, capture_cap(route))));
+                .push(Item::Assistant(Kept::new(reply, capture_cap(route))));
         }
         Some(_) => {}
-        None if enabled(route, room.message) && room.principal.is_some() => {
+        None if enabled(route, room.message) && room.participant.is_some() => {
             // The drain resets a corrupt journal; resetting it later would delete this record.
             if let (Some(corrupt), Some(journal)) =
                 (deferred.corrupt.take(), runner.journal.clone())
@@ -143,7 +186,7 @@ pub(super) async fn keep_reply(
                     "gateway.journal.reset.failed"
                 );
             }
-            record_message(runner, route, room, "", Some(&reply)).await;
+            record_message(runner, route, room, previews, Some(reply)).await;
         }
         None => {}
     }
@@ -158,39 +201,17 @@ fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
-pub(super) async fn record_context(
-    runner: &SessionRunner,
-    route: &BoundRoute,
-    key: &ConversationKey,
-    message: &InboundMessage,
-    principal: Option<&PrincipalId>,
-) -> bool {
-    let room = Room {
-        key,
-        message,
-        principal,
-    };
-    record_message(
-        runner,
-        route,
-        room,
-        "[gateway: this queued Slack message was kept as context; it did not start a turn]\n",
-        None,
-    )
-    .await
-}
-
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
-    prefix: &str,
+    previews: &Previews,
     delivered_reply: Option<&str>,
-) -> bool {
+) {
     let Room {
         key,
         message,
-        principal,
+        participant,
     } = room;
     let (Some(journal), Some(window), Some(source), Some(model)) = (
         runner.journal.clone(),
@@ -198,25 +219,26 @@ async fn record_message(
         source(message),
         route_model_key(route),
     ) else {
-        return false;
+        return;
     };
-    let text = match principal {
-        Some(principal) => {
-            let Some(authored) = &message.slack_room_text else {
-                return false;
+    let text = match participant {
+        Some(participant) => {
+            let Some(authored) = message.slack_authored() else {
+                return;
             };
-            format!("{prefix}{}", attributed_prompt(Some(principal), authored))
+            attributed_prompt(Some(participant), authored)
         }
         None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
-    let mut original = vec![Item::User(Kept::new(&text, cap))];
+    let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     let result = offload(move || {
         let at = SystemTime::now();
+        let audience = Audience::SlackRoom(GrantDigest::of(&[]));
         let prior = journal
-            .recall(&stem, &Audience::SlackRoom, window, at)
+            .recall(&stem, &audience, window, at)
             .map_err(|err| err.label())?;
         if prior.contains_message(&source) {
             return Ok(());
@@ -232,8 +254,8 @@ async fn record_message(
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
-                    inventory: &[],
-                    next_asset_id: 1,
+                    inventory: &prior.assets,
+                    next_asset_id: prior.next_asset_id.max(asset::FIRST_ROOM_ASSET_ID),
                 },
             )
             .map_err(|err| err.label())?
@@ -241,15 +263,12 @@ async fn record_message(
         Ok::<_, &'static str>(())
     })
     .await;
-    if matches!(result, Ok(Ok(()))) {
-        true
-    } else {
+    if !matches!(result, Ok(Ok(()))) {
         tracing::warn!(
             event = "gateway_room_message_write_failed",
             ?result,
             "gateway.room.message.write.failed"
         );
-        false
     }
 }
 

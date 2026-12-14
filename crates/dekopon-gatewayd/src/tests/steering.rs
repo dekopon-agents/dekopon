@@ -37,7 +37,7 @@ fn same_conversation_steers_even_when_every_permit_is_taken() {
         assert_eq!(*model.borrow(), flavor == Steering::Abort);
         assert!(!*session.borrow(), "steering never cancels the broker leg");
         let key = (message("").transport, message("").conversation.key());
-        assert_eq!(gate.take_steers(&key)[0].text, "steer");
+        assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
         assert!(!*model.borrow(), "the drain rearms the model");
         assert!(matches!(
             admit(&gate, &route, message("stop drops this")),
@@ -69,7 +69,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
         ));
         assert_eq!(*model.borrow(), index < MAX_INTERRUPTS);
         assert!(!cancellation.is_cancelled());
-        assert_eq!(gate.take_steers(&key)[0].text, "steer");
+        assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
         assert!(!*model.borrow());
     }
 
@@ -92,7 +92,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
         Admit::Steered(_)
     ));
     assert!(*model.borrow());
-    assert_eq!(gate.take_steers(&key)[0].text, "new steer");
+    assert_eq!(gate.take_steers(&key)[0].message().text, "new steer");
     assert!(admission.next_or_release().is_none());
 }
 
@@ -312,7 +312,7 @@ fn running_turn_keeps_its_old_steering_after_route_publication() {
         "the old turn keeps boundary steering"
     );
     let key = (message("").transport, message("").conversation.key());
-    assert_eq!(gate.take_steers(&key)[0].text, "steer");
+    assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
 }
 
 #[test]
@@ -392,4 +392,233 @@ fn folded_leftover_steers_carry_every_grouped_message_id() {
     );
     assert_eq!(followup.message.folded, ["n3", "n4"]);
     assert!(admission.next_or_release().is_none());
+}
+
+#[test]
+fn thread_replies_and_their_late_forwards_steer_a_channel_opener() {
+    let route = route(model_config());
+    for user in ["u9xyz", "u2"] {
+        let gate = SessionGate::new(1);
+        let mut opener = owned_slack_message("first", false);
+        opener.conversation.kind = ConversationKind::Channel;
+        opener.message_id = MessageId::Native(opener.conversation.thread.clone().unwrap());
+        let key = (opener.transport.clone(), opener.conversation.key());
+        let Admit::Admitted(holder, _, _) = admit(&gate, &route, opener) else {
+            panic!("channel opener admitted")
+        };
+        gate.resolve_mapping(&key, &holder.cancellation(), true);
+        let mut reply = owned_slack_message("correction", false);
+        reply.subject =
+            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, user).unwrap()).unwrap();
+        assert!(matches!(
+            admit(&gate, &route, reply.clone()),
+            Admit::Steered(_)
+        ));
+        assert_eq!(
+            gate.take_steers(&key)[0].message().message_id,
+            reply.message_id
+        );
+        reply.text = "forward".into();
+        assert!(gate.enrich(Box::new(reply)).is_ok());
+        assert_eq!(gate.take_steers(&key)[0].message().text, "forward");
+        assert!(holder.next_or_release().is_none());
+    }
+}
+
+#[test]
+fn a_job_from_a_channel_opener_steers_its_thread() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let reply = owned_slack_message("reply", false);
+    let key = (reply.transport.clone(), reply.conversation.key());
+    let Admit::Admitted(holder, _, _) = admit(&gate, &route, reply) else {
+        panic!("thread reply admitted")
+    };
+    let mut job = owned_slack_message("finished", false);
+    job.conversation.kind = ConversationKind::Channel;
+    job.message_id = MessageId::Job {
+        id: dekopon_process::JobId::new(1),
+        agent: route.agent.clone(),
+    };
+    assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
+    assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
+    assert!(holder.next_or_release().is_none());
+}
+
+#[test]
+fn queue_keeps_each_request_separate_even_when_participants_are_mapped() {
+    let gate = SessionGate::new(1);
+    let mut route = route(model_config());
+    route.steering = Steering::Queue;
+    let first = owned_slack_message("first", false);
+    let key = (first.transport.clone(), first.conversation.key());
+    let Admit::Admitted(mut holder, _, _) = admit(&gate, &route, first) else {
+        panic!("first admitted")
+    };
+    let mut other = owned_slack_message("pending", false);
+    other.subject =
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u2").unwrap()).unwrap();
+    assert!(matches!(admit(&gate, &route, other.clone()), Admit::Queued));
+    gate.resolve_mapping(&key, &holder.cancellation(), true);
+    other.text = "mapped".into();
+    assert!(matches!(admit(&gate, &route, other), Admit::Queued));
+    for text in ["correction", "another correction"] {
+        assert!(matches!(
+            admit(&gate, &route, owned_slack_message(text, false)),
+            Admit::Queued
+        ));
+    }
+    assert!(gate.take_steers(&key).is_empty());
+    for text in ["pending", "mapped", "correction", "another correction"] {
+        let (next, queued) = holder.next_or_release().unwrap();
+        assert_eq!(queued.message.text, text);
+        holder = next;
+    }
+    assert!(holder.next_or_release().is_none());
+}
+
+#[test]
+fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
+    let gate = SessionGate::new(1);
+    let mut route = route(model_config());
+    route.follow = true;
+    let mut first = owned_slack_message("first", false);
+    first.slack_private_follow = true;
+    first.message_id = MessageId::Follow("first".into(), 7);
+    let key = (first.transport.clone(), first.conversation.key());
+    let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
+        panic!("first admitted")
+    };
+    let mut correction = first.clone();
+    correction.message_id = MessageId::Follow("correction".into(), 7);
+    assert!(matches!(
+        admit(&gate, &route, correction.clone()),
+        Admit::Steered(_)
+    ));
+    assert_eq!(
+        gate.take_steers(&key)[0].message().message_id,
+        correction.message_id
+    );
+    assert!(holder.next_or_release().is_none());
+
+    let mut other = first.clone();
+    other.subject =
+        dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u2").unwrap()).unwrap();
+    let mut renewed = first.clone();
+    renewed.message_id = MessageId::Follow("renewed".into(), 8);
+    let mut explicit = first.clone();
+    explicit.message_id = MessageId::Native("addressed".into());
+    let mut changed = route.clone();
+    changed.route_index += 1;
+    let mut replacement = route.clone();
+    replacement.agent = "replacement".parse().unwrap();
+    let waiting = [
+        (&route, other),
+        (&route, renewed),
+        (&route, explicit),
+        (&changed, first.clone()),
+        (&replacement, first.clone()),
+    ];
+    for (incoming, msg) in waiting {
+        let Admit::Admitted(holder, _, _) = admit(&gate, &route, first.clone()) else {
+            panic!("first admitted")
+        };
+        assert!(matches!(admit(&gate, incoming, msg.clone()), Admit::Queued));
+        gate.resolve_mapping(&key, &holder.cancellation(), true);
+        assert!(gate.take_steers(&key).is_empty());
+        let (next, queued) = holder.next_or_release().unwrap();
+        assert_eq!(queued.message.subject, msg.subject);
+        assert_eq!(queued.message.message_id, msg.message_id);
+        assert_eq!(queued.route.route_index, incoming.route_index);
+        assert_eq!(queued.route.agent, incoming.agent);
+        assert!(next.next_or_release().is_none());
+    }
+}
+
+#[tokio::test]
+async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_them() {
+    let fixture = SlackFollowFixture::new().await;
+    let now = SystemTime::now();
+    fixture
+        .table
+        .stay_and_write(&fixture.key, crate::follow::FollowHome::Memory, now)
+        .unwrap();
+    let invitation = fixture
+        .table
+        .ticket(&fixture.key, now)
+        .invitation()
+        .unwrap();
+    let (broker, _) = stub_broker(fixture.directory.path(), vec![]).await;
+    let mut running = runner(broker, ModelScript::forbidden(), 1);
+    Arc::get_mut(&mut running).unwrap().follow = Some(Arc::clone(&fixture.table));
+    let mut first = owned_slack_message("first", true);
+    let key = (first.transport.clone(), first.conversation.key());
+    let route = fixture.routes.route(&first).unwrap();
+    first.message_id = MessageId::Follow("first".into(), invitation);
+    let Admit::Admitted(holder, _, _) = admit(&running.gate, route, first.clone()) else {
+        panic!("first admitted")
+    };
+    let mut dispatcher =
+        Dispatcher::new(&running, &fixture.routes).with_drivers(BTreeMap::from([(
+            first.transport,
+            Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
+        )]));
+    for text in ["second", "third"] {
+        let mut incoming = owned_slack_message(text, true);
+        incoming.message_id = MessageId::Native(text.into());
+        dispatcher.dispatch(NO_STOP_WORDS, incoming);
+    }
+    while let Some(task) = dispatcher.sessions.join_next().await {
+        task.unwrap();
+    }
+    assert!(dispatcher.pending.deadline().is_none());
+    let messages = running.gate.take_steers(&key);
+    assert_eq!(messages.len(), 2);
+    for (queued, text) in messages.iter().zip(["second", "third"]) {
+        let msg = queued.message();
+        assert_eq!(msg.text, text);
+        assert_eq!(msg.message_id, MessageId::Follow(text.into(), invitation));
+    }
+    assert!(holder.next_or_release().is_none());
+}
+
+#[test]
+fn unread_native_group_steers_keep_their_own_messages_and_files_after_sealing() {
+    let gate = SessionGate::new(1);
+    let route = route(model_config());
+    let first = group_turn("u1", "first");
+    let Admit::Admitted(mut holder, _, _) = admit(&gate, &route, first.clone()) else {
+        panic!("first admitted")
+    };
+    let replies = ["second", "third"].map(|id| {
+        let mut reply = group_turn("u1", id);
+        reply.conversation.clone_from(&first.conversation);
+        reply.reply.clone_from(&first.reply);
+        reply
+    });
+    for msg in &replies {
+        assert!(matches!(
+            admit(&gate, &route, msg.clone()),
+            Admit::Steered(_)
+        ));
+    }
+    let key = (
+        first.transport,
+        crate::transport::slack::group_scope(
+            first.conversation.container.as_deref().unwrap(),
+            &first.conversation.id,
+        ),
+    );
+    assert_eq!(
+        gate.seal(&key, &holder.cancellation()),
+        dekopon_agent::prompt::Seal::Sealed { leftover: 2 }
+    );
+    for msg in replies {
+        let (next, queued) = holder.next_or_release().unwrap();
+        assert_eq!(queued.message.text, msg.text);
+        assert_eq!(queued.message.message_id, msg.message_id);
+        assert_eq!(queued.message.assets, msg.assets);
+        holder = next;
+    }
+    assert!(holder.next_or_release().is_none());
 }
