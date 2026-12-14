@@ -2321,6 +2321,8 @@ impl Broker {
         set: &ConstraintSet,
         facts: Option<dekopon_policy::HttpRequestFacts>,
     ) -> EvaluatedDecision {
+        #[cfg(test)]
+        tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let request = PolicyRequest {
             principal: context.principal().clone(),
             target: set.policy_target(capability),
@@ -2477,18 +2479,25 @@ impl Broker {
         )
     }
 
+    fn set_authorized(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+    ) -> bool {
+        set.available_in(context)
+            && self
+                .authorize_capability(context, capability, set, None)
+                .allowed
+    }
+
     fn authorized_sets(
         &self,
         context: &AuthenticatedContext,
     ) -> Vec<(&CapabilityId, &ConstraintSet)> {
         self.constraints
             .iter()
-            .filter(|(capability, set)| {
-                set.available_in(context)
-                    && self
-                        .authorize_capability(context, capability, set, None)
-                        .allowed
-            })
+            .filter(|(capability, set)| self.set_authorized(context, capability, set))
             .collect()
     }
 
@@ -2588,23 +2597,37 @@ impl Broker {
             }
             None => None,
         };
-        let memory_word = self.is_chat_memory_word(word);
-        let context = attested.as_ref().map_or(peer, |(context, _)| context);
-        let installed = self
+        let owner = self
             .registry
-            .command_words_by_provider()
-            .into_iter()
-            .any(|(_, words)| words.iter().any(|candidate| candidate == word));
+            .manifests()
+            .find(|manifest| {
+                manifest
+                    .command_words
+                    .iter()
+                    .any(|candidate| candidate == word)
+            })
+            .ok_or_else(|| BrokerHostError::UnknownCommandWord {
+                word: word.to_owned(),
+            })?;
+        let sets = || {
+            owner.capabilities.iter().filter_map(|capability| {
+                self.constraints
+                    .get(&capability.id)
+                    .map(|set| (&capability.id, set))
+            })
+        };
+        let memory_word = sets().any(|(_, set)| set.route.is_chat_memory());
         let reachable = if memory_word {
             attested.as_ref().is_some_and(|(context, claim)| {
                 self.memory_surface(context, &claim.agent).is_some()
             })
         } else {
-            self.command_words(context)
-                .iter()
-                .any(|candidate| candidate == word)
+            let context = attested.as_ref().map_or(peer, |(context, _)| context);
+            (context.chat_scope().is_some()
+                || !sets().any(|(_, set)| set.constraints.storage.is_some()))
+                && sets().any(|(id, set)| self.set_authorized(context, id, set))
         };
-        if installed && !reachable {
+        if !reachable {
             return Ok(CommandRunOutcome::Rendered {
                 stdout: String::new(),
                 stderr: format!("dekopon-shell: {word}: not granted in this conversation\n"),
@@ -3246,10 +3269,6 @@ impl Broker {
             .filter(|(candidate, _)| *candidate == provider)
             .flat_map(|(_, words)| words.iter().cloned())
             .collect()
-    }
-
-    fn is_chat_memory_word(&self, word: &str) -> bool {
-        self.chat_memory_words().iter().any(|value| value == word)
     }
 
     fn configured_memory(
