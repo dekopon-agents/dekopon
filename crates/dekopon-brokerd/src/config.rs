@@ -7,9 +7,7 @@ use std::{
     time::Duration,
 };
 
-use dekopon_broker::{
-    AttestorGrant, AuthenticatedContext, BrokerLimits, ChatMemoryConfig, ContextError,
-};
+use dekopon_broker::{AttestorGrant, AuthenticatedContext, BrokerLimits, ChatMemory, ContextError};
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerHostOptions, DEFAULT_MAX_TOTAL_MEMORY_BYTES, LockedProviderSource,
     NonPublicHttpsAuthority, PlaintextHostError, PlaintextHosts,
@@ -91,7 +89,7 @@ pub struct BrokerdConfig {
     #[serde(default)]
     pub storage: Option<StorageConfig>,
     #[serde(default)]
-    pub chat_memory: Option<ChatMemoryConfig>,
+    pub chat_memory: Option<ChatMemory>,
     #[serde(default)]
     pub telemetry: Option<TelemetryConfig>,
 }
@@ -606,7 +604,7 @@ pub struct ResolvedConfig {
     pub server_limits: ServerLimitsConfig,
     pub storage: Option<StorageConfig>,
     pub assets: Option<AssetsConfig>,
-    pub chat_memory: Option<ChatMemoryConfig>,
+    pub chat_memory: Option<ChatMemory>,
     pub telemetry: Option<ResolvedTelemetry>,
 }
 
@@ -1105,11 +1103,11 @@ async fn resolve(
             Ok::<_, ConfigError>(assets)
         })
         .transpose()?;
-    let chat_memory = config.chat_memory;
+    let chat_memory = config.chat_memory.as_ref().and_then(ChatMemory::durable);
     if chat_memory.is_some() && storage.is_none() {
         return Err(ConfigError::ChatMemoryWithoutStorage);
     }
-    if let (Some(memory), Some(storage)) = (&chat_memory, &storage) {
+    if let (Some(memory), Some(storage)) = (chat_memory, &storage) {
         #[allow(
             clippy::map_err_ignore,
             reason = "every rejection here is the unit variant BrokerBuildError::InvalidChatMemory, which says nothing ConfigError::InvalidChatMemory does not"
@@ -1401,7 +1399,6 @@ async fn resolve(
         .max(host_limits.max_input_bytes)
         .max(
             chat_memory
-                .as_ref()
                 .and_then(|memory| usize::try_from(memory.max_result_bytes).ok())
                 .unwrap_or(0),
         )
@@ -1419,7 +1416,7 @@ async fn resolve(
             minimum: maximum_response,
         });
     }
-    if let Some(memory) = &chat_memory {
+    if let Some(memory) = chat_memory {
         #[allow(
             clippy::map_err_ignore,
             reason = "every rejection here is the unit variant BrokerBuildError::InvalidChatMemory, which says nothing ConfigError::InvalidChatMemory does not"
@@ -1510,7 +1507,7 @@ async fn resolve(
         server_limits,
         storage,
         assets,
-        chat_memory,
+        chat_memory: config.chat_memory,
         telemetry,
     })
 }

@@ -17,7 +17,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use dekopon_capability::{ConversationLevel, InvocationOutcome, InvocationResult};
+pub use dekopon_capability::{
+    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult,
+};
 pub use dekopon_core::ProviderFailureDetail;
 
 mod conversation;
@@ -787,6 +789,7 @@ pub struct SessionSurface {
     pub command_words: Vec<String>,
     pub command_word_help: BTreeMap<String, String>,
     pub chat_memory: Option<ChatMemorySurface>,
+    pub continuity_policy: ContinuityPolicy,
     pub principal: Option<PrincipalId>,
     pub space: Option<Vec<CapabilityId>>,
 }
@@ -1385,6 +1388,22 @@ pub struct ResponseEnvelope {
 
 impl ResponseEnvelope {
     #[must_use]
+    pub fn with_continuity_policy(mut self, policy: ContinuityPolicy) -> Self {
+        match &mut self.response {
+            BrokerResponse::Capabilities {
+                continuity_policy, ..
+            } => *continuity_policy = policy,
+            BrokerResponse::Ran { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::CommandRun { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Error { .. }
+            | BrokerResponse::Generation { .. } => {}
+        }
+        self
+    }
+
+    #[must_use]
     pub fn with_space(mut self, grants: Option<Vec<CapabilityId>>) -> Self {
         match &mut self.response {
             BrokerResponse::Capabilities { space, .. } => *space = grants,
@@ -1413,6 +1432,7 @@ impl ResponseEnvelope {
                 chat_memory: None,
                 principal: None,
                 space: None,
+                continuity_policy: ContinuityPolicy::Paranoid,
             },
         }
     }
@@ -1434,6 +1454,7 @@ impl ResponseEnvelope {
                 chat_memory,
                 principal,
                 space: None,
+                continuity_policy: ContinuityPolicy::Paranoid,
             },
         }
     }
@@ -1525,6 +1546,8 @@ pub enum BrokerResponse {
         principal: Option<PrincipalId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<Vec<CapabilityId>>,
+        #[serde(default, skip_serializing_if = "ContinuityPolicy::is_paranoid")]
+        continuity_policy: ContinuityPolicy,
     },
     Invocation {
         result: InvocationResult,
@@ -1984,6 +2007,7 @@ impl BrokerClient {
                 chat_memory,
                 principal,
                 space,
+                continuity_policy,
             } => Ok(SessionSurface {
                 capabilities,
                 command_words,
@@ -1991,6 +2015,7 @@ impl BrokerClient {
                 chat_memory,
                 principal,
                 space,
+                continuity_policy,
             }),
             BrokerResponse::Error { code, message } => {
                 match SessionRefusal::from_error(&code, &message) {

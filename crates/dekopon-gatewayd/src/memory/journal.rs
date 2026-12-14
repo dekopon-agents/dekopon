@@ -575,6 +575,11 @@ impl Journal {
         // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
+            if let Audience::Relaxed(grant) = audience
+                && newest.header.grant != *grant
+            {
+                return (Vec::new(), newest.header.next_asset_id);
+            }
             let assets = newest
                 .header
                 .assets

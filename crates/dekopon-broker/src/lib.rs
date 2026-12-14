@@ -100,6 +100,48 @@ const MEMORY_FUEL_BASE: u64 = 10_000_000;
 const MEMORY_FUEL_PER_WORK_BYTE: u64 = 256;
 const MEMORY_READ_CHUNK_BYTES: u64 = 256 * 1024;
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub enum ChatMemory {
+    Journal { continuity_policy: ContinuityPolicy },
+    Durable(ChatMemoryConfig),
+}
+
+impl ChatMemory {
+    #[must_use]
+    pub fn durable(&self) -> Option<&ChatMemoryConfig> {
+        match self {
+            Self::Journal { .. } => None,
+            Self::Durable(config) => Some(config),
+        }
+    }
+
+    #[must_use]
+    pub fn continuity_for(&self, agent: &AgentId) -> ContinuityPolicy {
+        if self
+            .durable()
+            .is_some_and(|config| !config.enabled_for(agent))
+        {
+            return ContinuityPolicy::default();
+        }
+        self.continuity_policy()
+    }
+
+    #[must_use]
+    pub fn continuity_policy(&self) -> ContinuityPolicy {
+        match self {
+            Self::Journal { continuity_policy } => *continuity_policy,
+            Self::Durable(config) => config.continuity_policy,
+        }
+    }
+}
+
+impl From<ChatMemoryConfig> for ChatMemory {
+    fn from(config: ChatMemoryConfig) -> Self {
+        Self::Durable(config)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ChatMemoryConfig {
@@ -1869,7 +1911,7 @@ pub struct Broker {
     identities: IdentityDirectory,
     broker_principal: PrincipalId,
     gate: AuthorizationGate,
-    chat_memory: Option<ChatMemoryConfig>,
+    chat_memory: ChatMemory,
     continuity: Option<ContinuityState>,
     console_smoke_nonce: [u8; 16],
 }
@@ -1964,7 +2006,9 @@ impl Broker {
                 identities,
                 broker_principal,
                 gate: AuthorizationGate::new(),
-                chat_memory: None,
+                chat_memory: ChatMemory::Journal {
+                    continuity_policy: ContinuityPolicy::default(),
+                },
                 continuity: None,
                 console_smoke_nonce,
             },
@@ -1990,7 +2034,20 @@ impl Broker {
             .expect("validated storage retention policy")
     }
 
-    pub fn with_chat_memory(mut self, config: ChatMemoryConfig) -> Result<Self, BrokerBuildError> {
+    #[must_use]
+    pub fn chat_memory(&self) -> &ChatMemory {
+        &self.chat_memory
+    }
+
+    pub fn with_chat_memory(
+        mut self,
+        memory: impl Into<ChatMemory>,
+    ) -> Result<Self, BrokerBuildError> {
+        self.chat_memory = memory.into();
+        let Some(config) = self.chat_memory.durable() else {
+            self.continuity = None;
+            return Ok(self);
+        };
         let storage = self
             .registry
             .storage_limits()
@@ -2061,7 +2118,6 @@ impl Broker {
         if declared != routed {
             return Err(BrokerBuildError::InvalidChatMemory);
         }
-        self.chat_memory = Some(config);
         #[allow(
             clippy::map_err_ignore,
             reason = "the only failure is missing storage limits, which this method refused above"
@@ -2069,11 +2125,8 @@ impl Broker {
         let current = self
             .current_operational()
             .map_err(|_| BrokerBuildError::InvalidChatMemory)?;
-        let migration = self
-            .chat_memory
-            .as_ref()
-            .and_then(|memory| memory.continuity_migration.clone());
-        self.continuity = Some(self.continuity_state(&current, migration.as_ref()));
+        self.continuity =
+            Some(self.continuity_state(&current, config.continuity_migration.as_ref()));
         Ok(self)
     }
 
@@ -2647,7 +2700,7 @@ impl Broker {
 
     #[must_use]
     pub fn chat_memory_ceiling(&self) -> Option<ChatMemorySurface> {
-        let config = self.chat_memory.as_ref()?;
+        let config = self.chat_memory.durable()?;
         Some(ChatMemorySurface {
             max_lookback_turns: config.max_lookback_turns,
             prompt_note: MEMORY_PROMPT_NOTE.to_owned(),
@@ -3189,7 +3242,7 @@ impl Broker {
         context: &AuthenticatedContext,
         agent: &AgentId,
     ) -> Option<ChatMemorySurface> {
-        let config = self.chat_memory.as_ref()?;
+        let config = self.chat_memory.durable()?;
         if !config.enabled_for(agent) || context.chat_scope().is_none() {
             return None;
         }
@@ -3283,7 +3336,7 @@ impl Broker {
                 .storage_limits()
                 .ok_or(BrokerError::MemoryUnavailable)?
                 .clone(),
-            memory: self.chat_memory.clone(),
+            memory: self.chat_memory.durable().cloned(),
         })
     }
 
@@ -3424,19 +3477,14 @@ impl Broker {
         };
         let memory_route = set.route.is_chat_memory();
         let (policy, authority, memory) = if memory_route {
-            let memory = match self
-                .chat_memory
-                .as_ref()
-                .map_or(ContinuityPolicy::Paranoid, |config| {
-                    config.continuity_policy
-                }) {
+            let memory = match self.chat_memory.continuity_for(&agent) {
                 ContinuityPolicy::Relaxed => MemoryContinuity::Relaxed,
                 ContinuityPolicy::Paranoid => MemoryContinuity::Paranoid {
                     surface: self.memory_surface_v2(context)?,
                     legacy: self.legacy_continuity(context)?,
                     on_unproven: self
                         .chat_memory
-                        .as_ref()
+                        .durable()
                         .and_then(|config| config.continuity_migration.as_ref())
                         .map(|migration| migration.on_unproven)
                         .unwrap_or_default(),
@@ -3501,7 +3549,7 @@ impl Broker {
         route: CapabilityRoute,
         request: &mut InvocationRequest,
     ) -> Result<(), &'static str> {
-        let config = self.chat_memory.as_ref().ok_or("memory-unavailable")?;
+        let config = self.chat_memory.durable().ok_or("memory-unavailable")?;
         request.input = match route {
             CapabilityRoute::ChatMemoryRecent => {
                 let last = request
@@ -3959,7 +4007,7 @@ impl Broker {
         if set.route == CapabilityRoute::ChatMemoryRecord {
             let config = self
                 .chat_memory
-                .as_ref()
+                .durable()
                 .ok_or(BrokerError::MemoryUnavailable)?;
             let object = request
                 .input

@@ -2187,21 +2187,6 @@ async fn group_threads_write_one_room_journal_each_unless_the_route_pools_the_ch
     }
 }
 
-fn read_record(id: &str, record: u64) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: "read_memory_record".to_owned(),
-                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
-            },
-        }],
-        None,
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
     for (sender, principal) in [("u1", "alice"), ("u2", "bob")] {

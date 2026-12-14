@@ -20,10 +20,10 @@ use dekopon_agent::{
     },
 };
 use dekopon_broker_protocol::{
-    Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ConversationKind, DeliveredAnswer,
-    DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY, ERROR_STORAGE_CORRUPT,
-    ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT, ERROR_UNAUTHENTICATED,
-    InvocationOutcome, InvocationResult, SessionRefusal,
+    Attestation, ChatScopeClaim, ChatTransportKind, ClientError, ContinuityPolicy,
+    ConversationKind, DeliveredAnswer, DeliveredTurnRequest, DeliveryIdentity, ERROR_STORAGE_BUSY,
+    ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA, ERROR_STORAGE_TIMEOUT,
+    ERROR_UNAUTHENTICATED, InvocationOutcome, InvocationResult, SessionRefusal,
 };
 use dekopon_core::OffloadTrace;
 use dekopon_core::{AttestedSubject, PrincipalId, Subject, offload};
@@ -3036,7 +3036,10 @@ async fn session_turn(
     let journal_key = room.as_ref().unwrap_or(&key);
     let audience = match &room {
         Some(_) => Audience::SlackRoom,
-        None => Audience::Grant(GrantDigest::of(&granted)),
+        None => match leg.continuity_policy() {
+            ContinuityPolicy::Relaxed => Audience::Relaxed(GrantDigest::of(&granted)),
+            ContinuityPolicy::Paranoid => Audience::Grant(GrantDigest::of(&granted)),
+        },
     };
     let wake_reason = match &message.message_id {
         MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
