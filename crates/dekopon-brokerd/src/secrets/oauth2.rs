@@ -598,23 +598,54 @@ async fn post(
             let parsed: TokenResponse = serde_json::from_slice(&body)
                 .map_err(|source| classified(SourceError::Malformed, &source))?;
             ValidatedTokenResponse::try_from(parsed)
-        } else if status.is_client_error() {
-            let response: Option<ErrorResponse> = serde_json::from_slice(&body).ok();
-            if response.as_ref().is_some_and(|value| {
-                crate::secrets::REAUTHORIZATION_CODES.contains(&value.error.as_str())
-            }) {
-                Err(SourceError::ReauthorizationRequired)
-            } else {
-                Err(SourceError::Rejected)
-            }
-        } else if status.is_server_error() {
-            Err(SourceError::Transport)
         } else {
-            Err(SourceError::Rejected)
+            Err(refusal(status, &body, refresh))
         }
     })
     .await
     .map_err(|source| classified(SourceError::Timeout, &source))?
+}
+
+fn refusal(status: reqwest::StatusCode, body: &[u8], refresh: &Redacted<String>) -> SourceError {
+    let response = serde_json::from_slice::<ErrorResponse>(body);
+    let code = response.as_ref().map(|value| value.error.as_str());
+    let reauthorize = code.is_ok_and(|value| super::REAUTHORIZATION_CODES.contains(&value));
+    let failure = if status.is_client_error() && reauthorize {
+        SourceError::ReauthorizationRequired
+    } else if status.is_server_error() {
+        SourceError::Transport
+    } else {
+        SourceError::Rejected
+    };
+    // The server can echo credentials even in the error field.
+    let known = code.ok().filter(|value| {
+        (reauthorize
+            || matches!(
+                *value,
+                "invalid_request"
+                    | "invalid_client"
+                    | "unauthorized_client"
+                    | "unsupported_grant_type"
+                    | "invalid_scope"
+                    | "access_denied"
+                    | "server_error"
+                    | "temporarily_unavailable"
+                    | "unknown_client"
+                    | "rate_limited"
+                    | "rate_limit_exceeded"
+                    | "too_many_requests"
+            ))
+            && !super::bootstrap_reflected(value.as_bytes(), &[refresh.expose()])
+    });
+    tracing::info!(
+        target: "credential",
+        category = failure.category(),
+        http.response.status_code = status.as_u16(),
+        error.code = known,
+        error.class = code.err().map(|error| tracing::field::debug(error.classify())),
+        "broker.credential.refresh_refused"
+    );
+    failure
 }
 
 pub(super) enum RecordInspection {

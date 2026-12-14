@@ -461,7 +461,7 @@ impl BufferedHttpClient {
         self.asset_spool_failed = false;
         let span = tracing::info_span!(
             "http.request",
-            "url.full" = request.uri,
+            "url.full" = tracing::field::Empty,
             "http.request.method" = tracing::field::Empty,
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,
@@ -538,7 +538,7 @@ impl BufferedHttpClient {
         )
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "HTTP request timed out"))?
-        .map_err(|error| map_reqwest_error(&error))?;
+        .map_err(map_reqwest_error)?;
         let Head {
             status,
             headers,
@@ -583,15 +583,16 @@ impl BufferedHttpClient {
             }
         }
         self.evidence[index].status = Some(status);
-        let (body, usage) = spool
+        let (file, usage) = spool
             .finish_with_usage(self.usage_format)
             .await
             .map_err(|error| self.asset_error(error))?;
         self.evidence[index].usage = usage;
+        body.record_url();
         Ok(StreamedResponse {
             status,
             headers,
-            body,
+            body: file,
         })
     }
 }
@@ -666,6 +667,10 @@ pub(crate) struct ResponseBody {
 }
 
 impl ResponseBody {
+    pub(super) fn record_url(&self) {
+        tracing::Span::current().record("url.full", self.response.url().as_str());
+    }
+
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, HttpError> {
         let Some(decoder) = &mut self.decoder else {
             return next_chunk(&mut self.response, self.deadline).await;
@@ -720,7 +725,7 @@ async fn next_chunk(
     timeout_at(deadline, response.chunk())
         .await
         .map_err(|_elapsed| http_error(ErrorCode::Timeout, "response body timed out"))?
-        .map_err(|error| map_reqwest_error(&error))
+        .map_err(map_reqwest_error)
 }
 
 impl BufferedHttpClient {

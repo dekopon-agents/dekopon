@@ -1924,6 +1924,7 @@ pub(crate) enum AuditEvent {
         duration_ms: u64,
         error: Option<String>,
         error_detail: Option<ProviderFailureDetail>,
+        error_cause: Option<dekopon_core::BoundedDisplay>,
         http_calls: Vec<HttpCallEvidence>,
         storage_scope_commitment: Option<StorageScopeCommitment>,
         storage: Option<StorageEvidence>,
@@ -4478,6 +4479,9 @@ impl Broker {
                 )
             }
             Err(failure) => {
+                if let BrokerHostError::Storage { source } = failure.error.as_ref() {
+                    source.trace_io_failure();
+                }
                 let error = public_host_error(&failure.error).to_owned();
                 let detail = provider_failure_detail(&failure.error);
                 let mut evidence = vec![policy_evidence];
@@ -5391,6 +5395,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
             duration_ms,
             error,
             error_detail,
+            error_cause,
             http_calls,
             storage_scope_commitment,
             storage,
@@ -5425,6 +5430,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
                     process.exit.code = exit_status.map(std::num::NonZeroU8::get),
                     duration_ms = duration_ms,
                     error = error.as_deref(),
+                    error.cause = error_cause.as_ref().map(dekopon_core::BoundedDisplay::text),
                     error.code = error_detail.as_ref().map(|detail| detail.code.as_str()),
                     error.message = error_detail.as_ref().map(|detail| detail.message.as_str()),
                     http.calls = rendered(http_calls),
@@ -5554,6 +5560,15 @@ fn execution_event(
         duration_ms,
         error,
         error_detail,
+        error_cause: provider_failure.and_then(|failure| {
+            if let BrokerHostError::Invoke { source, .. }
+            | BrokerHostError::Instantiate { source, .. } = failure
+            {
+                Some(dekopon_core::bounded_display(&source.root_cause()))
+            } else {
+                None
+            }
+        }),
         http_calls,
         storage_scope_commitment,
         storage,

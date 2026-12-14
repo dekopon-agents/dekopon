@@ -1155,11 +1155,7 @@ fn stdout_provider_exiting_eight() -> tempfile::NamedTempFile {
     provider
 }
 
-fn provider_succeeding_after_writing_stderr() -> tempfile::NamedTempFile {
-    inline_provider_declaring(&stdio_probe_manifest())
-}
-
-fn inline_provider_declaring(manifest: &str) -> tempfile::NamedTempFile {
+fn inline_provider_declaring(manifest: &str, invoke: &str) -> tempfile::NamedTempFile {
     let wat = format!(
         r#"(component
         (import "dekopon:stdio/streams@0.1.0" (instance $streams
@@ -1175,13 +1171,14 @@ fn inline_provider_declaring(manifest: &str) -> tempfile::NamedTempFile {
             (import "streams" "stderr" (func $stderr (param i32 i32)))
             (data (i32.const 0) "{descriptor}")
             (data (i32.const 64) "{manifest}")
+            (func $init i32.const 3000 i32.const 1 i32.store)
+            (start $init)
             (data (i32.const 2048) "warn\0a")
             (data (i32.const 16) "\00\00")
             (func (export "describe") (result i32) i32.const 0)
             (func (export "command") (param i32 i32 i32) (result i32) i32.const 0)
             (func (export "invoke") (param i32 i32 i32 i32) (result i32)
-                i32.const 2048 i32.const 5 call $stderr
-                i32.const 16))
+                {invoke}))
         (core instance $provider (instantiate $provider
             (with "memory" (instance $memory))
             (with "streams" (instance (export "stderr" (func $stderr))))))
@@ -3837,14 +3834,13 @@ async fn an_authorized_failure_before_the_provider_names_the_loaded_artifact() {
     );
 }
 
-#[tokio::test]
-async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
+async fn invoke_stdio_probe(invoke: &str, limits: BrokerHostLimits) -> super::InvocationResult {
     use dekopon_broker_host::BrokerProviderRegistry;
-    use dekopon_capability::{EffectKind, InvocationOutcome};
+    use dekopon_capability::EffectKind;
     use dekopon_core::RiskLevel;
 
-    let provider = provider_succeeding_after_writing_stderr();
-    let registry = BrokerProviderRegistry::load([provider.path()], BrokerHostLimits::default())
+    let provider = inline_provider_declaring(&stdio_probe_manifest(), invoke);
+    let registry = BrokerProviderRegistry::load([provider.path()], limits)
         .await
         .expect("stderr-writing provider loads");
     let principal: PrincipalId = "caller".parse().unwrap();
@@ -3889,7 +3885,7 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         "drn:slack:user:team:user".parse().unwrap(),
     )
     .unwrap();
-    let result = broker
+    broker
         .invoke(
             &context,
             None,
@@ -3899,7 +3895,56 @@ async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
         )
         .await
         .unwrap()
-        .result;
+        .result
+}
+
+#[tokio::test]
+async fn a_trap_logs_its_cause_only_on_the_execution_record() {
+    use tracing_subscriber::prelude::*;
+
+    let low_fuel = BrokerHostLimits {
+        fuel_by_capability: BTreeMap::from([(
+            "stdio-probe.run".parse().unwrap(),
+            std::num::NonZeroU64::MIN,
+        )]),
+        ..BrokerHostLimits::default()
+    };
+    for (limits, public, cause) in [
+        (BrokerHostLimits::default(), "provider-trap", "unreachable"),
+        (low_fuel, "provider-fuel-exhausted", "fuel"),
+    ] {
+        let capture = dekopon_test_support::CaptureLayer::workspace();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .with(capture.clone()),
+        );
+        let result = invoke_stdio_probe("unreachable", limits).await;
+        assert_eq!(result.error.as_deref(), Some(public));
+        assert!(result.detail.is_none());
+        let events = capture.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "broker.execution")],
+        );
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0]
+                .field("error.cause")
+                .is_some_and(|message| message.contains(cause)),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_successful_provider_that_wrote_stderr_carries_it_as_detail() {
+    use dekopon_capability::InvocationOutcome;
+
+    let result = invoke_stdio_probe(
+        "i32.const 2048 i32.const 5 call $stderr i32.const 16",
+        BrokerHostLimits::default(),
+    )
+    .await;
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
     let detail = result.detail.expect("stderr is kept as detail");
     assert_eq!(detail.code, "provider-stderr");
@@ -3966,7 +4011,7 @@ async fn with_chat_memory_refuses_routes_whose_matching_risk_is_not_the_fixed_ri
         ]
     }))
     .unwrap();
-    let provider = inline_provider_declaring(&manifest);
+    let provider = inline_provider_declaring(&manifest, "i32.const 16");
     let root = tempfile::tempdir().expect("tempdir");
     let storage = dekopon_storage_host::StorageHost::open(
         root.path().canonicalize().expect("root").join("storage"),
