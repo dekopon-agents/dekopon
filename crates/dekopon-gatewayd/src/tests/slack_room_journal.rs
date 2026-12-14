@@ -32,7 +32,7 @@ fn room_message(user: &str, id: &str, root: &str, text: &str) -> InboundMessage 
         channel: "GROOM".into(),
         thread_ts: Some(root.into()),
     };
-    inbound.slack_room_text = Some(text.into());
+    inbound.slack_room_text = Some(crate::transport::SlackRoomText::Authored(text.into()));
     inbound.text = text.into();
     inbound
 }
@@ -58,6 +58,120 @@ fn room_route() -> crate::routes::BoundRoute {
     );
     route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::GroupDirectMessage]);
     route
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_cut_from_the_live_prompt_leaves_no_room_marker() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
+    let models = ModelScript::new([answer("done")]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let route = room_route();
+    let text = "x".repeat(crate::transport::MAX_INBOUND_TEXT_BYTES - 24);
+    let mut post = said("u1", ROOT, ROOT, &text);
+    post.absorb(said(
+        "u1",
+        ROOT,
+        ROOT,
+        "[quoted Slack forward]\nPRIVATE-TITLE",
+    ));
+    assert!(post.text.contains("[quoted Slack forward]"));
+    run_session(
+        runner,
+        route.clone(),
+        post.clone(),
+        Arc::new(RoomDriver::default()),
+    )
+    .await;
+    assert!(!joined(&models.prompt(0)).contains("[quoted Slack forward]"));
+    let rows = room_rows(journal.path(), &route, &post);
+    assert!(
+        !rows[0]
+            .1
+            .to_string()
+            .contains("Slack supplied a link preview")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
+    const LINK: &str = "<https://example.slack.com/archives/C0123ABC/p1700000000000100>";
+    const MARKER: &str = "[gateway: Slack supplied a link preview]";
+    const QUOTE: &str = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]";
+    for steps in [2, 1] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![
+                mapped("alice", "cli-probe.upper"),
+                mapped("bob", "cli-probe.reverse"),
+            ],
+        )
+        .await;
+        let models = InterruptibleModel::new([answer("draft"), answer("done"), answer("next")]);
+        let runner = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        );
+        let driver = Arc::new(RoomDriver::default());
+        let mut route = room_route();
+        route.steering = crate::config::Steering::Boundary;
+        route.limits.max_steps = steps;
+        let first = said("u1", ROOT, ROOT, LINK);
+        let mut late = first.clone();
+        late.text = QUOTE.into();
+        late.slack_room_text = None;
+        let task = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first.clone(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        models.wait_until_entered().await;
+        runner.gate.enrich(Box::new(late.clone())).unwrap();
+        models.release();
+        task.await.unwrap();
+        assert!(runner.gate.enrich(Box::new(late)).is_err());
+        let sent = steps == 2;
+        assert_eq!(models.requests(), steps as usize);
+        assert_eq!(
+            joined(&models.prompt(models.requests() - 1)).contains(QUOTE),
+            sent
+        );
+        let rows = room_rows(journal.path(), &route, &first);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0["roomMessage"]["messageId"], ROOT);
+        let body = &rows[0].1;
+        let post = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| item["user"]["text"].as_str())
+            .unwrap();
+        assert!(post.contains(LINK));
+        assert_eq!(post.contains(MARKER), sent, "{post}");
+        assert!(!body.to_string().contains("PRIVATE-TITLE"));
+        drop(runner);
+        let restarted = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        run_session(
+            restarted,
+            route,
+            said("u2", "1700000000.000002", ROOT, "How did you know?"),
+            driver,
+        )
+        .await;
+        let replay = joined(&models.prompt(steps as usize));
+        assert!(replay.contains(LINK), "{replay}");
+        assert_eq!(
+            replay.matches(MARKER).count(),
+            usize::from(sent),
+            "{replay}"
+        );
+        assert!(!replay.contains("PRIVATE-TITLE") && !replay.contains("quoted Slack forward"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -281,7 +395,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             body[0]["user"]["text"]
                 .as_str()
                 .unwrap()
-                .ends_with(inbound.slack_room_text.as_deref().unwrap())
+                .ends_with(inbound.slack_authored().unwrap())
         );
     }
     assert_ne!(records[0].0["grant"], records[1].0["grant"]);
@@ -778,6 +892,14 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         for (id, text) in corrections {
             run(follow(id, root, text)).await;
         }
+        let mut late = said(
+            "u1",
+            corrections[0].0,
+            root,
+            "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]",
+        );
+        late.slack_room_text = None;
+        runner.gate.enrich(Box::new(late)).unwrap();
         let other = "1700000000.000004";
         let sibling = follow(other, other, "Another thread.");
         run(sibling.clone()).await;
@@ -790,6 +912,9 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
         assert_eq!(models.requests(), 3);
         let prompt = models.prompt(1);
         assert!(!joined(&prompt).contains(&sibling.text));
+        let preview = &prompt.last().unwrap().1;
+        assert!(preview.contains("Slack added a link preview to Slack post 1700000000.000002"));
+        assert!(preview.contains("PRIVATE-TITLE"));
         let fresh = prompt
             .iter()
             .filter(|(role, text)| role == "user" && text.contains("sent while you were working"))
@@ -816,10 +941,14 @@ async fn a_followed_group_turn_receives_two_ordered_steers_but_no_sibling_thread
             .collect::<Vec<_>>();
         assert_eq!(
             kept,
-            corrections
-                .map(|(_, text)| format!("[gateway: authenticated participant: alice]\n{text}"))
+            [
+                "[gateway: Slack supplied a link preview]\n[gateway: authenticated participant: alice]\nChange the month.",
+                "[gateway: authenticated participant: alice]\nChange the year."
+            ]
         );
         let replay = joined(&models.prompt(2));
+        assert_eq!(replay.matches("Slack supplied a link preview").count(), 1);
+        assert!(!replay.contains("PRIVATE-TITLE"));
         for (_, text) in corrections {
             assert_eq!(replay.matches(text).count(), 1, "{replay}");
         }
@@ -1139,7 +1268,13 @@ async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
         let (broker, _) =
             stub_broker(directory.path(), vec![mapped("alice", "cli-probe.upper")]).await;
         let mut runner = journaled_runner(broker, Arc::new(UnbuildableModel), journal.path());
-        let (route, msg) = followed_room(&mut runner, "Anyone know the answer?");
+        let (route, mut msg) = followed_room(&mut runner, "Anyone know the answer?");
+        msg.absorb(said(
+            "u1",
+            ROOT,
+            ROOT,
+            "[quoted Slack forward]\nPRIVATE-TITLE",
+        ));
         if corrupt {
             corrupt_room(journal.path(), &route, &msg);
         }
@@ -1156,6 +1291,12 @@ async fn a_followed_room_failure_before_the_model_starts_is_kept_once() {
         assert!(replies[0].1.contains(FAILURE_REPLY), "{replies:?}");
         let rows = room_rows(journal.path(), &route, &msg);
         assert_kept_reply(&rows, &msg, "Anyone know the answer?", &replies[0].1);
+        assert!(
+            !rows[0]
+                .1
+                .to_string()
+                .contains("Slack supplied a link preview")
+        );
         assert_eq!(rows[0].1.as_array().unwrap().len(), 2);
     }
 }
@@ -2583,7 +2724,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
     generation.set_follow(Some(Arc::clone(&table)));
     let root_ts = "1700000000.000001";
-    let root = private_channel_message(
+    let mut root = private_channel_message(
         &generation,
         root_ts,
         None,
@@ -2591,6 +2732,9 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     )
     .await;
     assert!(!root.slack_private_follow);
+    let mut preview = root.clone();
+    preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
+    root.absorb(preview);
 
     let broker_directory = temporary();
     let journal = temporary();
@@ -2657,7 +2801,10 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     )
     .await;
     assert_eq!(models.requests(), 3);
+    assert!(joined(&models.prompt(0)).contains("PRIVATE-TITLE"));
     let prompt = models.prompt(2);
+    assert!(joined(&prompt).contains("[gateway: Slack supplied a link preview]"));
+    assert!(!joined(&prompt).contains("PRIVATE-TITLE"));
     assert!(
         prompt
             .iter()
