@@ -6,9 +6,10 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from contextlib import chdir, contextmanager
 from pathlib import Path
 
-from verify_changelog import CATEGORIES
+from verify_changelog import CATEGORIES, verify_changelog
 
 MANIFEST = Path("Cargo.toml")
 LOCK = Path("Cargo.lock")
@@ -135,31 +136,82 @@ def chart_entries(commit_range, version, chart_version):
     return entries
 
 
-def prepare_changelog(version, chart_version, head):
-    previous = git(
-        "describe", "--first-parent", "--tags", "--abbrev=0",
-        "--match", "v[0-9]*.[0-9]*.[0-9]*", "--exclude", "*-*", "--exclude", f"v{version}", head,
-    ).strip()
-    base = git("rev-parse", f"{previous}^{{commit}}").strip()
-    previous_chart = git("show", f"{base}:{CHART}")
+def release_subject(tag, source):
+    return f"Release {tag} from {source}"
+
+
+def previous_release(version, head):
+    history = git("rev-list", "--first-parent", head).splitlines()
+    positions = {commit: index for index, commit in enumerate(history)}
+    candidates = {}
+    refs = git(
+        "for-each-ref", "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(parent)%(*parent)",
+        "refs/tags/v*",
+    )
+    for row in refs.splitlines():
+        tag, obj, peeled, parent = row.split("\t")
+        if tag == f"v{version}" or not re.fullmatch(f"v{VERSION}", tag):
+            continue
+        commit = peeled or obj
+        if commit in positions:
+            source = commit
+        elif parent in positions and (
+            git("show", "-s", "--format=%s", commit).strip() == release_subject(tag, parent)
+        ):
+            source = parent
+        else:
+            continue
+        candidates.setdefault(positions[source], []).append((tag, commit, source))
+    if not candidates:
+        raise ValueError(f"no previous release on the first-parent history of {head}")
+    nearest = candidates[min(candidates)]
+    if len(nearest) != 1:
+        raise ValueError(f"ambiguous previous releases: {nearest}")
+    return nearest[0]
+
+
+def prepare_changelog(version, chart_version, head, *, release_date=None, correction=None):
+    previous, tagged, base = previous_release(version, head)
+    previous_chart = git("show", f"{tagged}:{CHART}")
     if re.search(rf"(?m)^version:[ \t]*{re.escape(chart_version)}(?=[ \t]*(?:#|$))", previous_chart):
         raise ValueError(f"chart version {chart_version} matches the chart at {previous}. Supply a new chart version.")
     commit_range = f"{base}..{head}"
     entries = parse_trailers(git("log", "--format=%B%n", commit_range))
     changelog = CHANGELOG.read_text(encoding="utf-8")
+    if tagged != base and f"## [{previous[1:]}] - " not in changelog:
+        if changelog != git("show", f"{base}:{CHANGELOG}"):
+            raise ValueError(f"{CHANGELOG} diverged from the source of {previous}")
+        changelog = git("show", f"{tagged}:{CHANGELOG}")
+    if release_date is not None:
+        for name in (version, f"dekopon-chart-{chart_version}"):
+            if f"## [{name}]" in changelog:
+                raise ValueError(f"changelog already contains [{name}]")
     if not any(entries.values()) and f"## [{version}] - " not in changelog:
         raise ValueError(f"no Changelog trailers between {previous} and {head}")
 
-    tag_date = git("for-each-ref", "--format=%(taggerdate:iso-strict)", f"refs/tags/v{version}").strip()
-    date = datetime.datetime.fromisoformat(tag_date) if tag_date else datetime.datetime.now(datetime.timezone.utc)
-    release_date = date.astimezone(datetime.timezone.utc).date().isoformat()
+    chart = chart_entries(commit_range, version, chart_version)
+    if correction:
+        original, replacement = correction
+        if not original or not replacement.strip() or replacement.splitlines() != [replacement]:
+            raise ValueError("supply the original bullet and a single nonempty replacement line")
+        matches = [items for items in entries.values() if original in items]
+        if len(matches) != 1:
+            raise ValueError("expected the original bullet in exactly one new changelog category")
+        for items in [*matches, *chart.values()]:
+            if original in items:
+                items[items.index(original)] = replacement.strip()
+
+    if release_date is None:
+        tag_date = git("for-each-ref", "--format=%(taggerdate:iso-strict)", f"refs/tags/v{version}").strip()
+        date = datetime.datetime.fromisoformat(tag_date) if tag_date else datetime.datetime.now(datetime.timezone.utc)
+        release_date = date.astimezone(datetime.timezone.utc).date().isoformat()
     changelog, expected = release_section(changelog, UNRELEASED, version, release_date, entries)
     changelog, chart_section = release_section(
         changelog,
         f"## [{version}]",
         f"dekopon-chart-{chart_version}",
         release_date,
-        chart_entries(commit_range, version, chart_version),
+        chart,
     )
     expected += chart_section
 
@@ -207,27 +259,30 @@ def write_if_changed(path, content):
         path.write_bytes(content)
 
 
-def regenerate_locks(cargo, env, head):
+@contextmanager
+def detached_checkout(head):
+    with tempfile.TemporaryDirectory(prefix="dekopon-release-prep-") as scratch:
+        checkout = Path(scratch) / "checkout"
+        git("-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet", "--detach", checkout, head)
+        try:
+            yield checkout
+        finally:
+            git("worktree", "remove", "--force", checkout)
+
+
+def regenerate_locks(cargo, env, head, fetch):
     # A full resolve can upgrade unrelated registry packages from the local index.
     update = ["update", "--workspace", "--offline"]
     subprocess.run([*cargo, *update], check=True, env=env)
-    with tempfile.TemporaryDirectory(prefix="dekopon-release-prep-") as scratch:
-        checkout = Path(scratch) / "optimized"
-        subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "--quiet",
-             "--detach", checkout, head],
-            check=True,
-        )
-        try:
-            shutil.copyfile(MANIFEST, checkout / MANIFEST)
-            shutil.copyfile(OPTIMIZED_LOCK, checkout / LOCK)
-            subprocess.run(
-                [*cargo, "--config", str(OPTIMIZED_CONFIG), *update],
-                cwd=checkout, check=True, env=env,
-            )
-            write_if_changed(OPTIMIZED_LOCK, (checkout / LOCK).read_bytes())
-        finally:
-            subprocess.run(["git", "worktree", "remove", "--force", checkout], check=True)
+    with detached_checkout(head) as checkout:
+        shutil.copyfile(OPTIMIZED_LOCK, checkout / LOCK)
+        optimized = [*cargo, "--config", str(OPTIMIZED_CONFIG)]
+        if fetch:
+            subprocess.run([*optimized, "fetch", "--locked"], cwd=checkout, check=True)
+        shutil.copyfile(MANIFEST, checkout / MANIFEST)
+        subprocess.run([*optimized, *update], cwd=checkout, check=True, env=env)
+        write_if_changed(OPTIMIZED_LOCK, (checkout / LOCK).read_bytes())
+
 
 def rebuild_fixtures(cargo, fixtures, env):
     for script, lock, _, depends_on_workspace in fixtures:
@@ -240,7 +295,24 @@ def rebuild_fixtures(cargo, fixtures, env):
         subprocess.run([str(script.resolve())], check=True, env=env)
 
 
-def prepare(version, chart_version):
+def prepare_cargo(fixtures, fetch):
+    with open("rust-toolchain.toml", "rb") as stream:
+        toolchain = tomllib.load(stream)["toolchain"]["channel"]
+    cargo = ["rustup", "run", toolchain, "cargo"]
+    if fetch:
+        subprocess.run(["rustup", "toolchain", "install", toolchain, "--target", "wasm32-unknown-unknown"], check=True)
+        for path in [MANIFEST, *(script.with_name("Cargo.toml") for script, *_ in fixtures)]:
+            subprocess.run([*cargo, "fetch", "--locked", "--manifest-path", path], check=True)
+    targets = subprocess.check_output(
+        ["rustup", "target", "list", "--toolchain", toolchain, "--installed"], text=True,
+    ).splitlines()
+    if "wasm32-unknown-unknown" not in targets:
+        raise ValueError(f"install wasm32-unknown-unknown for Rust {toolchain} before running release prep")
+
+    return cargo
+
+
+def prepare(version, chart_version, *, release_date=None, correction=None, fetch=False):
     os.chdir(git("rev-parse", "--show-toplevel").rstrip("\n"))
     head = git("rev-parse", "HEAD").strip()
     manifest = MANIFEST.read_text(encoding="utf-8")
@@ -254,16 +326,11 @@ def prepare(version, chart_version):
     versions = {
         MANIFEST: edit_workspace(manifest, version),
         CHART: edit_chart(CHART.read_text(encoding="utf-8"), version, chart_version),
-        CHANGELOG: prepare_changelog(version, chart_version, head),
+        CHANGELOG: prepare_changelog(
+            version, chart_version, head, release_date=release_date, correction=correction,
+        ),
     }
-    with open("rust-toolchain.toml", "rb") as stream:
-        toolchain = tomllib.load(stream)["toolchain"]["channel"]
-    targets = subprocess.check_output(
-        ["rustup", "target", "list", "--toolchain", toolchain, "--installed"], text=True,
-    ).splitlines()
-    if "wasm32-unknown-unknown" not in targets:
-        raise ValueError(f"install wasm32-unknown-unknown for Rust {toolchain} before running release prep")
-
+    cargo = prepare_cargo(fixtures, fetch)
     env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
     # The pinned build scripts read their outputs from each fixture's own target directory.
     env.pop("CARGO_TARGET_DIR", None)
@@ -273,8 +340,7 @@ def prepare(version, chart_version):
     try:
         for path, content in versions.items():
             write_if_changed(path, content.encode("utf-8"))
-        cargo = ["rustup", "run", toolchain, "cargo"]
-        regenerate_locks(cargo, env, head)
+        regenerate_locks(cargo, env, head, fetch)
         rebuild_fixtures(cargo, fixtures, env)
         changed = changed_paths()
         print(f"Changed files relative to {head}")
@@ -288,15 +354,65 @@ def prepare(version, chart_version):
         raise
 
 
+def release_from_main(version, chart_version, sha, *, correction=None, expect_commit="", fetch=False):
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        raise ValueError("supply a commit SHA on main")
+    source = git("rev-parse", "--verify", f"{sha}^{{commit}}").strip()
+    if source not in git("rev-list", "--first-parent", "refs/remotes/origin/main").splitlines():
+        raise ValueError(f"{source} is not on the first-parent history of origin/main")
+    tag = f"v{version}"
+    chart_tag = f"dekopon-chart-{chart_version}"
+    if expect_commit:
+        existing = git("tag", "--list", tag, chart_tag).splitlines()
+        if existing:
+            raise ValueError(f"already tagged: {', '.join(existing)}")
+    timestamp = git("show", "-s", "--format=%ct", source).strip()
+    date = datetime.datetime.fromtimestamp(int(timestamp), datetime.timezone.utc).date()
+    with detached_checkout(source) as checkout, chdir(checkout):
+        prepare(version, chart_version, release_date=date.isoformat(), correction=correction, fetch=fetch)
+        verify_changelog(CHANGELOG, version)
+        verify_changelog(CHANGELOG, chart_tag)
+        git("add", "--update")
+        print(git("diff", "--cached", "--", MANIFEST, CHART), end="")
+        tree = git("write-tree").strip()
+        env = os.environ.copy()
+        for role in ("AUTHOR", "COMMITTER"):
+            env[f"GIT_{role}_NAME"] = "dekopon-release[bot]"
+            env[f"GIT_{role}_EMAIL"] = "dekopon-release[bot]@users.noreply.github.com"
+            env[f"GIT_{role}_DATE"] = f"{timestamp} +0000"
+        commit = subprocess.check_output(
+            ["git", "commit-tree", tree, "-p", source, "-m", release_subject(tag, source)],
+            env=env, text=True,
+        ).strip()
+    print(f"Release commit for {tag} and {chart_tag}: {commit}")
+    if expect_commit and expect_commit != commit:
+        raise ValueError(f"release differs from preview {expect_commit}")
+    return commit
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="release-prep.sh", description="Prepare a Dekopon release at the current cut SHA.",
     )
     parser.add_argument("version", type=version_arg)
     parser.add_argument("chart_version", metavar="chart-version", type=version_arg)
+    parser.add_argument("--from-main", metavar="SHA", help="preview in a disposable checkout of a main commit")
+    parser.add_argument("--original", default="", help="exact new bullet text without the leading dash")
+    parser.add_argument("--replacement", default="", help="corrected bullet text")
+    parser.add_argument("--expect-commit", default="", help="check the preview commit and refuse existing tags")
+    parser.add_argument("--fetch", action="store_true", help="install Rust and fetch locked dependencies before prep")
     args = parser.parse_args()
     try:
-        prepare(args.version, args.chart_version)
+        correction = (args.original, args.replacement) if args.original or args.replacement else None
+        if args.from_main is not None:
+            release_from_main(
+                args.version, args.chart_version, args.from_main, correction=correction,
+                expect_commit=args.expect_commit, fetch=args.fetch,
+            )
+        elif correction or args.expect_commit or args.fetch:
+            parser.error("release preview options require --from-main")
+        else:
+            prepare(args.version, args.chart_version)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"release prep: {error}\n")
 
