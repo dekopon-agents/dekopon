@@ -1052,6 +1052,14 @@ fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
 }
 
 #[test]
+fn base64_round_trips_a_megabyte_with_the_default_budget() {
+    let input = "x".repeat(1024 * 1024);
+    let result = run(&format!("echo -n '{input}' | base64 | base64 -d | wc -c"));
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(result.output, input.len().to_string());
+}
+
+#[test]
 fn sort_refuses_growing_retention_but_wc_counts_a_long_stream() {
     let limits = Limits {
         max_value_bytes: 2 * 1024 * 1024 + 1024,

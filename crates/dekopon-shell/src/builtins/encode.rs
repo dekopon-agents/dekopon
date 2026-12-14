@@ -1,6 +1,6 @@
 use crate::interp::telemetry::StageObservation;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use dekopon_process::pipe::{PipeReader, ReadOutcome};
+use dekopon_process::pipe::{CHUNK_BYTES, PipeReader, ReadOutcome};
 
 use super::{CommandFailure, unsupported_flag};
 use crate::limits::Budget;
@@ -31,12 +31,23 @@ pub(crate) fn stream(
             }
         }
     }
-    let mut pending = Vec::with_capacity(4);
+    let mut pending = Vec::with_capacity(if decode { 4 } else { CHUNK_BYTES + 2 });
+    let mut decoded = Vec::new();
     let mut finished = false;
-    let mut process = |chunk: &[u8], budget: &mut Budget| -> Result<bool, CommandFailure> {
-        budget.charge_step()?;
+    let mut process = |chunk: &[u8]| -> Result<bool, CommandFailure> {
+        if !decode {
+            pending.extend_from_slice(chunk);
+            let complete = pending.len() / 3 * 3;
+            if complete == 0 {
+                return Ok(true);
+            }
+            let output = STANDARD.encode(&pending[..complete]);
+            pending.drain(..complete);
+            return emit(output.as_bytes());
+        }
+        decoded.clear();
         for &byte in chunk {
-            if decode && byte.is_ascii_whitespace() {
+            if byte.is_ascii_whitespace() {
                 continue;
             }
             if finished {
@@ -45,33 +56,39 @@ pub(crate) fn stream(
                 ));
             }
             pending.push(byte);
-            let width = if decode { 4 } else { 3 };
-            if pending.len() == width {
-                let output = if decode {
-                    STANDARD.decode(&pending).map_err(|error| {
-                        CommandFailure::failed(format!("base64: invalid input: {error}"))
-                    })?
-                } else {
-                    STANDARD.encode(&pending).into_bytes()
-                };
-                if decode && pending.contains(&b'=') {
-                    finished = true;
+            if pending.len() == 4 {
+                let valid = decoded.len();
+                if let Err(error) = STANDARD.decode_vec(&pending, &mut decoded) {
+                    if valid > 0 && !emit(&decoded[..valid])? {
+                        return Ok(false);
+                    }
+                    return Err(CommandFailure::failed(format!(
+                        "base64: invalid input: {error}"
+                    )));
                 }
+                finished = pending.contains(&b'=');
                 pending.clear();
-                if !emit(&output)? {
-                    return Ok(false);
+                if finished {
+                    if !emit(&decoded)? {
+                        return Ok(false);
+                    }
+                    decoded.clear();
                 }
             }
         }
-        Ok(true)
+        Ok(decoded.is_empty() || emit(&decoded)?)
     };
     if let Some(literal) = literal {
-        if !process(literal, budget)? {
-            return Ok(());
+        budget.charge_step()?;
+        for chunk in literal.chunks(CHUNK_BYTES) {
+            if !process(chunk)? {
+                return Ok(());
+            }
         }
     } else {
         while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
-            if !process(&chunk, budget)? {
+            budget.charge_step()?;
+            if !process(&chunk)? {
                 return Ok(());
             }
         }
@@ -90,11 +107,16 @@ pub(crate) fn stream(
 
 #[cfg(test)]
 mod tests {
-    use dekopon_process::{Limits, pipe::PipeReader};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use dekopon_process::{
+        Limits,
+        pipe::{CHUNK_BYTES, PipeReader},
+    };
 
     use crate::limits::Budget;
 
-    fn encoded(arguments: &[&str], input: &[u8]) -> String {
+    fn transformed(arguments: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut writes = 0;
         let mut reader =
             PipeReader::from_bytes(input.to_vec(), None, crate::interp::telemetry::stage_read);
         let mut budget = Budget::start(Limits::default());
@@ -107,17 +129,64 @@ mod tests {
             &mut reader,
             &mut budget,
             |part| {
+                writes += 1;
                 output.extend_from_slice(part);
                 Ok(true)
             },
         )
-        .expect("base64 encodes");
-        String::from_utf8(output).expect("base64 emits text")
+        .expect("valid base64 operation");
+        assert!(
+            writes <= input.len().div_ceil(CHUNK_BYTES) * 2,
+            "{writes} writes"
+        );
+        output
+    }
+
+    #[test]
+    fn base64_batches_binary_output_across_read_boundaries() {
+        let bytes: Vec<_> = (0..=255).cycle().take(2 * CHUNK_BYTES).collect();
+        let encoded = STANDARD.encode(&bytes);
+        assert_eq!(transformed(&[], &bytes), encoded.as_bytes());
+        let wrapped = format!(" \n{encoded}\t");
+        assert_eq!(transformed(&["-d"], wrapped.as_bytes()), bytes);
+    }
+
+    #[test]
+    fn decoding_emits_the_valid_prefix_together_before_an_error() {
+        for (input, expected) in [
+            ("YWJjZGVm!!!!", "abcdef"),
+            ("YWJjZGVmY", "abcdef"),
+            ("YWJjZGVm Z2g= x", "abcdefgh"),
+        ] {
+            let mut reader = PipeReader::from_bytes(
+                input.as_bytes().to_vec(),
+                None,
+                crate::interp::telemetry::stage_read,
+            );
+            let mut parts = Vec::new();
+            let result = super::stream(
+                &["-d".into()],
+                &mut reader,
+                &mut Budget::start(Limits::default()),
+                |part| {
+                    parts.push(part.to_vec());
+                    Ok(true)
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(super::CommandFailure::Status {
+                    status: dekopon_process::ExitCode::FAILURE,
+                    ..
+                })
+            ));
+            assert_eq!(parts, [expected.as_bytes()]);
+        }
     }
 
     #[test]
     fn a_dash_operand_reads_standard_input() {
-        assert_eq!(encoded(&["-"], b"x"), "eA==");
-        assert_eq!(encoded(&["hi"], b"x"), "aGk=");
+        assert_eq!(transformed(&["-"], b"x"), b"eA==");
+        assert_eq!(transformed(&["hi"], b"x"), b"aGk=");
     }
 }
