@@ -187,7 +187,7 @@ impl MessageId {
                 Trigger::Message
             }
             Self::Wake {
-                origin: WakeOrigin::Digest,
+                origin: WakeOrigin::Digest(_),
                 ..
             } => Trigger::Probe,
             Self::Wake {

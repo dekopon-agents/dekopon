@@ -208,11 +208,21 @@ pub(crate) enum CheckOutput {
     Finding(String),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CheckState {
+    #[default]
     Ready,
     Failed,
+}
+
+impl CheckState {
+    const fn is_ready(&self) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::Failed => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -229,6 +239,8 @@ pub(crate) struct WatchRow {
 pub(crate) struct PendingDelivery {
     pub(crate) text: String,
     pub(crate) notice: String,
+    #[serde(default, skip_serializing_if = "CheckState::is_ready")]
+    pub(crate) digest_check: CheckState,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
