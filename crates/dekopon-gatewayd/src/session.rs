@@ -45,7 +45,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument as _;
 
 use crate::{
-    asset::{self, AssetAccess, AssetStore, RecalledAsset, SessionAssets},
+    asset::{self, AssetAccess, AssetRef, AssetStore, SessionAssets},
     calls::TurnCalls,
     collection::Dispositions,
     config::{
@@ -1531,7 +1531,7 @@ enum RecallSeed {
 
 struct RecalledWindow {
     seed: RecallSeed,
-    assets: Vec<RecalledAsset>,
+    assets: Vec<AssetRef>,
     next_asset_id: u64,
     newest: Option<String>,
 }
@@ -1828,11 +1828,7 @@ fn platform_window(
         };
         for asset in message.assets {
             text.push_str(&asset::attached_marker(next_asset_id, &asset.name));
-            assets.push(RecalledAsset {
-                id: next_asset_id,
-                asset,
-                arrived: message.at,
-            });
+            assets.push(asset.registered(next_asset_id, message.at));
             next_asset_id += 1;
         }
         if message.from_bot {
@@ -3178,6 +3174,8 @@ async fn session_turn(
                     );
                     return MessageOutcome::Failed.into();
                 }
+            } else if room.is_some() {
+                assets.advance_asset_id(next_asset_id);
             }
             (history, cache_key, Some(lease), assets, delta)
         }
