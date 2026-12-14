@@ -7805,7 +7805,7 @@ async fn a_refused_attestation_reads_as_a_refusal_rather_than_a_breakage() {
 async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let models = ModelScript::forbidden();
+    let models = ModelScript::new([]);
     let runner = runner(broker, Arc::clone(&models), 1);
     let held = runner
         .gate
@@ -7816,12 +7816,17 @@ async fn a_saturated_gateway_says_so_rather_than_queueing_work() {
     run_session(
         Arc::clone(&runner),
         route(model_config()),
-        message("hello"),
+        message("Please review https://example.com/owner/repo/pull/42"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
 
-    assert_eq!(driver.replies(), vec![BUSY_REPLY.to_owned()]);
+    assert_eq!(
+        driver.replies(),
+        [
+            "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
+        ]
+    );
     assert_eq!(models.requests(), 0);
     drop(held);
     assert!(

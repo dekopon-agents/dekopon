@@ -477,7 +477,9 @@ fn ask_in(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str
 fn ask_when_idle(socket: &Path, conversation: Option<&Value>, subject: &str, text: &str) -> String {
     for _ in 0..3_000 {
         let reply = ask_in(socket, conversation, subject, text);
-        if reply != "Hands full with another request. Try me again in a moment." {
+        if reply
+            != "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included."
+        {
             return reply;
         }
         std::thread::sleep(Duration::from_millis(10));

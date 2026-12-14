@@ -86,7 +86,7 @@ pub(crate) const DEFAULT_STRANGER_REPLY: &str =
 
 pub(crate) const UNAUTHORIZED_REPLY: &str =
     "You don't have access to this agent. Rules are rules, and I don't write them.";
-pub(crate) const BUSY_REPLY: &str = "Hands full with another request. Try me again in a moment.";
+pub(crate) const BUSY_REPLY: &str = "Hands full with another request, and I didn't keep yours. Send the whole thing again in a moment, link included.";
 pub(crate) const FAILURE_REPLY: &str = "Stopped: something broke on my side, not yours. Try once more. If it happens again, tell my operator. Anything I already did was not undone.";
 pub(crate) const UNREPORTED_WORK_REPLY: &str = "I did some real work but lost track of how it ended. Check what changed before you ask again, so nothing happens twice.";
 pub(crate) const STOPPED_REPLY: &str = "Stopped. Anything I already did was not undone.";
