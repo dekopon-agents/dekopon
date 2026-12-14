@@ -20,7 +20,7 @@ use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
     routes::BoundRoute,
-    store::{CheckOutput, Durability},
+    store::{CheckOutput, CheckState, Durability},
     transport::{InboundMessage, MessageId, ReplyTarget, receive_span},
 };
 
@@ -57,13 +57,13 @@ pub(crate) enum WakeOrigin {
     Scheduled,
     Repeat,
     Subscription(crate::pr_subscription::PullRequestLinkTarget),
-    Digest,
+    Digest(CheckState),
 }
 
 impl WakeOrigin {
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
-            Self::Digest => true,
+            Self::Digest(_) => true,
             Self::Scheduled | Self::Repeat | Self::Subscription(_) => false,
         }
     }
@@ -73,7 +73,7 @@ impl WakeOrigin {
             Self::Scheduled => None,
             Self::Repeat => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
-            Self::Digest => Some("digest"),
+            Self::Digest(_) => Some("digest"),
         }
     }
 }

@@ -297,7 +297,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     message.message_id = MessageId::Wake {
         id: WakeId(1),
         notice: "digest".into(),
-        origin: crate::wake::WakeOrigin::Digest,
+        origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -337,7 +337,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     message.message_id = MessageId::Wake {
         id: WakeId(1),
         notice: "digest".into(),
-        origin: crate::wake::WakeOrigin::Digest,
+        origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -384,7 +384,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     message.message_id = MessageId::Wake {
         id: WakeId(1),
         notice: "digest".into(),
-        origin: crate::wake::WakeOrigin::Digest,
+        origin: crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready),
     };
     let mut bound = route(model_config());
     bound.transport = message.transport.clone();
@@ -416,4 +416,152 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
             )
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_whose_broker_is_down_reports_once_it_is_back_and_checks_again_the_next_day() {
+    use crate::wake::{DeliveryDisposition, TickResult, WakeOrigin};
+    let serving = temporary();
+    let (broker, mut observed) = host_stub_broker(
+        serving.path(),
+        vec![ResponseEnvelope::chat_capabilities(
+            vec![capability("cli-probe.upper")],
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            Some("channel-space".parse().unwrap()),
+        )],
+    )
+    .await;
+    let directory = temporary();
+    let mut down = broker.clone();
+    // A missing socket is redialed for 30 seconds; a plain file is refused at once.
+    down.socket_path = directory.path().join("down.sock");
+    std::fs::write(&down.socket_path, "").unwrap();
+    let digests = store(directory.path());
+    let now = SystemTime::now();
+    let anchor = space_anchor();
+    let id = digest(&digests, anchor.clone(), now, DAY).unwrap().id;
+    let until = wakes::stored_wakes(&digests)[0]["kind"]["untilMs"].clone();
+    let day = now + DAY;
+    let tick = digests.take_due(day).unwrap().ticks.pop().unwrap();
+    let (ticking, unreachable) = (Arc::clone(&digests), down.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let ended = tokio::task::spawn_blocking(move || {
+        crate::wake::run_tick(
+            tick,
+            &ticking,
+            &unreachable,
+            &runtime,
+            Some(dekopon_shell::Interpreter::new(
+                dekopon_process::Limits::default(),
+                dekopon_test_support::shell_threads(),
+            )),
+            None,
+        )
+    })
+    .await
+    .unwrap();
+    let TickResult::Fired(failure) = ended.result else {
+        panic!("an unreachable broker is reported");
+    };
+    let driver = Arc::new(RecordingDriver::default());
+    let models = ModelScript::new([decline_reply(), answer("Today's check failed.")]);
+    let deliver = |broker: &ResolvedBroker, delivery: crate::wake::Delivery| {
+        let inbound = delivery.fired.into_inbound();
+        assert_eq!(
+            inbound.message_id.wake_origin(),
+            Some(&WakeOrigin::Digest(crate::store::CheckState::Failed))
+        );
+        assert_eq!(inbound.subject.name(), anchor.subject());
+        assert!(inbound.text.contains("the broker could not be reached"));
+        let mut bound = journal_route();
+        bound.transport = inbound.transport.clone();
+        bound.follow = true;
+        crate::session::run_session_resolving(
+            runner(broker.clone(), Arc::clone(&models), 4),
+            bound,
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+    };
+    deliver(&down, *failure).await;
+    assert!(driver.replies().is_empty());
+    assert_eq!(models.requests(), 0);
+    let retry = digests.next_at().expect("the note is offered again");
+    assert!(retry < now + DAY, "the note waits seconds, not a day");
+    let bounds = digests.bounds();
+    drop(digests);
+
+    let digests = wakes::restored_wakes(directory.path(), bounds);
+    let mut due = digests.take_due(day).unwrap();
+    assert!(due.ticks.is_empty(), "the failed check does not run again");
+    deliver(&broker, due.fired.pop().expect("the note survived")).await;
+    assert_eq!(driver.replies(), ["Today's check failed."]);
+    assert_eq!(
+        wakes::triggers(&mut observed),
+        [dekopon_broker_protocol::Trigger::Probe],
+        "the note has the digest's read-only authority"
+    );
+    let rows = wakes::stored_wakes(&digests);
+    assert_eq!(rows[0]["kind"]["untilMs"], until);
+    assert!(rows[0].get("pending").is_none());
+
+    let tomorrow = now + DAY * 2;
+    let due = digests.take_due(tomorrow - Duration::from_secs(1)).unwrap();
+    assert!(due.ticks.is_empty() && due.fired.is_empty());
+    let tick = digests.take_due(tomorrow).unwrap().ticks.pop().unwrap();
+    assert_eq!(tick.id(), id);
+    let verdict = Verdict::Fire {
+        output: "changed".into(),
+    };
+    let Resolved::Fired(delivery) = tick.resolve(&digests, verdict, tomorrow).unwrap() else {
+        panic!("the next day's finding is a digest");
+    };
+    let inbound = delivery.fired.into_inbound();
+    assert_eq!(
+        inbound.message_id.wake_origin(),
+        Some(&WakeOrigin::Digest(crate::store::CheckState::Ready))
+    );
+    assert!(inbound.text.contains("[gateway: daily space digest]"));
+    delivery
+        .ticket
+        .settle(DeliveryDisposition::Handled)
+        .unwrap();
+}
+
+#[test]
+fn a_digest_that_fails_daily_reports_daily_and_ends_or_cancels_with_a_note_still_waiting() {
+    use crate::wake::DeliveryDisposition;
+    let failed = || Verdict::Failed {
+        exit: dekopon_process::ExitCode::DENIED,
+        output: "broken".into(),
+    };
+    let now = SystemTime::now();
+    let anchor = space_anchor();
+    for cancelled in [false, true] {
+        let directory = temporary();
+        let store = store(directory.path());
+        let id = digest(&store, anchor.clone(), now, DAY).unwrap().id;
+        for (day, disposition) in [
+            (1, DeliveryDisposition::Handled),
+            (2, DeliveryDisposition::Rejected),
+        ] {
+            let at = now + DAY * day;
+            let tick = store.take_due(at).unwrap().ticks.pop().unwrap();
+            let Resolved::Fired(delivery) = tick.resolve(&store, failed(), at).unwrap() else {
+                panic!("each failed day is reported");
+            };
+            delivery.ticket.settle(disposition).unwrap();
+            assert_eq!(store.list_for(&anchor, Some(&anchor), at).len(), 1);
+        }
+        if cancelled {
+            store.cancel_for(&anchor, Some(&anchor), id).unwrap();
+        }
+        let due = store.take_due(now + DAY * 3).unwrap();
+        assert!(due.ticks.is_empty() && due.fired.is_empty());
+        assert!(wakes::stored_wakes(&store).is_empty());
+    }
 }

@@ -172,7 +172,7 @@ fn once(store: &WakeStore, note: &str, now: SystemTime) -> WakeId {
         .id
 }
 
-fn triggers(observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>) -> Vec<Trigger> {
+pub(super) fn triggers(observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>) -> Vec<Trigger> {
     let mut triggers = Vec::new();
     while let Ok(request) = observed.try_recv() {
         if let BrokerRequest::Capabilities {

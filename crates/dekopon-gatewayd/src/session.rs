@@ -2288,7 +2288,11 @@ async fn run_admitted(
     }
     let cancellation = admission.cancellation();
     message.tracking.set(Stage::Processing);
-    let Ended { outcome, deferred } = session(
+    let Ended {
+        outcome,
+        deferred,
+        delivery,
+    } = session(
         runner,
         route,
         &message,
@@ -2323,9 +2327,7 @@ async fn run_admitted(
     if outcome.is_error() {
         span.record("otel.status_code", "error");
     }
-    receipts
-        .settle(crate::wake::DeliveryDisposition::Handled)
-        .await;
+    receipts.settle(delivery).await;
     receipts.finish(outcome);
     crate::memory::generation::drain(runner, deferred).await;
     admission
@@ -2334,6 +2336,7 @@ async fn run_admitted(
 struct Ended {
     outcome: MessageOutcome,
     deferred: Deferred,
+    delivery: crate::wake::DeliveryDisposition,
 }
 
 impl From<MessageOutcome> for Ended {
@@ -2341,6 +2344,7 @@ impl From<MessageOutcome> for Ended {
         Self {
             outcome,
             deferred: Deferred::default(),
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     }
 }
@@ -2705,7 +2709,7 @@ async fn session_turn(
         Some(
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Subscription(_)
-            | crate::wake::WakeOrigin::Digest,
+            | crate::wake::WakeOrigin::Digest(_),
         )
         | None => false,
     };
@@ -2713,6 +2717,16 @@ async fn session_turn(
         .message_id
         .wake_origin()
         .is_some_and(crate::wake::WakeOrigin::is_digest);
+    let failed_digest = match message.message_id.wake_origin() {
+        Some(crate::wake::WakeOrigin::Digest(crate::store::CheckState::Failed)) => true,
+        Some(
+            crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
+            | crate::wake::WakeOrigin::Scheduled
+            | crate::wake::WakeOrigin::Repeat
+            | crate::wake::WakeOrigin::Subscription(_),
+        )
+        | None => false,
+    };
     let follow = runner.follow.as_ref().filter(|_| route.follow);
     if message.is_slack_room()
         && matches!(
@@ -2880,7 +2894,15 @@ async fn session_turn(
             if !is_follow && !is_space_wake && answer(driver, message, FAILURE_REPLY).await {
                 reply_delivered(MessageOutcome::Failed);
             }
-            return MessageOutcome::Failed.into();
+            return Ended {
+                // The outage that failed the check can still be on, and only this note reports it.
+                delivery: if failed_digest {
+                    crate::wake::DeliveryDisposition::Rejected
+                } else {
+                    crate::wake::DeliveryDisposition::Handled
+                },
+                ..MessageOutcome::Failed.into()
+            };
         }
     };
     let identifiers = IdSequence::for_session();
@@ -3574,7 +3596,7 @@ async fn session_turn(
             crate::wake::WakeOrigin::Subscription(_) => true,
             crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat
-            | crate::wake::WakeOrigin::Digest => false,
+            | crate::wake::WakeOrigin::Digest(_) => false,
         })
         .then(|| Arc::new(ReviewProgress::default()));
     let subscriptions = if let (
@@ -4067,7 +4089,7 @@ async fn session_turn(
             inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
-            } else if is_digest {
+            } else if is_digest && !failed_digest {
                 inputs = inputs.with_quiet_digest();
             } else if repeating_check {
                 inputs = inputs.with_quiet_repeat();
@@ -4199,6 +4221,7 @@ async fn session_turn(
                     MessageOutcome::ReplyFailed
                 },
                 deferred,
+                delivery: crate::wake::DeliveryDisposition::Handled,
             };
         }
     };
@@ -4360,6 +4383,7 @@ async fn session_turn(
         return Ended {
             outcome: MessageOutcome::Declined,
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         };
     }
 
@@ -4709,6 +4733,7 @@ async fn session_turn(
         Ended {
             outcome: completed_outcome,
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     } else {
         Ended {
@@ -4718,6 +4743,7 @@ async fn session_turn(
                 MessageOutcome::ReplyFailed
             },
             deferred,
+            delivery: crate::wake::DeliveryDisposition::Handled,
         }
     }
 }
