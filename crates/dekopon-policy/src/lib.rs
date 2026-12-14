@@ -59,8 +59,8 @@ use cedar_policy::{
 };
 use dekopon_capability::EffectKind;
 use dekopon_core::{
-    AgentId, CapabilityId, GroupId, IdentifierError, PrincipalId, PrincipalKind, ProviderId,
-    RiskLevel, SecretDrn, SecretSinkKind, Subject,
+    AgentId, CapabilityId, GroupId, IdentifierError, Namespace, PrincipalId, PrincipalKind,
+    ProviderId, RiskLevel, SecretDrn, SecretSinkKind, Subject,
 };
 use miette::Diagnostic as _;
 use serde_json::json;
@@ -755,6 +755,74 @@ impl PolicyEngine {
         }
     }
 
+    pub fn preview(
+        &self,
+        mut request: PolicyRequest,
+        unknown: &[Unknown],
+    ) -> Result<Access, RequestError> {
+        let mut extra = Vec::new();
+        if let Some(conversation) = request.context.conversation.take() {
+            let field = |key: Unknown, value| {
+                if unknown.contains(&key) {
+                    RestrictedExpression::new_unknown(key.name())
+                } else {
+                    RestrictedExpression::new_string(value)
+                }
+            };
+            let mut fields = vec![
+                (
+                    "kind".to_owned(),
+                    RestrictedExpression::new_string(conversation.kind),
+                ),
+                ("id".to_owned(), field(Unknown::Id, conversation.id)),
+            ];
+            if let Some(container) = conversation.container {
+                fields.push(("container".to_owned(), field(Unknown::Container, container)));
+            }
+            if let Some(thread) = conversation.thread {
+                fields.push(("thread".to_owned(), field(Unknown::Thread, thread)));
+            }
+            let record = RestrictedExpression::new_record(fields).map_err(|source| {
+                RequestError::Context {
+                    message: source.to_string(),
+                }
+            })?;
+            extra.push(("conversation".to_owned(), record));
+        }
+        for key in [Unknown::Github, Unknown::Request] {
+            let name = key.name();
+            if unknown.contains(&key) {
+                extra.push((name.to_owned(), RestrictedExpression::new_unknown(name)));
+            }
+        }
+        let (request, _) = self.build_request(request, RequestFacts::Preview(extra))?;
+        let response =
+            self.authorizer
+                .is_authorized_partial(&request, &self.policies, &self.entities);
+        if response.definitely_errored().next().is_some()
+            || response.decision() == Some(Decision::Deny)
+        {
+            return Ok(Access::Denied);
+        }
+        let mut residuals = response.nontrivial_residuals().peekable();
+        if residuals.peek().is_none() && response.decision() == Some(Decision::Allow) {
+            return Ok(Access::Allowed);
+        }
+        let mut pending = BTreeSet::new();
+        for residual in residuals {
+            let expr = residual
+                .to_json()
+                .map_err(|source| RequestError::Residual {
+                    message: source.to_string(),
+                })?;
+            residual_fields(&expr, unknown, &mut pending);
+        }
+        if pending.is_empty() {
+            pending.extend(unknown);
+        }
+        Ok(Access::Conditional(pending))
+    }
+
     #[must_use]
     pub fn request_outcome(&self, request: PolicyRequest) -> RequestOutcome {
         match self.build_request(request, RequestFacts::Unknown) {
@@ -805,9 +873,9 @@ impl PolicyEngine {
             target,
             context,
         } = request;
-        let has_request = match request_facts {
+        let skip_schema = match request_facts {
             RequestFacts::Absent => false,
-            RequestFacts::Known(_) | RequestFacts::Unknown => true,
+            RequestFacts::Known(_) | RequestFacts::Unknown | RequestFacts::Preview(_) => true,
         };
         let action = entity_uid(&self.entity_types.action, target.action());
         let principal = entity_uid(&self.entity_types.principal, principal.as_str());
@@ -899,9 +967,10 @@ impl PolicyEngine {
                     .map_err(merge_error)?,
                 None,
             ),
+            RequestFacts::Preview(extra) => (context.merge(extra).map_err(merge_error)?, None),
             RequestFacts::Absent => (context, None),
         };
-        let schema = if has_request {
+        let schema = if skip_schema {
             None
         } else {
             Some(&self.schema)
@@ -914,14 +983,82 @@ impl PolicyEngine {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Access {
+    Denied,
+    Conditional(BTreeSet<Unknown>),
+    Allowed,
+}
+
+impl Access {
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Denied, _) | (_, Self::Denied) => Self::Denied,
+            (Self::Allowed, access) | (access, Self::Allowed) => access,
+            (Self::Conditional(mut fields), Self::Conditional(other)) => {
+                fields.extend(other);
+                Self::Conditional(fields)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Unknown {
+    Id,
+    Container,
+    Thread,
+    Github,
+    Request,
+}
+
+impl Unknown {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Container => "container",
+            Self::Thread => "thread",
+            Self::Github => "github",
+            Self::Request => "request",
+        }
+    }
+}
+
+fn residual_fields(expr: &serde_json::Value, unknown: &[Unknown], fields: &mut BTreeSet<Unknown>) {
+    use serde_json::Value;
+    match expr {
+        Value::Object(object) => {
+            if let Some(name) = object
+                .get("unknown")
+                .and_then(|call| call[0]["Value"].as_str())
+            {
+                fields.extend(unknown.iter().copied().filter(|field| field.name() == name));
+            }
+            for child in object.values() {
+                residual_fields(child, unknown, fields);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                residual_fields(child, unknown, fields);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 enum RequestFacts {
+    Preview(Vec<(String, RestrictedExpression)>),
     Absent,
     Known(HttpRequestFacts),
     Unknown,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-enum RequestError {
+pub enum RequestError {
+    #[error("could not inspect the conditional policy: {message}")]
+    Residual { message: String },
     #[error("trusted routing context could not be assembled: {message}")]
     Context { message: String },
     #[error("request does not validate against the policy schema: {message}")]
@@ -1090,8 +1227,8 @@ fn literal_walk(value: &serde_json::Value, policy: &str) -> Result<(), PolicyBui
                 (Some(_), None) | (None, _) => pieces.push(String::new()),
             }
         }
-        let checked = is_context_subject(like.get("left"))
-            || pieces.iter().any(|piece| is_drn_text_anywhere(piece));
+        let subject = is_context_subject(like.get("left"));
+        let checked = subject || pieces.iter().any(|piece| is_drn_text_anywhere(piece));
         if checked
             && pieces
                 .iter()
@@ -1099,6 +1236,19 @@ fn literal_walk(value: &serde_json::Value, policy: &str) -> Result<(), PolicyBui
         {
             return Err(PolicyBuildError::NonCanonicalPattern {
                 policy: policy.to_owned(),
+            });
+        }
+        if subject
+            && pieces.first().is_some_and(|prefix| {
+                Namespace::Github.kinds().iter().any(|kind| {
+                    kind.is_id_form()
+                        && prefix.starts_with(&format!("drn:github:{}:", kind.as_str()))
+                })
+            })
+        {
+            return Err(PolicyBuildError::IdFormSubject {
+                policy: policy.to_owned(),
+                value: pieces.join("*"),
             });
         }
     }

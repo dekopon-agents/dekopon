@@ -859,6 +859,45 @@ pub async fn check(
     .1
 }
 
+pub struct CheckedRoutes {
+    config: ResolvedConfig,
+    routes: RoutingTable,
+}
+
+impl CheckedRoutes {
+    pub async fn load(config: &Path, catalog: Option<&Path>) -> Result<Self, GatewaydError> {
+        let (candidate, report) =
+            load_candidate(config, catalog, config::LoadMode::Check, None).await;
+        let candidate = candidate.ok_or_else(|| GatewaydError::from_problems(report.problems))?;
+        Ok(Self {
+            config: candidate.config,
+            routes: candidate.routes,
+        })
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = (&ResolvedRoute, &TransportConfig)> {
+        self.config.routes.iter().filter_map(|route| {
+            self.config
+                .transports
+                .iter()
+                .find(|transport| transport.name() == route.transport)
+                .map(|transport| (route, transport))
+        })
+    }
+
+    #[must_use]
+    pub fn selected(
+        &self,
+        transport: &str,
+        conversation: &dekopon_broker_protocol::Conversation,
+        subject: &dekopon_core::Subject,
+    ) -> Option<usize> {
+        self.routes
+            .find(transport, conversation, subject)
+            .map(|(index, _)| index)
+    }
+}
+
 pub async fn check_diff(
     config: &Path,
     previous: &Path,

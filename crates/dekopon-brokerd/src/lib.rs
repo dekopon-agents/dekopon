@@ -30,6 +30,7 @@ mod server;
 mod socket;
 mod token_issuer;
 mod workflows;
+pub use workflows::sample_conversation;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -454,6 +455,25 @@ pub async fn check<P: AsRef<Path>>(
     report
 }
 
+pub struct AccessSnapshot {
+    pub broker: Arc<Broker>,
+    pub peers: BTreeMap<u32, MappedPeer>,
+}
+
+pub async fn check_access(path: &Path) -> Result<AccessSnapshot, BrokerdError> {
+    let (loaded, report) = load_candidate(path, Mode::Access).await;
+    if !report.problems.is_empty() {
+        return Err(BrokerdError::from_problems(report.problems));
+    }
+    match loaded {
+        Some(Loaded::Candidate(candidate)) => Ok(AccessSnapshot {
+            broker: candidate.ready.broker,
+            peers: candidate.ready.identities,
+        }),
+        Some(Loaded::Diff(_) | Loaded::Unchanged) | None => Err(ConfigError::NoProviders.into()),
+    }
+}
+
 pub async fn check_diff(config: &Path, previous: &Path) -> Result<BrokerChanges, BrokerdError> {
     let previous = load_diff_snapshot(previous).await;
     let proposed = load_diff_snapshot(config).await;
@@ -520,6 +540,7 @@ enum Mode<'a> {
         materialized: bool,
     },
     Diff,
+    Access,
 }
 
 #[derive(Clone, Copy)]
@@ -818,7 +839,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
-            Mode::Boot | Mode::Reload(_) | Mode::Diff => false,
+            Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
         },
         ..CheckReport::default()
     };
@@ -830,7 +851,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 .as_ref()
                 .is_some_and(|providers| providers.verification == ProviderVerification::Relaxed)
         }
-        Mode::Boot | Mode::Reload(_) | Mode::Diff => false,
+        Mode::Boot | Mode::Reload(_) | Mode::Diff | Mode::Access => false,
     };
     if relaxed {
         for stage in [Stage::Providers, Stage::Workflows] {
@@ -852,7 +873,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             provider_lock: active.provider_lock.as_ref(),
         },
         Mode::Check { .. } => LoadMode::Check,
-        Mode::Diff => LoadMode::Diff,
+        Mode::Diff | Mode::Access => LoadMode::Diff,
     };
     let essential = match &mode {
         Mode::Check {
@@ -865,7 +886,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                 None
             }
         },
-        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff => None,
+        Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access => None,
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -895,10 +916,11 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         }
         return (None, report);
     };
+    let diff = matches!(mode, Mode::Diff);
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
         Mode::Reload(active) => (true, Residents::Borrow(active)),
-        Mode::Diff => (true, Residents::Check(CheckStorage::ReadOnly)),
+        Mode::Diff | Mode::Access => (true, Residents::Check(CheckStorage::ReadOnly)),
         Mode::Check { providers, .. } => {
             if config.identities.is_empty() {
                 report.warnings.push(StartupWarning::IdentitiesRequired);
@@ -1082,12 +1104,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let socket_path = std::mem::take(&mut config.socket_path);
     let provider_lock = config.provider_lock.take();
     let locked_providers = config.locked_providers.clone();
-    let diff_paths = match residents {
-        Residents::Check(CheckStorage::ReadOnly) => {
-            Some((config.source.clone(), config.providers.clone()))
-        }
-        Residents::Open | Residents::Borrow(_) | Residents::Check(CheckStorage::Scratch) => None,
-    };
+    let diff_paths = diff.then(|| (config.source.clone(), config.providers.clone()));
     let reuse_registry = provider_lock.is_some() || restart_categories.is_empty();
     let storage = runtime.storage.clone();
     let assets = runtime.assets.clone();

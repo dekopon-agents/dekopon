@@ -1,17 +1,18 @@
 # Authorization
 
-How `dekopon-brokerd` decides whether an action happens and how far it reaches
-(`crates/dekopon-policy`, `crates/dekopon-broker`).
+From the checkout, list who can prompt each agent and which tools they get per route.
+
+```console
+cargo run --locked -p dekopon-gatewayd --example access -- gatewayd.yaml broker.yaml
+```
+
+Read the rows for the gateway's peer UID. Wildcards cover chats left after earlier routes and
+mapped rooms. Conditional grants depend on the chat, thread or request.
 
 ## Cedar decides who; constraint sets decide how far
 
-Cedar answers one question: may this principal take this action on this resource, in this context?
-The owner's constraint sets answer the rest: which hosts and methods, how many requests and bytes,
-the timeout, the credential, the storage scope. Policy can't reach them. A Cedar decision is allow
-or deny and nothing else, so a policy edit can broaden who may act but can't widen a timeout, add a
-host or bind a credential.
-
-A declarative policy language suits "who may do what" and is the wrong place for a byte ceiling.
+Cedar decides whether a principal may act on a resource in this context. A policy edit can
+broaden who may act but can't widen a timeout, add a host or bind a credential.
 Constraint sets are checked at startup against what Cedar never sees: the loaded provider manifests,
 the host's own ceilings and the credential store.
 
