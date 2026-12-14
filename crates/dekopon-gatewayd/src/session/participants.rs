@@ -168,8 +168,11 @@ impl SessionGate {
         mapped: bool,
     ) {
         let mut entries = self.in_flight.lock();
-        if let Some(Holder::Session(running)) = entries.get_mut(key)
-            && Arc::ptr_eq(&running.cancellation.state, &cancellation.state)
+        if let Some(Holder::Session(mailbox)) = entries.get_mut(key)
+            && let Some(running) = mailbox
+                .active
+                .iter_mut()
+                .find(|running| running.owns(cancellation))
             && running.mapping == Mapping::Pending
         {
             running.mapping = if mapped {
@@ -178,14 +181,14 @@ impl SessionGate {
                 Mapping::Unmapped
             };
             let mut remaining = VecDeque::new();
-            while let Some(mut queued) = running.follow_ups.pop_front() {
+            while let Some(mut queued) = mailbox.follow_ups.pop_front() {
                 if queued.kind == FollowUpKind::MappingPending {
                     queued.kind = FollowUpKind::Turn;
                     if mapped
                         && running.participation == TurnParticipation::Ordinary
                         && running.cancellation.running()
                     {
-                        running.queue_request(queued.message);
+                        running.queue_request(queued.arrival, queued.message);
                         queued.receipts.finish(MessageOutcome::Steered);
                         continue;
                     }
@@ -195,11 +198,11 @@ impl SessionGate {
                 }
                 remaining.push_back(queued);
             }
-            running.follow_ups = remaining;
+            mailbox.follow_ups = remaining;
             running
                 .steers
                 .make_contiguous()
-                .sort_by_key(|queued| queued.message().received_at);
+                .sort_by_key(|(_, queued)| queued.message().received_at);
         }
     }
 }
@@ -393,8 +396,11 @@ struct InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut entries = self.gate.in_flight.lock();
-        if let Some(Holder::Session(running)) = entries.get_mut(&self.key)
-            && Arc::ptr_eq(&running.cancellation.state, &self.state)
+        if let Some(Holder::Session(mailbox)) = entries.get_mut(&self.key)
+            && let Some(running) = mailbox
+                .active
+                .iter_mut()
+                .find(|running| Arc::ptr_eq(&running.cancellation.state, &self.state))
         {
             running.authorizing -= self.count;
         }
@@ -410,15 +416,17 @@ async fn authorize(
     let messages = {
         let mut entries = inputs.gate.in_flight.lock();
         match entries.get_mut(&inputs.key) {
-            Some(Holder::Session(running)) => {
+            Some(Holder::Session(mailbox)) => {
+                let Some(running) = mailbox.turn(&inputs.cancellation) else {
+                    return Batch::Sealed(Seal::Stopped);
+                };
                 if running.cancellation.is_cancelled() {
                     return Batch::Sealed(Seal::Stopped);
                 }
                 if mode.seals() && running.steers.is_empty() {
                     return Batch::Sealed(seal_locked(&entries, &inputs.key, &inputs.cancellation));
                 }
-                running.cancellation.rearm_model();
-                let messages = running.steers.drain(..).collect::<Vec<_>>();
+                let messages = running.drain_steers();
                 running.authorizing += messages.len();
                 messages
             }
