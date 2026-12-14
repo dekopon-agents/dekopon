@@ -256,6 +256,8 @@ pub enum CancelSource {
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
 
+    fn text_overflow(&self, _turn: u32, _cumulative: &ModelText) {}
+
     fn work_started(&self) {}
 
     fn child_started(&self, _model: &str) {}

@@ -3,7 +3,10 @@ use std::{fs::File, num::NonZeroU8, sync::Arc};
 mod assets;
 mod object;
 
-use dekopon_agent::memory_tools::Rung;
+use dekopon_agent::{
+    memory_tools::Rung,
+    prompt::{MemoryNotice, ThreadReader},
+};
 use dekopon_model::{
     body::OpaqueSource,
     model::{Backend, ModelKey, ModelMessage},
@@ -16,7 +19,7 @@ use crate::config::memory::JournalProjection;
 use super::{
     journal::{
         JournalError,
-        records::{Field, Head, NamedTool, Span, Unescaped, escaped_text},
+        records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
         tools::envelope,
     },
     record::{RecordId, Slot},
@@ -48,6 +51,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_turns: usize,
     pub max_bytes: usize,
     pub model: &'a ModelKey,
+    pub thread_reader: Option<(&'a str, ThreadReader)>,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
@@ -76,6 +80,62 @@ pub(crate) struct Projected {
     pub rungs: RungCounts,
     pub bytes: u64,
     pub assets: assets::Counts,
+}
+
+impl Projected {
+    pub(crate) fn remembers_root(&self, snapshot: &Snapshot, root: &str) -> bool {
+        let mut shown = snapshot
+            .records
+            .iter()
+            .zip(&self.prior)
+            .filter(|(_, prior)| content_visible(prior.rung))
+            .map(|(head, _)| head);
+        let Some(first) = shown.next() else {
+            return false;
+        };
+        if first.header.room_message.is_some() {
+            return std::iter::once(first).chain(shown).any(|head| {
+                head.header
+                    .room_message
+                    .as_ref()
+                    .is_some_and(|message| message.message_id == root)
+            });
+        }
+        if first.header.id.0 != std::num::NonZeroU64::MIN {
+            return false;
+        }
+        // Outside Slack rooms only the gateway instruction records that the journal began mid-thread.
+        let Some(span) = first.header.spans.first() else {
+            return false;
+        };
+        let original_bytes = match span.field {
+            Field::Instruction { original_bytes } => original_bytes,
+            Field::User { .. } => return true,
+            Field::Steer { .. }
+            | Field::Assistant { .. }
+            | Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => return false,
+        };
+        match instruction_text(&snapshot.file, first, span, MemoryNotice::MAX_BYTES) {
+            Ok(text) => {
+                text.len() as u64 == original_bytes && !MemoryNotice::records_missing_thread(&text)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "gateway_recall_failed",
+                    source = "thread-root",
+                    reason = error.label(),
+                    "gateway.recall.failed"
+                );
+                false
+            }
+        }
+    }
 }
 
 const EARLIER: &str = "[gateway: earlier conversation]";
@@ -275,25 +335,44 @@ fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
 }
 
 fn instruction(
-    file: &Arc<File>,
+    input: &ProjectionInput<'_>,
     head: &Head,
     span: &Span,
-    model: &ModelKey,
 ) -> Result<Option<ModelMessage>, JournalError> {
-    if model.is_for(Backend::Anthropic, model.upstream()) {
-        let text = slice(file, head, span.rel_offset, span.len)?;
-        Ok(Some(ModelMessage::Journal {
-            message: ReplayMessage::User(vec![text]),
-        }))
-    } else if model.is_for(Backend::OpenRouter, model.upstream()) {
-        let offset = head
-            .body_at
-            .checked_add(span.rel_offset)
-            .ok_or(JournalError::Corrupt)?;
-        Ok(Some(ModelMessage::system(whole(file, offset, span.len)?)))
-    } else {
-        Ok(None)
+    let model = input.model;
+    let anthropic = model.is_for(Backend::Anthropic, model.upstream());
+    if !anthropic && !model.is_for(Backend::OpenRouter, model.upstream()) {
+        return Ok(None);
     }
+    let mut text = instruction_text(input.file, head, span, usize::MAX)?;
+    let reader = input.thread_reader.and_then(|(root, reader)| {
+        head.header
+            .room_message
+            .as_ref()
+            .is_none_or(|message| message.native_root == root)
+            .then_some(reader)
+    });
+    MemoryNotice::filter_thread_hint(&mut text, reader);
+    Ok(Some(if anthropic {
+        ModelMessage::Journal {
+            message: ReplayMessage::User(vec![Text::Owned(text)]),
+        }
+    } else {
+        ModelMessage::system(text)
+    }))
+}
+
+fn instruction_text(
+    file: &File,
+    head: &Head,
+    span: &Span,
+    cap: usize,
+) -> Result<String, JournalError> {
+    let offset = head
+        .body_at
+        .checked_add(span.rel_offset)
+        .ok_or(JournalError::Corrupt)?;
+    escaped_text(file, offset, span.len, cap)
 }
 
 fn whole(file: &File, offset: u64, len: u64) -> Result<String, JournalError> {
@@ -313,7 +392,9 @@ fn asset_positions(
         .map(move |asset| (asset.item, at))
 }
 
-fn native(file: &Arc<File>, head: &Head, model: &ModelKey) -> Result<Native, JournalError> {
+fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalError> {
+    let file = input.file;
+    let model = input.model;
     let spans = &head.header.spans;
     let mut out = Vec::new();
     let mut step = Step::default();
@@ -333,7 +414,7 @@ fn native(file: &Arc<File>, head: &Head, model: &ModelKey) -> Result<Native, Jou
         match &first.field {
             Field::Instruction { .. } => {
                 step.flush(&mut out, model);
-                if let Some(message) = instruction(file, head, first, model)? {
+                if let Some(message) = instruction(input, head, first)? {
                     bytes = bytes.saturating_add(first.len);
                     out.push(message);
                 }
@@ -478,7 +559,7 @@ fn projected_cost(head: &Head, rung: Option<Rung>, native: &Native, rows: &[asse
     cost(head, rung, native.bytes) + text
 }
 
-fn asset_visible(rung: Option<Rung>) -> bool {
+fn content_visible(rung: Option<Rung>) -> bool {
     match rung {
         Some(Rung::Native | Rung::Summary(_)) => true,
         Some(Rung::Metadata) | None => false,
@@ -526,12 +607,12 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         .collect();
     for (index, row) in rows.iter_mut().enumerate() {
         for asset in row {
-            asset.prepare(&records[index], input.assets, asset_visible(rungs[index]));
+            asset.prepare(&records[index], input.assets, content_visible(rungs[index]));
         }
     }
     let mut natives: Vec<_> = records
         .iter()
-        .map(|head| native(input.file, head, input.model))
+        .map(|head| native(input, head))
         .collect::<Result<_, _>>()?;
     let total = |rungs: &[Option<Rung>], rows: &[Vec<assets::Row>]| -> u64 {
         records
@@ -557,7 +638,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         for (i, assets) in rows.iter_mut().enumerate() {
             for asset in assets {
                 asset.reset();
-                asset.prepare(&records[i], input.assets, asset_visible(rungs[i]));
+                asset.prepare(&records[i], input.assets, content_visible(rungs[i]));
             }
         }
         for rung in rungs
@@ -603,7 +684,7 @@ fn visible_assets<'a>(
 ) -> impl Iterator<Item = &'a mut assets::Row> {
     rows.iter_mut()
         .zip(rungs)
-        .filter(|(_, rung)| asset_visible(**rung))
+        .filter(|(_, rung)| content_visible(**rung))
         .flat_map(|(rows, _)| rows)
 }
 
@@ -664,7 +745,7 @@ fn assemble(
         bytes += projected_cost(head, *rung, &native, &rows[i]);
         asset_counts.lines += head.asset_lines.len() as u64;
         for asset in &rows[i] {
-            asset.count(&mut asset_counts, asset_visible(*rung));
+            asset.count(&mut asset_counts, content_visible(*rung));
         }
         match rung {
             None => omitted.push(head.header.id),
@@ -698,7 +779,7 @@ fn assemble(
                     text.push('\n');
                     text.push_str(&summary_text(head, *part));
                 }
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &rows[i] {
                         if let Some(line) = asset.line() {
                             text.push('\n');
@@ -708,7 +789,7 @@ fn assemble(
                 }
                 text.push_str(&tool_lines(head));
                 earlier.push(Text::Owned(format!("\n{text}")));
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &mut rows[i] {
                         if asset.shown == Rung::Native
                             && let Some(message) = asset.message()

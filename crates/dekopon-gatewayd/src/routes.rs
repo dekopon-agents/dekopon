@@ -34,6 +34,7 @@ pub(crate) struct BoundRoute {
     pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
     pub model: Arc<ModelConfig>,
+    pub thread_models: Arc<BTreeMap<String, Arc<ModelConfig>>>,
     pub failover: Option<Arc<crate::session::Failover>>,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
@@ -61,7 +62,11 @@ impl BoundRoute {
     }
 
     fn binds(&self, model: &str) -> bool {
-        self.models().iter().any(|bound| bound.name() == model)
+        self.bound_models().any(|bound| bound.name() == model)
+    }
+
+    fn bound_models(&self) -> impl Iterator<Item = &Arc<ModelConfig>> {
+        self.models().iter().chain(self.thread_models.values())
     }
 
     pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
@@ -134,12 +139,11 @@ impl RoutingTable {
     }
 
     pub fn bind(config: &ResolvedConfig, catalog: &LocalCatalog) -> Result<Self, RouteError> {
-        let models = config
+        let by_name: BTreeMap<_, _> = config
             .models
             .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect::<Vec<_>>();
+            .map(|model| (model.name().to_owned(), Arc::new(model.clone())))
+            .collect();
         let mut routes = Vec::with_capacity(config.routes.len());
         let mut problems = Vec::new();
         for (route_index, route) in config.routes.iter().enumerate() {
@@ -155,18 +159,19 @@ impl RoutingTable {
                 continue;
             }
             let selected = match &route.model {
-                Some(name) => models
-                    .iter()
-                    .find(|model| model.name() == name)
+                Some(name) => by_name
+                    .get(name)
                     .ok_or(RouteProblem::UnknownModel { route: route_index }),
                 None => match agent.spec.model_class.as_deref() {
                     None => Err(RouteProblem::NoModelClass {
                         route: route_index,
                         agent: route.agent.to_string(),
                     }),
-                    Some(class) => models
+                    Some(class) => config
+                        .models
                         .iter()
                         .find(|model| model.classes().iter().any(|offered| offered == class))
+                        .and_then(|model| by_name.get(model.name()))
                         .ok_or_else(|| RouteProblem::NoModelForClass {
                             route: route_index,
                             agent: route.agent.to_string(),
@@ -186,7 +191,7 @@ impl RoutingTable {
                 Some(failover) => match failover
                     .steps
                     .iter()
-                    .map(|step| models.iter().find(|model| model.name() == step).cloned())
+                    .map(|step| by_name.get(step).cloned())
                     .collect::<Option<Vec<_>>>()
                 {
                     Some(steps) => Some(Arc::new(crate::session::Failover::new(
@@ -220,7 +225,21 @@ impl RoutingTable {
                     }
                 }
             }
+            let thread_models = route
+                .thread_models
+                .iter()
+                .map(|name| {
+                    by_name
+                        .get(name)
+                        .map(|model| (name.clone(), Arc::clone(model)))
+                })
+                .collect::<Option<BTreeMap<_, _>>>();
+            let Some(thread_models) = thread_models else {
+                problems.push(RouteProblem::UnknownModel { route: route_index });
+                continue;
+            };
             routes.push(BoundRoute {
+                thread_models: Arc::new(thread_models),
                 route_index,
                 transport: route.transport.clone(),
                 conversation: route.conversation.clone(),
@@ -257,10 +276,7 @@ impl RoutingTable {
         }
         let mut table = Self {
             routes,
-            models: models
-                .into_iter()
-                .map(|model| (model.name().to_owned(), model))
-                .collect(),
+            models: by_name,
             guests: crate::proxy::Grants::new(),
         };
         match crate::proxy::grants(config.proxy.as_ref(), &table) {
@@ -278,7 +294,7 @@ impl RoutingTable {
         let mut seen = BTreeSet::new();
         self.routes
             .iter()
-            .flat_map(BoundRoute::models)
+            .flat_map(BoundRoute::bound_models)
             .filter(|model| seen.insert(model.name().to_owned()))
             .map(AsRef::as_ref)
             .collect()

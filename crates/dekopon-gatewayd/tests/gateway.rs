@@ -143,6 +143,7 @@ fn gateway_config_with(
             {
                 "name": "dev",
                 "kind": "local",
+                "allowedSubjects": [MAPPED_SUBJECT, OTHER_MAPPED_SUBJECT, UNMAPPED_SUBJECT],
                 "socketPath": directory.join("dev.sock"),
                 "indicators": {
                     "mode": "native",

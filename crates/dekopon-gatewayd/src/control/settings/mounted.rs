@@ -215,8 +215,40 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
         );
     }
     assert_footer_settings(&broker).await;
+    assert_thread_models(&broker).await;
     server.abort();
     let _stopped = server.await;
+}
+
+async fn assert_thread_models(broker: &Broker) {
+    for (index, (patch, expected)) in [
+        (None, "local-qwen"),
+        (
+            Some(r#"{"preview":true,"set":{"threadModel":"second-model"}}"#),
+            "second-model",
+        ),
+        (None, "local-qwen"),
+        (
+            Some(r#"{"set":{"threadModel":"second-model"}}"#),
+            "second-model",
+        ),
+        (None, "second-model"),
+        (Some(r#"{"reset":["threadModel"]}"#), "local-qwen"),
+        (None, "local-qwen"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (result, bytes) = invoke(broker, patch, index + 200).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            view["defaults"]["allowedThreadModels"],
+            json!(["second-model"])
+        );
+        assert_eq!(view["defaults"]["threadModel"], "local-qwen");
+        assert_eq!(view["effective"]["threadModel"], expected);
+    }
 }
 
 async fn assert_footer_settings(broker: &Broker) {
@@ -272,6 +304,7 @@ async fn invoke(
     ordinal: usize,
 ) -> (InvocationResult, Vec<u8>) {
     let mut scope = scope("reviewer", "first");
+    scope.conversation.thread = Some("1700000000.000001".to_owned());
     scope.conversation.container = Some("t0123abc".to_owned());
     let principal: PrincipalId = "gateway".parse().unwrap();
     let peer = AuthenticatedContext::new(principal.clone(), Actor::Service { principal }).unwrap();

@@ -327,6 +327,13 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn private_thread_models<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<AgentId, Vec<String>>, D::Error> {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    serde_yaml::from_value(value).map_err(serde::de::Error::custom)
+}
+
 fn keep_alive_from(config: &KeepAliveConfig) -> KeepAlive {
     KeepAlive {
         at: config
@@ -359,6 +366,8 @@ pub struct GatewaydConfig {
     pub system_instructions: Option<String>,
     #[serde(default)]
     pub private_prompt_overrides: bool,
+    #[serde(default, deserialize_with = "private_thread_models")]
+    pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
     #[serde(default)]
     pub broker: BrokerConfig,
     pub transports: Vec<TransportConfig>,
@@ -493,6 +502,8 @@ pub enum TransportConfig {
     Local {
         name: String,
         socket_path: PathBuf,
+        #[serde(default, deserialize_with = "null_as_default")]
+        allowed_subjects: BTreeSet<Subject>,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
@@ -613,6 +624,7 @@ impl TransportConfig {
             Self::Local {
                 name: _,
                 socket_path: _,
+                allowed_subjects: _,
                 liveness: _,
             } => Vec::new(),
         }
@@ -1208,6 +1220,7 @@ pub struct ResolvedRoute {
     pub agent: AgentId,
     pub model: Option<String>,
     pub failover: Option<RouteFailover>,
+    pub(crate) thread_models: Vec<String>,
     pub limits: RouteLimits,
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) steering: Steering,
@@ -1902,6 +1915,7 @@ impl GatewaySources {
             ("routes", "routes"),
             ("systemInstructions", "routes"),
             ("privatePromptOverrides", "routes"),
+            ("privateThreadModels", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
             ("broker", "broker"),
@@ -2074,7 +2088,7 @@ fn journal_projection_changes_reload_without_restarting_session_infrastructure()
 
 #[cfg(test)]
 #[test]
-fn the_private_prompt_switch_reloads_without_a_restart() {
+fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let snapshot = |yaml: &str| GatewaySources {
         config: SourceSnapshot(BTreeMap::from([(
             PathBuf::from("gateway.yaml"),
@@ -2086,7 +2100,13 @@ fn the_private_prompt_switch_reloads_without_a_restart() {
     let omitted = snapshot("systemInstructions: Shared.");
     let enabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: true");
     let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
-    for (before, after) in [(&omitted, &enabled), (&enabled, &disabled)] {
+    let choices =
+        snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
+    for (before, after) in [
+        (&omitted, &enabled),
+        (&enabled, &disabled),
+        (&choices, &omitted),
+    ] {
         let changes = before.changes(after).unwrap();
         assert_eq!(changes.swap, ["routes"]);
         assert!(changes.restart_required.is_empty());
@@ -2914,6 +2934,28 @@ fn resolve_with_service(
         .map(|route| route.agent.clone())
         .collect();
     let memory_settings = resolve_settings(&config.sessions.memory, &agent_ids);
+    for (agent, names) in &config.private_thread_models {
+        if !agent_ids.contains(agent) {
+            problems.push(ConfigProblem::UnknownThreadModelAgent {
+                agent: agent.clone(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for model in names {
+            if !seen.insert(model) {
+                problems.push(ConfigProblem::DuplicateThreadModel {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                });
+            }
+            if !model_names.contains(model) {
+                problems.push(ConfigProblem::UnknownThreadModel {
+                    agent: agent.clone(),
+                    model: model.clone(),
+                });
+            }
+        }
+    }
     if let Err(problem) = &memory_settings {
         problems.push(ConfigProblem::MemoryPolicy {
             route: None,
@@ -3220,7 +3262,15 @@ fn resolve_with_service(
                 })
             }
         };
+        let thread_models = config.private_thread_models.get(&route.agent)
+            .filter(|_| conversation.kind.contains(ConversationKind::DirectMessage)
+                && transports.iter().any(|transport| matches!(transport,
+                    TransportConfig::SlackSocketMode { name, experience: SlackExperience::Agent, .. }
+                    if name == &route.transport)))
+            .cloned()
+            .unwrap_or_default();
         routes.push(ResolvedRoute {
+            thread_models,
             wake_on_thumbs_up: route.wake_on_thumbs_up,
             transport: route.transport,
             github_events: route.github_events,
@@ -3950,6 +4000,12 @@ pub enum ConfigProblem {
     UnknownRouteTransport { route: usize },
     #[error("routes[{route}] names an unknown model")]
     UnknownRouteModel { route: usize },
+    #[error("privateThreadModels names unrouted agent {agent}")]
+    UnknownThreadModelAgent { agent: AgentId },
+    #[error("privateThreadModels.{agent} repeats model {model:?}")]
+    DuplicateThreadModel { agent: AgentId, model: String },
+    #[error("privateThreadModels.{agent} names unknown model {model:?}")]
+    UnknownThreadModel { agent: AgentId, model: String },
     #[error("routes[{route}] sets both model and failover; failover's first step is the model")]
     FailoverWithModel { route: usize },
     #[error("routes[{route}].failover must name at least one step")]
@@ -5852,6 +5908,35 @@ routes:
             Err(ConfigError::Invalid { problems, .. }) => problems,
             other => panic!("semantic refusals expected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn private_thread_models_refuse_duplicate_agent_keys() {
+        let document = format!(
+            "{PREAMBLE}{}privateThreadModels: {{reviewer: [m], reviewer: [sol]}}",
+            failover_document(&["model: m"])
+        );
+        assert!(matches!(
+            super::decode(document.as_bytes()),
+            Err(ConfigError::Decode { .. })
+        ));
+    }
+
+    #[test]
+    fn private_thread_models_report_all_invalid_agents_and_choices() {
+        use super::ConfigProblem;
+        let mut document = failover_document(&["model: m"]);
+        document.push_str(
+            "privateThreadModels: {reviewer: [sol, sol, unknown, direct], writer: [m]}\n",
+        );
+        let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
+            panic!("expected invalid thread models");
+        };
+        assert!(matches!(problems.as_slice(), [
+            ConfigProblem::DuplicateThreadModel {model: duplicate, ..},
+            ConfigProblem::UnknownThreadModel {model: missing, ..},
+            ConfigProblem::UnknownThreadModelAgent {agent},
+        ] if duplicate == "sol" && missing == "unknown" && agent.as_str() == "writer"));
     }
 
     #[test]

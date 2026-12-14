@@ -2209,7 +2209,7 @@ async fn authorize_github_fixture(
     drop(leg);
     assert_eq!(
         broker.request().await,
-        RequestEnvelope::capabilities(Some(claim))
+        RequestEnvelope::capabilities(Some(claim), None)
     );
     drop(admission);
 }
@@ -3524,6 +3524,40 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
+async fn only_agent_slack_dm_routes_bind_private_thread_models() {
+    let root = temporary();
+    let mut config = document(root.path());
+    let mut alternate = config["models"][0].clone();
+    alternate["name"] = json!("alternate");
+    config["models"].as_array_mut().unwrap().push(alternate);
+    config["privateThreadModels"] = json!({"reviewer":["alternate"]});
+    let table = |experience, kind| {
+        let mut config = config.clone();
+        let root = root.path();
+        async move {
+            config["transports"][0] = json!({
+                "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
+                "botTokenEnv":"BOT", "experience":experience
+            });
+            config["routes"][0]["conversation"]["kind"] = json!([kind]);
+            RoutingTable::bind(
+                &resolved(root, &config).await,
+                &catalog(true, Some("reasoning")),
+            )
+            .unwrap()
+        }
+    };
+    let classic = table("classic", "directMessage").await;
+    let shared = table("agent", "channel").await;
+    let private = table("agent", "directMessage").await;
+    assert_eq!(private.routes()[0].model.name(), "local-qwen");
+    assert_eq!(private.bound_models().len(), 2);
+    assert!(private.new_binding("alternate", &classic));
+    assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
+    assert!(shared.serving("alternate").is_empty());
+}
+
+#[tokio::test]
 async fn every_bound_route_gets_its_own_prompt_cache_lane() {
     let directory = temporary();
     let mut document = document(directory.path());
@@ -4773,6 +4807,7 @@ fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         model_class: Some("reasoning".to_owned()),
         instructions: Some("Answer briefly.".to_owned()),
         private_prompt_overrides: false,
+        thread_models: Arc::default(),
         skills: Arc::from(Vec::new()),
         model: Arc::new(model),
         failover: None,
@@ -5457,6 +5492,7 @@ async fn an_authorized_message_reaches_its_agent_and_answers_in_chat() {
     let request = observed.recv().await.expect("stub broker saw one request");
     let BrokerRequest::Capabilities {
         attestation: Some(claim),
+        ..
     } = request.request
     else {
         panic!("a session must open a chat-scoped attested leg: {request:?}");
@@ -5825,7 +5861,8 @@ async fn an_owned_unaddressed_thread_message_may_end_without_any_slack_post() {
             .expect("authorization request")
             .request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     assert!(
@@ -5935,7 +5972,8 @@ async fn a_final_turn_decline_after_capability_work_warns_against_blind_retry() 
             .expect("authorization request")
             .request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     let run = observed.recv().await.expect("the command run").request;
@@ -5981,7 +6019,8 @@ async fn one_hidden_record_request_follows_transport_acceptance_and_is_never_ret
     assert!(matches!(
         observed.recv().await.expect("surface request").request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     let record = observed.recv().await.expect("one record request");
@@ -6104,7 +6143,8 @@ async fn denied_failed_and_storage_record_results_are_terminal_without_retry() {
         assert!(matches!(
             observed.recv().await.expect("surface request").request,
             BrokerRequest::Capabilities {
-                attestation: Some(Attestation { scope: Some(_), .. })
+                attestation: Some(Attestation { scope: Some(_), .. }),
+                ..
             }
         ));
         assert!(matches!(
@@ -6147,7 +6187,8 @@ async fn model_failure_and_partial_delivery_never_record_the_gateways_failure_te
     assert!(matches!(
         observed.recv().await.expect("surface request").request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     assert!(
@@ -6180,7 +6221,8 @@ async fn model_failure_and_partial_delivery_never_record_the_gateways_failure_te
     assert!(matches!(
         observed.recv().await.expect("surface request").request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     assert!(
@@ -6804,7 +6846,8 @@ async fn a_native_stop_wins_the_race_and_suppresses_answer_history_and_durable_r
     assert!(matches!(
         observed.recv().await.expect("surface request").request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     let record = observed.recv().await.expect("one durable record").request;
@@ -6892,7 +6935,8 @@ async fn aborting_the_async_session_cancels_later_blocking_tool_work() {
     assert!(matches!(
         first.request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
 
@@ -7298,7 +7342,8 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
     assert!(matches!(
         request.request,
         BrokerRequest::Capabilities {
-            attestation: Some(Attestation { scope: Some(_), .. })
+            attestation: Some(Attestation { scope: Some(_), .. }),
+            ..
         }
     ));
     let request = observed
@@ -8441,7 +8486,8 @@ fn capability_listings(observed: &mut mpsc::UnboundedReceiver<RequestEnvelope>) 
             matches!(
                 request.request,
                 BrokerRequest::Capabilities {
-                    attestation: Some(Attestation { scope: Some(_), .. })
+                    attestation: Some(Attestation { scope: Some(_), .. }),
+                    ..
                 }
             ),
             "every session opens a chat-scoped attested leg: {request:?}"
@@ -10827,6 +10873,7 @@ async fn a_local_channel_line_reaches_its_route_without_a_mention() {
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
         socket_path.clone(),
+        [subject()].into(),
         LivenessSettings::default(),
     );
     transport
@@ -11760,6 +11807,10 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
     let mut route = route(model_config());
     route.instructions = Some(AUTHORED.to_owned());
     route.private_prompt_overrides = true;
+    route.thread_models = Arc::new(BTreeMap::from([(
+        route.model.name().to_owned(),
+        Arc::clone(&route.model),
+    )]));
     let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
         [|_| {}, as_wake, as_job, as_local];
 
@@ -11856,6 +11907,13 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
             "runtime guidance missing from {content}"
         );
     }
+    let pins: i64 = store
+        .hold_for_test()
+        .query_row("SELECT count(*) FROM private_thread_models", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pins, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -13797,6 +13855,7 @@ async fn each_chat_driver_declares_its_attachments_per_reply() {
             crate::transport::local::LocalTransport::new(
                 "dev".to_owned(),
                 temporary().path().join("dev.sock"),
+                [subject()].into(),
                 LivenessSettings::default(),
             )
             .driver(),
@@ -14970,7 +15029,7 @@ async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message()
                 reply_to: Some(DISCORD_MESSAGE.to_owned()),
             },
             OutboundReply::with_images(
-                "x".repeat(3_000),
+                "x".repeat(5_000),
                 vec![generated_image(), generated_video()],
             ),
         )
@@ -16112,6 +16171,7 @@ async fn the_local_transport_takes_its_conversation_from_the_caller() {
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
         socket_path.clone(),
+        [subject()].into(),
         LivenessSettings::default(),
     );
     transport
@@ -16180,7 +16240,7 @@ async fn the_local_transport_takes_its_conversation_from_the_caller() {
     assert_eq!(text_response["reply"], "accepted locally");
     assert!(
         text_response.get("images").is_none(),
-        "text-only local replies keep their exact legacy shape"
+        "text-only local replies omit the images field"
     );
     reply
         .await
@@ -16960,6 +17020,7 @@ async fn a_local_request_opens_its_trace_on_the_line_it_arrived_on() {
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
         socket_path.clone(),
+        [subject()].into(),
         LivenessSettings::default(),
     );
     transport
@@ -17037,6 +17098,7 @@ async fn an_opted_in_script_note_uses_the_local_progress_frame() {
     let mut transport = crate::transport::local::LocalTransport::new(
         "dev".to_owned(),
         socket_path.clone(),
+        [subject()].into(),
         settings,
     );
     transport.connect().await.unwrap();
@@ -20212,7 +20274,7 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     ));
     let requested = broker.request().await;
     assert!(
-        matches!(requested.request, BrokerRequest::Capabilities { attestation: Some(ref actual) } if actual == &claim)
+        matches!(requested.request, BrokerRequest::Capabilities { attestation: Some(ref actual), .. } if actual == &claim)
     );
     let invoked = broker.request().await;
     let BrokerRequest::Invoke {
@@ -20349,6 +20411,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let previous = broker.request().await;
     let BrokerRequest::Capabilities {
         attestation: Some(owner_claim),
+        ..
     } = previous.request
     else {
         panic!("owner turn must open its own leg: {previous:?}");
@@ -20361,6 +20424,7 @@ async fn a_followed_non_owner_invokes_only_its_fresh_named_capability() {
     let capabilities = broker.request().await;
     let BrokerRequest::Capabilities {
         attestation: Some(claim),
+        ..
     } = capabilities.request
     else {
         panic!("first request must open the speaker's leg: {capabilities:?}");
@@ -20481,7 +20545,7 @@ async fn a_follow_refused_or_empty_fresh_leg_never_spends_a_model_call_or_posts(
         assert!(driver.replies().is_empty(), "{label}");
         let request = broker.request().await;
         assert!(
-            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(ref claim) }
+            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(ref claim), .. }
                 if claim.subjects == inbound.subject
                     && claim.scope.as_ref().is_some_and(|scope| scope.trigger == dekopon_broker_protocol::Trigger::Message)),
             "{label}"
@@ -21064,6 +21128,7 @@ async fn naming_broker(
             };
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } = request.request
             else {
                 continue;
@@ -22401,14 +22466,14 @@ async fn queued_new_speaker_reconnects_for_its_own_grant_after_route_publication
     assert!(matches!(
         observed.try_recv(),
         Ok(RequestEnvelope {
-            request: BrokerRequest::Capabilities { attestation: Some(attestation) },
+            request: BrokerRequest::Capabilities { attestation: Some(attestation), .. },
             ..
         }) if attestation.agent.as_str() == "reviewer"
     ));
     assert!(matches!(
         observed.try_recv(),
         Ok(RequestEnvelope {
-            request: BrokerRequest::Capabilities { attestation: Some(attestation) },
+            request: BrokerRequest::Capabilities { attestation: Some(attestation), .. },
             ..
         }) if attestation.agent.as_str() == "different-agent"
     ));
@@ -25963,7 +26028,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         assert_eq!(models.requests(), 1);
         let request = observed.recv().await.unwrap();
         assert!(
-            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }) } if subjects == second.subject)
+            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == second.subject)
         );
     }
 }

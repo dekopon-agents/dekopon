@@ -39,7 +39,7 @@ mod history;
 mod notice;
 mod question;
 use crate::memory::{Outcome as RecordedOutcome, RecordBuilder};
-pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource};
+pub use notice::{MemoryFact, MemoryNotice, OmissionReason, ReplaySource, ThreadReader};
 pub use question::Question;
 
 pub use crate::memory::{CapturedTurn, Item};
@@ -48,6 +48,7 @@ pub use crate::{
 };
 pub use history::{
     ConversationTurn, DEFAULT_MAX_BYTES, DEFAULT_MAX_TURNS, History, HistoryLimits, RawAnswer,
+    ThreadRoot,
 };
 
 pub const SCRIPT_TOOL_NAME: &str = "bash";
@@ -435,7 +436,7 @@ pub enum DeclineOffer {
 pub struct SessionInputs<'a> {
     prompt: &'a str,
     live_note: Option<&'a str>,
-    recorded: Option<&'a str>,
+    recorded: Option<(&'a str, Option<&'a MemoryNotice>)>,
     system: Option<&'a str>,
     limits: PromptLimits,
     options: Option<&'a CompletionOptions>,
@@ -538,8 +539,12 @@ impl<'a> SessionInputs<'a> {
     }
 
     #[must_use]
-    pub const fn with_recorded_prompt(mut self, recorded: &'a str) -> Self {
-        self.recorded = Some(recorded);
+    pub const fn with_recorded_prompt(
+        mut self,
+        recorded: &'a str,
+        notice: Option<&'a MemoryNotice>,
+    ) -> Self {
+        self.recorded = Some((recorded, notice));
         self
     }
 
@@ -802,7 +807,12 @@ where
     });
 
     let mut record = match recorded {
-        Some(recorded) => RecordBuilder::new(None, recorded, model.model_key(), capture_cap),
+        Some((recorded, notice)) => RecordBuilder::new(
+            notice.map(MemoryNotice::text),
+            recorded,
+            model.model_key(),
+            capture_cap,
+        ),
         None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
     };
     let result = run_session(
@@ -1624,7 +1634,6 @@ struct TurnStream<'a> {
     chars: usize,
     deltas: u64,
     first_delta: Option<Duration>,
-    bound_passed: bool,
 }
 
 impl<'a> TurnStream<'a> {
@@ -1643,7 +1652,6 @@ impl<'a> TurnStream<'a> {
             chars: 0,
             deltas: 0,
             first_delta: None,
-            bound_passed: false,
         }
     }
 
@@ -1672,11 +1680,10 @@ impl<'a> TurnStream<'a> {
         }
         self.chars = self.chars.saturating_add(delta.as_str().chars().count());
         self.text.push(&delta);
-        if self.bound_passed {
-            return;
-        }
         if self.text.len() > STREAMED_TEXT_BOUND_BYTES {
-            self.bound_passed = true;
+            if let Some(progress) = self.progress {
+                progress.text_overflow(self.turn, &self.text);
+            }
             return;
         }
         emit(
@@ -2721,8 +2728,13 @@ mod tests {
     #[test]
     fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory() {
         let model = ScriptedModel::new([answer("one")]);
-        let notice =
-            super::MemoryNotice::new(&[super::MemoryFact::GrantBoundary], None).expect("notice");
+        let notice = super::MemoryNotice::new(
+            &[super::MemoryFact::ThreadWithoutMemory(Some(
+                super::ThreadReader::Slack,
+            ))],
+            None,
+        )
+        .expect("notice");
         let (result, captured) = run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
@@ -2738,6 +2750,7 @@ mod tests {
         let request = model.first_request();
         assert_eq!(request[1].role(), "system");
         assert_eq!(request[1].content(), Some(expected.as_str()));
+        assert!(expected.contains("chat slack get last 20"));
         assert_eq!(
             captured.expect("the turn was captured").original[0],
             Item::Instruction(Kept::new(&expected, usize::MAX))
@@ -2772,9 +2785,14 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Mutex<Vec<ProgressEvent>>,
+        overflow: Mutex<Vec<(u32, usize)>>,
     }
 
     impl ProgressSink for RecordingSink {
+        fn text_overflow(&self, turn: u32, cumulative: &dekopon_model::ModelText) {
+            self.overflow.lock().push((turn, cumulative.len()));
+        }
+
         fn emit(&self, event: ProgressEvent) {
             self.events.lock().push(event);
         }
@@ -3115,7 +3133,7 @@ mod tests {
             &model,
             &RecordingRuntime::new(0),
             SessionInputs::new("msg1\n\n[note 1]", limits(1, 4))
-                .with_recorded_prompt("msg1")
+                .with_recorded_prompt("msg1", None)
                 .with_steering(&steer),
             &[],
         );
@@ -3511,11 +3529,11 @@ mod tests {
     }
 
     #[test]
-    fn fragments_stop_at_the_outbound_bound_and_the_turn_still_answers() {
+    fn fragments_stop_at_the_bound_but_the_live_tail_can_follow_the_turn() {
         let half = STREAMED_TEXT_BOUND_BYTES / 2;
         let fragment = "x".repeat(half);
         let model = TranscriptModel::new(
-            &text_transcript(&[&fragment, &fragment, &fragment]),
+            &text_transcript(&[&fragment, &fragment, &fragment, "end"]),
             answer("delivered whole"),
         );
         let runtime = RecordingRuntime::new(0);
@@ -3535,6 +3553,7 @@ mod tests {
             vec![half, half * 2],
             "the fragment that would carry the text past the bound is not forwarded"
         );
+        assert_eq!(*sink.overflow.lock(), [(1, half * 3), (1, half * 3 + 3)]);
         assert_eq!(
             outcome.answer, "delivered whole",
             "the answer is the turn's, not what the surface was shown"

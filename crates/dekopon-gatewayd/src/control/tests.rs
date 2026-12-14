@@ -48,6 +48,10 @@ pub(super) async fn routes_with_authored_prompt(
     if private_prompt_overrides {
         document["privatePromptOverrides"] = json!(true);
     }
+    document["transports"][0] = json!({
+        "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
+    });
+    document["privateThreadModels"] = json!({"reviewer":["second-model"]});
     let mut model = document["models"][0].clone();
     model["name"] = json!("second-model");
     document["models"].as_array_mut().unwrap().push(model);

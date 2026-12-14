@@ -1,3 +1,5 @@
+use std::{collections::BTreeMap, sync::Arc};
+
 use schemars::JsonSchema;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -6,24 +8,45 @@ use serde::{
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::progress::{FooterFields, ProgressDetail};
+use crate::{
+    config::ModelConfig,
+    progress::{FooterFields, ProgressDetail},
+};
 
+pub(crate) struct PrivateThread {
+    pub(crate) stem: String,
+    pub(crate) turn: ThreadTurn,
+    pub(crate) choices: Arc<BTreeMap<String, Arc<ModelConfig>>>,
+}
+
+pub(crate) enum ThreadTurn {
+    Opening(Arc<ModelConfig>),
+    Reply,
+    Background,
+}
+
+const THREAD_MODEL: &str = "threadModel";
 const FOOTER: &str = "footer";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
 
-#[derive(Clone, Copy, Debug, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Defaults {
     pub(crate) progress_detail: ProgressDetail,
     pub(crate) has_authored_prompt: bool,
     pub(crate) private_prompt_overrides: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) thread_model: Option<String>,
+    pub(crate) allowed_thread_models: Vec<String>,
 }
 
 #[derive(Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Effective {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_model: Option<String>,
     footer: FooterFields,
     footer_preview: String,
     progress_detail: ProgressDetail,
@@ -55,6 +78,13 @@ pub(crate) struct Patch {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(description = "Personal settings for this agent in Slack direct messages.")]
 struct Values {
+    #[serde(default, deserialize_with = "present_string_enum")]
+    #[schemars(
+        with = "String",
+        skip_serializing_if = "Option::is_none",
+        description = "Choose from defaults.allowedThreadModels for new private Slack threads with this agent. An empty list disables switching. Reset threadModel to use the route default. Existing threads keep their model while allowed."
+    )]
+    thread_model: Option<String>,
     #[serde(default, deserialize_with = "present_footer")]
     #[schemars(
         with = "FooterFields",
@@ -130,6 +160,7 @@ where
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq)]
 #[schemars(rename_all = "camelCase")]
 enum Property {
+    ThreadModel,
     Footer,
     ProgressDetail,
     PromptInstructions,
@@ -139,12 +170,13 @@ impl<'de> Deserialize<'de> for Property {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
+            THREAD_MODEL => Ok(Self::ThreadModel),
             FOOTER => Ok(Self::Footer),
             PROGRESS_DETAIL => Ok(Self::ProgressDetail),
             PROMPT_INSTRUCTIONS => Ok(Self::PromptInstructions),
             _ => Err(D::Error::unknown_variant(
                 &value,
-                &[FOOTER, PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
+                &[THREAD_MODEL, FOOTER, PROGRESS_DETAIL, PROMPT_INSTRUCTIONS],
             )),
         }
     }
@@ -159,6 +191,14 @@ pub(crate) enum PatchError {
 }
 
 impl Patch {
+    pub(crate) fn thread_model_allowed(&self, choices: &[String]) -> bool {
+        self.set
+            .thread_model
+            .as_ref()
+            .is_none_or(|model| choices.contains(model))
+            && (!self.reset.contains(&Property::ThreadModel) || !choices.is_empty())
+    }
+
     pub(crate) fn touches_prompt(&self) -> bool {
         self.set.prompt_instructions.is_some() || self.reset.contains(&Property::PromptInstructions)
     }
@@ -166,6 +206,9 @@ impl Patch {
     pub(crate) fn validate(self) -> Result<ValidatedPatch, PatchError> {
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
+        if let Some(value) = self.set.thread_model {
+            set.insert(THREAD_MODEL.to_owned(), Value::String(value));
+        }
         if let Some(value) = self.set.footer {
             set.insert(FOOTER.to_owned(), serde_json::to_value(value)?);
         }
@@ -190,6 +233,7 @@ impl Patch {
 impl Property {
     const fn key(self) -> &'static str {
         match self {
+            Self::ThreadModel => THREAD_MODEL,
             Self::Footer => FOOTER,
             Self::ProgressDetail => PROGRESS_DETAIL,
             Self::PromptInstructions => PROMPT_INSTRUCTIONS,
@@ -249,6 +293,10 @@ impl Overrides {
         }
     }
 
+    pub(crate) fn thread_model(&self) -> Option<&str> {
+        self.0.get(THREAD_MODEL)?.as_str()
+    }
+
     pub(crate) fn progress_detail(&self) -> Option<ProgressDetail> {
         deserialize_string_enum(self.0.get(PROGRESS_DETAIL)?).ok()
     }
@@ -278,7 +326,17 @@ impl Overrides {
         let footer = self.footer();
         let valid_footer = footer.is_some();
         let footer = footer.unwrap_or_default();
+        let selected = self.thread_model().filter(|name| {
+            defaults
+                .allowed_thread_models
+                .iter()
+                .any(|choice| choice == name)
+        });
+        let active_model = selected.is_some();
         let effective = Effective {
+            thread_model: selected
+                .map(str::to_owned)
+                .or_else(|| defaults.thread_model.clone()),
             footer_preview: footer.preview(),
             footer,
             progress_detail: progress.unwrap_or(defaults.progress_detail),
@@ -294,6 +352,9 @@ impl Overrides {
             .into_iter()
             .map(|(name, value)| {
                 let status = match name.as_str() {
+                    THREAD_MODEL if active_model => OverrideStatus::Active,
+                    THREAD_MODEL if value.is_string() => OverrideStatus::Dormant,
+                    THREAD_MODEL => OverrideStatus::InvalidValue,
                     FOOTER if valid_footer => OverrideStatus::Active,
                     FOOTER => OverrideStatus::InvalidValue,
                     PROGRESS_DETAIL if progress.is_some() => OverrideStatus::Active,
@@ -349,6 +410,8 @@ mod tests {
     #[test]
     fn typed_patch_refuses_bad_inputs_and_reset_inherits_the_authored_default() {
         for bad in [
+            json!({"set": {"threadModel": null}}),
+            json!({"set": {"threadModel": 1}}),
             json!({"set": ["off"]}),
             json!({"set": {"footer": null}}),
             json!({"set": {"footer": []}}),
@@ -376,6 +439,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: false,
             private_prompt_overrides: false,
+            ..Defaults::default()
         };
         let mut overrides = Overrides::default();
         let set: Patch =
@@ -405,6 +469,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: true,
             private_prompt_overrides: true,
+            ..Defaults::default()
         };
         let view = json!(Overrides::default().view(authored));
         let schema = &view["schema"]["properties"]["promptInstructions"];
@@ -454,6 +519,7 @@ mod tests {
             progress_detail: ProgressDetail::Plain,
             has_authored_prompt: true,
             private_prompt_overrides: true,
+            ..Defaults::default()
         };
         for (raw, source, status) in [
             (json!("personal text"), "override", "active"),
@@ -466,7 +532,7 @@ mod tests {
             ),
         ] {
             let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
-            let view = json!(Overrides::from_value(stored).view(defaults));
+            let view = json!(Overrides::from_value(stored).view(defaults.clone()));
             assert_eq!(view["defaults"]["privatePromptOverrides"], true);
             assert_eq!(view["effective"]["promptInstructionsSource"], source);
             assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
@@ -486,6 +552,7 @@ mod tests {
                 progress_detail: ProgressDetail::Plain,
                 has_authored_prompt: authored,
                 private_prompt_overrides: false,
+                ..Defaults::default()
             };
             for (raw, status) in [
                 (json!("personal text"), "dormant"),
@@ -495,7 +562,7 @@ mod tests {
                 let stored = Map::from_iter([(PROMPT_INSTRUCTIONS.to_owned(), raw)]);
                 let overrides = Overrides::from_value(stored);
                 assert_eq!(overrides.applied_prompt(false), None);
-                let view = json!(overrides.view(defaults));
+                let view = json!(overrides.view(defaults.clone()));
                 assert_eq!(view["defaults"]["privatePromptOverrides"], false);
                 assert_eq!(view["effective"]["promptInstructionsSource"], source);
                 assert_eq!(view["overrides"]["promptInstructions"]["status"], status);
@@ -516,6 +583,7 @@ mod tests {
             progress_detail: ProgressDetail::Off,
             has_authored_prompt: false,
             private_prompt_overrides: false,
+            ..Defaults::default()
         };
         let view = serde_json::to_value(overrides.view(defaults)).unwrap();
         assert_eq!(view["effective"]["progressDetail"], "off");

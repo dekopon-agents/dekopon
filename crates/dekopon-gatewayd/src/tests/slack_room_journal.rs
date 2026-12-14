@@ -61,6 +61,260 @@ fn room_route() -> crate::routes::BoundRoute {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_group_answers_another_thread_while_two_replies_wait_unless_history_is_pooled() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, _) = stub_broker(
+            directory.path(),
+            (0..4).map(|_| mapped("alice", "cli-probe.upper")).collect(),
+        )
+        .await;
+        let models = InterruptibleModel::new([
+            answer("one"),
+            answer("two"),
+            answer("three"),
+            answer("four"),
+        ]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let driver = Arc::new(RoomDriver::default());
+        let mut route = level_route(level);
+        route.steering = crate::config::Steering::Queue;
+        let run = |message| {
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                message,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+        };
+        let first = said("u1", ROOT, ROOT, "Hold this.");
+        let sibling = said(
+            "u1",
+            "1700000000.000004",
+            "1700000000.000004",
+            "Independent request.",
+        );
+        let active = tokio::spawn(run(first.clone()));
+        models.wait_until_entered().await;
+        run(said("u1", "1700000000.000002", ROOT, "First correction.")).await;
+        run(said("u1", "1700000000.000003", ROOT, "Second correction.")).await;
+        run(sibling.clone()).await;
+        let (start, last) = match level {
+            MemoryLevel::Thread => {
+                assert_eq!(*driver.0.lock(), [(sibling.reply.clone(), "one".into())]);
+                (2, &first.reply)
+            }
+            MemoryLevel::Channel => {
+                assert!(driver.0.lock().is_empty());
+                (1, &sibling.reply)
+            }
+        };
+        models.release();
+        active.await.unwrap();
+        assert_eq!(models.requests(), 4);
+        for (offset, text) in ["First correction.", "Second correction."]
+            .iter()
+            .enumerate()
+        {
+            let prompt = models.prompt(start + offset);
+            assert!(
+                prompt
+                    .iter()
+                    .rev()
+                    .find(|(role, _)| role == "user")
+                    .unwrap()
+                    .1
+                    .contains(text)
+            );
+        }
+        let replies = driver.0.lock();
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[1].0, first.reply);
+        assert_eq!(replies[2].0, first.reply);
+        assert_eq!(&replies[3].0, last);
+    }
+}
+
+fn job_notice(root: &str, route: &crate::routes::BoundRoute) -> InboundMessage {
+    let starter = said("u2", root, root, "start");
+    crate::wake::Anchor::for_job(&starter, route)
+        .unwrap()
+        .job_inbound(dekopon_process::JobId::new(1), "job finished".into(), None)
+}
+
+#[test]
+fn concurrent_group_steers_stops_and_late_files_stay_in_their_native_threads() {
+    use crate::session::{Admit, CancelOutcome, Taken};
+    let gate = SessionGate::new(2);
+    let route = level_route(MemoryLevel::Thread);
+    let admit = |msg| {
+        gate.admit(
+            &route,
+            msg,
+            crate::collection::Dispositions::new(Vec::new()),
+        )
+    };
+    let other = "1700000000.000002";
+    let first = said("u1", ROOT, ROOT, "A");
+    let second = said("u1", other, other, "B");
+    let key = (
+        first.transport.clone(),
+        crate::transport::slack::group_scope(
+            first.conversation.container.as_deref().unwrap(),
+            &first.conversation.id,
+        ),
+    );
+    let Admit::Admitted(a, ..) = admit(first.clone()) else {
+        panic!("first root")
+    };
+    let Admit::Admitted(b, ..) = admit(second.clone()) else {
+        panic!("second root")
+    };
+    assert!(matches!(
+        admit(said("u1", "1700000000.000003", ROOT, "stop this")),
+        Admit::Steered(_)
+    ));
+    assert!(matches!(
+        admit(said("u1", "1700000000.000004", other, "keep this")),
+        Admit::Steered(_)
+    ));
+    let late = upload("u1", other, other, "photo.png");
+    gate.enrich(Box::new(late.clone())).unwrap();
+    let stop = gate.cancel(&crate::transport::CancelRequest {
+        transport: first.transport,
+        conversation_id: first.conversation.key(),
+        subject: first.subject.name().canonical(),
+        via: dekopon_agent::CancelVia::StopReply,
+    });
+    assert!(stop.dropped);
+    assert_eq!(stop.running, CancelOutcome::Cancelled);
+    assert!(a.cancellation().signal().is_cancelled());
+    assert!(a.next_or_release().is_none());
+    let Taken::Steers(steers) = gate.seal_or_take(&key, &b.cancellation()) else {
+        panic!("sibling still running")
+    };
+    assert_eq!(steers.len(), 2);
+    assert_eq!(steers[0].message().text, "keep this");
+    assert_eq!(steers[1].message().assets, late.assets);
+    assert!(
+        steers
+            .iter()
+            .all(|queued| queued.message().conversation == second.conversation)
+    );
+    assert!(b.next_or_release().is_none());
+}
+
+#[test]
+fn pooling_active_threads_drains_the_room_in_admission_order_after_both_finish() {
+    use crate::session::Admit;
+    for oldest_finishes_first in [true, false] {
+        let gate = SessionGate::new(2);
+        let threads = level_route(MemoryLevel::Thread);
+        let channel = room_route();
+        let admit =
+            |route, msg| gate.admit(route, msg, crate::collection::Dispositions::new(Vec::new()));
+        let other = "1700000000.000002";
+        let Admit::Admitted(a, ..) = admit(&threads, said("u1", ROOT, ROOT, "A")) else {
+            panic!("first root")
+        };
+        let Admit::Admitted(b, ..) = admit(&threads, said("u1", other, other, "B")) else {
+            panic!("second root")
+        };
+        let job = job_notice(other, &threads);
+        let mut oldest = said("u2", "1700000000.000003", ROOT, "older");
+        oldest.received_at = job.received_at;
+        assert!(matches!(admit(&threads, oldest.clone()), Admit::Queued));
+        let mut steer = said("u1", "1700000000.000004", other, "unread correction");
+        steer.received_at = job.received_at;
+        assert!(matches!(admit(&threads, steer.clone()), Admit::Steered(_)));
+        assert!(matches!(admit(&threads, job.clone()), Admit::Queued));
+        let (first, last) = if oldest_finishes_first {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let reload = |_: &InboundMessage, _: &crate::routes::BoundRoute| Some(channel.clone());
+        assert!(first.next_or_release_resolving(reload).is_none());
+        let newest = said("u1", "1700000000.000006", other, "newer");
+        assert!(matches!(admit(&channel, newest.clone()), Admit::Queued));
+        let mut current = last;
+        for expected in [oldest, steer, job, newest] {
+            let (next, turn) = current.next_or_release_resolving(reload).unwrap();
+            assert_eq!(turn.route.memory, channel.memory);
+            assert_eq!(turn.message.message_id, expected.message_id);
+            assert_eq!(turn.message.reply, expected.reply);
+            current = next;
+        }
+        assert!(current.next_or_release_resolving(reload).is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn splitting_a_pooled_queue_runs_the_waiting_job_and_message_concurrently() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("alice", "cli-probe.upper"),
+            mapped("alice", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let models =
+        InterruptibleModel::at_request([answer("first"), answer("free"), answer("held")], 2);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+    let driver = Arc::new(RoomDriver::default());
+    let mut route = room_route();
+    route.steering = crate::config::Steering::Queue;
+    let current = Arc::new(arc_swap::ArcSwap::from_pointee(route.clone()));
+    let run = |msg| {
+        let selected = Arc::clone(&current);
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            route.clone(),
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            (String::new(), None, None),
+            move |_, _| Some(((*selected.load_full()).clone(), String::new())),
+        )
+    };
+    let first = said("u1", ROOT, ROOT, "first");
+    let active = run(first);
+    let waiting = said("u1", "1700000000.000002", ROOT, "waiting");
+    run(waiting.clone()).await;
+    let notice = job_notice("1700000000.000003", &route);
+    run(notice.clone()).await;
+    assert_eq!(models.requests(), 0);
+    current.store(Arc::new(level_route(MemoryLevel::Thread)));
+    let task = tokio::spawn(active);
+    models.wait_until_entered().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while driver.0.lock().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the unblocked turn delivers while its sibling waits");
+    let (held, free) = if joined(&models.prompt(1)).contains(&notice.text) {
+        (notice, waiting)
+    } else {
+        (waiting, notice)
+    };
+    assert!(joined(&models.prompt(1)).contains(&held.text));
+    assert!(joined(&models.prompt(2)).contains(&free.text));
+    assert_eq!(driver.0.lock()[1], (free.reply, "free".into()));
+    models.release();
+    task.await.unwrap();
+    assert_eq!(models.requests(), 3);
+    let replies = driver.0.lock();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[2], (held.reply, "held".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_preview_cut_from_the_live_prompt_leaves_no_room_marker() {
     let directory = temporary();
     let journal = temporary();
@@ -446,6 +700,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     for inbound in [&first, &second, &stranger, &first, &third] {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = observed.try_recv().unwrap().request
         else {
             panic!("expected fresh broker authorization for the current sender");
@@ -1166,6 +1421,7 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
         match observed.request {
             BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } => claims.push(claim.subjects),
             BrokerRequest::Run {
                 attestation: Some(claim),
@@ -1174,7 +1430,9 @@ async fn queued_room_corrections_each_run_after_a_long_tool_wait_and_a_failed_tu
                 runs += 1;
                 assert_eq!(claim.subjects, first.subject);
             }
-            BrokerRequest::Capabilities { attestation: None }
+            BrokerRequest::Capabilities {
+                attestation: None, ..
+            }
             | BrokerRequest::Run {
                 attestation: None, ..
             }
@@ -2006,6 +2264,168 @@ fn before_the_message(request: &WireRequest) -> (usize, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_granted_thread_reader_keeps_the_openrouter_request_prefix() {
+    use dekopon_broker_protocol::ChatTransportKind;
+
+    for (kind, grant, command) in [
+        (
+            ChatTransportKind::Slack,
+            "chat.slack.history.read",
+            "chat slack get last 20",
+        ),
+        (
+            ChatTransportKind::Discord,
+            "chat.discord.history.read",
+            "chat discord get last 20",
+        ),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+        let (broker, _) = stub_broker(
+            directory.path(),
+            vec![super::memory_notice::chat_listing(grant, "alice"); 3],
+        )
+        .await;
+        let runner = journaled_runner(broker, automatic_router(&server), journal.path());
+        let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+        let driver = Arc::new(RecordingDriver::default());
+        for id in ["101", "102", "103"] {
+            let mut inbound = message(id);
+            inbound.transport_kind = kind;
+            inbound.conversation.thread = Some("100".into());
+            inbound.message_id = MessageId::Native(id.into());
+            run_session(
+                Arc::clone(&runner),
+                route.clone(),
+                inbound,
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let requests = wire_requests(server);
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert!(
+                before_the_message(request).1["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(command)
+            );
+        }
+        assert_each_turn_starts_with_the_last(&requests);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_room_replays_the_reader_only_for_the_current_thread() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 3));
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![super::memory_notice::chat_listing("chat.slack.history.read", "alice"); 3],
+    )
+    .await;
+    let first = "1700000000.000001";
+    let other = "1700000000.000002";
+    for inbound in [
+        said("u1", "1700000000.000003", first, "first question"),
+        said("u1", "1700000000.000004", other, "other question"),
+        said("u1", "1700000000.000005", first, "follow up"),
+    ] {
+        run_settled(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            level_route(MemoryLevel::Channel),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 3);
+    let hints = |request: &WireRequest| {
+        request
+            .messages
+            .iter()
+            .filter(|item| item.get().contains("chat slack get last 20"))
+            .count()
+    };
+    assert_eq!(hints(&requests[1]), 1);
+    assert_eq!(hints(&requests[2]), 2);
+    let (at, _) = before_the_message(&requests[0]);
+    assert_eq!(
+        requests[2].messages[at].get(),
+        requests[0].messages[at].get()
+    );
+    assert!(
+        requests[2]
+            .messages
+            .iter()
+            .any(|item| item.get().contains("other question"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_replays_the_room_gap_without_the_previous_speakers_reader() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            super::memory_notice::chat_listing("chat.slack.history.read", "alice"),
+            super::memory_notice::chat_listing("chat.slack.asset.import", "bob"),
+        ],
+    )
+    .await;
+    let root = "1700000000.000001";
+    for inbound in [
+        said("u1", "1700000000.000002", root, "first question"),
+        said("u2", "1700000000.000003", root, "second question"),
+    ] {
+        run_settled(
+            journaled_runner(broker.clone(), automatic_router(&server), journal.path()),
+            level_route(MemoryLevel::Thread),
+            inbound,
+            Arc::new(RoomDriver::default()),
+        )
+        .await;
+    }
+    assert_eq!(capability_listings(&mut observed), 2);
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        before_the_message(&requests[0]).1["content"]
+            .as_str()
+            .unwrap()
+            .contains("chat slack get last 20")
+    );
+    assert!(
+        before_the_message(&requests[1]).1["content"]
+            .as_str()
+            .unwrap()
+            .contains("Some earlier messages")
+    );
+    let replay = &requests[1].messages;
+    assert!(
+        replay
+            .iter()
+            .any(|item| item.get().contains("first question"))
+    );
+    assert!(
+        replay
+            .iter()
+            .any(|item| item.get().contains("none are in your memory"))
+    );
+    assert!(
+        !replay
+            .iter()
+            .any(|item| item.get().contains("chat slack get"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_first_turn() {
     let directory = temporary();
     let journal = temporary();
@@ -2599,6 +3019,7 @@ async fn a_narrower_grant_keeps_shared_results_but_cannot_repeat_the_call() {
         for message in [&first, &next] {
             let BrokerRequest::Capabilities {
                 attestation: Some(claim),
+                ..
             } = observed.try_recv().unwrap().request
             else {
                 panic!("expected a fresh grant")

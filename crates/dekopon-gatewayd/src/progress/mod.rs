@@ -19,7 +19,7 @@ mod text;
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::note_event;
+pub(crate) use tests::{note_event, producer_events};
 
 pub(crate) use adapter::ProgressAdapter;
 pub(crate) use footer::Footer;

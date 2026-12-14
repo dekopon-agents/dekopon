@@ -231,7 +231,7 @@ async fn record_message(
     };
     let stem = key.slack_room(room_thread(route, message)).journal_stem();
     let cap = capture_cap(route);
-    let model = route_model_key(route);
+    let model = route_model_key(&route.model);
     let mut original = vec![Item::User(previews.keep(&source.message_id, text, cap))];
     original.extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
     let result = offload(move || {
