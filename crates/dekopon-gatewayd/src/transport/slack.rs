@@ -34,9 +34,10 @@ use crate::{
         ChatTransport, InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES,
         MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker, MoveScan, MovedFrom,
         NativeStatus, OutboundReply, PastMessage, ProgressLimits, ProgressMessage, ReplyTarget,
-        SeenIds, Status, StatusText, SteerAck, ThreadClaim, ThreadContinuation, ThreadOwnership,
-        TransportError, TransportEvent, TransportIdentity, asset_buffer, bound_inbound,
-        credential_client, floor_boundary, receive_span, record_conversation, reserve_for_chunk,
+        SeenIds, SlackRoomText, Status, StatusText, SteerAck, ThreadClaim, ThreadContinuation,
+        ThreadOwnership, TransportError, TransportEvent, TransportIdentity, asset_buffer,
+        bound_inbound, credential_client, floor_boundary, receive_span, record_conversation,
+        reserve_for_chunk,
     },
 };
 
@@ -897,14 +898,17 @@ impl SlackTransport {
             subject,
             conversation,
             message_id,
-            text: projection.text,
             control_text: Some(projection.control),
             slack_private_follow,
             // Any private-channel turn carries its room text, since its turn may start the follow
             // that makes its thread a room, and that room's journal must begin with it.
             slack_room_text: (kind == ConversationKind::GroupDirectMessage
                 || posted_in == SlackChannelKind::PrivateChannel)
-                .then(|| bound_inbound(&with_image_lines(decode_slack_text(top_text), event))),
+                .then(|| match projection.before_preview {
+                    Some(authored) => SlackRoomText::WithPreview(authored),
+                    None => SlackRoomText::Authored(projection.text.clone()),
+                }),
+            text: projection.text,
             assets: projection.assets,
             addressed: Some(addressed),
             thread_continuation,
@@ -3047,6 +3051,7 @@ impl OwnedThreads {
 }
 
 struct SlackProjection {
+    before_preview: Option<String>,
     text: String,
     control: String,
     assets: Vec<PendingAsset>,
@@ -3090,10 +3095,13 @@ fn project_message(message: &Value, raw: &str) -> SlackProjection {
     let mut control = raw.to_owned();
     let mut assets = pending_assets(&message["files"]);
     let mut file_count = message["files"].as_array().map_or(0, Vec::len);
-    if let Some(forward) = forward_attachment(message) {
+    let before_preview = forward_attachment(message).map(|forward| {
+        let authored = bound_inbound(&text);
         file_count += quote_forward(forward, &mut text, &mut control, &mut assets);
-    }
+        authored
+    });
     SlackProjection {
+        before_preview,
         text: bound_inbound(&text),
         control: bound_inbound(&control),
         assets,
@@ -3109,6 +3117,17 @@ fn forward_attachment(message: &Value) -> Option<&Value> {
                     || attachment["is_share"].is_null() && quotes_a_message(attachment))
         })
     })
+}
+
+const FORWARD_OPENING: &str = "\n[quoted Slack forward";
+
+impl SlackRoomText {
+    pub(crate) fn preview_visible(&self, prompt: &str) -> bool {
+        match self {
+            Self::Authored(_) => false,
+            Self::WithPreview(authored) => prompt.contains(&format!("{authored}{FORWARD_OPENING}")),
+        }
+    }
 }
 
 fn quote_forward(
@@ -3137,7 +3156,7 @@ fn quote_forward(
     let forwarded = pending_assets(&forward["files"]);
     assets.extend(forwarded.into_iter().take(remaining));
     let opening =
-        format!("\n[quoted Slack forward — author: {author}; channel: {channel}; time: {time}]");
+        format!("{FORWARD_OPENING} — author: {author}; channel: {channel}; time: {time}]");
     text.push_str(&opening);
     control.push_str(&opening);
     match quoted {
@@ -5528,7 +5547,9 @@ mod driver_tests {
             .unwrap()
             .unwrap();
         assert!(message.text.contains("quoted from another conversation"));
-        assert_eq!(message.slack_room_text.as_deref(), Some("Look & compare"));
+        assert!(
+            matches!(message.slack_room_text, Some(super::SlackRoomText::WithPreview(ref text)) if text == "Look & compare")
+        );
         assert_eq!(message.assets.len(), 1);
     }
 
@@ -6118,7 +6139,7 @@ mod driver_tests {
             .expect("readable")
             .expect("addressed");
         assert_eq!(
-            message.slack_room_text.as_deref(),
+            message.slack_authored(),
             Some(format!("look\n{GIF_LINE}").as_str())
         );
         let mut shared = forward(json!("quoted"), json!([]));
@@ -6136,7 +6157,7 @@ mod driver_tests {
             "{}",
             forwarded.text
         );
-        assert_eq!(forwarded.slack_room_text.as_deref(), Some("look"));
+        assert_eq!(forwarded.slack_authored(), Some("look"));
         assert!(
             mock.calls().is_empty(),
             "the GIF URL is text, never a request: {:?}",

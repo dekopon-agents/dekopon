@@ -37,7 +37,7 @@ fn same_conversation_steers_even_when_every_permit_is_taken() {
         assert_eq!(*model.borrow(), flavor == Steering::Abort);
         assert!(!*session.borrow(), "steering never cancels the broker leg");
         let key = (message("").transport, message("").conversation.key());
-        assert_eq!(gate.take_steers(&key)[0].text, "steer");
+        assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
         assert!(!*model.borrow(), "the drain rearms the model");
         assert!(matches!(
             admit(&gate, &route, message("stop drops this")),
@@ -69,7 +69,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
         ));
         assert_eq!(*model.borrow(), index < MAX_INTERRUPTS);
         assert!(!cancellation.is_cancelled());
-        assert_eq!(gate.take_steers(&key)[0].text, "steer");
+        assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
         assert!(!*model.borrow());
     }
 
@@ -92,7 +92,7 @@ fn drained_steers_exhaust_the_abort_budget_but_a_followup_gets_a_fresh_budget() 
         Admit::Steered(_)
     ));
     assert!(*model.borrow());
-    assert_eq!(gate.take_steers(&key)[0].text, "new steer");
+    assert_eq!(gate.take_steers(&key)[0].message().text, "new steer");
     assert!(admission.next_or_release().is_none());
 }
 
@@ -312,7 +312,7 @@ fn running_turn_keeps_its_old_steering_after_route_publication() {
         "the old turn keeps boundary steering"
     );
     let key = (message("").transport, message("").conversation.key());
-    assert_eq!(gate.take_steers(&key)[0].text, "steer");
+    assert_eq!(gate.take_steers(&key)[0].message().text, "steer");
 }
 
 #[test]
@@ -414,10 +414,13 @@ fn thread_replies_and_their_late_forwards_steer_a_channel_opener() {
             admit(&gate, &route, reply.clone()),
             Admit::Steered(_)
         ));
-        assert_eq!(gate.take_steers(&key)[0].message_id, reply.message_id);
+        assert_eq!(
+            gate.take_steers(&key)[0].message().message_id,
+            reply.message_id
+        );
         reply.text = "forward".into();
         assert!(gate.enrich(Box::new(reply)).is_ok());
-        assert_eq!(gate.take_steers(&key)[0].text, "forward");
+        assert_eq!(gate.take_steers(&key)[0].message().text, "forward");
         assert!(holder.next_or_release().is_none());
     }
 }
@@ -438,7 +441,7 @@ fn a_job_from_a_channel_opener_steers_its_thread() {
         agent: route.agent.clone(),
     };
     assert!(matches!(admit(&gate, &route, job), Admit::Steered(_)));
-    assert_eq!(gate.take_steers(&key)[0].text, "finished");
+    assert_eq!(gate.take_steers(&key)[0].message().text, "finished");
     assert!(holder.next_or_release().is_none());
 }
 
@@ -492,7 +495,10 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
         admit(&gate, &route, correction.clone()),
         Admit::Steered(_)
     ));
-    assert_eq!(gate.take_steers(&key)[0].message_id, correction.message_id);
+    assert_eq!(
+        gate.take_steers(&key)[0].message().message_id,
+        correction.message_id
+    );
     assert!(holder.next_or_release().is_none());
 
     let mut other = first.clone();
@@ -568,7 +574,8 @@ async fn busy_slack_threads_admit_follow_messages_before_debounce_can_combine_th
     assert!(dispatcher.pending.deadline().is_none());
     let messages = running.gate.take_steers(&key);
     assert_eq!(messages.len(), 2);
-    for (msg, text) in messages.iter().zip(["second", "third"]) {
+    for (queued, text) in messages.iter().zip(["second", "third"]) {
+        let msg = queued.message();
         assert_eq!(msg.text, text);
         assert_eq!(msg.message_id, MessageId::Follow(text.into(), invitation));
     }
