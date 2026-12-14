@@ -108,7 +108,9 @@ pub enum RequestError {
     InvalidCaBundle,
     #[error("generation override requires http://127.0.0.1 or http://[::1]")]
     InvalidLoopbackEndpoint,
-    #[error("OpenRouter credential must not be blank")]
+    #[error("invalid API key header")]
+    InvalidApiKey(#[source] http::header::InvalidHeaderValue),
+    #[error("model credential must not be blank")]
     EmptyCredential,
     #[error("explicitPrefix requires a leading system message")]
     CacheAnchor,
@@ -126,8 +128,15 @@ pub enum RequestError {
     InsecureBearer,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Billing {
+    Unspecified,
+    OutOfCredit,
+}
+
 #[derive(Debug, Error)]
 pub struct ProviderFailure {
+    pub(crate) billing: Billing,
     pub phase: FailurePhase,
     pub code: Option<String>,
     pub request_id: Option<String>,
@@ -165,6 +174,7 @@ impl ProviderFailure {
             request_id: None,
             retry_after: None,
             status: Some(status),
+            billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(diagnostic),
             source: None,
         }
@@ -181,6 +191,7 @@ impl ProviderFailure {
             request_id: None,
             retry_after,
             status: Some(status),
+            billing: Billing::Unspecified,
             diagnostic: sanitize_diagnostic(&source.to_string()),
             source: Some(Box::new(source)),
         }
@@ -226,7 +237,19 @@ pub enum BedrockFailure {
 }
 
 #[derive(Debug, Error)]
+pub enum AnthropicFailure {
+    #[error("unexpected message event order")]
+    EventOrder,
+    #[error("content block does not match its start")]
+    BlockMismatch,
+    #[error("missing token usage")]
+    MissingUsage,
+}
+
+#[derive(Debug, Error)]
 pub enum ProtocolFailure {
+    #[error("invalid Anthropic response: {0}")]
+    Anthropic(AnthropicFailure),
     #[error("invalid Bedrock response: {0}")]
     Bedrock(BedrockFailure),
     #[error("invalid AWS event stream: {0}")]

@@ -961,6 +961,33 @@ async fn an_upstream_error_status_is_charged_nothing() {
 }
 
 #[tokio::test]
+async fn a_guest_still_uses_the_proxy_key_for_anthropic_messages() {
+    let answer = r#"{"type":"message","usage":{"input_tokens":5,"cache_read_input_tokens":11,"output_tokens":3}}"#;
+    let upstream = FakeUpstream::start(vec![json("200 OK", answer)]).await;
+    let running = proxy(&upstream.url, 100_000).await;
+    let response = running
+        .post(
+            "/v1/messages",
+            r#"{"model":"claude-opus","messages":[],"max_tokens":10}"#,
+        )
+        .header("x-api-key", "guest-key")
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), answer);
+    let request = upstream.request().to_ascii_lowercase();
+    assert!(request.starts_with("post /v1/messages "));
+    assert!(request.contains("x-api-key: sk-ant-proxy"));
+    assert!(!request.contains("guest-key"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&upstream.body()).unwrap()["model"],
+        "claude-opus-4-1"
+    );
+    assert_eq!(used(&running.metering), 19);
+}
+
+#[tokio::test]
 async fn count_tokens_is_forwarded_and_never_charged() {
     let (records, _, _guard) = capture();
     let upstream = FakeUpstream::start(vec![json("200 OK", r#"{"input_tokens":2095}"#)]).await;

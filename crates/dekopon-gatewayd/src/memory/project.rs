@@ -224,21 +224,21 @@ fn slice(file: &Arc<File>, head: &Head, rel_offset: u64, len: u64) -> Result<Tex
     })
 }
 
-fn argument_text(
-    file: &Arc<File>,
-    model: &ModelKey,
-    offset: u64,
-    len: u64,
-) -> Result<Text, JournalError> {
-    if model.is_for(Backend::Bedrock, model.upstream()) {
-        // Converse takes a JSON object where the journal stores a JSON-escaped string.
-        whole(file, offset, len).map(Text::Owned)
-    } else {
-        Ok(Text::File {
-            file: Arc::clone(file),
-            offset,
-            len,
-        })
+impl Projected {
+    pub(crate) fn decode_tool_inputs(mut self) -> Result<Self, JournalError> {
+        for message in &mut self.messages {
+            if let ModelMessage::Journal {
+                message: ReplayMessage::Assistant { calls, .. },
+            } = message
+            {
+                for call in calls {
+                    if let Text::File { file, offset, len } = &call.arguments {
+                        call.arguments = Text::Owned(whole(file, *offset, *len)?);
+                    }
+                }
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -400,7 +400,7 @@ fn native(
                                 Some(if span.len <= left && is_object(file, offset, span.len)? {
                                     left -= span.len;
                                     bytes = bytes.saturating_add(span.len);
-                                    argument_text(file, model, offset, span.len)?
+                                    slice(file, head, span.rel_offset, span.len)?
                                 } else {
                                     let cut =
                                         serde_json::json!({ "cut": original_bytes }).to_string();

@@ -49,7 +49,7 @@ fn process_environment(variable: &str) -> Option<OsString> {
 pub enum NotProbed {
     Bedrock,
     SubscriptionAuth,
-    ProxyOnly,
+    Anthropic,
     OpenaiCompatible,
 }
 
@@ -58,7 +58,7 @@ impl std::fmt::Display for NotProbed {
         formatter.write_str(match self {
             Self::Bedrock => "Bedrock endpoint",
             Self::SubscriptionAuth => "subscription auth",
-            Self::ProxyOnly => "proxy-only model",
+            Self::Anthropic => "Anthropic endpoint",
             Self::OpenaiCompatible => "openaiCompatible endpoint",
         })
     }
@@ -232,7 +232,7 @@ async fn probe_model(
         }
         ModelConfig::Bedrock { .. } => Ok(Some(NotProbed::Bedrock)),
         ModelConfig::ChatgptSubscription { .. } => Ok(Some(NotProbed::SubscriptionAuth)),
-        ModelConfig::Anthropic { .. } => Ok(Some(NotProbed::ProxyOnly)),
+        ModelConfig::Anthropic { .. } => Ok(Some(NotProbed::Anthropic)),
         ModelConfig::OpenaiCompatible { .. } => Ok(Some(NotProbed::OpenaiCompatible)),
     }
 }

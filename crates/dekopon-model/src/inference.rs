@@ -114,7 +114,8 @@ impl InferenceError {
         match self {
             Self::DeadlineExceeded => true,
             Self::Provider(context) | Self::Transport(TransportFailure::Http { context, .. })
-                if context.status == Some(402) =>
+                if context.status == Some(402)
+                    || context.billing == crate::error::Billing::OutOfCredit =>
             {
                 self.kind() != InferenceErrorKind::Declined
             }
@@ -175,7 +176,8 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         }
         InferenceError::Protocol(ProtocolFailure::RetryAfter { delay, .. }) => Some(*delay),
         InferenceError::Protocol(
-            ProtocolFailure::Bedrock(_)
+            ProtocolFailure::Anthropic(_)
+            | ProtocolFailure::Bedrock(_)
             | ProtocolFailure::EventStream(_)
             | ProtocolFailure::OpenRouter(_)
             | ProtocolFailure::Decode(_)
@@ -206,6 +208,7 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
 }
 
 pub enum ModelClient {
+    Anthropic(crate::anthropic::AnthropicClient),
     Bedrock(crate::bedrock::BedrockClient),
     Codex(CodexClient),
     OpenAiCompatible(OpenAiClient),
@@ -216,12 +219,16 @@ impl ModelClient {
     pub async fn drain_credentials(&self) {
         match self {
             Self::Codex(client) => client.drain_credentials().await,
-            Self::Bedrock(_) | Self::OpenAiCompatible(_) | Self::OpenRouter(_) => {}
+            Self::Anthropic(_)
+            | Self::Bedrock(_)
+            | Self::OpenAiCompatible(_)
+            | Self::OpenRouter(_) => {}
         }
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
         match self {
+            Self::Anthropic(client) => client.model_key(),
             Self::Bedrock(client) => client.model_key(),
             Self::Codex(client) => client.model_key(),
             Self::OpenRouter(client) => client.model_key(),
@@ -270,6 +277,11 @@ impl ModelClient {
             };
             let request = GenerateRequest { ..request };
             let attempt = match self {
+                Self::Anthropic(client) => {
+                    client
+                        .attempt(request, &mut forward, &attempt_control)
+                        .await
+                }
                 Self::Bedrock(client) => {
                     client
                         .attempt(request, &mut forward, &attempt_control)

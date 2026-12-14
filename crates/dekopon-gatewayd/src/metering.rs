@@ -426,9 +426,8 @@ impl ModelConfig {
             Self::OpenaiCompatible { generation, .. } => {
                 Some(generation.unwrap_or_default().output_limit())
             }
-            Self::Bedrock { .. } | Self::ChatgptSubscription { .. } | Self::Anthropic { .. } => {
-                None
-            }
+            Self::Anthropic { .. } => Some(dekopon_model::model::DEFAULT_MAX_OUTPUT_TOKENS),
+            Self::Bedrock { .. } | Self::ChatgptSubscription { .. } => None,
         };
         Estimate::output_reserve(
             max_output.map(|tokens| u64::from(tokens.get())),

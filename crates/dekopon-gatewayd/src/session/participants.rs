@@ -607,8 +607,7 @@ fn refusal_reason(error: &SessionError) -> &'static str {
         | SessionError::TransportId(_)
         | SessionError::Model(_)
         | SessionError::ModelCredential(_)
-        | SessionError::Prompt(_)
-        | SessionError::ProxyOnlyModel { .. } => error.category(),
+        | SessionError::Prompt(_) => error.category(),
     }
 }
 

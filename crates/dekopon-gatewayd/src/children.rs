@@ -100,7 +100,6 @@ impl Children {
             .routes
             .models
             .get(model)
-            .filter(|config| served(config))
             .cloned()
             .ok_or(ChildRefusal::UnknownModel)?;
         if !self
@@ -214,16 +213,6 @@ impl Children {
             progress.child_answered(&upstream);
         }
         Ok(answer)
-    }
-}
-
-const fn served(config: &ModelConfig) -> bool {
-    match config {
-        ModelConfig::OpenaiCompatible { .. }
-        | ModelConfig::ChatgptSubscription { .. }
-        | ModelConfig::Bedrock { .. }
-        | ModelConfig::Openrouter { .. } => true,
-        ModelConfig::Anthropic { .. } => false,
     }
 }
 

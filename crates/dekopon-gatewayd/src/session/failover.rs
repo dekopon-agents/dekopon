@@ -150,8 +150,7 @@ impl ChatModel for Model<'_> {
                 | SessionError::BrokerLeg(_)
                 | SessionError::TransportId(_)
                 | SessionError::ModelCredential(_)
-                | SessionError::Prompt(_)
-                | SessionError::ProxyOnlyModel { .. } => {
+                | SessionError::Prompt(_) => {
                     tracing::error!(
                         error = %dekopon_core::error_chain(&error),
                         category = error.category(),
