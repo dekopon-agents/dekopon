@@ -39,6 +39,7 @@ fn databases(directory: &Path, schema: &'static str) -> BrokerFixture {
     BrokerFixture::scripted(directory, move |request, mut descriptors| {
         if let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         {
             let name = if claim.subjects.name() == &subject() {

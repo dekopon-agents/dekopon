@@ -502,6 +502,8 @@ pub enum TransportConfig {
     Local {
         name: String,
         socket_path: PathBuf,
+        #[serde(default, deserialize_with = "null_as_default")]
+        allowed_subjects: BTreeSet<Subject>,
         #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
         liveness: LivenessConfig,
     },
@@ -622,6 +624,7 @@ impl TransportConfig {
             Self::Local {
                 name: _,
                 socket_path: _,
+                allowed_subjects: _,
                 liveness: _,
             } => Vec::new(),
         }
@@ -814,7 +817,8 @@ impl ModelConfig {
             Self::OpenaiCompatible { modalities, .. }
             | Self::ChatgptSubscription { modalities, .. }
             | Self::Openrouter { modalities, .. } => modalities.contains(&Modality::Image),
-            Self::Anthropic { .. } | Self::Bedrock { .. } => false,
+            Self::Anthropic { .. } => true,
+            Self::Bedrock { .. } => false,
         }
     }
 
@@ -829,13 +833,13 @@ impl ModelConfig {
         }
     }
 
-    pub(crate) const fn timeout_ms(&self) -> Option<u64> {
+    pub(crate) const fn timeout_ms(&self) -> u64 {
         match self {
             Self::OpenaiCompatible { timeout_ms, .. }
             | Self::ChatgptSubscription { timeout_ms, .. }
             | Self::Bedrock { timeout_ms, .. }
-            | Self::Openrouter { timeout_ms, .. } => Some(*timeout_ms),
-            Self::Anthropic { .. } => None,
+            | Self::Openrouter { timeout_ms, .. } => *timeout_ms,
+            Self::Anthropic { .. } => 300_000,
         }
     }
 }
@@ -1126,7 +1130,6 @@ fn resolve_failover(
     index: usize,
     route: &RouteConfig,
     known_models: &BTreeSet<String>,
-    proxy_only: &BTreeSet<String>,
     problems: &mut Vec<ConfigProblem>,
 ) -> Option<RouteFailover> {
     let reported = problems.len();
@@ -1142,13 +1145,6 @@ fn resolve_failover(
         for (step, config) in configured.iter().enumerate() {
             if !known_models.contains(&config.model) {
                 problems.push(ConfigProblem::UnknownFailoverModel { route: index, step });
-            }
-            if proxy_only.contains(&config.model) {
-                problems.push(ConfigProblem::ProxyOnlyFailoverModel {
-                    route: index,
-                    step,
-                    model: config.model.clone(),
-                });
             }
             steps.push(config.model.clone());
         }
@@ -2834,7 +2830,7 @@ fn resolve_with_service(
             problems.push(ConfigProblem::DuplicateModel { name });
             continue;
         }
-        if model.timeout_ms() == Some(0) {
+        if model.timeout_ms() == 0 {
             problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
         }
         if let ModelConfig::Bedrock { region, .. } = model
@@ -2842,8 +2838,9 @@ fn resolve_with_service(
         {
             problems.push(ConfigProblem::InvalidBedrockRegion { name: name.clone() });
         }
-        if let ModelConfig::Bedrock { model: id, .. } | ModelConfig::Openrouter { model: id, .. } =
-            model
+        if let ModelConfig::Anthropic { model: id, .. }
+        | ModelConfig::Bedrock { model: id, .. }
+        | ModelConfig::Openrouter { model: id, .. } = model
             && id.trim().is_empty()
         {
             problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
@@ -2890,12 +2887,6 @@ fn resolve_with_service(
         }
     }
 
-    let proxy_only = config
-        .models
-        .iter()
-        .filter(|model| matches!(model, ModelConfig::Anthropic { .. }))
-        .map(|model| model.name().to_owned())
-        .collect::<BTreeSet<_>>();
     let mut metering_problems = Vec::new();
     let metering = crate::metering::resolve(
         config.metering,
@@ -2959,11 +2950,6 @@ fn resolve_with_service(
             }
             if !model_names.contains(model) {
                 problems.push(ConfigProblem::UnknownThreadModel {
-                    agent: agent.clone(),
-                    model: model.clone(),
-                });
-            } else if proxy_only.contains(model) {
-                problems.push(ConfigProblem::ProxyOnlyThreadModel {
                     agent: agent.clone(),
                     model: model.clone(),
                 });
@@ -3110,14 +3096,7 @@ fn resolve_with_service(
         {
             problems.push(ConfigProblem::UnknownRouteModel { route: index });
         }
-        if let Some(model) = &route.model
-            && proxy_only.contains(model)
-        {
-            problems.push(ConfigProblem::ProxyOnlyRouteModel {
-                model: model.clone(),
-            });
-        }
-        let failover = resolve_failover(index, &route, &model_names, &proxy_only, &mut problems);
+        let failover = resolve_failover(index, &route, &model_names, &mut problems);
         let model = route.model.clone().or_else(|| {
             route
                 .failover
@@ -3211,7 +3190,6 @@ fn resolve_with_service(
                             RecallSource::None | RecallSource::Platform => JournalRecall::Never,
                         },
                         models: &model_names,
-                        proxy_only: &proxy_only,
                     }) {
                         Ok(knobs) => {
                             if let Some(summaries) = &knobs.summaries {
@@ -4028,26 +4006,12 @@ pub enum ConfigProblem {
     DuplicateThreadModel { agent: AgentId, model: String },
     #[error("privateThreadModels.{agent} names unknown model {model:?}")]
     UnknownThreadModel { agent: AgentId, model: String },
-    #[error("privateThreadModels.{agent} names proxy-only model {model:?}")]
-    ProxyOnlyThreadModel { agent: AgentId, model: String },
-    #[error(
-        "route names model {model:?}, whose kind anthropic is served only through the guest model proxy"
-    )]
-    ProxyOnlyRouteModel { model: String },
     #[error("routes[{route}] sets both model and failover; failover's first step is the model")]
     FailoverWithModel { route: usize },
     #[error("routes[{route}].failover must name at least one step")]
     EmptyFailover { route: usize },
     #[error("routes[{route}].failover[{step}] names an unknown model")]
     UnknownFailoverModel { route: usize, step: usize },
-    #[error(
-        "routes[{route}].failover[{step}] names model {model:?}, whose kind anthropic is served only through the guest model proxy"
-    )]
-    ProxyOnlyFailoverModel {
-        route: usize,
-        step: usize,
-        model: String,
-    },
     #[error("routes[{route}] has more than one failover step and no failoverSticky")]
     MissingFailoverSticky { route: usize },
     #[error(
@@ -5923,7 +5887,7 @@ routes:
     }
 
     const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
-         \x20 - {name: proxied, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
+         \x20 - {name: direct, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
          transports:\n\
          \x20 - name: dev\n\
          \x20   kind: local\n\
@@ -5963,7 +5927,7 @@ routes:
         use super::ConfigProblem;
         let mut document = failover_document(&["model: m"]);
         document.push_str(
-            "privateThreadModels: {reviewer: [sol, sol, unknown, proxied], writer: [m]}\n",
+            "privateThreadModels: {reviewer: [sol, sol, unknown, direct], writer: [m]}\n",
         );
         let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
             panic!("expected invalid thread models");
@@ -5971,9 +5935,8 @@ routes:
         assert!(matches!(problems.as_slice(), [
             ConfigProblem::DuplicateThreadModel {model: duplicate, ..},
             ConfigProblem::UnknownThreadModel {model: missing, ..},
-            ConfigProblem::ProxyOnlyThreadModel {model: proxy, ..},
             ConfigProblem::UnknownThreadModelAgent {agent},
-        ] if duplicate == "sol" && missing == "unknown" && proxy == "proxied" && agent.as_str() == "writer"));
+        ] if duplicate == "sol" && missing == "unknown" && agent.as_str() == "writer"));
     }
 
     #[test]
@@ -6049,15 +6012,6 @@ routes:
     }
 
     #[test]
-    fn a_proxy_only_failover_step_is_refused() {
-        assert!(matches!(
-            failover_problems(&["failover: [{model: m}, {model: proxied}]\nfailoverSticky: conversation"])
-            .as_slice(),
-            [super::ConfigProblem::ProxyOnlyFailoverModel { route: 0, step: 1, model }] if model == "proxied"
-        ));
-    }
-
-    #[test]
     fn model_retries_are_not_configurable_on_the_route() {
         for keys in [
             "failover: [{model: m, attempts: 2}]",
@@ -6100,7 +6054,7 @@ routes:
     fn every_failover_refusal_is_reported_together() {
         use super::ConfigProblem;
         let problems = failover_problems(&[
-            "model: m\nfailover: [{model: ghost}, {model: proxied}]",
+            "model: m\nfailover: [{model: ghost}, {model: direct}]",
             "failover: []",
             "failoverSticky: conversation",
             "failover: [{model: m}]\nfailoverSticky: {idleTimeoutMs: 0}",
@@ -6111,11 +6065,6 @@ routes:
                 [
                     ConfigProblem::FailoverWithModel { route: 0 },
                     ConfigProblem::UnknownFailoverModel { route: 0, step: 0 },
-                    ConfigProblem::ProxyOnlyFailoverModel {
-                        route: 0,
-                        step: 1,
-                        ..
-                    },
                     ConfigProblem::MissingFailoverSticky { route: 0 },
                     ConfigProblem::EmptyFailover { route: 1 },
                     ConfigProblem::FailoverStickyWithoutFailover { route: 2 },

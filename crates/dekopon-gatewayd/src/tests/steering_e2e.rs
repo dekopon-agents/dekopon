@@ -392,6 +392,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
     while let Ok(request) = observed.try_recv() {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = request.request
         else {
             panic!("a fresh attested listing per sender");

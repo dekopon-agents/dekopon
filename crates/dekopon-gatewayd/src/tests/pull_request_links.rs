@@ -365,7 +365,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
             );
             let request = broker.request().await;
             assert!(
-                matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, scope: Some(ref scope), .. }) } if subjects == inbound.subject && scope.trigger == dekopon_broker_protocol::Trigger::Message)
+                matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, scope: Some(ref scope), .. }), .. } if subjects == inbound.subject && scope.trigger == dekopon_broker_protocol::Trigger::Message)
             );
             let runs = broker
                 .recorded()

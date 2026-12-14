@@ -16,7 +16,7 @@ fn settings(base: &str) -> Value {
     config
 }
 
-fn chain(settings: Value) -> BoundRoute {
+pub(super) fn chain(settings: Value) -> BoundRoute {
     let config = config::resolve(
         serde_json::from_value(settings).unwrap(),
         PathBuf::from("/tmp/dekopon-gatewayd.json"),
@@ -29,7 +29,7 @@ fn chain(settings: Value) -> BoundRoute {
     table.routes()[0].clone()
 }
 
-fn response(status: u16, body: Value) -> Vec<u8> {
+pub(super) fn response(status: u16, body: Value) -> Vec<u8> {
     let body = body.to_string();
     format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
 }

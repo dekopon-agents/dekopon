@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     future::Future,
     io,
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use dekopon_agent::CancelVia;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::base64::{Base64Display, STANDARD};
-use dekopon_core::{AttestedSubject, Subject};
+use dekopon_core::{AttestedSubject, Subject, TraceId};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,6 +77,7 @@ fn default_conversation() -> Conversation {
 pub(crate) struct LocalTransport {
     name: String,
     socket_path: PathBuf,
+    allowed_subjects: Arc<BTreeSet<Subject>>,
     listener: Option<UnixListener>,
     guard: Option<SocketGuard>,
     inbound: Option<mpsc::Receiver<TransportEvent>>,
@@ -89,11 +90,17 @@ pub(crate) struct LocalTransport {
 }
 
 impl LocalTransport {
-    pub(crate) fn new(name: String, socket_path: PathBuf, liveness: LivenessSettings) -> Self {
+    pub(crate) fn new(
+        name: String,
+        socket_path: PathBuf,
+        allowed_subjects: BTreeSet<Subject>,
+        liveness: LivenessSettings,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(INBOUND_BUFFER);
         Self {
             name,
             socket_path,
+            allowed_subjects: Arc::new(allowed_subjects),
             listener: None,
             guard: None,
             inbound: Some(receiver),
@@ -117,6 +124,7 @@ impl LocalTransport {
 
         let name = self.name.clone();
         let native = self.native;
+        let allowed_subjects = Arc::clone(&self.allowed_subjects);
         let boot_nonce = self.boot_nonce.clone().unwrap_or_default();
         let inbound = self.sender.clone();
         let driver = Arc::clone(&self.driver);
@@ -178,6 +186,33 @@ impl LocalTransport {
                 }) else {
                     continue;
                 };
+                if !allowed_subjects.contains(request.subject.name()) {
+                    let refusal = received.in_scope(|| {
+                        tracing::info!(
+                            event = "gateway_local_request_rejected",
+                            transport = %name,
+                            subject = %request.subject.name(),
+                            reason = "subject-not-allowed",
+                            "gateway.local.request.rejected"
+                        );
+                        LocalDriver::answer(
+                            "This subject is not listed in allowedSubjects.",
+                            &[],
+                            None,
+                        )
+                    });
+                    if let Err(error) = driver.emit(connection, &refusal).await {
+                        received.in_scope(|| {
+                            tracing::error!(
+                                event = "gateway_reply_failed",
+                                category = error.category(),
+                                "gateway.reply.failed"
+                            )
+                        });
+                        break;
+                    }
+                    continue;
+                }
                 if request.stop {
                     if request.text.is_some() {
                         received.in_scope(|| {
@@ -337,6 +372,8 @@ struct LocalWrite {
 #[derive(serde::Serialize)]
 struct AnswerLine<'a> {
     reply: &'a str,
+    #[serde(rename = "traceId")]
+    trace_id: TraceId,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -450,6 +487,7 @@ impl LocalDriver {
     ) -> AnswerLine<'a> {
         AnswerLine {
             reply: text,
+            trace_id: dekopon_agent::session_trace_parent().trace(),
             id: message,
             images: images
                 .iter()
@@ -823,6 +861,7 @@ mod unit_tests {
         LocalTransport::new(
             "dev".to_owned(),
             socket_path,
+            [SUBJECT.parse().unwrap()].into(),
             LivenessSettings {
                 mode: LivenessMode::Native,
                 ..LivenessSettings::default()
@@ -927,8 +966,22 @@ mod unit_tests {
             .await
             .expect("a later delta re-emits the same message");
         assert_eq!(again, streaming, "cumulative text stays in one message");
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing::Instrument as _;
+        use tracing_subscriber::prelude::*;
+
+        let (provider, _) = crate::tests::exporting_provider();
+        let _subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("local")))
+            .set_default();
+        let received = super::receive_span(dekopon_broker_protocol::ChatTransportKind::Local);
+        let trace = received
+            .in_scope(dekopon_agent::current_trace_parent)
+            .unwrap()
+            .trace();
         stream
             .finalize(&streaming, &OutboundReply::text("the answer"), 0)
+            .instrument(received.clone())
             .await
             .expect("the line is written");
         driver
@@ -936,6 +989,7 @@ mod unit_tests {
                 &ReplyTarget::Local { connection: 7 },
                 OutboundReply::text("a reply"),
             )
+            .instrument(received)
             .await
             .expect("the line is written");
 
@@ -951,8 +1005,8 @@ mod unit_tests {
                 json!({ "progress": { "id": "m1", "deleted": true } }),
                 json!({ "delta": { "id": "m2", "text": text.text.as_str(), "cancel": true } }),
                 json!({ "delta": { "id": "m2", "text": text.text.as_str(), "cancel": true } }),
-                json!({ "reply": "the answer", "id": "m2" }),
-                json!({ "reply": "a reply" }),
+                json!({ "reply": "the answer", "id": "m2", "traceId": trace }),
+                json!({ "reply": "a reply", "traceId": trace }),
             ]
         );
         assert_eq!(posted.target, target, "every line names its connection");
@@ -1023,6 +1077,62 @@ mod unit_tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_messages_and_stops_without_a_list_never_reach_dispatch() {
+        use crate::config::TransportConfig;
+
+        for list in [None, Some(json!([])), Some(Value::Null)] {
+            let mut config = json!({"name": "dev", "kind": "local", "socketPath": "dev.sock"});
+            if let Some(list) = list {
+                config["allowedSubjects"] = list;
+            }
+            let TransportConfig::Local {
+                name,
+                socket_path,
+                allowed_subjects,
+                ..
+            } = serde_json::from_value(config).unwrap()
+            else {
+                panic!("local transport")
+            };
+            let mut transport = LocalTransport::new(
+                name,
+                socket_path,
+                allowed_subjects,
+                LivenessSettings::default(),
+            );
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let serving = tokio::spawn(transport.serve(server));
+            let (reader, mut writer) = client.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            for request in [
+                json!({ "subject": SUBJECT, "text": "hello" }),
+                json!({ "subject": SUBJECT, "stop": true }),
+            ] {
+                writer
+                    .write_all(format!("{request}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                let refusal: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    refusal["reply"],
+                    "This subject is not listed in allowedSubjects."
+                );
+                serde_json::from_value::<dekopon_core::TraceId>(refusal["traceId"].clone())
+                    .unwrap();
+            }
+            drop(writer);
+            serving.await.unwrap();
+            assert!(transport.inbound.as_mut().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_line_is_acknowledged_and_becomes_a_cancel_request() {
         let directory = private_directory();
@@ -1091,8 +1201,12 @@ mod unit_tests {
         ] {
             let directory = private_directory();
             let socket_path = directory.path().join("dev.sock");
-            let mut transport =
-                LocalTransport::new("dev".to_owned(), socket_path.clone(), settings);
+            let mut transport = LocalTransport::new(
+                "dev".to_owned(),
+                socket_path.clone(),
+                [SUBJECT.parse().unwrap()].into(),
+                settings,
+            );
             transport
                 .connect()
                 .await

@@ -231,7 +231,8 @@ exec {shlex.quote(str(gateway))} --worker-threads 2 --blocking-threads 8 \\
         "catalogPath": "agents.yaml",
         "broker": {"socketPath": str(root / "broker.sock"), "serverUid": os.getuid()},
         "transports": [
-            {"name": "local", "kind": "local", "socketPath": str(root / "gateway.sock")},
+            {"name": "local", "kind": "local", "socketPath": str(root / "gateway.sock"),
+             **({"allowedSubjects": [SUBJECT, UNMAPPED_SUBJECT, DENIED_SUBJECT]} if drn else {})},
             {"name": "review-slack", "kind": "slackSocketMode", "endpoint": slack_endpoint,
              "experience": "agent", "appTokenEnv": "DEKOPON_GATEWAYD_SLACK_APP_TOKEN",
              "botTokenEnv": "DEKOPON_GATEWAYD_SLACK_BOT_TOKEN",
@@ -796,7 +797,7 @@ def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mo
                 command([str(binary), "probe", "--socket", str(root / "broker.sock")], env, timeout=10)
         slack.wait_connected()
         reply = turn(root, SUBJECT, "Read post 7.", "positive")
-        if reply != {"reply": REPLY} or requests != ["model", "jsonplaceholder", "model"] or failures:
+        if reply.get("reply") != REPLY or requests != ["model", "jsonplaceholder", "model"] or failures:
             raise RuntimeError(f"Positive turn failed; calls: {requests!r}, failures: {failures!r}")
         for subject, conversation in ((UNMAPPED_SUBJECT, "unmapped"), (DENIED_SUBJECT, "denied")):
             before = list(requests)
@@ -804,7 +805,7 @@ def smoke(root, bin_dir, provider, gh_provider, cassette_binary, use_launchd, mo
             if requests != before or not reply.get("reply") or reply["reply"] == REPLY:
                 raise RuntimeError(f"{conversation} subject was not refused before downstream calls")
         reply = turn(root, SUBJECT, "Read post 8.", "http-denied")
-        if reply != {"reply": HTTP_DENIED_REPLY} or requests != ["model", "jsonplaceholder", "model", "model", "model"] or failures:
+        if reply.get("reply") != HTTP_DENIED_REPLY or requests != ["model", "jsonplaceholder", "model", "model", "model"] or failures:
             raise RuntimeError(f"HTTP constraint refusal failed; calls: {requests!r}, failures: {failures!r}")
         if tool_commands != ["placeholder posts get --post-id 7", "placeholder posts get --post-id 8"]:
             raise RuntimeError("The positive and HTTP-denied turns did not select the intended tool arguments")

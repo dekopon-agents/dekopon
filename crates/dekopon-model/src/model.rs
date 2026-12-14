@@ -400,6 +400,7 @@ enum Continuation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
+    Anthropic,
     Bedrock,
     Codex,
     OpenRouter,

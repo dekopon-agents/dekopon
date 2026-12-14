@@ -36,6 +36,7 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
     let mut broker = BrokerFixture::scripted(directory.path(), |request, _| {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         else {
             panic!("no other broker operation permitted")
@@ -133,6 +134,7 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
     ]) {
         let BrokerRequest::Capabilities {
             attestation: Some(claim),
+            ..
         } = &request.request
         else {
             panic!("fresh capabilities required")
