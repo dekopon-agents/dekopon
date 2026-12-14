@@ -1621,6 +1621,7 @@ fn projection_in_mode(
 ) -> super::super::project::Projected {
     let snapshot = journal.record_snapshot(STEM, false).unwrap().unwrap();
     super::super::project::project(&super::super::project::ProjectionInput {
+        thread_reader: None,
         projection: mode,
         file: &snapshot.file,
         records: &snapshot.records,
@@ -1920,6 +1921,7 @@ fn window_projection(
     let walked = snapshot.records.len().saturating_sub(max_turns * 2);
     snapshot.records.drain(..walked);
     let projected = super::super::project::project(&super::super::project::ProjectionInput {
+        thread_reader: None,
         projection: crate::config::memory::JournalProjection::Ladder,
         file: &snapshot.file,
         records: &snapshot.records,

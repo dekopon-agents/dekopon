@@ -2594,6 +2594,7 @@ async fn a_degrade_never_orphans_a_call() {
     let mut sent = 0;
     loop {
         let projected = crate::memory::project::project(&crate::memory::project::ProjectionInput {
+            thread_reader: None,
             projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,
@@ -2982,6 +2983,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
     let snapshot = world.snapshot();
     let make_projection = |prior| {
         project(&ProjectionInput {
+            thread_reader: None,
             projection: crate::config::memory::JournalProjection::Ladder,
             file: &snapshot.file,
             records: &snapshot.records,

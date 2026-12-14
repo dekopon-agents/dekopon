@@ -3,7 +3,10 @@ use std::{fs::File, num::NonZeroU8, sync::Arc};
 mod assets;
 mod object;
 
-use dekopon_agent::{memory_tools::Rung, prompt::MemoryNotice};
+use dekopon_agent::{
+    memory_tools::Rung,
+    prompt::{MemoryNotice, ThreadReader},
+};
 use dekopon_model::{
     body::OpaqueSource,
     model::{Backend, ModelKey, ModelMessage},
@@ -48,6 +51,7 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_turns: usize,
     pub max_bytes: usize,
     pub model: &'a ModelKey,
+    pub thread_reader: Option<(&'a str, ThreadReader)>,
     pub assets: Option<crate::asset::MemoryAssets<'a>>,
 }
 
@@ -84,7 +88,7 @@ impl Projected {
             .records
             .iter()
             .zip(&self.prior)
-            .filter(|(_, prior)| prior.rung.is_some())
+            .filter(|(_, prior)| content_visible(prior.rung))
             .map(|(head, _)| head);
         let Some(first) = shown.next() else {
             return false;
@@ -104,8 +108,8 @@ impl Projected {
         let Some(span) = first.header.spans.first() else {
             return false;
         };
-        match span.field {
-            Field::Instruction { .. } => {}
+        let original_bytes = match span.field {
+            Field::Instruction { original_bytes } => original_bytes,
             Field::User { .. } => return true,
             Field::Steer { .. }
             | Field::Assistant { .. }
@@ -116,9 +120,11 @@ impl Projected {
             | Field::Step
             | Field::Arguments { .. }
             | Field::Result { .. } => return false,
-        }
+        };
         match instruction_text(&snapshot.file, first, span, MemoryNotice::MAX_BYTES) {
-            Ok(text) => !MemoryNotice::records_missing_thread(&text),
+            Ok(text) => {
+                text.len() as u64 == original_bytes && !MemoryNotice::records_missing_thread(&text)
+            }
             Err(error) => {
                 tracing::warn!(
                     event = "gateway_recall_failed",
@@ -292,22 +298,39 @@ fn replays_instructions(model: &ModelKey) -> bool {
     model.is_for(Backend::OpenRouter, model.upstream())
 }
 
-fn replayed_text(field: &Field, model: &ModelKey) -> bool {
-    match field {
-        Field::Instruction { .. } => replays_instructions(model),
-        Field::User { .. } | Field::Steer { .. } | Field::Assistant { .. } => true,
-        Field::Plain { .. }
-        | Field::Opaque { .. }
-        | Field::CallId
-        | Field::RejectedTool
-        | Field::Step
-        | Field::Arguments { .. }
-        | Field::Result { .. } => false,
-    }
+fn replayed_text_bytes(spans: &[Span], model: &ModelKey) -> u64 {
+    spans
+        .iter()
+        .filter(|span| match span.field {
+            Field::Instruction { .. } => replays_instructions(model),
+            Field::User { .. } | Field::Steer { .. } | Field::Assistant { .. } => true,
+            Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => false,
+        })
+        .map(|span| span.len)
+        .sum()
 }
 
-fn instruction(file: &File, head: &Head, span: &Span) -> Result<ModelMessage, JournalError> {
-    instruction_text(file, head, span, usize::MAX).map(ModelMessage::system)
+fn instruction(
+    input: &ProjectionInput<'_>,
+    head: &Head,
+    span: &Span,
+) -> Result<ModelMessage, JournalError> {
+    let mut text = instruction_text(input.file, head, span, usize::MAX)?;
+    let reader = input.thread_reader.and_then(|(root, reader)| {
+        head.header
+            .room_message
+            .as_ref()
+            .is_none_or(|message| message.native_root == root)
+            .then_some(reader)
+    });
+    MemoryNotice::filter_thread_hint(&mut text, reader);
+    Ok(ModelMessage::system(text))
 }
 
 fn instruction_text(
@@ -341,18 +364,15 @@ fn asset_positions(
 }
 
 fn native(
-    file: &Arc<File>,
+    input: &ProjectionInput<'_>,
     head: &Head,
     share: u64,
-    model: &ModelKey,
     asset_bytes: u64,
 ) -> Result<Native, JournalError> {
+    let file = input.file;
+    let model = input.model;
     let spans = &head.header.spans;
-    let text_bytes: u64 = spans
-        .iter()
-        .filter(|span| replayed_text(&span.field, model))
-        .map(|span| span.len)
-        .sum();
+    let text_bytes = replayed_text_bytes(spans, model);
     let mut left = share.saturating_sub(text_bytes.saturating_add(asset_bytes));
     let mut out = Vec::new();
     let mut step = Step::default();
@@ -373,7 +393,7 @@ fn native(
             Field::Instruction { .. } => {
                 step.flush(&mut out, model);
                 if replays_instructions(model) {
-                    out.push(instruction(file, head, first)?);
+                    out.push(instruction(input, head, first)?);
                 }
             }
             Field::Step => step.flush(&mut out, model),
@@ -526,7 +546,7 @@ fn projected_cost(head: &Head, rung: Option<Rung>, native: &Native, rows: &[asse
     cost(head, rung, native.bytes) + text
 }
 
-fn asset_visible(rung: Option<Rung>) -> bool {
+fn content_visible(rung: Option<Rung>) -> bool {
     match rung {
         Some(Rung::Native | Rung::Summary(_)) => true,
         Some(Rung::Metadata) | None => false,
@@ -576,13 +596,13 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         .collect();
     for (index, row) in rows.iter_mut().enumerate() {
         for asset in row {
-            asset.prepare(&records[index], input.assets, asset_visible(rungs[index]));
+            asset.prepare(&records[index], input.assets, content_visible(rungs[index]));
         }
     }
     let mut natives: Vec<_> = records
         .iter()
         .zip(&rows)
-        .map(|(head, rows)| native(input.file, head, share, input.model, asset_text(rows)))
+        .map(|(head, rows)| native(input, head, share, asset_text(rows)))
         .collect::<Result<_, _>>()?;
     let total = |rungs: &[Option<Rung>], natives: &[Native], rows: &[Vec<assets::Row>]| -> u64 {
         records
@@ -608,7 +628,7 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         for (i, assets) in rows.iter_mut().enumerate() {
             for asset in assets {
                 asset.reset();
-                asset.prepare(&records[i], input.assets, asset_visible(rungs[i]));
+                asset.prepare(&records[i], input.assets, content_visible(rungs[i]));
             }
         }
         for rung in rungs
@@ -619,25 +639,19 @@ pub(crate) fn project(input: &ProjectionInput<'_>) -> Result<Projected, JournalE
         }
         fit_natives(input, &rungs, &mut rows, &mut natives, share)?;
         for (i, head) in records.iter().enumerate() {
-            natives[i] = native(input.file, head, share, input.model, asset_text(&rows[i]))?;
+            natives[i] = native(input, head, share, asset_text(&rows[i]))?;
         }
         let target = budget.saturating_mul(3) / 4;
         while total(&rungs, &natives, &rows) > target {
             let asset = (0..records.len())
-                .filter(|i| asset_visible(rungs[*i]))
+                .filter(|i| content_visible(rungs[*i]))
                 .find_map(|i| {
                     rows[i]
                         .iter_mut()
                         .find_map(|asset| asset.step().then_some(i))
                 });
             if let Some(i) = asset {
-                natives[i] = native(
-                    input.file,
-                    &records[i],
-                    share,
-                    input.model,
-                    asset_text(&rows[i]),
-                )?;
+                natives[i] = native(input, &records[i], share, asset_text(&rows[i]))?;
                 continue;
             }
             if let Some(i) = (0..hot_from).find(|i| rungs[*i].is_some()) {
@@ -663,14 +677,14 @@ fn fit_natives(
     while rows
         .iter()
         .enumerate()
-        .filter(|(i, _)| asset_visible(rungs[*i]))
+        .filter(|(i, _)| content_visible(rungs[*i]))
         .flat_map(|(_, rows)| rows)
         .map(assets::Row::bytes)
         .sum::<u64>()
         > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64
     {
         let Some(i) = (0..input.records.len())
-            .filter(|i| asset_visible(rungs[*i]))
+            .filter(|i| content_visible(rungs[*i]))
             .find_map(|i| {
                 rows[i]
                     .iter_mut()
@@ -683,13 +697,7 @@ fn fit_natives(
         else {
             break;
         };
-        natives[i] = native(
-            input.file,
-            &input.records[i],
-            share,
-            input.model,
-            asset_text(&rows[i]),
-        )?;
+        natives[i] = native(input, &input.records[i], share, asset_text(&rows[i]))?;
     }
     Ok(())
 }
@@ -738,7 +746,7 @@ fn assemble(
         bytes += projected_cost(head, *rung, &native, &rows[i]);
         asset_counts.lines += head.asset_lines.len() as u64;
         for asset in &rows[i] {
-            asset.count(&mut asset_counts, asset_visible(*rung));
+            asset.count(&mut asset_counts, content_visible(*rung));
         }
         match rung {
             None => omitted.push(head.header.id),
@@ -772,7 +780,7 @@ fn assemble(
                     text.push('\n');
                     text.push_str(&summary_text(head, *part));
                 }
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &rows[i] {
                         if let Some(line) = asset.line() {
                             text.push('\n');
@@ -782,7 +790,7 @@ fn assemble(
                 }
                 text.push_str(&tool_lines(head));
                 earlier.push(Text::Owned(format!("\n{text}")));
-                if asset_visible(Some(*rung)) {
+                if content_visible(Some(*rung)) {
                     for asset in &mut rows[i] {
                         if asset.shown == Rung::Native
                             && let Some(message) = asset.message()

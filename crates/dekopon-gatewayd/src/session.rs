@@ -3842,6 +3842,7 @@ async fn session_turn(
                     }
                     match crate::memory::project::project(
                         &crate::memory::project::ProjectionInput {
+                            thread_reader: reply_to.as_deref().zip(thread_reader),
                             projection: knobs.journal_projection,
                             file: &snapshot.file,
                             records: &snapshot.records,

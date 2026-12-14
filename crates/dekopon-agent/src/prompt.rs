@@ -778,17 +778,18 @@ where
             "This is a PR subscription re-review. Refresh the subscribed PR's head-pinned GitHub review using your granted tools. You may call decline_chat_reply when blocking findings are unchanged only if every capability invocation in the turn successfully refreshed the subscribed PR's review. Any other invocation, including a failed review or a review of another PR, requires a chat report even if the subscribed review was refreshed.",
         ),
     };
-    let trailing = |text| match (text, instruction) {
-        (Some(notice), Some(instruction)) => Some(Cow::Owned(format!("{notice}{instruction}"))),
-        (Some(notice), None) => Some(Cow::Borrowed(notice)),
+    let trailing = match (turn_notice, instruction) {
+        (Some(notice), Some(instruction)) => {
+            Some(Cow::Owned(format!("{}{instruction}", notice.text())))
+        }
+        (Some(notice), None) => Some(Cow::Borrowed(notice.text())),
         (None, instruction) => instruction.map(Cow::Borrowed),
     };
-    let live = trailing(turn_notice.map(MemoryNotice::text));
-    let live = if messages.is_empty() && memory_notice.is_none() {
-        messages.extend(live.map(ModelMessage::system));
+    let trailing = if messages.is_empty() && memory_notice.is_none() {
+        messages.extend(trailing.map(ModelMessage::system));
         None
     } else {
-        live
+        trailing
     };
     let stable_system = messages.len();
     if let Some(notice) = memory_notice {
@@ -799,7 +800,7 @@ where
         .clone()
         .with_stable_prefix(messages.len())
         .with_stable_system(stable_system);
-    messages.extend(live.as_deref().map(ModelMessage::system));
+    messages.extend(trailing.as_deref().map(ModelMessage::system));
     messages.push(match live_note {
         Some(note) => ModelMessage::user(format!("{prompt}\n\n{note}")),
         None => ModelMessage::user(prompt),
@@ -807,22 +808,12 @@ where
 
     let mut record = match recorded {
         Some((recorded, notice)) => RecordBuilder::new(
-            notice.map(MemoryNotice::recorded_text),
+            notice.map(MemoryNotice::text),
             recorded,
             model.model_key(),
             capture_cap,
         ),
-        None => {
-            let kept = match turn_notice {
-                Some(notice)
-                    if live.is_some() && notice.recorded_text().len() != notice.text().len() =>
-                {
-                    trailing(Some(notice.recorded_text()))
-                }
-                Some(_) | None => live,
-            };
-            RecordBuilder::new(kept.as_deref(), prompt, model.model_key(), capture_cap)
-        }
+        None => RecordBuilder::new(trailing.as_deref(), prompt, model.model_key(), capture_cap),
     };
     let result = run_session(
         model,
@@ -2762,14 +2753,10 @@ mod tests {
         let request = model.first_request();
         assert_eq!(request[1].role(), "system");
         assert_eq!(request[1].content(), Some(expected.as_str()));
-        let kept = super::MemoryNotice::new(&[super::MemoryFact::ThreadWithoutMemory(None)], None)
-            .expect("gap");
         assert!(expected.contains("chat slack get last 20"));
-        let recorded = format!("{}{}", kept.text(), super::OPTIONAL_REPLY_INSTRUCTION);
-        assert!(!recorded.contains("chat slack get"));
         assert_eq!(
             captured.expect("the turn was captured").original[0],
-            Item::Instruction(Kept::new(&recorded, usize::MAX))
+            Item::Instruction(Kept::new(&expected, usize::MAX))
         );
     }
 

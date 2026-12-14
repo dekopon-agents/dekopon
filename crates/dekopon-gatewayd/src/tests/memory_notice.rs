@@ -190,7 +190,7 @@ pub(super) fn chat_listing(grant: &str, principal: &str) -> ResponseEnvelope {
 }
 
 #[tokio::test]
-async fn a_revived_thread_offers_the_granted_reader_only_on_the_live_turn() {
+async fn a_revived_thread_records_the_granted_reader_on_both_turns() {
     for (kind, grant, command) in [
         (
             ChatTransportKind::Slack,
@@ -237,7 +237,7 @@ async fn a_revived_thread_offers_the_granted_reader_only_on_the_live_turn() {
         for (notice, (_, items)) in [first, second].iter().zip(records) {
             let kept = notice.strip_suffix(&hint).expect("live hint");
             assert!(!kept.contains("chat "));
-            assert_eq!(items[0]["instruction"]["text"], json!(kept));
+            assert_eq!(items[0]["instruction"]["text"], json!(notice));
         }
     }
 }
@@ -261,6 +261,27 @@ async fn chat_access_without_the_matching_history_grant_keeps_the_gap_command_fr
             assert!(!notice.contains("chat "));
         }
     }
+}
+
+#[tokio::test]
+async fn a_truncated_gap_notice_is_no_evidence_of_a_remembered_root() {
+    let mut fixture =
+        Fixture::with_listings(vec![chat_listing("chat.slack.history.read", "alice"); 2]).await;
+    fixture
+        .route
+        .memory_knobs
+        .as_mut()
+        .unwrap()
+        .capture_max_item_bytes = std::num::NonZeroU32::new(64).unwrap();
+    fixture.inbound.transport_kind = ChatTransportKind::Slack;
+    fixture.inbound.conversation.thread = Some("100".into());
+    for id in ["101", "102"] {
+        fixture.inbound.message_id = MessageId::Native(id.into());
+        fixture.run().await;
+    }
+    let notice = fixture.turn_notice(1);
+    assert!(notice.contains("Some earlier messages"));
+    assert!(notice.contains("chat slack get last 20"));
 }
 
 #[tokio::test]

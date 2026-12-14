@@ -84,7 +84,6 @@ impl MemoryFact {
 
 pub struct MemoryNotice {
     text: String,
-    recorded_len: usize,
     kinds: Vec<&'static str>,
     first_shown: Option<u64>,
     omitted: u64,
@@ -97,7 +96,6 @@ impl MemoryNotice {
         }
         let mut notice = Self {
             text: "[gateway: memory]\n".into(),
-            recorded_len: 0,
             kinds: Vec::new(),
             first_shown,
             omitted: 0,
@@ -179,7 +177,6 @@ impl MemoryNotice {
                 Self::ids(&ids)
             ));
         }
-        notice.recorded_len = notice.text.len();
         if let Some(reader) = reader {
             notice.text.push_str(reader.hint());
         }
@@ -208,8 +205,20 @@ impl MemoryNotice {
         instruction.lines().any(|line| line == MISSING_THREAD)
     }
 
-    pub(super) fn recorded_text(&self) -> &str {
-        &self.text[..self.recorded_len]
+    pub fn filter_thread_hint(instruction: &mut String, reader: Option<ThreadReader>) {
+        let mut start = 0;
+        for line in instruction.split_inclusive('\n') {
+            // Capture can end partway through the command.
+            if [ThreadReader::Slack, ThreadReader::Discord]
+                .iter()
+                .any(|candidate| candidate.hint().starts_with(line))
+                && reader.is_none_or(|allowed| allowed.hint() != line)
+            {
+                instruction.replace_range(start..start + line.len(), "");
+                break;
+            }
+            start += line.len();
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -229,6 +238,19 @@ impl MemoryNotice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_hides_even_a_partially_captured_command_and_keeps_the_reply_instruction() {
+        let hint = ThreadReader::Discord.hint();
+        for end in 1..=hint.len() {
+            let mut text = format!("{MISSING_THREAD}\n{}", &hint[..end]);
+            MemoryNotice::filter_thread_hint(&mut text, None);
+            assert_eq!(text, format!("{MISSING_THREAD}\n"));
+        }
+        let mut text = format!("{MISSING_THREAD}\n{hint}optional reply");
+        MemoryNotice::filter_thread_hint(&mut text, Some(ThreadReader::Slack));
+        assert_eq!(text, format!("{MISSING_THREAD}\noptional reply"));
+    }
 
     #[test]
     fn long_record_lists_collapse_without_losing_any_fact_kind() {
