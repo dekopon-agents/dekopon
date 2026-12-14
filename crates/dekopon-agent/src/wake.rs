@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::prompt::{PromptError, feed_back_rejection, reject_tool_call};
+use crate::prompt::{PromptError, ToolRejection};
 
 pub const WAKE_TOOL_NAME: &str = "wake";
 pub const SCHEDULE_CAPABILITY: &str = "gateway-actions.schedule-wake";
@@ -351,9 +351,8 @@ pub(crate) fn wake_into(
     registrar: &dyn WakeRegistrar,
     call: &ModelToolCall,
     model_turn: u32,
-    first_rejected_turn: &mut Option<u32>,
     authorize: impl FnOnce(&str) -> bool,
-) -> Result<crate::memory::Outcome, PromptError> {
+) -> Result<crate::memory::Outcome, ToolRejection> {
     let request = match decode_wake_call(&call.function.arguments) {
         Ok(request) => request,
         Err((action, source)) => {
@@ -364,23 +363,11 @@ pub(crate) fn wake_into(
                 ),
                 None => format!("dekopon: wake requires a valid action. {source}"),
             };
-            let answered =
-                feed_back_rejection(messages, first_rejected_turn, model_turn, call, feedback);
             let error = PromptError::InvalidWake {
                 tool: call.function.name.clone(),
                 source,
             };
-            reject_tool_call(
-                model_turn,
-                call.id.as_str(),
-                error.telemetry_kind(),
-                answered,
-            );
-            return if answered {
-                Ok(crate::memory::Outcome::Refused)
-            } else {
-                Err(error)
-            };
+            return Err(ToolRejection::new(error, feedback));
         }
     };
     let capability = match request {
@@ -471,14 +458,30 @@ pub(crate) fn wake_into(
             .cancel(WakeId(id))
             .map(|()| format!("Cancelled wake {id}.")),
     };
-    let outcome = if result.is_ok() {
-        crate::memory::Outcome::Exit(0)
-    } else {
-        crate::memory::Outcome::Refused
-    };
-    let text = match result {
-        Ok(text) => text,
+    let (text, outcome) = match result {
+        Ok(text) => (text, crate::memory::Outcome::Exit(0)),
         Err(refusal) => {
+            let feedback = format!("Not done: {refusal}.");
+            match refusal {
+                WakeRefusal::NoteTooLong { .. }
+                | WakeRefusal::Horizon { .. }
+                | WakeRefusal::Interval { .. } => {
+                    return Err(ToolRejection::new(
+                        PromptError::InvalidWakeValue(refusal),
+                        feedback,
+                    ));
+                }
+                WakeRefusal::JournalRequired
+                | WakeRefusal::WhatsAppWindow
+                | WakeRefusal::DigestExists
+                | WakeRefusal::SubscriptionsFull { .. }
+                | WakeRefusal::MappedChannelRequired
+                | WakeRefusal::Full { .. }
+                | WakeRefusal::Broken { .. }
+                | WakeRefusal::NotFound
+                | WakeRefusal::Unavailable
+                | WakeRefusal::Store => {}
+            }
             tracing::info!(
                 target: "dekopon_agent::audit",
                 {
@@ -489,7 +492,7 @@ pub(crate) fn wake_into(
                 },
                 "agent.wake.refused"
             );
-            format!("Not done: {refusal}.")
+            (feedback, crate::memory::Outcome::Refused)
         }
     };
     messages.push(ModelMessage::tool(call.id.clone(), text));

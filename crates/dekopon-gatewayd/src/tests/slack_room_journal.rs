@@ -2840,6 +2840,7 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
         router_step(json!({"tool_calls":[router_call("call-unknown-1", "nope", "x")]})),
         router_step(json!({"tool_calls":[second, unknown]})),
         router_answer(),
+        router_answer(),
     ]);
     let (broker, _) = stub_broker(directory.path(), listings(16, &["cli-probe.upper"])).await;
     let runner = journaled_runner(broker, automatic_router(&server), journal.path());
@@ -2854,12 +2855,13 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
         )
         .await;
     }
-    let requests = <[WireRequest; 8]>::try_from(wire_requests(server));
-    let Ok([.., first_last, second_first, second_last, third_first]) = requests else {
-        panic!("eight requests");
+    assert_eq!(driver.replies(), ["done"; 4]);
+    let requests = wire_requests(server);
+    let [_, _, _, _, _, _, second_batch, _, third_first] = requests.as_slice() else {
+        panic!("expected nine requests, got {}", requests.len());
     };
-    assert_each_turn_starts_with_the_last(&[first_last, second_first]);
-    let after = second_last.messages.len();
+    assert_each_turn_starts_with_the_last(&requests[4..]);
+    let after = second_batch.messages.len();
     let replayed: serde_json::Value =
         serde_json::from_str(third_first.messages[after].get()).unwrap();
     assert_eq!(replayed["role"], "assistant");
@@ -2870,13 +2872,14 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
             .iter()
             .map(|call| call["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["call-bash"]
+        ["call-bash", "call-unknown-2"]
     );
-    let result: serde_json::Value =
-        serde_json::from_str(third_first.messages[after + 1].get()).unwrap();
-    assert_eq!(result["role"], "tool");
-    assert_eq!(result["tool_call_id"], "call-bash");
-    assert_each_turn_starts_with_the_last(&[second_last, third_first]);
+    for (offset, id) in [(1, "call-bash"), (2, "call-unknown-2")] {
+        let result: Value =
+            serde_json::from_str(third_first.messages[after + offset].get()).unwrap();
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], id);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

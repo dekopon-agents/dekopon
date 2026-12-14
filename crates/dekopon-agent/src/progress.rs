@@ -205,7 +205,11 @@ impl FailureClass {
             | PromptError::AgentConfigArgumentsNotEmpty { .. }
             | PromptError::WakeReasonArgumentsNotEmpty { .. }
             | PromptError::DeclineReplyArgumentsNotEmpty { .. }
-            | PromptError::MissingCommand { .. }
+            | PromptError::InvalidBash(_)
+            | PromptError::UnknownSkill
+            | PromptError::UnknownSkillResource
+            | PromptError::InvalidMemory(_)
+            | PromptError::InvalidWakeValue(_)
             | PromptError::MissingAssetId { .. }
             | PromptError::MissingSkillName { .. }
             | PromptError::UnexpectedSkillArguments { .. }

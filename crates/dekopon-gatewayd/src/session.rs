@@ -4497,7 +4497,11 @@ async fn session_turn(
                     | PromptError::WakeReasonArgumentsNotEmpty { .. }
                     | PromptError::WakeReasonSerialization(_)
                     | PromptError::DeclineReplyArgumentsNotEmpty { .. }
-                    | PromptError::MissingCommand { .. }
+                    | PromptError::InvalidBash(_)
+                    | PromptError::UnknownSkill
+                    | PromptError::UnknownSkillResource
+                    | PromptError::InvalidMemory(_)
+                    | PromptError::InvalidWakeValue(_)
                     | PromptError::MissingAssetId { .. }
                     | PromptError::MissingSkillName { .. }
                     | PromptError::UnexpectedSkillArguments { .. }
