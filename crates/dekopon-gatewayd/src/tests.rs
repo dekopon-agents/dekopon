@@ -15597,7 +15597,7 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
             return json!({"ok": true, "result": true});
         }
         if path.contains("sendMessage") {
-            return json!({"ok": true, "result": {"message_id": 12, "message_thread_id": 99, "chat": {"id": -1001}}});
+            return json!({"ok": true, "result": {"message_id": 12, "message_thread_id": 99, "is_topic_message": true, "chat": {"id": -1001}}});
         }
         polls(path, body)
     });
@@ -15653,7 +15653,7 @@ async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
     // Telegram's send-message call refuses text over 4,096 UTF-16 units, which is half the
     // gateway's own outbound bound.
     let http = spawn_http_mock(
-        |_path, _body| json!({"ok": true, "result": {"message_id": 7, "chat": {"id": -1001}}}),
+        |_path, _body| json!({"ok": true, "result": {"message_id": 7, "message_thread_id": 21, "chat": {"id": -1001}}}),
     );
     let transport = telegram(&http.base);
     let reply = ReplyTarget::Telegram {
@@ -15677,7 +15677,7 @@ async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
         .filter(|(path, _)| path.contains("sendMessage"))
         .map(|(_, body)| serde_json::from_str::<Value>(&body).expect("reply body is JSON"))
         .collect::<Vec<_>>();
-    assert!(sent.len() > 1, "the answer needed more than one message");
+    assert_eq!(sent.len(), 3);
     assert!(
         sent.iter().all(|body| body["text"]
             .as_str()
@@ -15705,6 +15705,118 @@ async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
             .all(|body| body["reply_to_message_id"].is_null()),
         "a continuation must not draw a second reply arrow"
     );
+}
+
+#[tokio::test]
+async fn telegram_rejects_a_reply_in_an_unexpected_topic() {
+    for (message_thread_id, is_topic) in [(Some(22), true), (None, true), (Some(21), false)] {
+        let http = spawn_http_mock(move |_, _| {
+            json!({"ok": true, "result": {
+                "message_id": 7, "chat": {"id": -1001}, "message_thread_id": 21,
+                "is_topic_message": is_topic, "photo": [{"file_id":"photo"}]
+            }})
+        });
+        let target = ReplyTarget::Telegram {
+            chat_id: -1001,
+            reply_to: Some(21),
+            message_thread_id,
+        };
+        for reply in [
+            OutboundReply::text("text"),
+            OutboundReply::with_images("photo", generated_images(1)),
+        ] {
+            let error = telegram(&http.base)
+                .driver()
+                .reply(&target, reply)
+                .await
+                .expect_err("wrong topic");
+            assert!(matches!(error, TransportError::Response));
+        }
+        assert_eq!(http.calls().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn telegram_retries_only_the_rate_limited_photo_or_text_part() {
+    use crate::transport::whatsapp::tests_media::{MediaPeer, json_reply};
+    use axum::{http::StatusCode, response::IntoResponse as _};
+
+    let peer = MediaPeer::new(|_, index| match index {
+        0 => (StatusCode::TOO_MANY_REQUESTS, json_reply(json!({
+            "ok":false, "parameters":{"retry_after":0}
+        }))).into_response(),
+        1 => json_reply(json!({"ok":true, "result":{
+            "message_id":7, "chat":{"id":-1001}, "message_thread_id":21, "photo":[{"file_id":"photo"}]
+        }})),
+        3 => json_reply(json!({"ok":false, "error_code":429})),
+        _ => json_reply(json!({"ok":true,"result":{"message_id":8,"chat":{"id":-1001}}})),
+    }).await;
+    let text = format!("{}tail", "a".repeat(4096));
+    telegram(&peer.origin)
+        .driver()
+        .reply(
+            &ReplyTarget::Telegram {
+                chat_id: -1001,
+                reply_to: Some(21),
+                message_thread_id: None,
+            },
+            OutboundReply::with_images(text.clone(), generated_images(1)),
+        )
+        .await
+        .expect("accepted after each refusal");
+    {
+        let requests = peer.requests.lock();
+        assert_eq!(requests.len(), 5);
+        for request in &requests[..2] {
+            assert!(request.path.ends_with("/sendPhoto"));
+            let form = String::from_utf8_lossy(&request.body);
+            assert!(form.contains("kitty pixels") && form.contains(r#""message_id":21"#));
+        }
+        let parts = requests[2..]
+            .iter()
+            .map(|request| {
+                assert!(request.path.ends_with("/sendMessage"));
+                serde_json::from_slice::<Value>(&request.body).expect("text message")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parts[1], parts[2]);
+        assert_eq!(parts[0]["text"], &text[..4096]);
+        assert_eq!(parts[2]["text"], "tail");
+    }
+    peer.finish().await;
+}
+
+#[tokio::test]
+async fn telegram_logs_the_last_refusal_even_after_partial_delivery() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let calls = AtomicUsize::new(0);
+    let http = spawn_http_mock(move |_, _| match calls.fetch_add(1, Ordering::SeqCst) {
+        0 => json!({"ok":true,"result":{"message_id":7,"chat":{"id":-1001}}}),
+        1 => json!({"ok":false,"parameters":{"retry_after":0}}),
+        _ => json!({"ok":false,"error_code":429,"description":"chat flooded 12345:test-token"}),
+    });
+    let error = telegram(&http.base)
+        .driver()
+        .reply(
+            &ReplyTarget::Telegram {
+                chat_id: -1001,
+                reply_to: Some(21),
+                message_thread_id: None,
+            },
+            OutboundReply::text("x".repeat(4100)),
+        )
+        .await
+        .expect_err("only the first part was accepted");
+    assert!(matches!(error, TransportError::PartialDelivery { .. }));
+    assert_eq!(http.calls().len(), 3);
+    let log = capture.events_text();
+    assert!(log.contains("chat flooded"), "{log}");
+    assert!(!log.contains("test-token"));
 }
 
 #[test]
@@ -15792,6 +15904,7 @@ async fn telegram_sends_a_png_or_declared_jpeg_as_a_photo_in_the_authenticated_t
                 "result": {
                     "message_id": 12,
                     "message_thread_id": 77,
+                    "is_topic_message": true,
                     "chat": {"id": -1001},
                     "photo": [{"file_id": "photo-small"}, {"file_id": "photo-large"}]
                 }
@@ -15868,7 +15981,7 @@ async fn telegram_selects_the_bot_api_method_and_multipart_field_for_each_media_
     for (label, method, field, extension, bytes) in cases {
         let http = spawn_http_mock(move |path, _| {
             assert!(path.ends_with(&format!("/{method}")));
-            let mut result = json!({"message_id":12, "message_thread_id":77, "chat":{"id":-1001}});
+            let mut result = json!({"message_id":12, "message_thread_id":77, "is_topic_message":true, "chat":{"id":-1001}});
             result[field] = json!({"file_id":"media"});
             json!({"ok":true, "result":result})
         });
@@ -16000,8 +16113,8 @@ async fn telegram_splits_long_generated_image_text_without_losing_it() {
             json!({
                 "ok": true,
                 "result": {
-                    "message_id": 12,
-                    "chat": {"id": 42},
+                    "message_id": 12, "message_thread_id": 3,
+                    "chat": {"id": -1001},
                     "photo": [{"file_id": "photo"}]
                 }
             })
@@ -16010,7 +16123,7 @@ async fn telegram_splits_long_generated_image_text_without_losing_it() {
                 "ok": true,
                 "result": {
                     "message_id": next_id.fetch_add(1, Ordering::SeqCst),
-                    "chat": {"id": 42}
+                    "chat": {"id": -1001}
                 }
             })
         }
@@ -16022,7 +16135,7 @@ async fn telegram_splits_long_generated_image_text_without_losing_it() {
         .driver()
         .reply(
             &ReplyTarget::Telegram {
-                chat_id: 42,
+                chat_id: -1001,
                 reply_to: Some(3),
                 message_thread_id: None,
             },

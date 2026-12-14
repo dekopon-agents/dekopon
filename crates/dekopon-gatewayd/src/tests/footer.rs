@@ -367,7 +367,8 @@ async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
 async fn a_short_telegram_image_answer_is_one_captioned_message_ending_with_its_footer() {
     let http = spawn_http_mock(|_, _| {
         json!({"ok":true,"result":{
-            "message_id":12,"chat":{"id":-1001},"message_thread_id":77,"photo":[{"file_id":"photo"}]
+            "message_id":12,"chat":{"id":-1001},"message_thread_id":77,"is_topic_message":true,
+            "photo":[{"file_id":"photo"}]
         }})
     });
     telegram(&http.base)

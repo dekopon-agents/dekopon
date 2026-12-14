@@ -34,9 +34,9 @@ use crate::{
     config::{LivenessMode, LivenessSettings},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
-        LivenessTarget, MediaRefusal, MessageId, OutboundReply, ReplyTarget, SeenIds, SteerAck,
-        TextUnit, TransportError, TransportEvent, TransportIdentity, TypingLease, bound_inbound,
-        credential_client, receive_span, record_conversation,
+        LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
+        SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
+        TypingLease, bound_inbound, credential_client, receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
             text_response,
@@ -692,52 +692,86 @@ impl WhatsappDriver {
     }
 
     async fn send_text(&self, recipient: &str, body: &str) -> Result<(), TransportError> {
-        self.send_message(&json!({
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": recipient,
-            "type": "text",
-            "text": { "preview_url": false, "body": body }
-        }))
+        self.send_message(
+            &json!({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": recipient,
+                "type": "text",
+                "text": { "preview_url": false, "body": body }
+            }),
+            RateLimitRetry::Once,
+        )
         .await
     }
 
-    async fn send_message(&self, body: &Value) -> Result<(), TransportError> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys \
-                      and serde_json::Number rejects non-finite floats"
-        )]
-        let payload = serde_json::to_vec(body).map_err(|_| TransportError::Response)?;
-        let response = self
-            .http
-            .post(self.messages_url())
-            .bearer_auth(self.access_token.expose())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload)
-            .send()
-            .await
-            .map_err(|source| TransportError::Request(Box::new(source.without_url())))?;
-        let status = response.status();
-        let bytes = bounded_response(response).await?;
-        if !status.is_success() {
-            return Err(TransportError::Service {
-                code: format!("http-{}", status.as_u16()),
-            });
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(TransportError::MalformedResponse)?;
-        if value.get("messaging_product").and_then(Value::as_str) != Some("whatsapp") {
-            return Err(TransportError::Response);
-        }
-        if !value
-            .pointer("/messages/0/id")
-            .and_then(Value::as_str)
-            .is_some_and(canonical_whatsapp_message_id)
+    async fn send_message(
+        &self,
+        body: &Value,
+        retry: RateLimitRetry,
+    ) -> Result<(), TransportError> {
+        let payload = axum::body::Bytes::from(body.to_string());
+        let value = self
+            .post(retry, || {
+                Ok(self
+                    .http
+                    .post(self.messages_url())
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(payload.clone()))
+            })
+            .await?;
+        if value["messaging_product"] != "whatsapp"
+            || !value
+                .pointer("/messages/0/id")
+                .and_then(Value::as_str)
+                .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(TransportError::Response);
+            return Err(media::failure("message-acceptance"));
         }
         Ok(())
+    }
+
+    async fn post(
+        &self,
+        mut retry: RateLimitRetry,
+        request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
+    ) -> Result<Value, TransportError> {
+        loop {
+            let response = request()
+                .map_err(media::request_failed)?
+                .bearer_auth(self.access_token.expose())
+                .send()
+                .await
+                .map_err(media::request_failed)?;
+            let status = response.status();
+            let header = super::retry_after_header(&response);
+            let body = if status.is_success() {
+                media::json_response(response).await?
+            } else {
+                super::reply_body(status, &bounded_response(response).await?)?
+            };
+            let error = &body["error"];
+            if status.is_success() && error.is_null() {
+                return Ok(body);
+            }
+            let code = error["code"].as_i64();
+            let throttled = status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(code, Some(4 | 80007 | 130429 | 131056));
+            let delay =
+                super::retry_after_from_body(error, RateLimitRetry::LIMIT).map(|retry| retry.wait);
+            if throttled && retry.wait(delay.or(header)).await {
+                continue;
+            }
+            let reason = error["error_data"]["details"]
+                .as_str()
+                .or_else(|| error["message"].as_str());
+            return Err(super::reply_refused(
+                status,
+                code,
+                reason,
+                &self.access_token,
+            ));
+        }
     }
 }
 
@@ -805,13 +839,16 @@ impl WhatsappDriver {
         else {
             return Err(TransportError::Response);
         };
-        self.send_message(&json!({
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": recipient,
-            "type": "reaction",
-            "reaction": { "message_id": inbound_message_id, "emoji": emoji }
-        }))
+        self.send_message(
+            &json!({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": recipient,
+                "type": "reaction",
+                "reaction": { "message_id": inbound_message_id, "emoji": emoji }
+            }),
+            RateLimitRetry::Never,
+        )
         .await
     }
 }

@@ -328,7 +328,7 @@ pub(super) fn failure(reason: &str) -> TransportError {
     }
 }
 
-fn request_failed(error: reqwest::Error) -> TransportError {
+pub(super) fn request_failed(error: reqwest::Error) -> TransportError {
     let cause = if error.is_timeout() {
         "timeout"
     } else if error.is_connect() {
@@ -399,7 +399,7 @@ async fn read_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>,
         .map_err(BodyFailure::into_service)
 }
 
-async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
+pub(super) async fn json_response(response: reqwest::Response) -> Result<Value, TransportError> {
     let bytes = read_body(response, MAX_GRAPH_RESPONSE_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(|source| {
         tracing::warn!(
@@ -565,26 +565,27 @@ impl WhatsappDriver {
         );
         let started = Instant::now();
         let result = async {
-            let filename = image.filename;
-            let part = reqwest::multipart::Part::bytes(image.bytes)
-                .file_name(filename)
-                .mime_str(&image.media_type)
-                .map_err(request_failed)?;
-            let form = reqwest::multipart::Form::new()
-                .text("messaging_product", "whatsapp")
-                .part("file", part);
-            let response = self
-                .http
-                .post(format!(
-                    "{}/{}/{}/media",
-                    self.endpoint, self.version, self.phone_number_id
-                ))
-                .bearer_auth(self.access_token.expose())
-                .multipart(form)
-                .send()
-                .await
-                .map_err(request_failed)?;
-            let uploaded = json_response(response).await?;
+            let bytes = axum::body::Bytes::from(image.bytes);
+            let uploaded = self
+                .post(RateLimitRetry::Once, || {
+                    let part = reqwest::multipart::Part::stream_with_length(
+                        bytes.clone(),
+                        bytes.len() as u64,
+                    )
+                    .file_name(image.filename.clone())
+                    .mime_str(&image.media_type)?;
+                    let form = reqwest::multipart::Form::new()
+                        .text("messaging_product", "whatsapp")
+                        .part("file", part);
+                    Ok(self
+                        .http
+                        .post(format!(
+                            "{}/{}/{}/media",
+                            self.endpoint, self.version, self.phone_number_id
+                        ))
+                        .multipart(form))
+                })
+                .await?;
             uploaded
                 .get("id")
                 .and_then(Value::as_str)
@@ -614,25 +615,7 @@ impl WhatsappDriver {
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
-            let response = self
-                .http
-                .post(self.messages_url())
-                .bearer_auth(self.access_token.expose())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(payload.to_string())
-                .send()
-                .await
-                .map_err(request_failed)?;
-            let sent = json_response(response).await?;
-            if sent.get("messaging_product").and_then(Value::as_str) != Some("whatsapp")
-                || !sent
-                    .pointer("/messages/0/id")
-                    .and_then(Value::as_str)
-                    .is_some_and(canonical_whatsapp_message_id)
-            {
-                return Err(failure("message-acceptance"));
-            }
-            Ok(())
+            self.send_message(&payload, RateLimitRetry::Once).await
         }
         .instrument(send.clone())
         .await;

@@ -1364,6 +1364,83 @@ pub(crate) fn retry_after_from_body(body: &Value, max: Duration) -> Option<Retry
     })
 }
 
+enum RateLimitRetry {
+    Once,
+    Never,
+}
+
+impl RateLimitRetry {
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    async fn wait(&mut self, delay: Option<Duration>) -> bool {
+        match self {
+            Self::Never => return false,
+            Self::Once => *self = Self::Never,
+        }
+        let delay = delay.unwrap_or(Duration::from_secs(1));
+        tokio::time::sleep(delay.min(Self::LIMIT)).await;
+        true
+    }
+}
+
+fn retry_after_header(response: &reqwest::Response) -> Option<Duration> {
+    let value = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
+}
+
+fn reply_body(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value, TransportError> {
+    match serde_json::from_slice(bytes) {
+        Ok(body) => Ok(body),
+        Err(error) if !status.is_success() => {
+            tracing::debug!(
+                line = error.line(),
+                column = error.column(),
+                cause = ?error.classify(),
+                "gateway.reply.invalid_error_body"
+            );
+            Ok(Value::Null)
+        }
+        Err(error) => Err(TransportError::MalformedResponse(error)),
+    }
+}
+
+fn reply_refused(
+    status: reqwest::StatusCode,
+    service_code: Option<i64>,
+    description: Option<&str>,
+    credential: &dekopon_core::Redacted<String>,
+) -> TransportError {
+    let reason = description.map(|description| {
+        let text: String = description.chars().filter(|c| !c.is_control()).collect();
+        text.replace(credential.expose(), "[REDACTED]")
+            .chars()
+            .take(256)
+            .collect::<String>()
+    });
+    tracing::warn!(
+        event = "gateway_reply_refused",
+        http.response.status_code = status.as_u16(),
+        service_code,
+        reason = reason.as_deref(),
+        "gateway.reply.refused"
+    );
+    TransportError::Service {
+        code: reason.filter(|text| !text.is_empty()).unwrap_or_else(|| {
+            service_code.map_or_else(
+                || format!("http-{}", status.as_u16()),
+                |code| code.to_string(),
+            )
+        }),
+    }
+}
+
 pub(crate) struct SeenIds {
     order: VecDeque<String>,
     seen: HashSet<String>,
@@ -1577,6 +1654,32 @@ mod tests {
         assert!(seen.insert("c".to_owned()), "the ring accepts a third");
         assert!(seen.insert("a".to_owned()), "the oldest was evicted");
         assert!(!seen.insert("c".to_owned()), "the newest was retained");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_waits_once_for_a_bounded_delay_or_a_short_default() {
+        for (parameters, header, seconds) in [
+            (json!({"retry_after": 3}), None, 3),
+            (json!({"retry_after": 120}), None, 30),
+            (json!({}), Some("5"), 5),
+            (json!({}), Some("900"), 30),
+            (json!({}), Some("invalid"), 1),
+            (json!({}), None, 1),
+        ] {
+            let mut response = axum::http::Response::builder();
+            if let Some(value) = header {
+                response = response.header("retry-after", value);
+            }
+            let response = reqwest::Response::from(response.body("").expect("response"));
+            let delay = retry_after_from_body(&parameters, super::RateLimitRetry::LIMIT)
+                .map(|retry| retry.wait)
+                .or_else(|| super::retry_after_header(&response));
+            let mut retry = super::RateLimitRetry::Once;
+            let started = tokio::time::Instant::now();
+            assert!(retry.wait(delay).await);
+            assert!(!retry.wait(delay).await);
+            assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        }
     }
 
     #[test]
