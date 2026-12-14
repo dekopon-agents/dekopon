@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
 use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
-use dekopon_broker_protocol::{Conversation, DeliveryIdentity, TraceParent, Trigger};
+use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_core::AgentId;
 use dekopon_process::{
     CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary, JobWait,
@@ -33,7 +33,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JobOwner {
     transport: String,
-    conversation: Conversation,
+    conversation: String,
     subject: String,
 }
 
@@ -41,7 +41,7 @@ impl JobOwner {
     pub(crate) fn of(message: &InboundMessage) -> Self {
         Self {
             transport: message.transport.clone(),
-            conversation: message.conversation.clone(),
+            conversation: message.conversation.key(),
             subject: message.subject.name().canonical(),
         }
     }
@@ -543,7 +543,7 @@ impl Jobs {
         for row in &mut table.rows {
             if scope.includes(row.turn_received_at, row.invitation.is_some())
                 && row.owner.transport == request.transport
-                && row.owner.conversation.key() == request.conversation_id
+                && row.owner.conversation == request.conversation_id
                 && row.owner.subject == request.subject
             {
                 stopped |= row.stop_running(Stop::Cancelled);
@@ -609,7 +609,7 @@ impl Notice {
             job.id = %self.id,
             job.notice.delivery = delivery,
             agent = %self.agent,
-            conversation.id = %self.owner.conversation.key(),
+            conversation.id = %self.owner.conversation,
             subject = %self.owner.subject,
         }, "job.notice");
     }
@@ -792,7 +792,7 @@ impl JobContext {
     ) -> Self {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
-            conversation: anchor.conversation().clone(),
+            conversation: anchor.conversation().key(),
             subject: anchor.subject().canonical(),
         };
         Self {

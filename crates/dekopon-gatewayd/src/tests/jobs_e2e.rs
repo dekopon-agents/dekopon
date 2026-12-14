@@ -1315,21 +1315,66 @@ fn only_the_starting_person_and_conversation_can_read_a_finished_result() {
     assert!(!abandoned.output.is_empty());
     let mut elsewhere = from("a", "work");
     elsewhere.conversation.id = "elsewhere".to_owned();
-    let mut other_container = from("a", "work");
-    other_container.conversation.container = Some("other".to_owned());
-    let mut other_kind = from("a", "work");
-    other_kind.conversation.kind = ConversationKind::Channel;
-    for owner in [
-        owned_by("b"),
-        JobOwner::of(&elsewhere),
-        JobOwner::of(&other_container),
-        JobOwner::of(&other_kind),
-    ] {
+    for owner in [owned_by("b"), JobOwner::of(&elsewhere)] {
         assert_eq!(
             jobs.result(&owner, id, None).unwrap_err(),
             JobRefusal::NotYours
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_reply_manages_the_jobs_its_channel_mention_started() {
+    const ROOT: &str = "1700000000.000001";
+    let socket = spawn_socket_mock(vec![
+        events_envelope(
+            "mention",
+            app_mention("u9xyz", ROOT, None, "<@u0botbot> start the checks"),
+        ),
+        events_envelope(
+            "reply",
+            app_mention(
+                "u9xyz",
+                "1700000000.000002",
+                Some(ROOT),
+                "<@u0botbot> how did they go?",
+            ),
+        ),
+    ]);
+    let http = spawn_http_mock(slack_handler(vec![socket.url]));
+    let mut transport = slack(&http.base);
+    transport.connect().await.unwrap();
+    let mention = next_message(&mut transport).await;
+    let reply = next_message(&mut transport).await;
+    assert_eq!(mention.conversation.kind, ConversationKind::Channel);
+    assert_eq!(reply.conversation.kind, ConversationKind::Thread);
+
+    let directory = temporary();
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([
+        script_call("echo green & sleep 30 &"),
+        answer("started"),
+        script_call(
+            "wait 1; echo waited=$?; jobs; jobs --result 1; kill 2; echo killed=$?; wait 2; jobs",
+        ),
+        answer("collected"),
+    ]);
+    let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
+    let route = || job_route(Duration::from_secs(60), Duration::from_secs(60));
+    tool_output_of(&runner, &models, route(), mention).await;
+    let output = tool_output_of(&runner, &models, route(), reply).await;
+    assert!(output.contains("waited=0\n"), "{output}");
+    assert!(output.contains("[1] succeeded exit 0"), "{output}");
+    assert!(output.contains("[2] running"), "{output}");
+    let result: Value = output
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_eq!(result["id"], 1);
+    assert_eq!(result["output"], "green");
+    assert!(output.contains("killed=0\n"), "{output}");
+    assert!(output.contains("[2] killed exit"), "{output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -645,7 +645,6 @@ impl Fixture {
             .collect()
     }
 
-    #[cfg(feature = "fauxlack")]
     fn tool_result(&self, call_id: &str) -> String {
         let prompts = self.model_prompts.lock();
         let results = prompts
@@ -1123,18 +1122,23 @@ async fn direct_and_provider_spawned_scripts_join_checks_by_job_number() {
     let collect = r#"
 sleep 2 && echo green &
 first=$!
-checks=$(jq -nc --arg id "$first" '{($id): "build"}')
 sleep 1 && echo red && false &
 second=$!
+checks=$(jq -nc --arg id "$first" '{($id): "build"}')
 checks=$(echo "$checks" | jq -c --arg id "$second" '. + {($id): "lint"}')
 wait
 combined=$({ jobs --result "$first"; jobs --result "$second"; } | jq -rs --arg checks "$checks" 'map([($checks | fromjson)[.id | tostring], .output, .exit] | join("=")) | join(",")')
 echo "$combined"
 test "$combined" = "build=green=0,lint=red=1"
 "#;
-    let component = spawn_component::component_for(collect);
+    let directory = temporary();
+    let component = directory.path().join("spawn.wasm");
+    write_owner_only(
+        &component,
+        &fs::read(spawn_component::component_for(collect).path()).unwrap(),
+    );
     let fixture = boot_with(
-        temporary(),
+        directory,
         vec![
             bash_tool_call("direct", collect),
             bash_tool_call("spawn", "probe"),
@@ -1144,7 +1148,7 @@ test "$combined" = "build=green=0,lint=red=1"
         false,
         &Timing {
             jobs: true,
-            spawn_provider: Some(component.path().to_owned()),
+            spawn_provider: Some(component),
             ..Timing::default()
         },
     )
