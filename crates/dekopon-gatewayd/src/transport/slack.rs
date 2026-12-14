@@ -1,3 +1,4 @@
+pub(crate) mod plan;
 pub(crate) mod question;
 mod reactions;
 mod trailer;
@@ -1865,7 +1866,7 @@ impl ProgressMessage for SlackReplier {
             "text": text.as_str(),
             "unfurl_links": false,
             "unfurl_media": false,
-            "blocks": self.progress_blocks(text.as_str(), cancel, conversation_id),
+            "blocks": self.progress_blocks(text, cancel, conversation_id),
         });
         let body = self.liveness_call("chat.postMessage", &body).await?;
         let (Some(posted_channel), Some(timestamp)) =
@@ -1902,7 +1903,7 @@ impl ProgressMessage for SlackReplier {
             "text": text.as_str(),
             "unfurl_links": false,
             "unfurl_media": false,
-            "blocks": self.progress_blocks(text.as_str(), cancel, conversation_id),
+            "blocks": self.progress_blocks(text, cancel, conversation_id),
         });
         self.liveness_call("chat.update", &body).await.map(|_| ())
     }
@@ -2323,8 +2324,11 @@ impl SlackReplier {
         .map(|_| ())
     }
 
-    fn progress_blocks(&self, text: &str, cancel: bool, conversation_id: &str) -> Value {
-        let mut blocks = vec![markdown_block(text)];
+    fn progress_blocks(&self, text: &ProgressText, cancel: bool, conversation_id: &str) -> Value {
+        let mut blocks = vec![match text {
+            ProgressText::Line(line) => markdown_block(line),
+            ProgressText::Plan { plan, .. } => plan.block(),
+        }];
         if cancel && self.experience == SlackExperience::Classic {
             blocks.push(json!({
                 "type": "actions",

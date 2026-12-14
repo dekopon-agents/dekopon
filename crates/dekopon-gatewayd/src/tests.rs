@@ -19890,6 +19890,7 @@ mod reload_watch;
 mod reply_attachments;
 #[path = "tests/sealed_handoff.rs"]
 mod sealed_handoff;
+mod slack_plan;
 mod slack_reactions;
 #[path = "tests/slack_room_journal.rs"]
 mod slack_room_journal;

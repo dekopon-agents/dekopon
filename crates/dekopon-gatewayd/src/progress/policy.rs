@@ -27,7 +27,7 @@ use crate::{
     session::SessionCancellation,
     transport::{
         ChatDriver, LivenessTarget, MessageRef, NativeStatus, OutboundReply, ReplyTarget, Status,
-        StreamedText, TransportError,
+        StreamedText, TransportError, slack::plan::Plan,
     },
 };
 
@@ -321,6 +321,7 @@ struct Breakers {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Line {
+    Plan,
     Status,
     KeepAlive,
 }
@@ -537,6 +538,7 @@ struct Live {
     retry_until: Option<Instant>,
     retry_refresh: Deadline,
     message: Option<MessageRef>,
+    plan: Option<Plan>,
     steers_at_post: u32,
     streaming: bool,
     visibility: Visibility,
@@ -585,6 +587,7 @@ impl Live {
             retry_until: None,
             retry_refresh: Deadline(None),
             message: None,
+            plan: None,
             steers_at_post: 0,
             streaming: false,
             visibility: inputs.visibility,
@@ -631,8 +634,9 @@ impl Live {
     fn writes_progress(&self) -> bool {
         self.native()
             && !self.streams()
-            && ((self.state.note.is_some()
-                && (!self.settings.status_text || self.detail == ProgressDetail::Off))
+            && (self.plan.is_some()
+                || (self.state.note.is_some()
+                    && (!self.settings.status_text || self.detail == ProgressDetail::Off))
                 || (self.detail != ProgressDetail::Off
                     && match self.settings.progress {
                         ProgressSurface::Off => false,
@@ -718,6 +722,21 @@ impl Live {
             }
             ProgressEvent::Attachment { .. } => self.render(Line::Status, false).await,
             ProgressEvent::Note { text, eta } => {
+                if let Some(plan) = &mut self.plan {
+                    if plan.advance(&text) {
+                        self.render(Line::Plan, true).await;
+                    }
+                    return;
+                }
+                if self.native()
+                    && self.driver.slack().is_some()
+                    && let Some(plan) = Plan::start(&text)
+                {
+                    self.state.note = None;
+                    self.plan = Some(plan);
+                    self.render(Line::Plan, true).await;
+                    return;
+                }
                 if note_generation != self.counters.note_generation.load(Ordering::Acquire) {
                     return;
                 }
@@ -730,6 +749,7 @@ impl Live {
                 self.render(Line::Status, true).await;
             }
             ProgressEvent::Steered { .. } => {
+                self.finish_plan().await;
                 self.clear_retry();
                 self.state.note = None;
                 self.render(Line::Status, false).await;
@@ -871,15 +891,20 @@ impl Live {
 
     async fn render(&mut self, line: Line, allow_post: bool) {
         self.clear_obsolete_note();
-        if !self.coordination.running() {
+        if !self.coordination.running() || (self.plan.is_some() && line != Line::Plan) {
             return;
         }
         match self.activity {
             Activity::AfterToolOr(_) | Activity::OnAcceptance => return,
-            Activity::NoteOnly if self.state.note.is_none() && self.message.is_none() => return,
+            Activity::NoteOnly
+                if self.plan.is_none() && self.state.note.is_none() && self.message.is_none() =>
+            {
+                return;
+            }
             Activity::Open | Activity::NoteOnly => {}
         }
         if self.counters.session_renewal.is_some()
+            && self.plan.is_none()
             && self.state.note.is_none()
             && self.retry_until.is_none()
         {
@@ -905,7 +930,6 @@ impl Live {
         };
         if self.status_text != StatusTextState::Waiting && status_text.is_none() {
             self.clear_status_text().await;
-            return;
         }
         if !self.writes_progress() && status_text.is_none() {
             return;
@@ -1037,6 +1061,9 @@ impl Live {
     }
 
     fn line(&self, line: Line) -> ProgressText {
+        if let Some(plan) = &self.plan {
+            return ProgressText::from(plan.clone());
+        }
         if let Some(deadline) = self.retry_until {
             return ProgressText::retrying(deadline.saturating_duration_since(Instant::now()));
         }
@@ -1051,7 +1078,7 @@ impl Live {
         match line {
             Line::KeepAlive => templates.keep_alive(self.detail, &self.state),
             Line::Status if self.state.word.is_some() => templates.tool(self.detail, &self.state),
-            Line::Status => templates.working(self.detail, &self.state),
+            Line::Status | Line::Plan => templates.working(self.detail, &self.state),
         }
     }
 
@@ -1128,6 +1155,7 @@ impl Live {
             | Terminal::Silent) => self.visibility.final_delivery(terminal),
         };
         self.coordination.seal();
+        self.finish_plan().await;
         let delivered = self.deliver_terminal(terminal).await;
         // Cleanup's Idle write must precede acknowledgment, which admits the conversation's next turn.
         self.cleanup().await;
@@ -1495,7 +1523,41 @@ impl Live {
         Delivery::of(driver.reply(&self.reply, reply).await)
     }
 
+    fn drain_plan(&mut self, events: &mut mpsc::Receiver<QueuedEvent>) {
+        let Some(plan) = &mut self.plan else { return };
+        // The terminal request can overtake the last authorized step in the progress queue.
+        events.close();
+        while let Ok(queued) = events.try_recv() {
+            if let ProgressEvent::Note { text, .. } = queued.event {
+                plan.advance(&text);
+            } else if matches!(queued.event, ProgressEvent::Steered { .. }) {
+                break;
+            }
+        }
+    }
+
+    async fn finish_plan(&mut self) {
+        let Some(mut plan) = self.plan.take() else {
+            return;
+        };
+        self.edit.clear();
+        let (Some(message), Some(progress)) = (self.message.as_ref(), self.driver.progress())
+        else {
+            return;
+        };
+        plan.stop();
+        let text = ProgressText::from(plan);
+        let outcome = bounded(progress.edit(message, &text, false)).await;
+        self.observe(outcome, "plan-finish");
+        if outcome.is_ok() {
+            self.message = None;
+        } else {
+            self.discard().await;
+        }
+    }
+
     async fn cleanup(&mut self) {
+        self.finish_plan().await;
         self.state.note = None;
         self.clear_status_text().await;
         if !self.streaming {
@@ -1717,12 +1779,14 @@ async fn run_live(
             biased;
             request = &mut terminal => {
                 let Ok(request) = request else { break };
+                surface.drain_plan(&mut events);
                 let delivered = surface.terminal(request.terminal).await;
                 acknowledge(request.done, delivered);
                 return;
             }
             () = cancellation.cancelled() => {
                 let by = cancellation.source().unwrap_or(CancelSource::Operator);
+                surface.drain_plan(&mut events);
                 let delivered = surface.terminal(Terminal::Stopped(StopCause::Cancelled(by))).await;
                 if delivered.accepted() {
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
@@ -1761,6 +1825,7 @@ async fn run_live(
             surface.render(Line::Status, false).await;
         }
     }
+    surface.drain_plan(&mut events);
     surface.cleanup().await;
     coordination.finish();
 }
