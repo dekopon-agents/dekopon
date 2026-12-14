@@ -1395,28 +1395,7 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        if let Some(parts) = self.text_posts(&reply) {
-            return parts.send(target, &CancelSignal::never()).await;
-        }
-        let OutboundReply {
-            text,
-            images,
-            footer,
-            ..
-        } = reply;
-        super::hydration::validate_file_types(&images)?;
-        let images = super::hydration::ImageQueue::new(images);
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
-        };
-        self.upload_attachments(
-            channel.clone(),
-            thread_ts.clone(),
-            text,
-            images,
-            footer.as_ref(),
-        )
-        .await
+        self.send_reply(target, reply, &CancelSignal::never()).await
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
@@ -2041,19 +2020,76 @@ impl TextPosts<'_> {
 }
 
 impl SlackReplier {
+    pub(crate) async fn post_now(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        stop: &CancelSignal,
+    ) -> Result<(), dekopon_agent::attachment::PostError> {
+        use dekopon_agent::attachment::PostError;
+        if reply.text.len() > super::MAX_OUTBOUND_TEXT_BYTES {
+            return Err(PostError::TooLong);
+        }
+        self.send_reply(target, reply, stop).await.map_err(|error| {
+            let cause = error.category();
+            tracing::warn!(
+                event = "gateway_slack_post_failed",
+                category = cause,
+                error = %error,
+                "gateway.slack.post.failed"
+            );
+            if let TransportError::AttachmentsMissing { failed } = error {
+                PostError::Partial { failed }
+            } else if let TransportError::AnswerStopped { .. } = error {
+                PostError::Stopped
+            } else if let TransportError::Service { code } = error
+                && code != "unknown"
+                && !may_pass(&code)
+            {
+                PostError::Refused { code }
+            } else {
+                PostError::Unclear { cause }
+            }
+        })
+    }
+
+    async fn send_reply(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        stop: &CancelSignal,
+    ) -> Result<(), TransportError> {
+        if let Some(parts) = self.text_posts(&reply) {
+            return parts.send(target, stop).await;
+        }
+        self.upload_attachments(target, reply, stop).await
+    }
+
     async fn upload_attachments(
         &self,
-        channel: String,
-        thread_ts: Option<String>,
-        text: String,
-        mut images: super::hydration::ImageQueue,
-        footer: Option<&crate::progress::Footer>,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        stop: &CancelSignal,
     ) -> Result<(), TransportError> {
+        let OutboundReply {
+            text,
+            images,
+            footer,
+            ..
+        } = reply;
+        super::hydration::validate_file_types(&images)?;
+        let mut images = super::hydration::ImageQueue::new(images);
+        let ReplyTarget::Slack { channel, thread_ts } = target else {
+            return Err(TransportError::Response);
+        };
         let names = images.filenames();
         let mut uploaded = Vec::with_capacity(names.len());
         let mut missing = Vec::new();
         let mut cause = None;
         while let Some(read) = images.next().await {
+            if stop.is_cancelled() {
+                return Err(TransportError::AnswerStopped { confirmed: 0 });
+            }
             let index = uploaded.len() + missing.len();
             let upload = match read {
                 Ok((_, image)) => self.upload_file(image).await,
@@ -2088,8 +2124,17 @@ impl SlackReplier {
             }
             comment.push_str(&format!("Not attached: {}", absent.join(", ")));
         }
+        if stop.is_cancelled() {
+            return Err(TransportError::AnswerStopped { confirmed: 0 });
+        }
         if let Err(error) = self
-            .share_files(&channel, thread_ts.as_deref(), &comment, &uploaded, footer)
+            .share_files(
+                channel,
+                thread_ts.as_deref(),
+                &comment,
+                &uploaded,
+                footer.as_ref(),
+            )
             .await
         {
             let mut logged = missing.iter().copied().peekable();

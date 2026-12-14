@@ -3427,26 +3427,6 @@ async fn session_turn(
     if let Some(invitation) = &invitation {
         leg = leg.with_send_gate(invitation.gate.clone());
     }
-    // A digest reply is posted as text alone, so its turn offers no attachment sends.
-    let attachments = Arc::new(
-        ReplyAttachments::new(
-            if is_digest {
-                dekopon_agent::attachment::AttachmentLimit::NONE
-            } else {
-                driver.attachments_per_reply()
-            },
-            Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::GeneratedAssetStore>,
-            message.transport.to_string(),
-        )
-        .with_preflight(driver.attachment_preflight()),
-    );
-    let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
-    let leg = leg
-        .with_provider_attachments(Arc::clone(&attachments))
-        .with_thread_asset_import(thread_asset_import.clone())
-        .with_chat_asset_inputs(ChatAssetInputs::new(
-            Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
-        ));
     let detail = personalization
         .progress_detail()
         .unwrap_or(route.progress_detail);
@@ -3491,6 +3471,13 @@ async fn session_turn(
         instructions.push_str("\n\n");
         instructions.push_str(crate::transport::slack::plan::INSTRUCTIONS);
     }
+    let can_post = !is_digest
+        && driver.slack().is_some()
+        && matches!(message.reply, ReplyTarget::Slack { .. })
+        && leg.is_granted(BrokerLeg::POST);
+    if can_post && leg.has_command_word("chat-progress") {
+        instructions.push_str("\n\nUse `chat-progress --post 'text'` to send a separate message now to this Slack conversation. It includes all files queued for the reply. Omit text to post just those files. Wait for confirmation before starting the next batch. Never repeat an unclear post. Give the last message as your final answer.");
+    }
     // Keep this declared before progress and sink: Rust drops them first, so cancellation can't
     // wake ahead of the terminal reply being sent.
     let _cancel_on_drop = CancellationOnDrop(cancellation.clone());
@@ -3507,6 +3494,34 @@ async fn session_turn(
         max_duration: route.max_duration,
         visibility,
     });
+    // A digest reply is posted as text alone, so its turn offers no attachment sends.
+    let attachments = ReplyAttachments::new(
+        if is_digest {
+            dekopon_agent::attachment::AttachmentLimit::NONE
+        } else {
+            driver.attachments_per_reply()
+        },
+        Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::GeneratedAssetStore>,
+        message.transport.to_string(),
+    )
+    .with_preflight(driver.attachment_preflight());
+    let attachments = Arc::new(if can_post {
+        progress.with_posts(
+            attachments,
+            Arc::clone(driver),
+            message.reply.clone(),
+            cancellation.signal(),
+        )
+    } else {
+        attachments
+    });
+    let thread_asset_import = thread_assets::ThreadAssets::for_turn(message, driver, &assets);
+    let leg = leg
+        .with_provider_attachments(Arc::clone(&attachments))
+        .with_thread_asset_import(thread_asset_import.clone())
+        .with_chat_asset_inputs(ChatAssetInputs::new(
+            Arc::clone(&assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
+        ));
     sink.emit(ProgressEvent::Started {
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
@@ -4526,16 +4541,28 @@ async fn session_turn(
     }
     let accepted = progress.accepted_text();
     let interrupted = !delivered && text_answer;
+    let posts = progress.posted_text();
+    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
-        let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
         captured.map(|turn| stopped_record(turn, accepted.as_deref(), cap))
     } else {
-        captured
+        captured.map(|mut turn| {
+            if !shared_room && let Some(posts) = &posts {
+                use dekopon_agent::memory::{Item, Kept};
+                let mut at = turn.original.len();
+                if outcome.is_ok() && matches!(turn.original.last(), Some(Item::Assistant(_))) {
+                    at -= 1;
+                }
+                turn.original
+                    .insert(at, Item::Assistant(Kept::new(posts, cap)));
+            }
+            turn
+        })
     };
     let answer = match &outcome {
-        Ok(_) if text_answer => accepted.as_deref(),
+        Ok(_) if text_answer || posts.is_some() => accepted.as_deref(),
         Ok(outcome) => Some(outcome.answer.as_str()),
-        Err(_) => None,
+        Err(_) => posts.as_deref(),
     };
     commit_turn(&mut deferred, captured, answer);
     slack_history::keep_reply(

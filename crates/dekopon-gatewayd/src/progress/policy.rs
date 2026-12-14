@@ -6,7 +6,11 @@ use std::{
     time::Duration,
 };
 
-use dekopon_agent::{BudgetLimit, CancelSource, ProgressEvent, progress::FOLLOW_ACTIVITY_DELAY};
+use dekopon_agent::{
+    BudgetLimit, CancelSource, ProgressEvent,
+    attachment::{AttachmentReference, PostError, ReplyAttachments},
+    progress::FOLLOW_ACTIVITY_DELAY,
+};
 use dekopon_model::ModelText;
 use futures_util::future::BoxFuture;
 use tokio::{
@@ -117,9 +121,49 @@ struct Coordination {
     state: AtomicU8,
     changed: Notify,
     accepted: parking_lot::Mutex<Option<String>>,
+    posts: parking_lot::Mutex<Vec<PostReceipt>>,
+}
+
+enum PostReceipt {
+    Confirmed(String),
+    Unclear,
 }
 
 impl Coordination {
+    fn has_posts(&self) -> bool {
+        !self.posts.lock().is_empty()
+    }
+
+    fn record_post(
+        &self,
+        text: &str,
+        files: Vec<AttachmentReference>,
+        result: &Result<(), PostError>,
+    ) {
+        let failed: &[usize] = match result {
+            Ok(()) => &[],
+            Err(PostError::Partial { failed }) => failed,
+            Err(PostError::Unclear { .. }) => {
+                self.posts.lock().push(PostReceipt::Unclear);
+                return;
+            }
+            Err(
+                PostError::Refused { .. }
+                | PostError::Unavailable
+                | PostError::Empty
+                | PostError::TooLong
+                | PostError::Stopped,
+            ) => return,
+        };
+        let mut delivered = text.to_owned();
+        for (index, file) in files.iter().enumerate() {
+            if !failed.contains(&index) {
+                delivered.push_str(&format!("\n[attached {file}]"));
+            }
+        }
+        self.posts.lock().push(PostReceipt::Confirmed(delivered));
+    }
+
     fn seal(&self) {
         #[allow(
             clippy::let_underscore_must_use,
@@ -254,8 +298,54 @@ impl ProgressPolicy {
         delivered
     }
 
+    pub(crate) fn with_posts(
+        &self,
+        attachments: ReplyAttachments,
+        driver: Arc<dyn ChatDriver>,
+        target: ReplyTarget,
+        stop: dekopon_process::CancelSignal,
+    ) -> ReplyAttachments {
+        let coordination = Arc::clone(&self.coordination);
+        let runtime = tokio::runtime::Handle::current();
+        attachments.with_post(Box::new(move |text, images, tree| {
+            let slack = driver.slack().ok_or(PostError::Unavailable)?;
+            let files = images
+                .iter()
+                .enumerate()
+                .map(|(i, image)| image.attachment_reference(i))
+                .collect();
+            let reply = OutboundReply::with_images(text.to_owned(), images);
+            let result = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    result = slack.post_now(&target, reply, &stop) => result,
+                    () = tree.cancelled() => Err(PostError::Unclear { cause: "cancelled" }),
+                    () = tokio::time::sleep(tree.remaining()) => Err(PostError::Unclear { cause: "deadline" }),
+                }
+            });
+            coordination.record_post(text, files, &result);
+            result
+        }))
+    }
+
+    pub(crate) fn posted_text(&self) -> Option<String> {
+        let posts = self.coordination.posts.lock();
+        let confirmed = posts
+            .iter()
+            .filter_map(|receipt| match receipt {
+                PostReceipt::Confirmed(text) => Some(text.as_str()),
+                PostReceipt::Unclear => None,
+            })
+            .collect::<Vec<_>>();
+        (!confirmed.is_empty()).then(|| confirmed.join("\n\n"))
+    }
+
     pub(crate) fn accepted_text(&self) -> Option<String> {
-        self.coordination.accepted.lock().clone()
+        let answer = self.coordination.accepted.lock().clone();
+        match (self.posted_text(), answer) {
+            (Some(posts), Some(answer)) => Some(format!("{posts}\n\n{answer}")),
+            (posts, answer) => posts.or(answer),
+        }
     }
 }
 
@@ -1247,6 +1337,9 @@ impl Live {
         let generation = self.text.borrow().generation;
         let streamed = self.streamed_text();
         self.stream.clear();
+        if self.coordination.has_posts() {
+            self.discard().await;
+        }
         let driver = Arc::clone(&self.driver);
         if let Terminal::Answered(reply) = &mut terminal
             && let Some(parts) = driver.text_posts(reply)
@@ -1305,6 +1398,11 @@ impl Live {
             self.keep_alives,
         );
         let line = match notice {
+            Some(Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. })))
+                if self.coordination.has_posts() =>
+            {
+                return;
+            }
             Some(Terminal::Stopped(cause)) => cause.line(&self.liveness.templates),
             Some(Terminal::Failed(line)) => line,
             Some(Terminal::Silent | Terminal::Answered(_) | Terminal::Question(_)) | None => return,
@@ -1346,6 +1444,11 @@ impl Live {
                     self.deliver(OutboundReply::text(line)).await
                 }
             },
+            Terminal::Stopped(StopCause::Cancelled(CancelSource::User { .. }))
+                if self.coordination.has_posts() =>
+            {
+                Delivery::NotDelivered
+            }
             Terminal::Stopped(cause) => {
                 let stopped = cause.line(&self.liveness.templates);
                 match (cause, streamed) {
