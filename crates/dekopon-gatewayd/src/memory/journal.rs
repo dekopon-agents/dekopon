@@ -118,16 +118,11 @@ impl Recalled {
     }
 }
 
-pub(crate) enum Keep {
-    Journal(Option<RoomMessage>),
-    ExchangesOnly,
-}
-
 pub(crate) struct Entry<'a> {
     pub at: SystemTime,
     pub grant: &'a GrantDigest,
     pub captured: &'a CapturedTurn,
-    pub keep: Keep,
+    pub room_message: Option<RoomMessage>,
     pub plan: Option<SummaryPlan>,
     pub attachments: AttachmentSummaries,
     pub arrivals: &'a [Vec<u64>],
@@ -137,16 +132,13 @@ pub(crate) struct Entry<'a> {
 
 impl Entry<'_> {
     fn record(&self, id: RecordId) -> Result<(TurnRecord, Vec<ArrivedAsset>), JournalError> {
-        let (plan, room_message, exchanges_only) = match &self.keep {
-            Keep::Journal(source) => (self.plan.clone(), source.clone(), false),
-            Keep::ExchangesOnly => (None, None, true),
-        };
+        let plan = self.plan.clone();
         let mut record = TurnRecord {
             id,
             turn: TurnId(mint_turn_id()),
             at_ms: millis(self.at),
             grant: self.grant.clone(),
-            room_message,
+            room_message: self.room_message.clone(),
             model: self.captured.model.clone(),
             original: Vec::new(),
             summaries: plan
@@ -173,20 +165,6 @@ impl Entry<'_> {
                 | Item::Asset(_)
                 | Item::Step => None,
             };
-            let kept = !exchanges_only
-                || match item {
-                    Item::Exchange(_) => true,
-                    Item::Instruction(_)
-                    | Item::User(_)
-                    | Item::Steer(_)
-                    | Item::Assistant(_)
-                    | Item::Reasoning(_)
-                    | Item::Asset(_)
-                    | Item::Step => false,
-                };
-            if !kept {
-                continue;
-            }
             record.original.push(item.clone());
             for id in arrivals
                 .into_iter()
@@ -201,9 +179,6 @@ impl Entry<'_> {
         record.assets = self
             .inventory
             .iter()
-            .filter(|asset| {
-                !exchanges_only || !matches!(asset.source, Some(AssetSourceRef::Generated { .. }))
-            })
             .map(|asset| AssetRow {
                 id: asset.id,
                 at_ms: millis(asset.arrived),

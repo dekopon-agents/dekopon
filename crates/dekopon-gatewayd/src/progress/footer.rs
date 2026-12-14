@@ -53,40 +53,6 @@ impl Footer {
         (count(text) + separator.len() + count(suffix) <= max)
             .then(|| format!("{text}{separator}{suffix}"))
     }
-
-    pub(crate) fn without_discord_footer(text: &str) -> &str {
-        let (answer, line) = if let Some(pair) = text.rsplit_once("\n\n-# ") {
-            pair
-        } else if let Some(line) = text.strip_prefix("-# ") {
-            ("", line)
-        } else {
-            return text;
-        };
-        let Some((models, rest)) = line.split_once(" · ") else {
-            return text;
-        };
-        let Some((steps, seconds)) = rest.split_once(" · ") else {
-            return text;
-        };
-        let Some((count, noun)) = steps.split_once(' ') else {
-            return text;
-        };
-        let Some(seconds) = seconds.strip_suffix(" s") else {
-            return text;
-        };
-        let Ok(count) = count.parse::<u32>() else {
-            return text;
-        };
-        if !models.is_empty()
-            && !models.contains(['\r', '\n'])
-            && noun == if count == 1 { "step" } else { "steps" }
-            && seconds.parse::<u64>().is_ok()
-        {
-            answer
-        } else {
-            text
-        }
-    }
 }
 
 #[cfg(test)]
@@ -119,24 +85,5 @@ mod tests {
             Footer::chunks("", Some(suffix), 40, TextUnit::Utf16),
             [suffix]
         );
-    }
-
-    #[test]
-    fn platform_recall_removes_only_a_complete_discord_footer() {
-        assert_eq!(
-            Footer::without_discord_footer("answer\n\n-# model · 1 step · 7 s"),
-            "answer"
-        );
-        assert_eq!(
-            Footer::without_discord_footer("-# model · 1 step · 7 s"),
-            ""
-        );
-        for text in [
-            "answer\n\n-# a conclusion",
-            "answer\n\n-# model · 1 steps · 7 s",
-            "answer\n\n-# model · 1 step · later s",
-        ] {
-            assert_eq!(Footer::without_discord_footer(text), text);
-        }
     }
 }

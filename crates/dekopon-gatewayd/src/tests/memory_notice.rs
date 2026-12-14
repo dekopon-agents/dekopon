@@ -59,7 +59,7 @@ impl Fixture {
         let (broker, _observed) = stub_broker(directory.path(), listings(2, grants)).await;
         let models = ModelScript::new([answer("reply"), answer("next reply")]);
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-        let mut window = recall_window(RecallSource::Journal);
+        let mut window = window();
         window.limits = HistoryLimits {
             max_turns: 12,
             max_bytes: 65536,
@@ -266,7 +266,7 @@ async fn records_dropped_to_fit_the_byte_window_are_named_in_the_request() {
             max_turns: 12,
             max_bytes: 400,
         },
-        ..recall_window(RecallSource::Journal)
+        ..window()
     });
     fixture.append(&["cli-probe.upper"], &"older".repeat(50));
     fixture.append(&["cli-probe.upper"], &"newer".repeat(50));
@@ -282,7 +282,8 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
         Ok(answer("after bash")),
         Ok(answer("next reply")),
     ]);
-    fixture.route.memory = MemoryPolicy::Persistent(recall_window(RecallSource::None));
+    Arc::get_mut(&mut fixture.runner).unwrap().journal = None;
+    fixture.route.memory_knobs = None;
     fixture.run().await;
     assert!(
         fixture
@@ -300,22 +301,4 @@ async fn a_bash_turn_followed_by_resident_replay_reports_that_bash_is_not_kept()
             .iter()
             .any(|(_, text)| text.contains("resident-bash-sentinel"))
     );
-}
-
-#[tokio::test]
-async fn platform_recall_reports_conversation_only_fidelity() {
-    let mut fixture = Fixture::new(&["cli-probe.upper"]).await;
-    fixture.route.memory = MemoryPolicy::Persistent(recall_window(RecallSource::Platform));
-    let driver = HistoryDriver::new(Ok(vec![
-        past("0000000001", "U1", SUBJECT, "older question"),
-        bot_past("0000000002", "older reply"),
-    ]));
-    run_session(
-        Arc::clone(&fixture.runner),
-        fixture.route.clone(),
-        fixture.inbound.clone(),
-        driver as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(fixture.head(0), FIDELITY_NOTICE);
 }

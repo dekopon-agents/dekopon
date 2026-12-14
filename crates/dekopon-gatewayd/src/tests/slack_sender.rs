@@ -188,7 +188,7 @@ async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>
     doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")}});
     let config = resolved(directory, &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());

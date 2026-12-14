@@ -50,6 +50,10 @@ pub(crate) struct BoundRoute {
 }
 
 impl BoundRoute {
+    pub(crate) fn stores_memory(&self) -> bool {
+        self.memory_knobs.is_some()
+    }
+
     pub(crate) fn accepts_reaction(&self, agent: &AgentId) -> bool {
         self.wake_on_thumbs_up && self.agent == *agent
     }

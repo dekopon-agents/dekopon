@@ -86,10 +86,10 @@ models:
   - transport: local
     conversation: {{kind: [directMessage]}}
     agent: {AGENT}
-    memory: {{mode: persistent, recall: journal}}
+    memory: {{mode: persistent}}
 sessions:
   maxConcurrent: 1
-  journal: {{path: {q(directory / "journal")}}}
+  memory: {{path: {q(directory / "journal")}}}
   assets: {{path: {q(directory / "assets")}}}
   durable: {{path: {q(directory / "state" / "state.sqlite")}}}
 shutdownGraceMs: 15000

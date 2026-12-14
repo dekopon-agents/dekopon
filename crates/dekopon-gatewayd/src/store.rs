@@ -124,16 +124,6 @@ pub(crate) enum Durability {
     Memory,
 }
 
-impl Durability {
-    pub(crate) fn of(memory: crate::config::MemoryPolicy) -> Self {
-        match memory.window().map(|window| window.recall) {
-            Some(crate::config::RecallSource::Journal) => Self::Durable,
-            Some(crate::config::RecallSource::None | crate::config::RecallSource::Platform)
-            | None => Self::Memory,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct DurableSettings {
     pub(crate) path: PathBuf,

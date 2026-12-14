@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use dekopon_agent::attachment::{AttachmentLimit, GeneratedImage, Holding};
 use dekopon_agent::wake::WakeId;
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, Trigger};
-use dekopon_core::{AttestedSubject, Backoff, Subject};
+use dekopon_core::{AttestedSubject, Backoff};
 use dekopon_model::ModelText;
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use serde::{Deserialize, Serialize};
@@ -790,14 +790,6 @@ pub(crate) trait ChatDriver: Send + Sync {
 
 #[async_trait]
 pub(crate) trait ChatHistory: Send + Sync {
-    async fn recent(
-        &self,
-        conversation: &Conversation,
-        after: Option<&str>,
-        before: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<PastMessage>, TransportError>;
-
     async fn group_moves(
         &self,
         _conversation: &Conversation,
@@ -862,17 +854,6 @@ pub(crate) struct MovedFrom {
     pub messages: HashSet<String>,
     pub roots: std::collections::BTreeSet<String>,
     pub capped: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PastMessage {
-    pub id: String,
-    pub from_bot: bool,
-    pub author: String,
-    pub subject: Subject,
-    pub text: String,
-    pub assets: Vec<PendingAsset>,
-    pub at: std::time::SystemTime,
 }
 
 pub(crate) trait AssetFetcher: Send + Sync {

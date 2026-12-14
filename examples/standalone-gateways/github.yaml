@@ -28,7 +28,7 @@ routes:
     memory: {mode: oneShot}
 sessions:
   maxConcurrent: 1
-  journal: {path: /home/you/dekopon/journal}
+  memory: {path: /home/you/dekopon/journal}
   assets: {path: /home/you/dekopon/assets}
   durable: {path: /home/you/dekopon/state/state.sqlite}
 shutdownGraceMs: 15000

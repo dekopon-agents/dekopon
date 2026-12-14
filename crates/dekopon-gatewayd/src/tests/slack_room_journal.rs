@@ -51,7 +51,6 @@ fn room_route() -> crate::routes::BoundRoute {
     let mut route = persistent_route(
         model_config(),
         MemoryWindow {
-            recall: RecallSource::Journal,
             level: MemoryLevel::Channel,
             ..window()
         },
@@ -755,9 +754,9 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let mut room_route = room_route();
     room_route.memory_knobs.as_mut().unwrap().journal_projection = mode;
-    let mut dm_route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut dm_route = persistent_route(model_config(), window());
     dm_route.memory_knobs.as_mut().unwrap().journal_projection = mode;
-    let private_room_route = persistent_route(model_config(), recall_window(RecallSource::None));
+    let private_room_route = route(model_config());
     let dm = |user, channel: &str, text| {
         let mut inbound = room_message(user, "1700000000.000001", "1700000000.000001", text);
         inbound.conversation.id = channel.into();
@@ -788,7 +787,7 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
                 "u1",
                 "1700000000.000000",
                 "1700000000.000001",
-                "before shared journal opt-in",
+                "one-shot message",
             ),
         ),
         (
@@ -837,7 +836,7 @@ async fn verify_room_and_dm_audiences(mode: crate::config::memory::JournalProjec
         "Alice DM only",
         "Bob DM only",
         "other room only",
-        "before shared journal opt-in",
+        "one-shot message",
     ];
     for (index, expected) in [4, 0, 1, 2, 3, 0, 1].into_iter().enumerate() {
         let prompt = history_at(index);
@@ -1920,7 +1919,7 @@ async fn a_one_request_journal_turn_starts_the_next_turns_first_request() {
     let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 4));
     let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
     let runner = journaled_runner(broker, automatic_router(&server), journal.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["SEED", "FIRST", "SECOND", "THIRD"] {
         run_session(
@@ -2009,7 +2008,7 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let runner = journaled_runner(broker, automatic_router(&server), journal.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["FIRST", "SECOND"] {
         run_session(
@@ -2071,7 +2070,7 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
     let server = LoopbackServer::sequence(std::iter::repeat_n(router_answer(), 2));
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let runner = journaled_runner(broker, automatic_router(&server), journal.path());
-    let mut window = recall_window(RecallSource::Journal);
+    let mut window = window();
     window.limits.max_turns = 2;
     let route = persistent_route(model_config(), window);
     let first = message("FIRST");
@@ -2421,7 +2420,7 @@ async fn a_multi_step_journal_turn_starts_the_next_turns_first_request() {
     ]);
     let (broker, _) = stub_broker(directory.path(), listings(16, &["cli-probe.upper"])).await;
     let runner = journaled_runner(broker, automatic_router(&server), journal.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["SEED", "FIRST", "SECOND", "THIRD"] {
         run_session(
@@ -2722,10 +2721,10 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!("scientist-slack");
     doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
     doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -2779,7 +2778,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     .await;
     let models = ModelScript::new((0..2).map(|_| answer("ok")));
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
     let shared = ConversationKey::of(
         &route.agent,
@@ -2832,10 +2831,10 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     let mut doc = document(directory.path());
     doc["routes"][0]["transport"] = json!("scientist-slack");
     doc["routes"][0]["conversation"] = json!({"kind": "any"});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent", "recall": "journal"});
+    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
     doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["sessions"] = json!({"journal": {"path": directory.path().join("journal")},
+    doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -2896,7 +2895,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     .unwrap();
     runner.follow = Some(Arc::clone(&table));
     let runner = Arc::new(runner);
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.transport = "scientist-slack".to_owned();
     route.follow = true;
     let driver = Arc::new(RoomDriver::default());
@@ -3154,16 +3153,6 @@ impl ChatDriver for LineageDriver {
 
 #[async_trait]
 impl crate::transport::ChatHistory for LineageDriver {
-    async fn recent(
-        &self,
-        _conversation: &Conversation,
-        _after: Option<&str>,
-        _before: Option<&str>,
-        _limit: usize,
-    ) -> Result<Vec<crate::transport::PastMessage>, TransportError> {
-        Ok(Vec::new())
-    }
-
     async fn group_moves(
         &self,
         conversation: &Conversation,
@@ -4362,7 +4351,7 @@ async fn private_edits_receive_the_original_generated_bytes_after_idle_and_resta
             model_config(),
             MemoryWindow {
                 idle_timeout: Duration::ZERO,
-                ..recall_window(RecallSource::Journal)
+                ..window()
             },
         ),
         [alice()]
@@ -4510,11 +4499,11 @@ fn legacy_room(
                             )),
                         ],
                     },
-                    keep: crate::journal::Keep::Journal(Some(crate::memory::record::RoomMessage {
+                    room_message: Some(crate::memory::record::RoomMessage {
                         author: inbound.subject.name().clone(),
                         message_id: id.clone(),
                         native_root: id,
-                    })),
+                    }),
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -4754,9 +4743,11 @@ async fn slack_remembers_only_confirmed_text_after_stop_or_rejection() {
         Interruption::Reject,
         Interruption::RateLimit,
     ] {
+        let mut resident_route = persistent_route(model_config(), window());
+        resident_route.memory_knobs = None;
         for route in [
+            resident_route,
             persistent_route(model_config(), window()),
-            persistent_route(model_config(), recall_window(RecallSource::Journal)),
             room_route(),
         ] {
             tokio::time::timeout(
@@ -4800,11 +4791,15 @@ async fn check_interrupted_answer(
         format!("{first}NEVER-SENT{}", "b".repeat(14_000))
     };
     let models = ModelScript::new([answer(&full), answer("continued")]);
-    let runner = journaled_runner(
-        broker.clone(),
-        Arc::new(Arc::clone(&models)),
-        journal.path(),
-    );
+    let runner = if route.stores_memory() {
+        journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&models)),
+            journal.path(),
+        )
+    } else {
+        runner(broker.clone(), Arc::clone(&models), 4)
+    };
     let root = "1700000000.000001";
     let inbound = |user, id, text| {
         let mut msg = room_message(user, id, root, text);
@@ -4857,7 +4852,7 @@ async fn check_interrupted_answer(
     check_interruption_trace(&capture.text(), interruption);
     assert_eq!(models.requests(), 1);
     check_interrupted_posts(&calls.lock(), &first, &stop, interruption, notice);
-    let next = if route.memory.window().unwrap().recall == RecallSource::Journal {
+    let next = if route.stores_memory() {
         journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path())
     } else {
         runner

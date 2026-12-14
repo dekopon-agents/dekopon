@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     asset::{AssetAccess, AssetFence, AssetStore},
-    config::{MemoryLevel, RecallSource},
+    config::MemoryLevel,
     conversation::ConversationKey,
     memory::{
         project::{ProjectionInput, project},
@@ -47,7 +47,6 @@ fn window() -> MemoryWindow {
             max_turns: 8,
             max_bytes: 64 * 1024,
         },
-        recall: RecallSource::Journal,
         forget_after: RETENTION,
     }
 }
@@ -78,7 +77,7 @@ fn append_turn(
                 at,
                 grant: &grant(),
                 captured: turn,
-                keep: Keep::Journal(None),
+                room_message: None,
                 plan,
                 attachments: Default::default(),
                 arrivals: &[],
@@ -774,7 +773,7 @@ fn a_source_less_row_survives_two_append_reopen_cycles() {
                         at,
                         grant: &grant(),
                         captured: &turn,
-                        keep: Keep::Journal(None),
+                        room_message: None,
                         plan: None,
                         attachments: Default::default(),
                         arrivals: &[],
@@ -885,7 +884,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
                     at: now,
                     grant: &grant(),
                     captured: &oversized,
-                    keep: Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],

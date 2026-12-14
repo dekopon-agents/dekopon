@@ -1669,10 +1669,7 @@ fn a_revoke_differing_only_in_case_removes_the_persisted_claim() {
 async fn restored_ownership_follows_the_recall_policy_of_its_conversations_route() {
     for (memory, kept) in [
         (json!({"mode": "oneShot"}), 0),
-        (
-            json!({"mode": "persistent", "recall": "journal", "summaries": "off"}),
-            1,
-        ),
+        (json!({"mode": "persistent", "summaries": "off"}), 1),
     ] {
         let directory = temporary();
         let path = directory.path().join("state").join("state.sqlite");
@@ -1701,7 +1698,7 @@ async fn restored_ownership_follows_the_recall_policy_of_its_conversations_route
         input["routes"][0]["memory"] = memory;
         input["sessions"] = json!({
             "durable": {"path": path},
-            "journal": {"path": directory.path().join("journal")},
+            "memory": {"path": directory.path().join("journal")},
             "assets": {"path": directory.path().join("assets")},
         });
         let config = resolved(directory.path(), &input).await;
@@ -1926,11 +1923,10 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         input["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
         input["routes"][0]["transport"] = json!("discord");
         input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-        input["routes"][0]["memory"] =
-            json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+        input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
         input["sessions"] = json!({
             "durable": {"path": path},
-            "journal": {"path": directory.path().join("journal")},
+            "memory": {"path": directory.path().join("journal")},
             "assets": {"path": directory.path().join("assets")},
         });
         let config = resolved(directory.path(), &input).await;
@@ -1977,11 +1973,10 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
     input["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
     input["routes"][0]["transport"] = json!("discord");
     input["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["12345"]});
-    input["routes"][0]["memory"] =
-        json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "durable": {"path": path},
-        "journal": {"path": directory.path().join("journal")},
+        "memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
     });
     let text = format!(

@@ -53,7 +53,7 @@ async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
         "transport":"scientist-slack", "conversation":{"kind":"any"},
         "agent":"reviewer", "wakeOnThumbsUp":true, "memory":memory
     });
-    doc["sessions"] = json!({"journal":{"path":directory.join("journal")},
+    doc["sessions"] = json!({"memory":{"path":directory.join("journal")},
         "assets":{"path":directory.join("assets")}});
     let config = resolved(directory, &doc).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
@@ -317,11 +317,7 @@ async fn a_reaction_queues_a_fresh_turn_and_cannot_steer_or_outlive_opt_in_at_di
 #[tokio::test]
 async fn a_wake_on_the_first_private_reply_joins_the_invited_thread_journal() {
     let directory = temporary();
-    let routes = reaction_routes(
-        directory.path(),
-        json!({"mode":"persistent","recall":"journal"}),
-    )
-    .await;
+    let routes = reaction_routes(directory.path(), json!({"mode":"persistent"})).await;
     let route = &routes.routes()[0];
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
     let table = Arc::new(crate::follow::FollowTable::restored(

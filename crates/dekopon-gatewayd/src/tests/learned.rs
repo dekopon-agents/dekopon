@@ -250,7 +250,7 @@ async fn whatsapp_refreshes_old_facts_without_changing_the_previous_request() {
         router_answer("third"),
     ])
     .await;
-    let mut window = recall_window(RecallSource::Journal);
+    let mut window = window();
     window.limits.max_turns = 1;
     let mut route = router_route(window);
     route.skills = Arc::from(&learned_skills()[..1]);

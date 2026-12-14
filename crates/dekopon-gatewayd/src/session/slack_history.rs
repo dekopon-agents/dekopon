@@ -2,24 +2,14 @@ use super::*;
 use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
-    message.is_slack_room() && journal_recall(route)
-}
-
-fn journal_recall(route: &BoundRoute) -> bool {
-    matches!(
-        route.memory,
-        MemoryPolicy::Persistent(MemoryWindow {
-            recall: RecallSource::Journal,
-            ..
-        })
-    )
+    message.is_slack_room() && route.stores_memory()
 }
 
 fn opens_private_room(route: &BoundRoute, message: &InboundMessage, deferred: &Deferred) -> bool {
     !deferred.follows.is_empty()
         && !message.is_slack_room()
         && message.slack_room_text.is_some()
-        && journal_recall(route)
+        && route.stores_memory()
 }
 
 pub(super) fn room_thread<'a>(route: &BoundRoute, message: &'a InboundMessage) -> Option<&'a str> {
@@ -166,7 +156,7 @@ pub(super) async fn keep_reply(
     };
     match deferred.record.as_mut() {
         Some(PostReply {
-            keep: journal::Keep::Journal(Some(_)),
+            room_message: Some(_),
             captured,
             ..
         }) => {
@@ -250,7 +240,7 @@ async fn record_message(
                     at,
                     grant: &GrantDigest::of(&[]),
                     captured: &CapturedTurn { model, original },
-                    keep: journal::Keep::Journal(Some(source)),
+                    room_message: Some(source),
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -307,7 +297,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
         return;
     }
     let mut scan = match tokio::time::timeout(
-        PLATFORM_RECALL_TIMEOUT,
+        CHAT_HISTORY_TIMEOUT,
         history.group_moves(&pooled, after, through.as_deref(), before),
     )
     .await

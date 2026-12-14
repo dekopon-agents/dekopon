@@ -2261,10 +2261,10 @@ fn configure_wakes(directory: &Path, rows: &[Value], config: &mut Value) {
     let state = directory.join("state");
     config["sessions"]["wakes"] = json!({});
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
-    config["sessions"]["journal"] = json!({"path": directory.join("journal")});
+    config["sessions"]["memory"] = json!({"path": directory.join("journal")});
     config["sessions"]["assets"] = json!({"path": directory.join("assets")});
     for route in config["routes"].as_array_mut().unwrap() {
-        route["memory"] = json!({"mode": "persistent", "recall": "journal", "summaries": "off"});
+        route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();
     for name in [

@@ -717,7 +717,7 @@ async fn a_notice_steers_without_aborting_and_keeps_its_words_out_of_recorded_us
     let driver = Arc::new(RecordingDriver::default());
     let mut route = crate::routes::BoundRoute {
         background_job_max_runtime: Duration::from_secs(10),
-        ..persistent_route(model_config(), recall_window(RecallSource::Journal))
+        ..persistent_route(model_config(), window())
     };
     route.steering = crate::config::Steering::Abort;
     let held = tokio::spawn(run_session(

@@ -65,7 +65,7 @@ async fn a_thread_pause_counts_from_the_last_activity_and_is_never_replayed() {
         journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path()),
         &clock,
     );
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let mut inbound = message("check");
     inbound.conversation.kind = ConversationKind::Thread;
     inbound.conversation.thread = Some("root".into());

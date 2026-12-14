@@ -49,7 +49,7 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
         Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
         journal.path(),
     );
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     run_settled(
         runner,
@@ -97,7 +97,6 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         AttachmentSummaries,
         Toggle::{Off, Summarize},
     };
-    use crate::journal::Keep::{ExchangesOnly, Journal};
     use dekopon_core::asset::AssetKind;
     let (capture, _guard) = capture_spans();
     let (dir, journal) = crate::memory::journal::records::tests::journal();
@@ -138,34 +137,14 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
     let plan = crate::memory::generation::plan(&summarized_route(2));
     assert!(plan.is_some());
     let stem = key.journal_stem();
-    for (images, documents, plan, keep, expected) in [
-        (Off, Off, plan.clone(), Journal(None), vec![0, 0, 0, 0]),
-        (
-            Summarize,
-            Off,
-            plan.clone(),
-            Journal(None),
-            vec![2, 0, 0, 0],
-        ),
-        (
-            Off,
-            Summarize,
-            plan.clone(),
-            Journal(None),
-            vec![0, 2, 2, 0],
-        ),
-        (
-            Summarize,
-            Summarize,
-            plan.clone(),
-            Journal(None),
-            vec![2, 2, 2, 0],
-        ),
-        (Summarize, Summarize, None, Journal(None), vec![0, 0, 0, 0]),
-        (Summarize, Summarize, plan, ExchangesOnly, vec![]),
+    for (images, documents, plan, expected) in [
+        (Off, Off, plan.clone(), vec![0, 0, 0, 0]),
+        (Summarize, Off, plan.clone(), vec![2, 0, 0, 0]),
+        (Off, Summarize, plan.clone(), vec![0, 2, 2, 0]),
+        (Summarize, Summarize, plan, vec![2, 2, 2, 0]),
+        (Summarize, Summarize, None, vec![0, 0, 0, 0]),
     ] {
-        let keeps_everything = matches!(keep, Journal(_));
-        let planned = plan.is_some() && keeps_everything;
+        let planned = plan.is_some();
         journal
             .append(
                 &stem,
@@ -173,7 +152,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
                     at: SystemTime::now(),
                     grant: &crate::memory::record::GrantDigest::of(&[]),
                     captured: &turn,
-                    keep,
+                    room_message: None,
                     plan,
                     attachments: AttachmentSummaries { images, documents },
                     arrivals: &arrivals,
@@ -195,33 +174,31 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         for asset in &head.arrived {
             assert!(asset.summaries.iter().all(|slot| *slot == Slot::Queued));
         }
-        if keeps_everything {
-            assert_eq!(
-                head.arrived
-                    .iter()
-                    .map(|asset| (asset.item, u64::from(asset.number), asset.kind, asset.bytes))
-                    .collect::<Vec<_>>(),
-                [
-                    (1, 1, AssetKind::Image, Some(3)),
-                    (2, 2, AssetKind::TextDocument, Some(3)),
-                    (4, 3, AssetKind::BinaryDocument, Some(3)),
-                    (5, 4, AssetKind::Video, Some(3))
-                ]
-            );
-            let records = journal_records(&journal_path(dir.path(), &stem));
-            assert_eq!(
-                body_kinds(&records.last().unwrap().1),
-                [
-                    "user",
-                    "asset",
-                    "asset",
-                    "steer",
-                    "asset",
-                    "asset",
-                    "assistant"
-                ]
-            );
-        }
+        assert_eq!(
+            head.arrived
+                .iter()
+                .map(|asset| (asset.item, u64::from(asset.number), asset.kind, asset.bytes))
+                .collect::<Vec<_>>(),
+            [
+                (1, 1, AssetKind::Image, Some(3)),
+                (2, 2, AssetKind::TextDocument, Some(3)),
+                (4, 3, AssetKind::BinaryDocument, Some(3)),
+                (5, 4, AssetKind::Video, Some(3))
+            ]
+        );
+        let records = journal_records(&journal_path(dir.path(), &stem));
+        assert_eq!(
+            body_kinds(&records.last().unwrap().1),
+            [
+                "user",
+                "asset",
+                "asset",
+                "steer",
+                "asset",
+                "asset",
+                "assistant"
+            ]
+        );
         let records = capture.records();
         let published = records
             .iter()
@@ -351,7 +328,7 @@ fn summarizing(
 }
 
 fn summarized_route(parts: usize) -> crate::routes::BoundRoute {
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.memory_knobs.as_mut().unwrap().summaries =
         Some(crate::config::memory::ResolvedSummaries {
             model: crate::config::memory::SummaryModel::Named("summary".to_owned()),
@@ -508,7 +485,7 @@ async fn no_reply_waits_on_a_summary() {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured(&original, Some("noted")),
-                keep: crate::journal::Keep::Journal(None),
+                room_message: None,
                 plan: crate::memory::generation::plan(&summarized_route(1)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -881,7 +858,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured("an earlier question", Some("an earlier answer")),
-                keep: crate::journal::Keep::Journal(None),
+                room_message: None,
                 plan: crate::memory::generation::plan(&summarized_route(1)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -957,7 +934,7 @@ async fn an_unloadable_journal_resets_with_one_startup_record() {
                 at: SystemTime::now(),
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured("summarize me", Some("later")),
-                keep: crate::journal::Keep::Journal(None),
+                room_message: None,
                 plan: crate::memory::generation::plan(&summarized_route(2)),
                 attachments: Default::default(),
                 arrivals: &[],
@@ -1149,7 +1126,7 @@ async fn a_failed_turn_keeps_its_record() {
         Err(InferenceError::DeadlineExceeded),
     ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::clone(&runner),
@@ -1190,54 +1167,62 @@ async fn a_failed_turn_keeps_its_record() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resident_platform_turn_replays_the_earlier_turn() {
-    for recall in [RecallSource::Platform, RecallSource::None] {
-        let directory = temporary();
-        let journal_dir = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-        let models = ModelScript::new((1..=4).map(|turn| answer(&format!("answer {turn}"))));
-        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-        let mut window = recall_window(recall);
-        window.limits.max_turns = 2;
-        let route = persistent_route(model_config(), window);
-        let driver = HistoryDriver::new(Ok(Vec::new()));
-        for turn in 1..=4 {
-            run_session(
-                Arc::clone(&runner),
-                route.clone(),
-                message(&format!("turn {turn}")),
-                Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            )
-            .await;
-        }
-        let conversation = |index: usize| -> Vec<(String, String)> {
-            models
-                .prompt(index)
-                .into_iter()
-                .filter(|(role, _)| role != "system")
-                .collect()
-        };
-        assert_eq!(
-            conversation(1),
-            transcript(&[
-                ("user", "[gateway: unmapped participant]\nturn 1"),
-                ("assistant", "answer 1"),
-                ("user", "[gateway: unmapped participant]\nturn 2"),
-            ]),
-            "{recall:?}"
-        );
-        assert_eq!(
-            conversation(3),
-            transcript(&[
-                ("user", "[gateway: unmapped participant]\nturn 2"),
-                ("assistant", "answer 2"),
-                ("user", "[gateway: unmapped participant]\nturn 3"),
-                ("assistant", "answer 3"),
-                ("user", "[gateway: unmapped participant]\nturn 4"),
-            ]),
-            "{recall:?}"
-        );
+async fn resident_memory_keeps_the_latest_turns_without_storage() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(5, &["cli-probe.upper"])).await;
+    let models = ModelScript::new((1..=5).map(|turn| answer(&format!("answer {turn}"))));
+    let active = runner(broker.clone(), Arc::clone(&models), 4);
+    let mut window = window();
+    window.limits.max_turns = 2;
+    let mut route = persistent_route(model_config(), window);
+    route.memory_knobs = None;
+    let driver = Arc::new(RecordingDriver::default());
+    for turn in 1..=4 {
+        run_session(
+            Arc::clone(&active),
+            route.clone(),
+            message(&format!("turn {turn}")),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
     }
+    let conversation = |index: usize| -> Vec<(String, String)> {
+        models
+            .prompt(index)
+            .into_iter()
+            .filter(|(role, _)| role != "system")
+            .collect()
+    };
+    assert_eq!(
+        conversation(1),
+        transcript(&[
+            ("user", "[gateway: unmapped participant]\nturn 1"),
+            ("assistant", "answer 1"),
+            ("user", "[gateway: unmapped participant]\nturn 2"),
+        ])
+    );
+    assert_eq!(
+        conversation(3),
+        transcript(&[
+            ("user", "[gateway: unmapped participant]\nturn 2"),
+            ("assistant", "answer 2"),
+            ("user", "[gateway: unmapped participant]\nturn 3"),
+            ("assistant", "answer 3"),
+            ("user", "[gateway: unmapped participant]\nturn 4"),
+        ])
+    );
+    drop(active);
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route,
+        message("after restart"),
+        driver,
+    )
+    .await;
+    assert_eq!(
+        conversation(4),
+        transcript(&[("user", "[gateway: unmapped participant]\nafter restart")])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1282,7 +1267,7 @@ async fn a_mid_file_malformed_line_is_reset_after_delivery() {
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         runner,
-        persistent_route(model_config(), recall_window(RecallSource::Journal)),
+        persistent_route(model_config(), window()),
         message("fresh question"),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
@@ -1312,7 +1297,7 @@ async fn a_resident_journal_turn_projects_from_its_own_fd() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let models = ModelScript::new([answer("first answer"), answer("second answer")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     let mut first = message("first question");
     first.message_id = MessageId::Native("0123456789abcdef0123456789abcdef-1-1".to_owned());
@@ -1417,7 +1402,7 @@ async fn a_pin_is_appended_by_persist() {
     };
     let runner = journaled_runner(broker, Arc::new(factory), journal_dir.path());
     assert!(runner_slot.set(Arc::clone(&runner)).is_ok());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["remember this", "pin it", "pin again and stop"] {
         run_session(
@@ -1485,7 +1470,7 @@ async fn admission_remains_held_until_the_record_is_appended() {
             .set(Arc::clone(runner.journal.as_ref().unwrap()))
             .is_ok()
     );
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
     let first = tokio::spawn(run_session(
         Arc::clone(&runner),
@@ -1720,7 +1705,7 @@ async fn native_only_restart_preserves_the_openrouter_history_prefix() {
     ])
     .await;
     let router = Arc::new(Router::new(&vendor));
-    let mut route = router_route(recall_window(RecallSource::Journal));
+    let mut route = router_route(window());
     let knobs = route.memory_knobs.as_mut().unwrap();
     knobs.journal_projection = NativeOnly;
     knobs.hot_turns = std::num::NonZeroUsize::MIN;
@@ -1830,7 +1815,7 @@ async fn openrouter_calls_export_known_cache_counts_and_session_coordinates() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let router = Arc::new(Router::new(&vendor));
     let runner = journaled_runner(broker, Arc::<Router>::clone(&router), journal_dir.path());
-    let route = router_route(recall_window(RecallSource::Journal));
+    let route = router_route(window());
     let driver = Arc::new(RecordingDriver::default());
     for (id, _) in cases {
         let mut message = message("answer this");
@@ -1933,7 +1918,7 @@ async fn opaque_replays_as_an_object_and_never_reaches_the_trace() {
     ])
     .await;
     let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal_dir.path());
-    let route = router_route(recall_window(RecallSource::Journal));
+    let route = router_route(window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["first", "second"] {
         run_session(
@@ -1974,6 +1959,91 @@ async fn opaque_replays_as_an_object_and_never_reaches_the_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_saved_turn_replays_its_tool_result_from_the_configured_memory_path() {
+    let directory = temporary();
+    let mut input = document(directory.path());
+    input["sessions"] = json!({"memory":{"path":"journal"},"assets":{"path":"assets"}});
+    let config = load(directory.path(), &input).await.unwrap();
+    let path = journal_path(&directory.path().join("journal"), &dev_stem());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = crate::journal::millis(SystemTime::now());
+    let record = include_str!("saved-turn.jsonl")
+        .replace(r#""atMs":1797257534571"#, &format!(r#""atMs":{now}"#));
+    fs::write(path, record).unwrap();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let vendor = vendor(vec![router_answer("after restart")]).await;
+    let runner = journaled_runner(
+        broker,
+        Arc::new(Router::new(&vendor)),
+        &config.journal.unwrap().dir,
+    );
+    let mut route = router_route(config.routes[0].memory.window().unwrap());
+    route.memory_knobs = config.routes[0].memory_knobs.clone();
+    run_session(
+        runner,
+        route,
+        message("second"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let bodies = vendor.bodies.lock();
+    let replayed = bodies[0]["messages"].as_array().unwrap();
+    assert!(
+        replayed.iter().any(|item| item["role"] == "tool"
+            && item["tool_call_id"] == "call-1"
+            && item["content"] == "ran\n[exit code: 0]"),
+        "{replayed:?}"
+    );
+    assert!(
+        replayed
+            .iter()
+            .any(|item| item["role"] == "assistant" && item["content"] == "before restart")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_recent_id_explains_how_to_pin_a_conversation_record() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let pin = |record| {
+        tool_call(
+            "pin",
+            "set_memory_pin",
+            json!({"recordId": record, "representationId":"metadata"}),
+        )
+    };
+    let model = ModelScript::new([
+        answer("remembered"),
+        pin(json!("recent-id")),
+        pin(json!(1)),
+        answer("pinned"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    for text in ["remember this", "pin it"] {
+        run_session(
+            Arc::clone(&runner),
+            persistent_route(model_config(), window()),
+            message(text),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    }
+    let prompt = model.prompt(2);
+    let (role, guidance) = prompt.last().unwrap();
+    assert_eq!(role, "tool");
+    assert!(
+        guidance.contains("memory recent")
+            && guidance.contains("string IDs")
+            && guidance.contains("[memory #N")
+    );
+    let lines = journal_lines(&journal_path(journal.path(), &dev_stem()));
+    let pins: Vec<_> = lines.iter().filter_map(|line| line.get("p")).collect();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0]["pin"], "metadata");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_gateway_replays_without_a_continuation_mismatch() {
     let directory = temporary();
     let journal_dir = temporary();
@@ -1984,7 +2054,7 @@ async fn a_restarted_gateway_replays_without_a_continuation_mismatch() {
         router_answer("after restart"),
     ])
     .await;
-    let route = router_route(recall_window(RecallSource::Journal));
+    let route = router_route(window());
     let driver = Arc::new(RecordingDriver::default());
     for text in ["first", "second"] {
         let restarted = journaled_runner(
@@ -2012,99 +2082,71 @@ async fn a_restarted_gateway_replays_without_a_continuation_mismatch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn journal_recall_keeps_arrivals_beside_their_messages_and_other_recall_keeps_only_exchanges()
-{
-    for recall in [
-        RecallSource::Journal,
-        RecallSource::Platform,
-        RecallSource::None,
-    ] {
-        let directory = temporary();
-        let journal_dir = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let vendor = vendor(vec![
-            router_reasoned_call("call-1", "printf exchange-sentinel", "reasoning-sentinel"),
-            router_answer("answer-sentinel"),
-        ])
-        .await;
-        let router = Router::new(&vendor);
-        let (entered, entering) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        *router.gate.lock() = Some((entered, released));
-        let runner = journaled_runner(broker, Arc::new(router), journal_dir.path());
-        let mut route = router_route(recall_window(recall));
-        route.steering = crate::config::Steering::Boundary;
-        let driver = HistoryDriver::new(Ok(Vec::new()));
-        let held = tokio::spawn(run_session(
-            Arc::clone(&runner),
-            route.clone(),
-            {
-                let mut inbound = message("user-sentinel");
-                inbound.assets.push(pending("first.png", "image/png", 3));
-                inbound
-            },
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        ));
-        tokio::task::spawn_blocking(move || entering.recv_timeout(Duration::from_secs(10)))
-            .await
-            .unwrap()
-            .expect("the turn reached its model");
-        run_session(
-            Arc::clone(&runner),
-            route,
-            {
-                let mut inbound = message("steer-sentinel");
-                inbound
-                    .assets
-                    .push(pending("second.pdf", "application/pdf", 3));
-                inbound
-            },
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), held)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(driver.inner.replies(), ["answer-sentinel"], "{recall:?}");
-        let bodies = vendor.bodies.lock().clone();
-        assert!(
-            bodies[1].to_string().contains("steer-sentinel"),
-            "{recall:?}"
-        );
-        let path = journal_path(journal_dir.path(), &dev_stem());
-        let bytes = fs::read_to_string(&path).unwrap();
-        assert!(bytes.contains("exchange-sentinel"), "{recall:?}");
-        let records = journal_records(&path);
-        if recall == RecallSource::Journal {
-            let head = &records[0].0;
-            let body = &records[0].1;
-            let arrived = head["arrived"].as_array().unwrap();
-            assert_eq!(arrived.len(), 2);
-            for (asset, message_kind) in arrived.iter().zip(["user", "steer"]) {
-                let item = asset["item"].as_u64().unwrap() as usize;
-                assert!(body[item - 1].get(message_kind).is_some());
-                assert_eq!(body[item]["asset"], asset["number"]);
-                assert_eq!(asset["summaries"], json!([]));
-            }
-            continue;
-        }
-        assert!(records[0].0.get("arrived").is_none());
-        for sentinel in [
-            "user-sentinel",
-            "steer-sentinel",
-            "answer-sentinel",
-            "plain-reasoning-sentinel",
-            "cipher-reasoning-sentinel",
-        ] {
-            assert!(!bytes.contains(sentinel), "{recall:?}: {sentinel}");
-        }
-        let records = journal_records(&path);
-        assert_eq!(records.len(), 1);
-        assert_eq!(body_kinds(&records[0].1), ["exchange"]);
-        assert!(records[0].0["plan"].is_null());
-        assert_eq!(records[0].0["summaries"], json!([]));
+async fn stored_memory_keeps_exchanges_and_arrivals_beside_their_messages() {
+    let directory = temporary();
+    let journal_dir = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let vendor = vendor(vec![
+        router_reasoned_call("call-1", "printf exchange-sentinel", "reasoning-sentinel"),
+        router_answer("answer-sentinel"),
+    ])
+    .await;
+    let router = Router::new(&vendor);
+    let (entered, entering) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *router.gate.lock() = Some((entered, released));
+    let runner = journaled_runner(broker, Arc::new(router), journal_dir.path());
+    let mut route = router_route(window());
+    route.steering = crate::config::Steering::Boundary;
+    let driver = Arc::new(RecordingDriver::default());
+    let held = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        {
+            let mut inbound = message("user-sentinel");
+            inbound.assets.push(pending("first.png", "image/png", 3));
+            inbound
+        },
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    tokio::task::spawn_blocking(move || entering.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("the turn reached its model");
+    run_session(
+        Arc::clone(&runner),
+        route,
+        {
+            let mut inbound = message("steer-sentinel");
+            inbound
+                .assets
+                .push(pending("second.pdf", "application/pdf", 3));
+            inbound
+        },
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), held)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.replies(), ["answer-sentinel"]);
+    let bodies = vendor.bodies.lock().clone();
+    assert!(bodies[1].to_string().contains("steer-sentinel"));
+    let path = journal_path(journal_dir.path(), &dev_stem());
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(bytes.contains("exchange-sentinel"));
+    let records = journal_records(&path);
+    let head = &records[0].0;
+    let body = &records[0].1;
+    let arrived = head["arrived"].as_array().unwrap();
+    assert_eq!(arrived.len(), 2);
+    for (asset, message_kind) in arrived.iter().zip(["user", "steer"]) {
+        let item = asset["item"].as_u64().unwrap() as usize;
+        assert!(body[item - 1].get(message_kind).is_some());
+        assert_eq!(body[item]["asset"], asset["number"]);
+        assert_eq!(asset["summaries"], json!([]));
     }
 }
 
@@ -2154,7 +2196,7 @@ fn followed(
 }
 
 fn follow_route() -> crate::routes::BoundRoute {
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.follow = true;
     route
 }
@@ -2296,7 +2338,7 @@ async fn no_journal_write_precedes_delivery() {
     let model = InterruptibleModel::new([]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal_dir.path());
     let held = hold_journal(runner.journal.as_ref().unwrap());
-    let mut stopped = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut stopped = persistent_route(model_config(), window());
     stopped.max_duration = Some(Duration::from_millis(300));
     let driver = Arc::new(RecordingDriver::default());
     let session = tokio::spawn(run_session(
@@ -2387,7 +2429,7 @@ async fn a_replayed_image_fetch_never_promises_a_following_message() {
     if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
         *modalities = vec![crate::config::Modality::Image];
     }
-    let route = persistent_route(model, recall_window(RecallSource::Journal));
+    let route = persistent_route(model, window());
     let driver = Arc::new(RecordingDriver::default());
     let mut inbound = message("look at these");
     inbound.assets = vec![
@@ -2558,7 +2600,7 @@ async fn a_degrade_never_orphans_a_call() {
                         original,
                         model: key.clone(),
                     },
-                    keep: crate::journal::Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -2651,7 +2693,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
                     at: SystemTime::now(),
                     grant,
                     captured: &captured(text, Some("answer")),
-                    keep: crate::journal::Keep::Journal(None),
+                    room_message: None,
                     plan: None,
                     attachments: Default::default(),
                     arrivals: &[],
@@ -2691,7 +2733,7 @@ fn a_narrowed_grant_or_a_seal_stops_admission_past_side_lines() {
             .recall(
                 &stem,
                 &crate::memory::journal::records::Audience::Grant(grant.clone()),
-                recall_window(RecallSource::Journal),
+                window(),
                 SystemTime::now(),
             )
             .unwrap()
@@ -2844,7 +2886,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
                 images: Toggle::Summarize,
                 documents: Toggle::Summarize,
             },
-            keep: crate::journal::Keep::Journal(None),
+            room_message: None,
             plan,
             recalled,
         }),
@@ -3154,7 +3196,7 @@ async fn a_dm_turn_stopped_after_an_exchange_leaves_its_work_but_not_its_draft_t
         2,
     );
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.steering = crate::config::Steering::Boundary;
     let first = threaded(
         ConversationKind::DirectMessage,
@@ -3245,7 +3287,7 @@ async fn a_dm_turn_stopped_before_capture_leaves_its_request_and_stop_notice_to_
         then: Arc::clone(&model),
     };
     let runner = journaled_runner(broker, Arc::new(factory), journal.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let first = threaded(
         ConversationKind::DirectMessage,
         ROOT,
@@ -3274,7 +3316,7 @@ async fn a_thread_reply_recalls_its_stopped_channel_root() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let model = InterruptibleModel::new([answer("recalled")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.conversation.kind = ConversationKindMatch::Any;
     let root = threaded(ConversationKind::Channel, ROOT, "summarize the report");
     stop_first_turn(&runner, &route, root, model.wait_until_entered())
@@ -3297,7 +3339,7 @@ async fn a_wall_clock_stop_commits_nothing() {
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
-    let mut route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let mut route = persistent_route(model_config(), window());
     route.max_duration = Some(Duration::from_secs(30));
     let driver = Arc::new(RecordingDriver::default());
     let (model, session) = begin_parked_turn(
@@ -3314,33 +3356,29 @@ async fn a_wall_clock_stop_commits_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_stopped_on_a_none_or_platform_route_leaves_its_request_and_stop_notice_to_the_next_turn()
- {
-    for recall in [RecallSource::None, RecallSource::Platform] {
-        let directory = temporary();
-        let journal = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-        let model = InterruptibleModel::new([answer("recalled")]);
-        let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-        let route = persistent_route(model_config(), recall_window(recall));
-        stop_first_turn(
-            &runner,
-            &route,
-            message("summarize the report"),
-            model.wait_until_entered(),
-        )
-        .await
-        .await
-        .unwrap();
-        run_session(
-            runner,
-            route,
-            message("go on"),
-            Arc::new(RecordingDriver::default()),
-        )
-        .await;
-        assert_recalls_the_stopped_request(&model.prompt(1), "summarize the report");
-    }
+async fn resident_memory_keeps_a_stopped_request_and_stop_notice() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let model = InterruptibleModel::new([answer("recalled")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+    let route = persistent_route(model_config(), window());
+    stop_first_turn(
+        &runner,
+        &route,
+        message("summarize the report"),
+        model.wait_until_entered(),
+    )
+    .await
+    .await
+    .unwrap();
+    run_session(
+        runner,
+        route,
+        message("go on"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_recalls_the_stopped_request(&model.prompt(1), "summarize the report");
 }
 
 fn router_call(call: &str, command: &str) -> String {
@@ -3434,7 +3472,7 @@ async fn stopped_after_three_steps(steps: [String; 3]) -> [Value; 5] {
         Arc::<StopsAfterRequest>::clone(&factory),
         journal.path(),
     );
-    let route = router_route(recall_window(RecallSource::Journal));
+    let route = router_route(window());
     run_session(
         Arc::clone(&runner),
         route.clone(),
@@ -3530,7 +3568,7 @@ async fn an_operator_stopped_turn_drops_its_pin_as_not_persisted() {
         3,
     );
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     run_session(
         Arc::clone(&runner),
         route.clone(),
@@ -3596,7 +3634,7 @@ async fn an_operator_stopped_first_turn_reclaims_its_downloaded_upload() {
         .attach_journal(runner.journal.as_ref().unwrap())
         .unwrap();
     Arc::get_mut(&mut runner).unwrap().assets = Arc::clone(&store);
-    let route = persistent_route(model_config(), recall_window(RecallSource::Journal));
+    let route = persistent_route(model_config(), window());
     let mut inbound = message("read the attachment");
     inbound.assets = vec![pending("upload.png", "image/png", 14)];
     let key = private_conversation_key("dev", &inbound.conversation.key(), SUBJECT);

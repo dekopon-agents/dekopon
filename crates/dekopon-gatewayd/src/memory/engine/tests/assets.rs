@@ -6,7 +6,7 @@ use crate::{
     config::memory::{AttachmentSummaries, Toggle},
     conversation::ConversationKey,
     memory::{
-        journal::{Entry, Keep, records::Header},
+        journal::{Entry, records::Header},
         record::AssetSideLine,
     },
 };
@@ -137,7 +137,7 @@ impl World {
                     at: SystemTime::now(),
                     grant: &fixture().grant,
                     captured: &crate::tests::captured("conversation-canary", Some("reply-canary")),
-                    keep: Keep::Journal(None),
+                    room_message: None,
                     plan: Some(plan),
                     attachments: AttachmentSummaries {
                         images: Toggle::Summarize,
