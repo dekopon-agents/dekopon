@@ -3604,6 +3604,11 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
             effort,
         );
         adapter.attempt(
+            AttemptOutcome::Cancelled(usage(Some(8), Some(7))),
+            None,
+            effort,
+        );
+        adapter.attempt(
             AttemptOutcome::Succeeded(usage(Some(15), Some(31))),
             None,
             effort,
@@ -3612,7 +3617,7 @@ fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries(
         assert_eq!(
             adapter.take_footer().unwrap().line(),
             format!(
-                "{expected} (retry ☃️) · 81 tokens · model-a · effort high · 1 step · failed 2 · retries 2 · retry wait 7 s"
+                "{expected} (retry ☃️) · 88 tokens · model-a · effort high · 1 step · failed 2 · retries 2 · retry wait 7 s"
             )
         );
     }

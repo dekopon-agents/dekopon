@@ -28,6 +28,7 @@ pub struct CallBudget<'a> {
 
 pub enum AttemptOutcome {
     Succeeded(Option<ModelUsage>),
+    Cancelled(Option<ModelUsage>),
     Failed(Option<ModelUsage>),
 }
 
@@ -55,7 +56,6 @@ pub(crate) fn settle(
             admission.settle(Outcome::Succeeded);
         }
         Err(error) => {
-            (budget.report)(AttemptOutcome::Failed(partial_usage), retry_wait);
             if let Some(usage) = partial_usage {
                 admission.observe_usage(usage);
             }
@@ -71,6 +71,12 @@ pub(crate) fn settle(
                 | InferenceError::Protocol(_)
                 | InferenceError::Provider(_) => Outcome::Failed,
             };
+            let attempt = if outcome == Outcome::Cancelled {
+                AttemptOutcome::Cancelled(partial_usage)
+            } else {
+                AttemptOutcome::Failed(partial_usage)
+            };
+            (budget.report)(attempt, retry_wait);
             admission.settle_with_kind(outcome, error.kind().as_str());
         }
     }

@@ -122,7 +122,7 @@ impl CustomFooter {
     ) {
         let stats = &mut self.stats;
         let usage = match outcome {
-            AttemptOutcome::Succeeded(usage) => usage,
+            AttemptOutcome::Succeeded(usage) | AttemptOutcome::Cancelled(usage) => usage,
             AttemptOutcome::Failed(usage) => {
                 stats.failed = stats.failed.saturating_add(1);
                 usage

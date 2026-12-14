@@ -592,6 +592,58 @@ fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
     .store
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn steering_a_pending_call_does_not_count_as_a_failed_model_attempt() {
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let directory = temporary();
+    let store = footer_store(directory.path());
+    let patch = json!({"set":{"footer":["retries","failedAttempts","cache","tokens","steps"]}});
+    store
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &"reviewer".parse().unwrap(),
+            serde_json::from_value(patch).unwrap(),
+        )
+        .unwrap();
+    let (broker, _requests) = stub_broker(directory.path(), principal_listings(&["alice"])).await;
+    let mut reply = answer("final");
+    reply.usage = Some(dekopon_model_token_governor::ModelUsage {
+        total_tokens: Some(45),
+        cached_input_tokens: Some(20),
+        ..Default::default()
+    });
+    let models = InterruptibleModel::new([reply]);
+    let mut runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    Arc::get_mut(&mut runner).unwrap().durable = Some(store);
+    let route = route(model_config());
+    let driver = slack(&http.base).driver();
+    let running = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        wakes::slack_message("first"),
+        Arc::clone(&driver),
+    ));
+    models.wait_until_entered().await;
+    let mut follow_up = wakes::slack_message("second");
+    follow_up.message_id = MessageId::Native("second".into());
+    run_session(runner, route, follow_up, driver).await;
+    running.await.unwrap();
+    assert_eq!(models.interrupted.load(Ordering::SeqCst), 1);
+    assert_eq!(models.requests(), 2);
+    let posts = http
+        .calls()
+        .into_iter()
+        .filter(|(path, _)| path == "/api/chat.postMessage")
+        .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["text"], "final");
+    assert_eq!(
+        posts[0]["blocks"][1]["elements"][0]["text"],
+        "› retries 0 · failed 0 · ? · ? tokens · 1 step"
+    );
+}
+
 async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTransportKind) {
     use tokio::{io::AsyncWriteExt as _, time::advance};
     let mut requests = Vec::new();
