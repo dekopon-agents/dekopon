@@ -45,6 +45,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
         && match message.message_id {
             MessageId::Wake { .. } => true,
             MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
             | MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Job { .. } => false,

@@ -487,7 +487,7 @@ impl Gateway {
         F: Future<Output = ()> + Send,
     {
         let mut sessions = JoinSet::new();
-        let mut group_stops = JoinSet::new();
+        let mut controls = JoinSet::new();
         let mut reloading = std::mem::take(&mut self.reloading);
         if let Some(reload) = self.reload.take() {
             reloading.spawn(async move { match reload.run().await {} });
@@ -540,7 +540,7 @@ impl Gateway {
                     outcome = ended;
                     break;
                 },
-                Some(ended) = group_stops.join_next(), if !group_stops.is_empty() => {
+                Some(ended) = controls.join_next(), if !controls.is_empty() => {
                     observe_session(ended);
                 },
                 () = async {
@@ -640,7 +640,7 @@ impl Gateway {
                         notice.record("dropped");
                     }
                 },
-                event = receiver.recv(), if group_stops.len() < crate::INBOUND_BUFFER => {
+                event = receiver.recv(), if controls.len() < crate::INBOUND_BUFFER => {
                     let Some(event) = event else {
                         outcome = ServeOutcome::TransportsLost;
                         break;
@@ -652,7 +652,7 @@ impl Gateway {
                         TransportEvent::Message(message) => {
                             let received = message.receive_span.clone();
                             received.in_scope(|| {
-                                self.dispatch_group_stop(&mut group_stops, &message);
+                                self.dispatch_group_stop(&mut controls, &message);
                                 self.dispatch(&mut sessions, &mut collector, &mut follow_pending, *message);
                             });
                         }
@@ -672,14 +672,31 @@ impl Gateway {
                             for route in generation.routes.follow_routes(&transport, &conversation) {
                                 received.in_scope(|| {
                                     if conversation.kind == ConversationKind::GroupDirectMessage || private_thread {
-                                        self.stop_group_follow(&mut group_stops, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, None));
+                                        self.stop_group_follow(&mut controls, route, &conversation, &subject, (invitation, follow::LeaveCause::Reaction, None));
                                     } else {
                                         self.leave_follow(&mut sessions, &mut follow_pending, route.follow_key(&conversation), route.route_index, follow::LeaveCause::Reaction);
                                     }
                                 });
                             }
                         }
+                        TransportEvent::Question(press) => {
+                            let Some(driver) = self.drivers.get(&press.transport).cloned() else { continue };
+                            let Some(slack) = driver.slack() else { continue };
+                            let received = press.received.clone();
+                            let generation = self.active.load();
+                            if let Some(resolution) = slack.answer_question(*press, &generation.routes) {
+                                controls.spawn(async move {
+                                    if let Some(slack) = driver.slack() {
+                                        slack.close_question(resolution.edit).await;
+                                    }
+                                }.instrument(received.clone()));
+                                if let Some(message) = resolution.message {
+                                    received.in_scope(|| self.start_session(&mut sessions, &generation, message));
+                                }
+                            }
+                        }
                         TransportEvent::CancelRequested(request) => {
+                            self.cancel_questions(&mut controls, &request, transport::OwnerStop::All);
                             if collector.cancel(&request) {
                                 tracing::info!(event = "gateway_input_stop_requested", transport = %request.transport, via = via_label(request.via), "gateway.input.stop.requested");
                             }
@@ -710,7 +727,7 @@ impl Gateway {
             while let Some(result) = sessions.join_next().await {
                 observe_session(result);
             }
-            while let Some(result) = group_stops.join_next().await {
+            while let Some(result) = controls.join_next().await {
                 observe_session(result);
             }
         })
@@ -722,8 +739,8 @@ impl Gateway {
                 "gateway.sessions.abandoned"
             );
             sessions.abort_all();
-            group_stops.abort_all();
-            while let Some(result) = group_stops.join_next().await {
+            controls.abort_all();
+            while let Some(result) = controls.join_next().await {
                 observe_session(result);
             }
             while let Some(result) = sessions.join_next().await {
@@ -818,6 +835,7 @@ impl Gateway {
             let pending_cancelled = collector.cancel_owner_work(&request, scope) || stopped.dropped;
             let active_outcome = stopped.running;
             let jobs_stopped = self.runner.jobs.cancel_owner_work(&request, scope);
+            let questions_stopped = self.cancel_questions(sessions, &request, scope);
             if pending_cancelled {
                 if matches!(
                     active_outcome,
@@ -859,7 +877,7 @@ impl Gateway {
                 }
                 CancelOutcome::NoSession | CancelOutcome::OtherSubject => {}
             }
-            if jobs_stopped {
+            if jobs_stopped || questions_stopped {
                 if let Some(driver) = self.drivers.get(&message.transport).cloned()
                     && let Some(reply) = self.runner.gate.refusal()
                 {
@@ -1019,6 +1037,44 @@ impl Gateway {
                 }
             }
         }
+    }
+
+    fn cancel_questions(
+        &self,
+        tasks: &mut JoinSet<()>,
+        request: &CancelRequest,
+        scope: transport::OwnerStop,
+    ) -> bool {
+        let Some(driver) = self.drivers.get(&request.transport).cloned() else {
+            return false;
+        };
+        let Some(slack) = driver.slack() else {
+            return false;
+        };
+        let edits = slack.cancel_questions(request, scope);
+        if edits.is_empty() {
+            return false;
+        }
+        if let Some(permit) = self.runner.gate.refusal() {
+            tasks.spawn(
+                async move {
+                    let _permit = permit;
+                    if let Some(slack) = driver.slack() {
+                        for edit in edits {
+                            slack.close_question(edit).await;
+                        }
+                    }
+                }
+                .instrument(tracing::Span::current()),
+            );
+        } else {
+            tracing::warn!(
+                event = "slack_question_edit_failed",
+                category = "busy",
+                "slack.question.edit.failed"
+            );
+        }
+        true
     }
 
     fn stop_word(
@@ -1218,6 +1274,7 @@ impl Gateway {
                 )
                 .is_some(),
             MessageId::Native(_)
+            | MessageId::QuestionAnswer(_)
             | MessageId::Follow(..)
             | MessageId::Wake { .. }
             | MessageId::Job { .. } => false,

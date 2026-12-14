@@ -537,10 +537,7 @@ impl Queued {
 }
 
 fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
-    let lead = match &message.message_id {
-        MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.clone()),
-        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
-    };
+    let lead = message.message_id.native_id().map(str::to_owned);
     let mut ids: VecDeque<TurnId> = lead
         .into_iter()
         .chain(message.folded.iter().cloned())
@@ -565,6 +562,7 @@ fn turn_invitation(route: &BoundRoute, message: &InboundMessage) -> Option<(Stri
             Some((route.follow_key(&message.conversation), *invitation))
         }
         MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
         | MessageId::Github(_)
         | MessageId::Wake { .. }
         | MessageId::Job { .. } => None,
@@ -703,6 +701,7 @@ pub(crate) fn record_admission(
     let deliveries = match &message.message_id {
         MessageId::Github(batch) => Some(batch.deliveries()),
         MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
         | MessageId::Job { .. } => None,
@@ -825,6 +824,7 @@ impl SessionGate {
                         && !message.slack_private_follow
                 }
                 MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Github(_)
                 | MessageId::Wake { .. } => false,
@@ -911,7 +911,8 @@ impl SessionGate {
     pub(crate) fn enrich(&self, late: Box<InboundMessage>) -> Result<(), Box<InboundMessage>> {
         let id = match &late.message_id {
             MessageId::Native(id) => id.clone(),
-            MessageId::Github(_)
+            MessageId::QuestionAnswer(_)
+            | MessageId::Github(_)
             | MessageId::Wake { .. }
             | MessageId::Job { .. }
             | MessageId::Follow(..) => return Err(late),
@@ -1253,7 +1254,9 @@ impl SessionAdmission {
                     continue;
                 };
                 let eligible = match &next.message.message_id {
-                    MessageId::Wake { .. } => route.agent == next.route.agent,
+                    MessageId::QuestionAnswer(_) | MessageId::Wake { .. } => {
+                        route.agent == next.route.agent
+                    }
                     MessageId::Job { agent, .. } => route.agent == *agent,
                     MessageId::Native(_) | MessageId::Github(_) | MessageId::Follow(..) => true,
                 };
@@ -1308,7 +1311,8 @@ fn folds_in(message: &InboundMessage) -> bool {
     }
     match message.message_id {
         MessageId::Native(_) => !message.is_slack_room(),
-        MessageId::Wake { .. }
+        MessageId::QuestionAnswer(_)
+        | MessageId::Wake { .. }
         | MessageId::Github(_)
         | MessageId::Job { .. }
         | MessageId::Follow(..) => false,
@@ -1670,7 +1674,7 @@ impl Recall<'_> {
         if window.recall != RecallSource::Platform {
             return None;
         }
-        let MessageId::Native(_) = &self.message.message_id else {
+        let (MessageId::Native(_) | MessageId::QuestionAnswer(_)) = &self.message.message_id else {
             return None;
         };
         let horizon = self
@@ -1718,10 +1722,7 @@ impl Recall<'_> {
             .max_turns
             .saturating_mul(2)
             .min(PLATFORM_RECALL_MAX_MESSAGES);
-        let before = match &self.message.message_id {
-            MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.as_str()),
-            MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
-        };
+        let before = self.message.message_id.native_id();
         let read = tokio::time::timeout_at(
             deadline,
             history.recent(&self.message.conversation, after, before, limit),
@@ -2095,6 +2096,7 @@ pub(crate) fn run_session_serving(
     let receipts = match &message.message_id {
         MessageId::Github(_) => Dispositions::new(vec![message.receive_span.clone()]),
         MessageId::Native(_)
+        | MessageId::QuestionAnswer(_)
         | MessageId::Follow(..)
         | MessageId::Wake { .. }
         | MessageId::Job { .. } => Dispositions::new(message.constituents.clone()),
@@ -2161,7 +2163,7 @@ fn admit(
     let liveness = message.liveness.clone();
     let message_kind = message.conversation.kind;
     let is_unattended = match message.message_id {
-        MessageId::Native(_) => false,
+        MessageId::Native(_) | MessageId::QuestionAnswer(_) => false,
         MessageId::Github(_)
         | MessageId::Wake { .. }
         | MessageId::Job { .. }
@@ -2250,7 +2252,7 @@ async fn execute(
             );
             let can_reply = match &message.message_id {
                 MessageId::Github(_) | MessageId::Follow(..) | MessageId::Wake { .. } => false,
-                MessageId::Native(_) | MessageId::Job { .. } => true,
+                MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Job { .. } => true,
             };
             if can_reply
                 && notice.is_none()
@@ -2356,6 +2358,7 @@ impl From<MessageOutcome> for Ended {
 }
 
 struct Turn {
+    question: Option<dekopon_agent::prompt::Question>,
     step: usize,
     outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
     captured: Option<dekopon_agent::prompt::CapturedTurn>,
@@ -2373,6 +2376,7 @@ impl Turn {
         request: String,
     ) -> Self {
         Self {
+            question: None,
             step: 0,
             outcome,
             captured: None,
@@ -2538,7 +2542,9 @@ impl SessionSteers {
                     String::new()
                 }
             }
-            MessageId::Github(_) | MessageId::Wake { .. } => String::new(),
+            MessageId::QuestionAnswer(_) | MessageId::Github(_) | MessageId::Wake { .. } => {
+                String::new()
+            }
         };
         self.taken.lock().ids.append(&mut steer.folded);
         let seconds = steer
@@ -2714,7 +2720,7 @@ async fn session_turn(
     if message.is_slack_room()
         && matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::Follow(..)
+            MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
         )
         && let Some(table) = follow
     {
@@ -3053,12 +3059,14 @@ async fn session_turn(
         },
     };
     let wake_reason = match &message.message_id {
-        MessageId::Native(_) | MessageId::Follow(..) => WakeReasonView::Chat {
-            transport_kind: message.transport_kind,
-            principal: principal.clone(),
-            admission,
-            steers: 0,
-        },
+        MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..) => {
+            WakeReasonView::Chat {
+                transport_kind: message.transport_kind,
+                principal: principal.clone(),
+                admission,
+                steers: 0,
+            }
+        }
         MessageId::Github(batch) => WakeReasonView::Webhook {
             source: WebhookSource::Github,
             events: batch.events().to_vec(),
@@ -3084,10 +3092,7 @@ async fn session_turn(
     if let (true, Some(_), Some(window)) = (message.is_slack_group_dm(), &room_message, window) {
         slack_history::carry_moves(&recall, window, &identifiers).await;
     }
-    let mut newest_seen = match &message.message_id {
-        MessageId::Native(id) | MessageId::Follow(id, _) => Some(id.clone()),
-        MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => None,
-    };
+    let mut newest_seen = message.message_id.native_id().map(str::to_owned);
     let mut deferred = Deferred::default();
     let mut recalled_journal = None;
     let (mut seeded, cache_key, conversation_lease, asset_access, delta) = match window {
@@ -3491,6 +3496,16 @@ async fn session_turn(
     // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
+    let offer_questions = driver.slack().is_some()
+        && matches!(
+            message.message_id,
+            MessageId::Native(_) | MessageId::QuestionAnswer(_)
+        )
+        && message.trigger_instructions.is_none()
+        && matches!(
+            message.liveness,
+            Some(crate::transport::LivenessTarget::Slack { .. })
+        );
     let decline_offer = if route.supports_follow(&message.conversation)
         || (message.conversation.kind != ConversationKind::DirectMessage
             && runner.thread_ownership.contains_key(&message.transport))
@@ -3653,7 +3668,7 @@ async fn session_turn(
         leg,
         if matches!(
             message.message_id,
-            MessageId::Native(_) | MessageId::Follow(..)
+            MessageId::Native(_) | MessageId::QuestionAnswer(_) | MessageId::Follow(..)
         ) {
             follow_ticket
         } else {
@@ -3694,7 +3709,9 @@ async fn session_turn(
             .thread
             .as_ref()
             .is_some_and(|thread| match &message.message_id {
-                MessageId::Native(id) | MessageId::Follow(id, _) => thread != id,
+                MessageId::Native(id)
+                | MessageId::QuestionAnswer(id)
+                | MessageId::Follow(id, _) => thread != id,
                 MessageId::Github(_) | MessageId::Wake { .. } | MessageId::Job { .. } => false,
             });
     let model_runtime = tokio::runtime::Handle::current();
@@ -3979,6 +3996,10 @@ async fn session_turn(
             if inspect_agent_config {
                 inputs = inputs.with_authorized_agent_config(&agent_config);
             }
+            let mut question = None;
+            if offer_questions {
+                inputs = inputs.with_questions(&mut question);
+            }
             inputs = inputs.with_decline_offer(decline_offer);
             if let Some(progress) = review_progress.as_deref() {
                 inputs = inputs.with_quiet_review(progress);
@@ -4012,6 +4033,7 @@ async fn session_turn(
                 Vec::new()
             };
             Turn {
+                question,
                 step,
                 outcome,
                 captured,
@@ -4037,6 +4059,7 @@ async fn session_turn(
         release_thread_ownership(runner, message).await;
     }
     let Turn {
+        question,
         step,
         outcome,
         captured,
@@ -4305,10 +4328,22 @@ async fn session_turn(
                 | ReplyTarget::WhatsApp { .. } => sink.take_footer(),
                 ReplyTarget::GithubTrace | ReplyTarget::Local { .. } => None,
             };
-            (
-                Terminal::Answered(reply.with_footer(footer)),
-                MessageOutcome::Answered,
-            )
+            let terminal = match question {
+                Some(question) => {
+                    Terminal::Question(Box::new(crate::transport::slack::question::Pending {
+                        question,
+                        request: crate::transport::bound_inbound(&steers.user_text(&message.text)),
+                        received: message.received_at.into_std(),
+                        agent: route.agent.clone(),
+                        conversation: message.conversation.clone(),
+                        subject: message.subject.name().clone(),
+                        room: message.slack_room_text.is_some(),
+                        private_follow: message.slack_private_follow,
+                    }))
+                }
+                None => Terminal::Answered(reply.with_footer(footer)),
+            };
+            (terminal, MessageOutcome::Answered)
         }
         Err(SessionError::Prompt(PromptError::Model(InferenceError::OverBudget(refusal)))) => {
             tracing::info!(
@@ -4889,7 +4924,10 @@ async fn personal_settings(
 ) -> Overrides {
     if message.transport_kind != ChatTransportKind::Slack
         || message.conversation.kind != ConversationKind::DirectMessage
-        || !matches!(message.message_id, MessageId::Native(_))
+        || !matches!(
+            message.message_id,
+            MessageId::Native(_) | MessageId::QuestionAnswer(_)
+        )
     {
         return Overrides::default();
     }
@@ -5081,6 +5119,7 @@ fn chat_claim_for(
                     })
                 }
                 MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
@@ -5088,6 +5127,7 @@ fn chat_claim_for(
             github: match &message.message_id {
                 MessageId::Github(batch) => Some((**batch).clone()),
                 MessageId::Native(_)
+                | MessageId::QuestionAnswer(_)
                 | MessageId::Follow(..)
                 | MessageId::Wake { .. }
                 | MessageId::Job { .. } => None,
@@ -5095,7 +5135,7 @@ fn chat_claim_for(
             trigger: message.message_id.trigger(),
         },
     );
-    if let MessageId::Native(id) | MessageId::Follow(id, _) = &message.message_id {
+    if let Some(id) = message.message_id.native_id() {
         let delivery = delivery_identity(message, id, &claim);
         if let Some(scope) = &mut claim.scope {
             scope.delivery = delivery;
@@ -5112,7 +5152,9 @@ async fn record_delivered_turn(
     assistant: DeliveredAnswer,
     identifiers: &IdSequence,
 ) {
-    let MessageId::Native(message_id) = &message.message_id else {
+    let (MessageId::Native(message_id) | MessageId::QuestionAnswer(message_id)) =
+        &message.message_id
+    else {
         tracing::debug!(
             event = "gateway_memory_record_skipped",
             reason = "wake",

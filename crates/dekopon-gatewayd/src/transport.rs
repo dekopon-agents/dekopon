@@ -147,6 +147,7 @@ impl InputRefusal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
+    QuestionAnswer(String),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     Wake {
@@ -163,7 +164,7 @@ pub(crate) enum MessageId {
 impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => Some(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => Some(id),
             Self::Github(_) | Self::Wake { .. } | Self::Job { .. } => None,
         }
     }
@@ -171,13 +172,19 @@ impl MessageId {
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
-            Self::Native(_) | Self::Github(_) | Self::Follow(..) | Self::Job { .. } => None,
+            Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Job { .. } => None,
         }
     }
 
     pub(crate) const fn trigger(&self) -> Trigger {
         match self {
-            Self::Native(_) | Self::Follow(..) | Self::Github(_) => Trigger::Message,
+            Self::Native(_) | Self::QuestionAnswer(_) | Self::Follow(..) | Self::Github(_) => {
+                Trigger::Message
+            }
             Self::Wake {
                 origin: WakeOrigin::Digest,
                 ..
@@ -194,7 +201,9 @@ impl MessageId {
 impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Native(id) | Self::Follow(id, _) => formatter.write_str(id),
+            Self::Native(id) | Self::QuestionAnswer(id) | Self::Follow(id, _) => {
+                formatter.write_str(id)
+            }
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
             Self::Wake { id, .. } => write!(formatter, "wake-{id}"),
             Self::Job { id, .. } => write!(formatter, "job-{id}"),
@@ -246,6 +255,7 @@ pub(crate) enum TransportEvent {
     LateForward(Box<InboundMessage>),
     Delivery(Box<InboundMessage>, github::AdmissionTicket),
     CancelRequested(CancelRequest),
+    Question(Box<slack::question::Press>),
     FollowLeave {
         subject: Box<AttestedSubject>,
         transport: String,
@@ -722,6 +732,10 @@ pub(crate) trait CancelButton: Send + Sync {
 pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
+
+    fn slack(&self) -> Option<&slack::SlackReplier> {
+        None
+    }
 
     fn text_posts<'a>(&'a self, _reply: &'a OutboundReply) -> Option<slack::TextPosts<'a>> {
         None
