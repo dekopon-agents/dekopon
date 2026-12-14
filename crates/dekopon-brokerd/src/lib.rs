@@ -1629,7 +1629,10 @@ struct Runtime {
     assets: Option<dekopon_http_host::asset::AssetDirectory>,
 }
 
+type GithubLogins = BTreeMap<PrincipalId, dekopon_core::github::GithubLogin>;
+
 struct Ready {
+    github_logins: GithubLogins,
     identity_digest: String,
     broker: Arc<Broker>,
     scheduled: secrets::ScheduledCatalog,
@@ -1912,9 +1915,15 @@ async fn prepare(
             },
         );
     }
-    validate_capability_responses(&broker, &identities, max_frame_bytes)
+    let github_logins = config
+        .principals
+        .into_iter()
+        .filter_map(|(id, entry)| entry.github_login.map(|login| (id, login)))
+        .collect();
+    validate_capability_responses(&broker, &identities, &github_logins, max_frame_bytes)
         .map_err(|error| vec![error])?;
     Ok(Ready {
+        github_logins,
         identity_digest: identity_digest.expect("a ready policy has an identity world"),
         broker: Arc::new(broker),
         scheduled: scheduled.unwrap_or_default(),
@@ -2101,6 +2110,7 @@ impl StartupWarning {
 fn validate_capability_responses(
     broker: &Broker,
     identities: &BTreeMap<u32, MappedPeer>,
+    github_logins: &GithubLogins,
     maximum: usize,
 ) -> Result<(), BrokerdError> {
     for peer in identities.values() {
@@ -2129,6 +2139,12 @@ fn validate_capability_responses(
         broker.principal_ceiling(),
     )
     .with_continuity_policy(broker.chat_memory().continuity_policy())
+    .with_github_login(
+        github_logins
+            .values()
+            .max_by_key(|login| login.as_str().len())
+            .cloned(),
+    )
     .with_space(Some(space));
     let length = encoded_capability_response(&response)?;
     if length > maximum {
