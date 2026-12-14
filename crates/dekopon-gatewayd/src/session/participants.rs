@@ -597,7 +597,10 @@ fn with_jobs(
                     ..ShellLimits::default()
                 },
             )
-            .with_thread_asset_import(inputs.thread_asset_import.clone())
+            .with_assets(
+                Arc::clone(&inputs.assets),
+                inputs.thread_asset_import.clone(),
+            )
             .with_participant(Some(handle.0))
             .with_calls(
                 inputs

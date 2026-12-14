@@ -309,6 +309,7 @@ type Post = dyn Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> 
 
 #[derive(Default)]
 struct Queued {
+    job_assets: Option<Vec<u64>>,
     images: Vec<GeneratedImage>,
     ids: Vec<u64>,
     spent: u8,
@@ -377,6 +378,14 @@ impl ReplyAttachments {
     pub fn remaining(&self) -> u8 {
         self.limit.count.saturating_sub(self.queued.lock().spent)
     }
+    pub fn for_job(registrar: Arc<dyn GeneratedAssetStore>, transport: String) -> Self {
+        let mut slot = Self::new(AttachmentLimit::NONE, registrar, transport);
+        slot.queued.get_mut().job_assets = Some(Vec::new());
+        slot
+    }
+    pub fn take_job_assets(&self) -> Vec<u64> {
+        self.queued.lock().job_assets.take().unwrap_or_default()
+    }
     pub fn has_queued(&self) -> bool {
         !self.queued.lock().images.is_empty()
     }
@@ -438,8 +447,15 @@ impl ReplyAttachments {
     ) -> String {
         let mut note = String::new();
         for id in removed {
-            if let Err(error) = self.registrar.remove(id) {
-                note.push_str(&format!("[gateway: asset removal refused: {error}]\n"));
+            match self.registrar.remove(id) {
+                Ok(()) => {
+                    if let Some(ids) = &mut self.queued.lock().job_assets {
+                        ids.retain(|number| *number != id);
+                    }
+                }
+                Err(error) => {
+                    note.push_str(&format!("[gateway: asset removal refused: {error}]\n"))
+                }
             }
         }
         for id in sent {
@@ -469,7 +485,12 @@ impl ReplyAttachments {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
+                    if let Some(ids) = &mut self.queued.lock().job_assets {
+                        ids.push(id);
+                        note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
+                    } else {
+                        note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
+                    }
                 }
                 Err(error) => note.push_str(&format!("[gateway: capability executed but its asset was not retained: {error}; do not repeat the paid call]\n")),
             }

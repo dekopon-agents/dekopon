@@ -357,7 +357,8 @@ impl From<LockedProviderSource> for ProviderSource {
     }
 }
 
-const MAX_FUEL_YIELD_INTERVAL: u64 = 10_000;
+// In the shell benchmark, 50k sped up two Python workers without delaying Slack posts, while 1M delayed them.
+const MAX_FUEL_YIELD_INTERVAL: u64 = 50_000;
 
 const fn fuel_yield_interval(fuel: u64) -> u64 {
     if fuel < MAX_FUEL_YIELD_INTERVAL {

@@ -1697,7 +1697,7 @@ fn child_stdin(
     dekopon_shell::ChildStdin,
     (OwnedFd, std::os::unix::net::UnixStream),
 )> {
-    let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+    let (reader, writer) = dekopon_shell::Streams::socket_pair()?;
     Ok((dekopon_shell::ChildStdin::adopt(reader)?, (source, writer)))
 }
 

@@ -88,6 +88,10 @@ pub use trusted_file::{
 };
 pub use vm::{VM_SESSION_HEADER, VmSession};
 
+// macOS sets CLOEXEC separately after socketpair and recvmsg, so spawning in between can prevent EOF.
+#[cfg(all(target_os = "macos", feature = "spawn-lock"))]
+pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 253;
 pub const MAX_SECRET_DRN_LENGTH: usize = 512;
 pub const MAX_SECRET_USERNAME_LENGTH: usize = 256;

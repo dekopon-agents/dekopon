@@ -3507,6 +3507,190 @@ async fn memory_surface_requires_each_of_its_conditions() {
     );
 }
 
+thread_local! {
+    pub(super) static CAPABILITY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+async fn command_broker(
+    sets: &[(&str, ConstraintSet)],
+    policy: &str,
+    storage: Option<dekopon_storage_host::StorageHost>,
+) -> Broker {
+    let providers = sets
+        .iter()
+        .map(|(_, set)| &set.provider)
+        .collect::<std::collections::BTreeSet<_>>();
+    let registry = dekopon_broker_host::BrokerProviderRegistry::load_with_storage(
+        providers
+            .into_iter()
+            .map(|id| dekopon_test_support::provider_fixture(&format!("{id}-provider.wasm"))),
+        BrokerHostLimits::default(),
+        storage,
+    )
+    .await
+    .expect("command fixtures");
+    let world = PolicyWorld::new(
+        ["maintainer", "reader"].map(|id| id.parse().unwrap()),
+        registry
+            .capabilities()
+            .map(|(provider, cap)| (cap.id.clone(), provider.clone())),
+    )
+    .expect("world");
+    Broker::new(
+        registry,
+        "broker".parse().unwrap(),
+        PolicyEngine::new(policy, &world).expect("policy"),
+        ConstraintCatalog::new(
+            sets.iter()
+                .map(|(id, set)| (id.parse().unwrap(), set.clone())),
+        )
+        .unwrap(),
+        IdentityDirectory::empty(),
+        BrokerLimits::default(),
+    )
+    .expect("broker")
+}
+
+#[tokio::test]
+async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and_scope() {
+    use dekopon_broker_host::CommandRunOutcome;
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let plain = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let storage = storage_set(
+        "cli-probe",
+        StorageInterface::Jsonl,
+        StorageAccess::ReadOnly,
+        StorageScope::Space,
+        Default::default(),
+        None,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("storage");
+    let host = dekopon_storage_host::StorageHost::open(root, Default::default()).unwrap();
+    let broker = command_broker(
+        &[
+            ("cli-probe.upper", plain.clone()),
+            ("cli-probe.count", plain),
+            ("cli-probe.reverse", storage),
+            ("http-probe.fetch", http_probe_set()),
+        ],
+        r#"
+        @id("review-upper")
+        permit(principal == Dekopon::Principal::"maintainer", action == Dekopon::Action::"cli-probe.upper",
+               resource == Dekopon::Provider::"cli-probe") when { context.agent == "reviewer" };
+        @id("help-count")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"cli-probe.count",
+               resource == Dekopon::Provider::"cli-probe") when { context.agent == "helper" };
+        @id("read-http")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"http-probe.fetch",
+               resource == Dekopon::Provider::"http-probe");
+        @id("space-only")
+        permit(principal == Dekopon::Principal::"reader", action == Dekopon::Action::"cli-probe.reverse",
+               resource == Dekopon::Provider::"cli-probe");
+        "#,
+        Some(host),
+    )
+    .await;
+    let scope = chat_scope(
+        ChatTransportKind::Slack,
+        ConversationKind::Channel,
+        Trigger::Message,
+    );
+    let argv = ["--help".to_owned()];
+    for principal in ["maintainer", "reader"] {
+        for agent in ["reviewer", "helper"] {
+            for chat in [None, Some(scope.clone())] {
+                let context = AuthenticatedContext::build(
+                    principal.parse().unwrap(),
+                    Actor::Agent {
+                        agent: agent.parse().unwrap(),
+                    },
+                    Some("gateway".parse().unwrap()),
+                    Some("drn:slack:user:t0123abc:u9xyz".parse().unwrap()),
+                    chat,
+                )
+                .unwrap();
+                let words = broker.command_words(&context);
+                for word in ["probe", "httpprobe"] {
+                    CAPABILITY_CHECKS.set(0);
+                    let outcome = broker
+                        .run_command(&context, None, None, word, &argv, false)
+                        .await
+                        .unwrap();
+                    if word == "probe" && context.chat_scope().is_none() {
+                        assert_eq!(CAPABILITY_CHECKS.get(), 0);
+                    }
+                    let expected = if words.iter().any(|candidate| candidate == word) {
+                        broker
+                            .registry
+                            .run_command(word, &argv, false)
+                            .await
+                            .unwrap()
+                    } else {
+                        CommandRunOutcome::Rendered {
+                            stdout: String::new(),
+                            stderr: format!(
+                                "dekopon-shell: {word}: not granted in this conversation\n"
+                            ),
+                            status: 127,
+                        }
+                    };
+                    assert_eq!(outcome, expected, "{context:?} {word}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn running_a_granted_word_checks_only_the_first_grant_even_with_other_providers() {
+    use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};
+
+    let context = attested_agent_context(
+        "drn:slack:user:t0123abc:u9xyz",
+        chat_scope(
+            ChatTransportKind::Slack,
+            ConversationKind::Channel,
+            Trigger::Message,
+        ),
+    );
+    let plain = cli_probe_set(
+        dekopon_capability::EffectKind::ReadOnly,
+        dekopon_core::RiskLevel::Low,
+    );
+    let sets = [
+        ("cli-probe.upper", plain.clone()),
+        ("cli-probe.count", plain),
+        ("http-probe.fetch", http_probe_set()),
+    ];
+    let policy = capability_policy(&[
+        ("cli-probe.upper", "cli-probe"),
+        ("cli-probe.count", "cli-probe"),
+    ]);
+    for entries in [&sets[..2], &sets[..]] {
+        let broker = command_broker(entries, &policy, None).await;
+        CAPABILITY_CHECKS.set(0);
+        assert_eq!(broker.command_words(&context), ["probe"]);
+        assert_eq!(CAPABILITY_CHECKS.get(), entries.len());
+        for _ in 0..2 {
+            CAPABILITY_CHECKS.set(0);
+            let result = broker
+                .run_command(&context, None, None, "probe", &["--help".to_owned()], false)
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                dekopon_broker_host::CommandRunOutcome::Rendered { status: 0, .. }
+            ));
+            assert_eq!(CAPABILITY_CHECKS.get(), 1);
+        }
+    }
+}
+
 #[tokio::test]
 async fn reachable_providers_hides_storage_providers_outside_a_chat_scope() {
     use dekopon_broker_protocol::{ChatTransportKind, ConversationKind, Trigger};

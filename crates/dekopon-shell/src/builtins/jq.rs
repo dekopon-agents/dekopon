@@ -3,7 +3,6 @@ use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, LimitExceeded, ThreadName};
 use std::{
     io::{self, BufRead as _, Read as _, Write as _},
-    process::{Command, Stdio},
     sync::mpsc::{RecvTimeoutError, sync_channel},
     time::Duration,
 };
@@ -18,7 +17,7 @@ use serde_json::Value;
 
 use super::{CommandFailure, parse_flags};
 use crate::{
-    jq_worker::{JQ_WORKER_MARKER, WorkerChild, executable},
+    jq_worker::{WorkerChild, executable},
     limits::Budget,
 };
 
@@ -243,15 +242,8 @@ fn evaluate(
     let (header, _header_charge) = request_header(&mut opts, budget)?;
     let path =
         executable().ok_or_else(|| CommandFailure::failed("jq: no worker executable supplied"))?;
-    let child = Command::new(path)
-        .env_clear()
-        .env(JQ_WORKER_MARKER, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut child = WorkerChild::spawn(path)
         .map_err(|error| CommandFailure::failed(format!("jq: could not start worker: {error}")))?;
-    let mut child = WorkerChild(child);
     let stdin = child
         .0
         .stdin

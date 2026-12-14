@@ -2995,6 +2995,8 @@ impl PermanentReactionError {
             | TransportError::DisallowedIntents
             | TransportError::Response
             | TransportError::MalformedResponse(_)
+            | TransportError::ReplyRefused { .. }
+            | TransportError::RestCooldown
             | TransportError::PartialDelivery { .. }
             | TransportError::AttachmentsMissing { .. }
             | TransportError::ConnectTimeout

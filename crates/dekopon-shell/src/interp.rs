@@ -1,8 +1,8 @@
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{self, PipeReader, PipeWriter, ReadOutcome, WriteOutcome};
 use dekopon_process::{
-    CallBudget, ExitCode, JOBS_OFF, LimitExceeded, Limits, ShellThreads, ThreadName, ThreadPermit,
-    TreeContext,
+    CallBudget, ExitCode, JOBS_OFF, JobId, LimitExceeded, Limits, ShellThreads, ThreadName,
+    ThreadPermit, TreeContext,
 };
 mod array;
 use array::Binding;
@@ -226,7 +226,15 @@ impl Builtin {
                 return evaluator.run_simple_builtin(builtins::misc::sleep, arguments, input);
             }
             Self::Jobs => {
-                return evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input);
+                let mut executed =
+                    evaluator.run_simple_builtin(builtins::jobs::jobs, arguments, input)?;
+                if let Executed::Result(result) = &mut executed
+                    && result.value.is_object()
+                {
+                    StageOut::new(evaluator, stdout_sink, OutputMode::Value)
+                        .fit_job_result(&mut result.value, &evaluator.output)?;
+                }
+                return Ok(executed);
             }
             Self::Wait => {
                 return evaluator.run_simple_builtin(builtins::jobs::wait, arguments, input);
@@ -403,6 +411,7 @@ fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Execu
 }
 
 struct StageOutcome {
+    collected: BTreeSet<JobId>,
     status: Result<ExitCode, FatalError>,
     diagnostics: Vec<Diagnostic>,
     enclosing: Option<PipeReader<StageObservation>>,
@@ -1827,6 +1836,11 @@ impl<'a> Evaluator<'a> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
+                    if !outcome.collected.is_empty() {
+                        self.jobs
+                            .started
+                            .retain(|id| !outcome.collected.contains(id));
+                    }
                     for diagnostic in outcome.diagnostics {
                         self.write_diagnostic(diagnostic);
                     }
@@ -1943,6 +1957,7 @@ impl<'a> Evaluator<'a> {
                     telemetry::record_compound_stage(span);
                 }
                 let _entered_compound = compound_span.as_ref().map(tracing::Span::enter);
+                let mut collected = stage.jobs.started.iter().copied().collect::<BTreeSet<_>>();
                 let inherited = enclosing.is_some();
                 if let Some(reader) = enclosing {
                     stage.stdin.push(reader);
@@ -1971,7 +1986,11 @@ impl<'a> Evaluator<'a> {
                     .pop()
                     .map(StderrCapture::finish)
                     .unwrap_or_default();
+                for pending in stage.jobs.started {
+                    collected.remove(&pending);
+                }
                 StageOutcome {
+                    collected,
                     status,
                     diagnostics,
                     enclosing,
@@ -2788,7 +2807,7 @@ impl<'a> Evaluator<'a> {
         let mut context = BuiltinContext {
             invoker: self.invoker,
             budget: &mut self.budget,
-            started_jobs: &self.jobs.started,
+            started_jobs: &mut self.jobs.started,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)
@@ -2884,18 +2903,19 @@ impl<'a> Evaluator<'a> {
             StageInput::Piped(_) => true,
         };
         let (call_permit, feeder_permit) = self.call_permits(needs_feeder.then_some(()))?;
-        let unopened = |_error: std::io::Error| {
+        let unopened = |error: std::io::Error| {
+            crate::Streams::open_failed(&error);
             CommandFailure::failed(format!(
                 "{capability}: failed: its standard streams could not be opened"
             ))
         };
-        let (stdout, provider_stdout) = UnixStream::pair().map_err(unopened)?;
+        let (stdout, provider_stdout) = crate::Streams::socket_pair().map_err(unopened)?;
         let output = PipeReader::from_socket(stdout, None, crate::interp::telemetry::stage_read)
             .map_err(unopened)?;
         let stdin = match input {
             StageInput::Inherited if !self.provider_reads_script_stdin() => None,
             StageInput::Piped(_) | StageInput::Inherited => {
-                Some(UnixStream::pair().map_err(unopened)?)
+                Some(crate::Streams::socket_pair().map_err(unopened)?)
             }
         };
         let (feed, provider_stdin) = match stdin {
