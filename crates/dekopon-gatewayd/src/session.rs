@@ -63,7 +63,7 @@ use crate::{
         journal::{CorruptStem, RecallFailure, records::Audience, tools::Admission},
         record::{GrantDigest, RoomMessage},
     },
-    message_status::Stage,
+    message_status::{Stage, Tracking},
     metering::ChatProviderGovernor,
     progress::{Delivery, ProgressInputs, ProgressPolicy, StopCause, Terminal, Visibility},
     routes::BoundRoute,
@@ -2692,6 +2692,7 @@ struct TakenMessages {
 }
 
 struct SessionSteers {
+    tracking: Tracking,
     opening: Option<String>,
     gate: SessionGate,
     key: AdmissionKey,
@@ -2836,7 +2837,7 @@ impl SessionSteers {
                 String::new()
             }
         };
-        steer.tracking.set(Stage::Finished(MessageOutcome::Steered));
+        self.tracking.absorb(steer.tracking);
         self.taken.lock().ids.append(&mut steer.folded);
         let seconds = steer
             .received_at
@@ -3697,6 +3698,7 @@ async fn session_turn(
     assets.inventory = Arc::clone(&inventory);
     let assets = Arc::new(assets);
     let steers = Arc::new(SessionSteers {
+        tracking: message.tracking.clone(),
         inventory,
         gate: runner.gate.clone(),
         key: admission_key(message),
@@ -4109,6 +4111,7 @@ async fn session_turn(
             };
             let model_key = model.model_key();
             let runtime = participants::Runtime {
+                tracking: &session_steers.tracking,
                 asker: ShellRuntime {
                     invoker,
                     limits: shell,

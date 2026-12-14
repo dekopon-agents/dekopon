@@ -1,5 +1,8 @@
 use super::*;
 use tokio::task::JoinSet;
+use tracing::instrument::WithSubscriber as _;
+
+static PID_SOCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn link(suffix: u32) -> String {
     format!(
@@ -35,9 +38,20 @@ async fn growing(suffix: u32, stage: &str) {
     assert!(second > first);
 }
 
+fn stop_request(message: &InboundMessage) -> crate::transport::CancelRequest {
+    crate::transport::CancelRequest {
+        transport: message.transport.clone(),
+        conversation_id: message.conversation.key(),
+        subject: message.subject.name().canonical(),
+        via: CancelVia::StopReply,
+    }
+}
+
 async fn incoming(
     fixture: &SlackFollowFixture,
     followed: bool,
+    second_sender: &str,
+    tasks: &mut JoinSet<()>,
 ) -> crate::transport::slack::SlackTransport {
     if followed {
         fixture
@@ -80,7 +94,12 @@ async fn incoming(
     frames.push(events_envelope("retry", first));
     frames.push(events_envelope(
         "second",
-        app_mention("u8other", "1700000000.000003", Some(FOLLOW_ROOT), "second"),
+        app_mention(
+            second_sender,
+            "1700000000.000003",
+            Some(FOLLOW_ROOT),
+            "second",
+        ),
     ));
     let socket = spawn_socket_mock(frames);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
@@ -91,17 +110,17 @@ async fn incoming(
     )
     .with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
+    crate::message_status::listen(Arc::clone(fixture.generation.messages()), tasks).unwrap();
     transport
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_links_track_mentions_and_follows_while_the_only_session_is_busy() {
+    let _socket = PID_SOCKET.lock().await;
     for followed in [false, true] {
         let fixture = SlackFollowFixture::new().await;
-        let mut transport = incoming(&fixture, followed).await;
         let mut tasks = JoinSet::new();
-        crate::message_status::listen(Arc::clone(fixture.generation.messages()), &mut tasks)
-            .unwrap();
+        let mut transport = incoming(&fixture, followed, "u8other", &mut tasks).await;
         let first = next_message(&mut transport).await;
         let (broker, reached, release) = parked_broker(
             fixture.directory.path(),
@@ -147,12 +166,7 @@ async fn slack_links_track_mentions_and_follows_while_the_only_session_is_busy()
                 .is_none()
         );
         let second = next_message(&mut transport).await;
-        let stop = crate::transport::CancelRequest {
-            transport: second.transport.clone(),
-            conversation_id: second.conversation.key(),
-            subject: second.subject.name().canonical(),
-            via: CancelVia::StopReply,
-        };
+        let stop = stop_request(&second);
         run_session(
             Arc::clone(&runner),
             route,
@@ -200,4 +214,145 @@ async fn slack_links_track_mentions_and_follows_while_the_only_session_is_busy()
             Err(crate::LookupError::Unavailable)
         ));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steered_slack_links_share_the_next_model_call_command_and_outcome() {
+    let _socket = PID_SOCKET.lock().await;
+    let fixture = SlackFollowFixture::new().await;
+    let mut tasks = JoinSet::new();
+    let mut transport = incoming(&fixture, false, "u9xyz", &mut tasks).await;
+    let first = next_message(&mut transport).await;
+    let route = fixture.routes.route(&first).unwrap().clone();
+    assert_eq!(route.steering, config::Steering::Abort);
+    let (broker, reached, release) = parked_broker(
+        fixture.directory.path(),
+        vec![probe_listing(), upper_proposal("hi")],
+        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+    )
+    .await;
+    let model = InterruptibleModel::at_request(
+        [
+            script_call("probe upper --text hi"),
+            script_call("sleep 300"),
+        ],
+        2,
+    );
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
+    let driver = Arc::new(ParkedReplyDriver::default());
+    let session = tokio::spawn(run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        first,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    let second = next_message(&mut transport).await;
+    let stop = stop_request(&second);
+    run_session(
+        Arc::clone(&runner),
+        route,
+        second,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    growing(3, "waiting its turn").await;
+    release.notify_one();
+    model.wait_until_entered().await;
+    assert!(
+        model
+            .prompt(1)
+            .iter()
+            .any(|(_, text)| text.contains("second"))
+    );
+    for id in [2, 3] {
+        growing(id, "waiting for the model").await;
+    }
+    model.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lookup(2).await.starts_with("running a command") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for id in [2, 3] {
+        growing(id, "running a command").await;
+    }
+    assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+    tokio::time::timeout(Duration::from_secs(10), driver.delivering.notified())
+        .await
+        .unwrap();
+    for id in [2, 3] {
+        growing(id, "sending the reply").await;
+    }
+    driver.release.notify_one();
+    session.await.unwrap();
+    for id in [2, 3] {
+        assert!(lookup(id).await.starts_with("finished (cancelled) since "));
+    }
+    assert_eq!(model.requests(), 2);
+    tasks.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pipeline_stays_running_after_its_provider_finishes() {
+    let _socket = PID_SOCKET.lock().await;
+    let (capture, _subscriber) = capture_spans();
+    let fixture = SlackFollowFixture::new().await;
+    let mut tasks = JoinSet::new();
+    let mut transport = incoming(&fixture, false, "u9xyz", &mut tasks).await;
+    let first = next_message(&mut transport).await;
+    let stop = stop_request(&first);
+    let (broker, reached, release) = parked_broker(
+        fixture.directory.path(),
+        vec![probe_listing(), upper_proposal("hi")],
+        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+    )
+    .await;
+    let model = ModelScript::new([script_call("probe upper --text hi | sleep 300")]);
+    let runner = runner(broker, Arc::clone(&model), 1);
+    let session = tokio::spawn(
+        run_session(
+            Arc::clone(&runner),
+            fixture.routes.route(&first).unwrap().clone(),
+            first,
+            Arc::new(RecordingDriver::default()),
+        )
+        .with_current_subscriber(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    let before = lookup(2).await;
+    growing(2, "running a command").await;
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while capture
+            .events_where(
+                "dekopon_gatewayd::audit",
+                &[
+                    ("audit.event", "gateway.progress"),
+                    ("kind", "tool_finished"),
+                ],
+            )
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider finished while sleep was still running");
+    let after = lookup(2).await;
+    assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+    session.await.unwrap();
+    assert!(before.starts_with("running a command since "), "{before}");
+    assert_eq!(
+        before.split_once(" (").unwrap().0,
+        after.split_once(" (").unwrap().0
+    );
+    assert_eq!(model.requests(), 1);
+    tasks.shutdown().await;
 }

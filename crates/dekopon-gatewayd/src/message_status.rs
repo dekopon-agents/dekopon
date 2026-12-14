@@ -141,10 +141,10 @@ impl History {
         records
             .active
             .insert(key.clone(), Status::new(Stage::Waiting));
-        Tracking(vec![Arc::new(Receipt {
+        Tracking(Arc::new(Mutex::new(vec![Receipt {
             history: Arc::clone(self),
             key,
-        })])
+        }])))
     }
 
     fn answer(&self, key: &Message) -> String {
@@ -195,26 +195,28 @@ impl Drop for Receipt {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Tracking(Vec<Arc<Receipt>>);
+pub(crate) struct Tracking(Arc<Mutex<Vec<Receipt>>>);
 
 impl std::fmt::Debug for Tracking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Tracking").field(&self.0.len()).finish()
+        f.debug_tuple("Tracking")
+            .field(&self.0.lock().len())
+            .finish()
     }
 }
 
 impl Tracking {
-    pub(crate) fn absorb(&mut self, other: Self) {
-        self.0.extend(
-            other
-                .0
-                .into_iter()
-                .take(RECENT.saturating_sub(self.0.len())),
-        );
+    pub(crate) fn absorb(&self, other: Self) {
+        let incoming = std::mem::take(&mut *other.0.lock());
+        let mut receipts = self.0.lock();
+        let available = RECENT.saturating_sub(receipts.len());
+        receipts.extend(incoming.into_iter().take(available));
     }
 
     pub(crate) fn set(&self, stage: Stage) {
-        for receipt in &self.0 {
+        let receipts = self.0.lock();
+        let next = Status::new(stage);
+        for receipt in receipts.iter() {
             if let Some(status) = receipt.history.records.lock().active.get_mut(&receipt.key)
                 && status.stage != stage
             {
@@ -223,7 +225,7 @@ impl Tracking {
                     | Stage::Processing
                     | Stage::Model
                     | Stage::Command
-                    | Stage::Answering => *status = Status::new(stage),
+                    | Stage::Answering => *status = next,
                     Stage::Finished(_) | Stage::Ignored | Stage::Abandoned => {}
                 }
             }
@@ -233,15 +235,15 @@ impl Tracking {
     pub(crate) fn progress(&self, event: &ProgressEvent) {
         let stage = match event {
             ProgressEvent::ModelTurn { .. } | ProgressEvent::Retrying { .. } => Stage::Model,
-            ProgressEvent::ToolStarted { .. } => Stage::Command,
-            ProgressEvent::ToolFinished { .. }
+            ProgressEvent::Steered { .. }
             | ProgressEvent::Answered { .. }
             | ProgressEvent::Finished { .. }
             | ProgressEvent::Cancelled { .. }
             | ProgressEvent::Failed { .. } => Stage::Processing,
             ProgressEvent::Started { .. }
             | ProgressEvent::RetryAnswered
-            | ProgressEvent::Steered { .. }
+            | ProgressEvent::ToolStarted { .. }
+            | ProgressEvent::ToolFinished { .. }
             | ProgressEvent::Note { .. }
             | ProgressEvent::TextDelta { .. }
             | ProgressEvent::Attachment { .. }
