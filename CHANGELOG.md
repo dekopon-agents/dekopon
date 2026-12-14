@@ -7,6 +7,30 @@ All notable changes to Dekopon are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.121.0] - 2026-12-14
+
+### Added
+
+- The gateway reminds the agent to recheck live state when a conversation resumes after an hour or more.
+
+### Changed
+
+- Stopped turns explain what went wrong and what to try next, with separate advice for model provider and connection failures.
+- Background journal summaries are off by default. To restore all three parts, set `summaries: {}` under the route’s `memory` or `sessions.memory.agents.<agent>`.
+- Model calls stop immediately when a provider asks to wait over five minutes before retrying, and chat reports the approximate wait.
+- The gateway reloads token limits, credit capacity and refill amounts without resetting spending or interrupting calls.
+- Model calls retry transient failures up to twice before any output reaches the caller, with a fresh token budget check for each attempt.
+
+### Fixed
+
+- The bot now says when the model provider declined a request under its policy and stops retrying.
+
+## [dekopon-chart-0.99.10] - 2026-12-14
+
+### Changed
+
+- Chart 0.99.10 targets core v0.121.0 and renders the `v0.121.0` image tag.
+
 ## [0.120.0] - 2026-12-12
 
 ### Added
